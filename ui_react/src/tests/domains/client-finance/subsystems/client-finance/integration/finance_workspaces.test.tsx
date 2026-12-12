@@ -499,3 +499,39 @@ describe('current finance workspaces', () => {
     expect(recovery).not.toHaveBeenCalled();
   });
 });
+
+describe('FLS-H02 · 重新整理未結清帳務', () => {
+  it.each([500, 503])('keeps a %s response pending without exposing its original text', async status => {
+    const refresh = vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting')
+      .mockRejectedValue(new ApiHttpError(status, 'synthetic_failure', 'SYNTHETIC_INTERNAL_DETAIL'));
+    openFinance();
+    fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
+    expect(screen.getByRole('button', { name: '重新整理中…' })).toBeDisabled();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('無法確認帳務整理是否完成');
+    expect(alert).toHaveTextContent('畫面上的現有資料仍保留');
+    expect(alert).toHaveTextContent('請稍後重新查詢目前帳務');
+    expect(screen.queryByText(/SYNTHETIC_INTERNAL_DETAIL/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已掃描/)).not.toBeInTheDocument();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /重新整理未結清帳務/ })).toBeEnabled();
+  });
+
+  it('shows the 409 reason and clears the error when a subsequent refresh succeeds', async () => {
+    const refresh = vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting')
+      .mockRejectedValueOnce(new ApiHttpError(409, 'synthetic_blocker', '已有帳務作業正在進行。'))
+      .mockResolvedValueOnce({
+        as_of: '2026-11-01T00:00:00Z', scanned_cases: 3, scanned_open_cases: 3,
+        updated_cases: 1, skipped_root_or_settled_cases: 2, skipped_root_settled_cases: 2,
+        updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
+        failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
+      });
+    openFinance();
+    fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
+    expect(await screen.findByText('已有帳務作業正在進行。')).toHaveAttribute('role', 'alert');
+    fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
+    expect(await screen.findByText(/已掃描 3 筆案件，更新 1 筆/)).toHaveAttribute('role', 'status');
+    expect(screen.queryByText('已有帳務作業正在進行。')).not.toBeInTheDocument();
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+});

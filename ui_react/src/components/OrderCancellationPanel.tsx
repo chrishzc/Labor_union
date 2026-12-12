@@ -7,9 +7,10 @@ import { ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type CancellationCommand } from '../adapters/orders/order_mutation_flow_store';
 import { sessionClient } from '../api/auth/session_client';
 import { clientReceiptQueryClient } from '../api/client_finance/client_receipt_query_client';
+import { orderOperationFeedback } from './order_operation_feedback';
 import './OrderCancellationPanel.css';
 
-interface Props { caseNo: string; onObserved?: () => void; onBusyChange?: (busy: boolean) => void; allowHistoricalRepair?: boolean; inBankReconciliation?: boolean; historicalUnservedCorrection?: boolean }
+interface Props { caseNo: string; onObserved?: () => void; onBusyChange?: (busy: boolean) => void; allowHistoricalRepair?: boolean; inBankReconciliation?: boolean; historicalUnservedCorrection?: boolean; hideCancellationHeading?: boolean }
 type DayDraft = { service_date: string; staff_id: string; reason: string };
 type Phase = 'idle' | 'loading' | 'previewing' | 'applying' | 'outcome_unknown' | 'observation_failed' | 'observed';
 const drafts = (days: ServiceDay[]): DayDraft[] => days.map((day) => ({ service_date: day.service_date, staff_id: String(day.staff_id), reason: day.reason ?? '' }));
@@ -35,7 +36,7 @@ export function isCancellationTerminalStatus(status: string | null | undefined) 
   return ['訂單完成', '訂單取消', '成立後未服務', '歷史訂單－服務完成', '歷史訂單－帳務完成'].includes(status ?? '');
 }
 
-export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyChange, allowHistoricalRepair = true, inBankReconciliation = false, historicalUnservedCorrection = false }) => {
+export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyChange, allowHistoricalRepair = true, inBankReconciliation = false, historicalUnservedCorrection = false, hideCancellationHeading = false }) => {
   const { requestLeave } = useUnsavedNavigation();
   const staffIdentity = useStaffIdentityLabels();
   const [query, setQuery] = useState<OrderCancellationQuery | null>(null);
@@ -143,7 +144,7 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
       if (!isActive(request, caseNo)) return;
       setQuery(data); setDays(drafts(data.service_started || data.historical_mid_service_confirmation_available ? data.confirmed_service_days : [])); setPhase('idle');
     } catch (caught) {
-      if (isActive(request, caseNo)) { setQuery(null); setError(caught instanceof Error ? caught.message : '取消查詢失敗。'); setPhase('idle'); }
+      if (isActive(request, caseNo)) { setQuery(null); setError(orderOperationFeedback(caught, '取消查詢失敗。請重新讀取案件。')); setPhase('idle'); }
     } finally {
       if (queryController.current === controller) queryController.current = null;
     }
@@ -217,7 +218,7 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
         setRequiresEarlyFinish(caught instanceof ApiHttpError && caught.code === 'order_cancellation_has_actual_service');
         setError(caught instanceof ApiHttpError && caught.code === 'cancellation_fee_finance_required'
           ? '案件缺少建立客戶帳務所需的正式資料。請先從客戶名冊補齊案件資料，再重新預覽。'
-          : caught instanceof Error ? caught.message : '取消預覽失敗。');
+          : orderOperationFeedback(caught, '取消預覽失敗。請核對案件資料後重試。'));
         setPhase('idle');
       }
     } finally {
@@ -310,7 +311,7 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
         orderMutationFlowStore.clearCancellation(command.caseNo);
         if (isActive(request, command.caseNo)) {
           setPreview(null); setQuery(null); setPhase('idle'); onBusyChange?.(false);
-          setError(`取消未通過檢查，請重新讀取並預覽：${caught.message}`);
+          setError(`取消未通過檢查，請重新讀取並預覽：${orderOperationFeedback(caught, '取消未確認。')}`);
         }
       } else {
         orderMutationFlowStore.setCancellation(command.caseNo, { status: 'outcome_unknown', command, receipt: null,
@@ -330,8 +331,8 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
     try { await observe(command, request); }
     catch (caught) {
       const saved = orderMutationFlowStore.getCancellation(command.caseNo);
-      if (saved?.receipt) orderMutationFlowStore.setCancellation(command.caseNo, { ...saved, status: 'observation_failed', error: caught instanceof Error ? caught.message : '取消回讀失敗。' });
-      if (isActive(request, command.caseNo)) { setPhase('observation_failed'); setError(caught instanceof Error ? caught.message : '取消回讀失敗。'); }
+      if (saved?.receipt) orderMutationFlowStore.setCancellation(command.caseNo, { ...saved, status: 'observation_failed', error: orderOperationFeedback(caught, '取消結果回讀失敗。請重新讀取結果。') });
+      if (isActive(request, command.caseNo)) { setPhase('observation_failed'); setError(orderOperationFeedback(caught, '取消結果回讀失敗。請重新讀取結果。')); }
     }
     finally { inFlight.current.delete(command.caseNo); }
   };
@@ -345,8 +346,8 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
     try { await observe(current.command, request); }
     catch (caught) {
       const saved = orderMutationFlowStore.getCancellation(caseNo);
-      if (saved?.receipt) orderMutationFlowStore.setCancellation(caseNo, { ...saved, status: 'observation_failed', error: caught instanceof Error ? caught.message : '取消回讀失敗。' });
-      if (isActive(request, caseNo)) { setPhase('observation_failed'); setError(caught instanceof Error ? caught.message : '取消回讀失敗。'); }
+      if (saved?.receipt) orderMutationFlowStore.setCancellation(caseNo, { ...saved, status: 'observation_failed', error: orderOperationFeedback(caught, '取消結果回讀失敗。請重新讀取結果。') });
+      if (isActive(request, caseNo)) { setPhase('observation_failed'); setError(orderOperationFeedback(caught, '取消結果回讀失敗。請重新讀取結果。')); }
     }
     finally { inFlight.current.delete(caseNo); }
   };
@@ -374,7 +375,9 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
       {historicalUnservedCorrection ? <header className="historical-unserved-header">
         <h4>歷史零服務更正</h4>
         {query && <p>目前狀態 <strong>{query.lifecycle_status}</strong></p>}
-      </header> : <h4>{historicalRepair ? '補登取消前的實際服務' : inBankReconciliation ? '取消結算' : '取消訂單'}</h4>}
+      </header> : (historicalRepair || inBankReconciliation || !hideCancellationHeading) && (
+        <h4>{historicalRepair ? '補登取消前的實際服務' : inBankReconciliation ? '取消結算' : '取消訂單'}</h4>
+      )}
       {!query && phase !== 'loading' && !unresolved && <button type="button" onClick={() => void load()}>重新讀取取消狀態</button>}
       {phase === 'loading' && <p role="status">讀取取消狀態中…</p>}
       {query && (

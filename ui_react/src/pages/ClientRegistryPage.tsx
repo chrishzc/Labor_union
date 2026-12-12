@@ -27,12 +27,13 @@ export const ClientRegistryPage: React.FC = () => {
   };
   const [location, setLocation] = useState(readLocation);
   const [activeTab, setActiveTab] = useState<RegistryTab>(()=>readLocation().tab);
+  const latestTab = useRef(activeTab);
   const editState = useRef<RegistryEditState>({ dirty: false, busy: false });
   const currentHash = useRef(window.location.hash);
   const onEditStateChange = useCallback((state: RegistryEditState) => { editState.current = state; }, []);
   const selectTab = (tab: RegistryTab) => {
-    if (tab === activeTab || editState.current.busy) return;
-    requestLeave(() => { editState.current = { dirty: false, busy: false }; views.clients.selection.activeTab = tab; setActiveTab(tab);
+    if (tab === latestTab.current || editState.current.busy) return;
+    requestLeave(() => { editState.current = { dirty: false, busy: false }; latestTab.current = tab; views.clients.selection.activeTab = tab; setActiveTab(tab);
       const params=new URLSearchParams(window.location.hash.split('?')[1]);
       params.set('tab',tab);if(tab!=='applications'){params.delete('registration');params.delete('source_case');}
       window.history.replaceState(null,'',`#clients?${params}`);currentHash.current=window.location.hash;setLocation(readLocation());
@@ -44,6 +45,7 @@ export const ClientRegistryPage: React.FC = () => {
       currentHash.current = window.location.hash;
       const next = readLocation();
       setLocation(next);
+      latestTab.current = next.tab;
       setActiveTab(next.tab);
     };
     window.addEventListener('hashchange', navigate);

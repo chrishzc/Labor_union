@@ -47,6 +47,24 @@ def database():
         connection.close()
 
 
+def test_historical_accounting_all_months_reporting_bound_under_strict_mysql(database):
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'")
+        source = MySqlMonthlyAccountingSource(connection)
+        query = MonthlyAccountingQuery(source, lambda _: ())
+        query.receivables(None, "all")
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW WARNINGS")
+            assert cursor.fetchall() == ()
+    finally:
+        connection.close()
+
+
 @pytest.fixture(scope="module")
 def client(database):
     app = FastAPI()
@@ -566,6 +584,67 @@ def test_historical_accounting_preserves_refund_and_refund_reversal_kinds(databa
         assert all(row.item_identity == (identity if allocated else 'unallocated') for row in transactions)
         if allocated:
             assert items[0].actual_ntd == 300 and items[0].remaining_ntd == 700
+    finally:
+        connection.close()
+
+
+def test_historical_accounting_monthly_cash_counts_customer_refund_return_through_mysql(database):
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    case_no = "history-refund-bank-return-" + uuid4().hex[:12]
+    seed_historical_accounting_case(case_no, "補助市民", 80, 120)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            # Persist the same source/lineage shape as the refund-return and generic reversal writers.
+            def bank_row(direction, credit, debit, day):
+                cursor.execute(
+                    "INSERT INTO finance_import_rows"
+                    "(dedup_fingerprint,format_id,transaction_date,credit,debit,direction,bank_references,warnings,raw_payload,reconciliation_status) "
+                    "VALUES(%s,'sinopac',%s,%s,%s,%s,'{}','[]','{}','reconciled')",
+                    (uuid4().hex + uuid4().hex, day, credit, debit, direction),
+                )
+                return cursor.lastrowid
+
+            def entry(entry_type, amount, day, bank_id, target=None):
+                key = case_no + ":" + day
+                cursor.execute(
+                    "INSERT INTO client_ledger_entries"
+                    "(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,reconciliation_reference,idempotency_key,actor,reason,reversal_of_entry_id) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,%s,'synthetic','monthly refund return case',%s)",
+                    (case_no, bank_id, entry_type, amount, day, key, key, target),
+                )
+                return cursor.lastrowid
+
+            refund_bank = bank_row("outgoing", 0, 400, "2032-02-01")
+            return_bank = bank_row("incoming", 400, 0, "2032-02-02")
+            refund = entry("refund", 400, "2032-02-01", refund_bank)
+            entry("refund_reversal", 400, "2032-02-02", return_bank, refund)
+            ledger_only = entry("refund", 900, "2032-02-03", None)
+            entry("refund_reversal", 900, "2032-02-04", None, ledger_only)
+        connection.commit()
+
+        source = MySqlMonthlyAccountingSource(connection)
+
+        class ThisCaseSource(MySqlMonthlyAccountingSource):
+            def case_categories(self):
+                return {case_no: "subsidy"}
+
+            def reporting_cases(self, start, end):
+                return ()
+
+            def prior_receivable_cases(self, before):
+                return ()
+
+        query = MonthlyAccountingQuery(ThisCaseSource(connection), lambda _: pytest.fail("no due rows in this case"))
+        monthly = query.query("2032-02", "2032-02", "subsidy", today=date(2032, 2, 28)).rows[0]
+        assert monthly.cash_in_ntd == monthly.cash_out_ntd == 400
+        assert monthly.cash_by_flow is not None and monthly.cash_by_flow["RS"] == 0
+        assert {fact.identity for fact in monthly.bank_facts} == {f"bank:{refund_bank}", f"bank:{return_bank}"}
+        assert {fact.identity: fact.cash_flow for fact in source.case_bank_facts(case_no)} == {
+            f"bank:{refund_bank}": "RS", f"bank:{return_bank}": None,
+        }
     finally:
         connection.close()
 
@@ -4823,3 +4902,69 @@ def test_staff_coverage_reversal_staff_account_lock_fails_closed_then_retries(da
         holder.rollback()
         holder.close()
         connection.close()
+
+
+def test_historical_accounting_payout_preserves_unpaid_only_installment_guard(client: TestClient) -> None:
+    from domains.payroll.installments import PayrollInstallment
+    from domains.staff_payables.historical_payout import (
+        HistoricalStaffConfirmationKind, HistoricalStaffPayoutIntent, HistoricalStaffSourceAvailability,
+    )
+    from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
+    from infrastructure.mysql.historical_staff_payout_repository import (
+        HistoricalStaffPayoutMySqlUnitOfWork, MySqlHistoricalStaffPayoutRepository,
+    )
+    from infrastructure.mysql.payroll_installments import (
+        establish_confirmed_subsidy_installments, is_unpaid_client_only_installment,
+        sync_unpaid_installments_for_amount,
+    )
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+    from subsystems.staff_payables.historical_payment_settlement import (
+        ApplyHistoricalStaffPayout, HistoricalStaffPayoutWorkflow,
+    )
+
+    case_no = 'hist-installment-guard-' + uuid4().hex[:12]
+    staff_id, _ = _seed_single_historical_accounting_correction(
+        case_no, original_hours_per_day=8, client_hourly_rate=300,
+    )
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        baseline = synchronize_historical_payroll(connection, case_no)
+        assert baseline['action'] == 'created', baseline
+        cursor.execute(
+            "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+            "WHERE case_no=%s AND obligation_kind='service_pay' AND status='open'",
+            (case_no,),
+        )
+        root = cursor.fetchone()
+        identity, amount = root['obligation_identity'], int(root['amount_due_ntd'])
+        # The fixture has no formed installment; create its legitimate client funding through the owner.
+        establish_confirmed_subsidy_installments(cursor, identity, (PayrollInstallment('client', amount, None),))
+        assert is_unpaid_client_only_installment(cursor, identity, amount, for_update=True)
+        assert not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True)
+        connection.commit()
+
+        workflow = HistoricalStaffPayoutWorkflow(
+            MySqlHistoricalStaffPayoutRepository(connection),
+            lambda: HistoricalStaffPayoutMySqlUnitOfWork(connection),
+        )
+        intent = HistoricalStaffPayoutIntent(
+            case_no, staff_id, HistoricalStaffConfirmationKind.PAID, (identity,), date(2026, 11, 15), None,
+            HistoricalStaffSourceAvailability.UNRECOVERABLE, case_no + ':source',
+        )
+        candidate = workflow.preview(intent).candidate
+        assert candidate.can_apply and candidate.adoption_receipt_id is not None, candidate.blockers
+        key = case_no + ':paid'
+        receipt = workflow.apply(ApplyHistoricalStaffPayout(
+            intent, ExpectedVersion(candidate.staff_payables_version), candidate.adoption_receipt_id,
+            candidate.fingerprint, IdempotencyKey(key), ActorContext('synthetic'),
+            'Confirm historical payment evidence', CorrelationId(key),
+        ))
+        assert receipt.obligation_identities == (identity,)
+        assert any(p.obligation_identity == identity for p in workflow.readback(case_no, staff_id).projections)
+        cursor.execute("SELECT status,payout_history_exists FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchone() == {'status': 'open', 'payout_history_exists': 0}
+        assert is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True)
+        assert not is_unpaid_client_only_installment(cursor, identity, amount, for_update=True)
+        assert not sync_unpaid_installments_for_amount(cursor, identity, amount, amount + 100)
+        cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchall() == [{'funding_kind': 'client', 'amount_ntd': amount, 'due_date': None}]

@@ -62,6 +62,8 @@ def _error(error):
         return typed_http_error(409, "conflict", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
     if isinstance(error, ValueError) and str(error).startswith("historical_accounting_"):
         return typed_http_error(422, "validation", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
+    if isinstance(error, StatementCommandConflict) and str(error) == "statement_duplicate_requires_reversal":
+        return typed_http_error(409, "conflict", str(error), "已入帳的重複明細須先由原帳務流程沖正；此處只能排除尚未核銷的明細。", "finance-workspace")
     if isinstance(error, (AccountingConflict, StatementCommandConflict)):
         return typed_http_error(409, "conflict", "accounting_source_changed", "資料已變更，請重新整理後再確認。", "finance-workspace")
     if isinstance(error, LookupError):
@@ -225,7 +227,7 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
                     ("資料截至", report.as_of),
                     ("統計方式", "依正式到期月份統計客戶應收、薪資及客戶退款；政府整期待收由整期帳務另查。" if basis == "due" else "依已正式核銷的銀行收付月份，單筆銀行來源只計一次；代墊回收不重複列收入。"),
                     ("歷史人工核銷", f"{len(report.excluded_cases)} 案，整案排除金額統計"),
-                    ("未定到期日款項", f"{report.undated_item_count} 筆，未分入月份")):
+                    ("未定撥款日待付項目", f"{report.undated_item_count} 筆，未分入月份")):
             scope.append(row)
         scope.column_dimensions['A'].width = 24
         scope.column_dimensions['B'].width = 95
@@ -233,12 +235,11 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
         recognized.append(['確認月份','關聯案件','處理方式','認列金額'])
         labels={'loss':'確認收不回，記錄損失','reduce_service_fee':'同意減收服務費','union_bank_fee':'由工會負擔手續費','absorb_overpayment':'工會承擔超付款，不再追回','cancellation_fee_revenue':'取消違約金營收','cancellation_fee_reversal':'取消違約金營收沖正'}
         if report.recognition_unavailable_reason:
-            recognized.append(['跨統計範圍，尚缺各案正式分配金額，不提供拆分合計'])
-        else:
-            for event in report.recognitions:
-                amount = -event.amount_ntd if event.action == 'cancellation_fee_reversal' else event.amount_ntd
-                recognized.append([event.confirmed_on[:7], '、'.join(event.cases),
-                                   labels.get(event.action, event.action), _excel_ntd(amount)])
+            recognized.append(['部分月份跨統計範圍，尚缺正式分配金額；僅列可確認月份'])
+        for event in report.recognitions:
+            amount = -event.amount_ntd if event.action == 'cancellation_fee_reversal' else event.amount_ntd
+            recognized.append([event.confirmed_on[:7], '、'.join(event.cases),
+                               labels.get(event.action, event.action), _excel_ntd(amount)])
         for column in ('A','B','C','D'):recognized.column_dimensions[column].width=32
         scope.append(['差額認列月份','依人員實際確認處理的月份列示，與原到期月份、銀行實收付月份分開，不增加銀行現金。'])
         content = BytesIO()

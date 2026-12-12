@@ -437,3 +437,62 @@ describe('Client registry case pricing section', () => {
     expect(screen.getByLabelText('一般市民 每日最高補助時數上限')).toHaveValue(4);
   });
 });
+
+describe('FLS-H05 · 帳務參數取消修改守衛', () => {
+  it('save and leave keeps the acknowledged value and clears the dirty guard', async () => {
+    let catalog: PricingCatalog = { revision: 0, versions: [] };
+    vi.mocked(accountingPricingClient.catalog).mockImplementation(async () => structuredClone(catalog));
+    vi.mocked(accountingPricingClient.savePolicy).mockImplementation(async (policy, revision, reason) => {
+      catalog = { revision: revision + 1, versions: [{ revision: revision + 1, policy, actor: 'synthetic-admin', reason }] };
+      return { revision: revision + 1 };
+    });
+    render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
+    const input = await screen.findByLabelText('補助市民 客戶用盡後時薪');
+    fireEvent.change(input, { target: { value: '371' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消修改' }));
+    const dialog = await screen.findByRole('dialog', { name: '尚有未儲存的變更' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '儲存變更並離開' }));
+    await screen.findByText('版本 1 已儲存；依生效日期套用新案件。');
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(input).toHaveValue(371);
+    fireEvent.click(screen.getByRole('button', { name: '取消修改' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: '381' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消修改' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '捨棄變更並離開' }));
+    expect(input).toHaveValue(371);
+    expect(accountingPricingClient.savePolicy).toHaveBeenCalledTimes(1);
+    expect(accountingPricingClient.catalog).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the attempted value after a rejected save and only restores it on explicit discard', async () => {
+    vi.mocked(accountingPricingClient.catalog).mockResolvedValue({ revision: 0, versions: [] });
+    vi.mocked(accountingPricingClient.savePolicy).mockRejectedValue(new ApiHttpError(409, 'synthetic_conflict', 'synthetic'));
+    render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
+    const input = await screen.findByLabelText('補助市民 客戶用盡後時薪');
+    const original = (input as HTMLInputElement).valueAsNumber;
+    fireEvent.change(input, { target: { value: '371' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消修改' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '儲存變更並離開' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('尚有變更未儲存');
+    expect(input).toHaveValue(371);
+    expect(screen.queryByText(/版本 .*已儲存/)).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '捨棄變更並離開' }));
+    expect(input).toHaveValue(original);
+    expect(accountingPricingClient.catalog).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('FLS-L01: invalid schema values display one alert and do not send a policy write', async () => {
+  vi.mocked(accountingPricingClient.catalog).mockResolvedValue({ revision: 0, versions: [] });
+  render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
+  fireEvent.change(await screen.findByLabelText('補助市民 客戶用盡後時薪'), { target: { value: '0' } });
+  fireEvent.click(screen.getByRole('button', { name: '儲存新版本' }));
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  expect(screen.getByRole('alert')).toHaveTextContent('請確認生效日期、補助時數與時薪。');
+  expect(accountingPricingClient.savePolicy).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('補助市民 客戶補助內時薪'), { target: { value: '351' } });
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  expect(screen.getByRole('alert')).toHaveTextContent('時薪必須相等');
+});

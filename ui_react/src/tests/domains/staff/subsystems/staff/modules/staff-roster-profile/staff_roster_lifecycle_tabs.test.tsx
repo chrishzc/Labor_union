@@ -41,6 +41,20 @@ describe('Staff roster lifecycle tabs', () => {
     expect(screen.queryByText('去敏退役人員')).not.toBeInTheDocument();
   });
 
+  it('keeps the active roster and its rows when the last of two batched selections returns to active', async () => {
+    render(<StaffPage />);
+    expect(await screen.findByText('去敏人員甲')).toBeInTheDocument();
+    const active = screen.getByRole('tab', { name: '現役月嫂' });
+    const retired = screen.getByRole('tab', { name: '已退役月嫂' });
+    act(() => {
+      retired.click();
+      active.click();
+    });
+    expect(active).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('去敏人員甲')).toBeInTheDocument();
+    expect(screen.queryByText('去敏退役人員')).not.toBeInTheDocument();
+  });
+
   it('ignores a previous tab response arriving after the retired tab loaded', async () => {
     let resolveActive!: (value: typeof activePage) => void;
     vi.mocked(staffDirectoryClient.queryPage).mockImplementation((params) => params?.lifecycleState === 'active'

@@ -129,7 +129,13 @@ class MySqlFinanceImportRepository:
                 "EXISTS(SELECT 1 FROM government_subsidy_period_entries WHERE finance_import_row_id=bank.id) OR "
                 "EXISTS(SELECT 1 FROM finance_import_reconciliation_receipts WHERE finance_import_row_id=bank.id) OR "
                 "EXISTS(SELECT 1 FROM finance_import_dispatch_events WHERE finance_import_row_id=bank.id "
-                "AND outcome='reconciled') AS posted "
+                "AND outcome IN ('reconciled','existing')) OR "
+                "EXISTS(SELECT 1 FROM government_subsidy_transactions WHERE finance_import_row_id=bank.id "
+                "AND transaction_status='succeeded') OR "
+                "EXISTS(SELECT 1 FROM staff_overpayment_recovery_events WHERE finance_import_row_id=bank.id "
+                "AND event_type='cash_recovered') OR "
+                "EXISTS(SELECT 1 FROM client_over_refund_recovery_events WHERE finance_import_row_id=bank.id "
+                "AND event_type='collected') AS posted "
                 "FROM finance_import_rows bank LEFT JOIN finance_import_integrity_events exclusion "
                 "ON exclusion.source_event_identity=%s WHERE bank.id=%s FOR UPDATE",
                 (f"bank-exclusion:{row_id}", row_id),

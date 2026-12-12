@@ -26,12 +26,17 @@ export function AccountingParametersPage() {
   const [viewVersion, setViewVersion] = useState<number | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'saving' | 'unknown' | 'error'>('loading');
   const [message, setMessage] = useState('');
+  const [validationAttempted, setValidationAttempted] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const { requestLeave } = useUnsavedNavigation();
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline) || reason !== '';
   const busy = status === 'saving' || status === 'unknown';
   const subsidyError = draft.identities.map(pricingTermsError).find(Boolean) || (draft.twins_client.covered !== draft.twins_payroll.covered ? '雙胞胎補助內的客戶時薪與月嫂時薪必須相等。' : draft.twins_client.covered <= 0 ? '雙胞胎補助內時薪必須為正整數。' : '');
-  const unsavedRef = useUnsavedChanges('帳務參數設定', dirty ? [{ label: '計價政策與訂金天數', before: '已載入的參數', after: '有未儲存的政策調整' }] : [], { busy, save: () => save(), discard: () => { setDraft(copy(baseline)); setReason(''); } });
+  const validationError = !pending && (subsidyError || (validationAttempted && !PricingPolicySchema.safeParse(draft).success
+    ? '請確認生效日期、補助時數與時薪。用盡後時薪須為正整數，訂金天數須留空或填非負整數。' : ''));
+  const unsavedRef = useUnsavedChanges('帳務參數設定', dirty ? [{ label: '計價政策與訂金天數', before: '已載入的參數', after: '有未儲存的政策調整' }] : [], {
+    busy, save: () => save(), discard: () => { setDraft(copy(baseline)); setReason(''); setValidationAttempted(false); setMessage(''); },
+  });
 
   useEffect(() => {
     let active = true;
@@ -47,7 +52,8 @@ export function AccountingParametersPage() {
   const save = async () => {
     if (!catalog || status === 'saving') return;
     const checked = PricingPolicySchema.safeParse(draft);
-    if (!pending && (!checked.success || subsidyError)) { setMessage(subsidyError || '請確認生效日期、補助時數與時薪。用盡後時薪須為正整數，訂金天數須留空或填非負整數。'); return; }
+    if (!pending && (!checked.success || subsidyError)) { setValidationAttempted(true); setMessage(''); return; }
+    setValidationAttempted(false);
     const command = pending ?? { policy: copy(draft), revision: catalog.revision, reason: reason.trim(), key: `pricing-policy:${crypto.randomUUID()}` };
     setPending(command); setStatus('saving'); setMessage('');
     let applied = false;
@@ -94,9 +100,9 @@ export function AccountingParametersPage() {
     {tab === 'pricing' && catalog?.versions[0]?.policy.identities.some(item => pricingIdentityLabel(item) !== item.identity_name) &&
       <p className="pricing-notice">已依一般市民／補助市民名稱建立新稿，原時數與費率保留。請儲存新版本供新案件使用；既有版本與案件設定維持原紀錄。</p>}
     {message && <p className="pricing-status" role={status === 'error' || status === 'unknown' ? 'alert' : 'status'}>{message}</p>}
-    {tab === 'pricing' && subsidyError && <p role="alert" className="pricing-status">{subsidyError}</p>}
+    {tab === 'pricing' && validationError && <p role="alert" className="pricing-status">{validationError}</p>}
     {status === 'loading' && <p role="status">正在讀取政策版本…</p>}
-    {tab === 'history' && catalog && <section className="pricing-section"><h2>版本紀錄</h2>{catalog.versions.length === 0 ? <p>尚未建立政策版本。</p> : <table className="pricing-table"><thead><tr><th>版本</th><th>生效日期</th><th>操作人</th><th>變更說明</th></tr></thead><tbody>{catalog.versions.map(item => <tr className="pricing-history-row" key={item.revision}><td><button onClick={() => setViewVersion(item.revision)}>版本 {item.revision}</button></td><td>{item.policy.effective_on}</td><td>{item.actor}</td><td>{item.reason}</td></tr>)}</tbody></table>}</section>}
+    {tab === 'history' && catalog && <section className="pricing-section"><h2>版本紀錄</h2>{catalog.versions.length === 0 ? <p>尚未建立政策版本。</p> : <div className="pricing-table-wrap pricing-history-wrap" tabIndex={0} role="region" aria-label="版本紀錄表格"><table className="pricing-table"><thead><tr><th>版本</th><th>生效日期</th><th>操作人</th><th>變更說明</th></tr></thead><tbody>{catalog.versions.map(item => <tr className="pricing-history-row" key={item.revision}><td><button onClick={() => setViewVersion(item.revision)}>版本 {item.revision}</button></td><td>{item.policy.effective_on}</td><td>{item.actor}</td><td>{item.reason}</td></tr>)}</tbody></table></div>}</section>}
     {shown && catalog && <><label className="pricing-field">生效日期<input type="date" required value={shown.effective_on} disabled={busy || status === 'loading' || tab === 'history'} onChange={event => setDraft(current => ({ ...current, effective_on: event.target.value }))} /></label>
       <section className="pricing-section"><div className="pricing-section-heading"><h2>補助身分與分段時薪</h2></div>{renderRows(shown, busy || status === 'loading' || tab === 'history')}
         <p className="pricing-note">補助範圍內客戶與月嫂時薪須相等，用盡後可分別調整。非市民補助時數與補助內時薪均為 0，自費時薪維持用盡後設定。</p>
@@ -104,7 +110,7 @@ export function AccountingParametersPage() {
         <p className="pricing-note">請到「帳務中心」開啟案件明細，設定補助款歸屬。</p>
       </section>
       <section className="pricing-section"><h2>雙胞胎費率</h2><div className="pricing-table-wrap"><table className="pricing-table"><thead><tr><th>客戶補助內時薪</th><th>客戶用盡後時薪</th><th>月嫂補助內時薪</th><th>月嫂用盡後時薪</th></tr></thead><tbody><tr>{(['twins_client', 'twins_payroll'] as const).flatMap(owner => (['covered', 'excess'] as const).map(tier => <td key={`${owner}-${tier}`}><input aria-label={`雙胞胎${owner === 'twins_client' ? '客戶' : '月嫂'}${tier === 'covered' ? '補助內' : '用盡後'}時薪`} type="number" min="1" step="1" value={shown[owner][tier]} disabled={busy || status === 'loading' || tab === 'history'} onChange={event => setDraft(current => ({ ...current, [owner]: { ...current[owner], [tier]: Number(event.target.value) } }))} /></td>))}</tr></tbody></table></div><p className="pricing-note">單胞胎依身分設定；雙胞胎優先套用此處費率，補助上限仍依身分。</p></section>
-      {tab === 'pricing' && <><section className="pricing-section"><label className="pricing-field">變更說明（選填）<textarea maxLength={500} value={reason} disabled={busy || status === 'loading'} onChange={event => setReason(event.target.value)} /></label></section><div className="pricing-actions"><button disabled={busy} onClick={() => requestLeave(() => { setDraft(copy(baseline)); setReason(''); })}>取消修改</button><button className="pricing-primary" disabled={status === 'saving' || (!pending && !!subsidyError)} onClick={() => void save()}>{status === 'saving' ? '儲存中…' : pending ? '重試原儲存' : '儲存新版本'}</button></div></>}
+      {tab === 'pricing' && <><section className="pricing-section"><label className="pricing-field">變更說明（選填）<textarea maxLength={500} value={reason} disabled={busy || status === 'loading'} onChange={event => setReason(event.target.value)} /></label></section><div className="pricing-actions"><button disabled={busy} onClick={() => requestLeave(() => undefined)}>取消修改</button><button className="pricing-primary" disabled={status === 'saving' || (!pending && !!subsidyError)} onClick={() => void save()}>{status === 'saving' ? '儲存中…' : pending ? '重試原儲存' : '儲存新版本'}</button></div></>}
     </>}
   </div></div>;
 }

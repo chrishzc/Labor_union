@@ -2,7 +2,7 @@
  * File: line_rich_menu_query_flow.test.tsx
  * Description: 驗證 Rich Menu 草稿與發布工作來自 query client，並依 publication state 掛載合法 controls。
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LineConfigurationQueryClient } from '../api/line_configuration/line_configuration_query_client';
 import type { LineIdentityClient } from '../api/line_identity/line_identity_client';
@@ -10,6 +10,7 @@ import type { LineRichMenuDraftClient } from '../api/line_rich_menu_draft/line_r
 import type { LineRichMenuPublicationClient } from '../api/line_rich_menu_publication/line_rich_menu_publication_client';
 import { sessionClient } from '../api/auth/session_client';
 import { RichMenuDraftSchema } from '../api/line_rich_menu_draft/line_rich_menu_draft_schemas';
+import { UnsavedChangesProvider } from '../components/UnsavedChanges';
 import { LineManagementPage, resolveRichMenuUri } from '../pages/LineManagementPage';
 import { BINDING_PAGE_FIXTURE, BOUND_IDENTITY_FIXTURE } from './fixtures/line_identity/line_identity_contract_fixtures';
 import { LINE_NOTIFICATION_RULES_CATALOG_FIXTURE, LINE_RICH_MENU_CONFIGURATION_FIXTURE, LINE_RICH_MENU_DRAFT_FIXTURE, LINE_RICH_MENU_EDITABLE_DRAFT_FIXTURE, LINE_RICH_MENU_PUBLICATION_FIXTURE, LINE_RICH_MENU_PUBLICATION_PAGE_FIXTURE } from './fixtures/line_configuration_query_fixtures';
@@ -298,4 +299,75 @@ describe('Rich Menu shared draft persistence', () => {
     expect(screen.getByRole('button', { name: '發布至 LINE' })).toBeInTheDocument();
   });
 
+});
+
+describe('FLS-H04 · 圖文選單草稿與唯讀角色', () => {
+  it('guards the dirty draft before entering a processing role without locking a clean refresh afterwards', async () => {
+    window.location.hash = '#line-interface?tab=richmenu';
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('no network')));
+    const deps = dependencies();
+    const initial = LINE_RICH_MENU_EDITABLE_DRAFT_FIXTURE;
+    const draft = RichMenuDraftSchema.parse({ ...initial, definition: { ...initial.definition, menus: [
+      ...initial.definition.menus,
+      { ...initial.definition.menus[0], id: 'staff_menu', audience_role: 'staff', name: '處理中選單', set_as_default: false },
+    ] }, publication_locks: [...initial.publication_locks, {
+      menu_definition_id: 'staff_menu', configuration_revision: initial.revision, state: 'processing', readonly_reason: '唯讀處理中',
+    }] });
+    vi.mocked(deps.richMenuDraft.query).mockResolvedValue(draft);
+    render(<UnsavedChangesProvider><LineManagementPage scope="interface" lineIdentity={deps.identity} lineConfiguration={deps.configuration} richMenuDraft={deps.richMenuDraft} /></UnsavedChangesProvider>);
+    const color = await screen.findByLabelText('自訂選單底色');
+    const original = (color as HTMLInputElement).value;
+    const refresh = () => screen.getByRole('button', { name: '重新整理' });
+    fireEvent.change(color, { target: { value: '#135790' } });
+    expect(refresh()).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '月嫂' }));
+    const dialog = await screen.findByRole('dialog', { name: '尚有未儲存的變更' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '繼續編輯' }));
+    expect(color).toHaveValue('#135790');
+    expect(screen.getByRole('button', { name: '客戶' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '月嫂' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '捨棄變更並離開' }));
+    await screen.findByText('發布處理中，選單暫時唯讀');
+    expect(screen.queryByRole('button', { name: '儲存草稿' })).not.toBeInTheDocument();
+    expect(refresh()).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '客戶' }));
+    expect(screen.getByLabelText('自訂選單底色')).toHaveValue(original);
+    expect(deps.richMenuDraft.apply).not.toHaveBeenCalled();
+  });
+});
+
+it('FLS-M02 and L03: preserves form deep links, clears only form parameters on leaving and guards a changed guidance alias', async () => {
+  window.history.replaceState(null, '', '#line-interface?tab=liff&role=client&q=synthetic-search&preserve=1');
+  const entry = { alias: '測試綁定', route_key: 'admin_binding', tier: 'identity', source_identity: 'test-guidance', revision: 1 };
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/line/ai-events/catalog') && !init?.method) return Response.json({ data: { revision: 1, entries: [entry] } });
+    if (String(input).endsWith('/aliases') && init?.method === 'PUT') {
+      expect(JSON.parse(String(init.body))).toEqual({ aliases: ['測試綁定', '追加測試指令'] });
+      return Response.json({ data: { revision: 2, entries: [entry, { ...entry, alias: '追加測試指令', revision: 2 }] } });
+    }
+    throw new Error('unexpected network in isolated test');
+  });
+  vi.stubGlobal('fetch', fetch);
+  const deps = dependencies();
+  render(<UnsavedChangesProvider><LineManagementPage scope="interface" lineIdentity={deps.identity} lineConfiguration={deps.configuration} richMenuDraft={deps.richMenuDraft} /></UnsavedChangesProvider>);
+  expect(await screen.findByPlaceholderText('搜尋名稱或用途')).toHaveValue('synthetic-search');
+  fireEvent.click(screen.getByRole('button', { name: '引導動作' }));
+  await screen.findByRole('heading', { name: '測試綁定' });
+  const params = new URLSearchParams(window.location.hash.split('?')[1]);
+  expect(params.get('tab')).toBe('guidance');
+  expect(params.get('role')).toBeNull();
+  expect(params.get('q')).toBeNull();
+  expect(params.get('preserve')).toBe('1');
+  fireEvent.click(screen.getByRole('button', { name: '編輯指令' }));
+  const alias = screen.getByPlaceholderText(/輸入新觸發指令/);
+  fireEvent.change(alias, { target: { value: '追加測試指令' } });
+  fireEvent.click(screen.getByRole('button', { name: '新增指令' }));
+  fireEvent.click(screen.getByRole('button', { name: '表單' }));
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '繼續編輯' }));
+  expect(screen.getByRole('button', { name: '移除 追加測試指令' })).toBeVisible();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', { name: '表單' }));
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '儲存變更並離開' }));
+  expect(await screen.findByPlaceholderText('搜尋名稱或用途')).toHaveValue('');
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
 });

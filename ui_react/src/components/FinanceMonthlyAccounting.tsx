@@ -138,6 +138,12 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
     Number(isOverdue(b, asOf)) - Number(isOverdue(a, asOf)) || (a.due_date ?? '').localeCompare(b.due_date ?? ''));
   const outgoing = items.filter(item => item.direction === 'payable');
   const overdue = incoming.filter(item => isOverdue(item, asOf)).length;
+  const loadedPriorOverdue = selectedMonth
+    ? (data?.rows ?? []).filter(row => row.month < selectedMonth).flatMap(row => row.items)
+      .filter(item => item.direction === 'receivable' && BigInt(item.remaining_ntd) > 0n && isOverdue(item, asOf))
+    : [];
+  const priorOverdueCount = (data?.prior_overdue_receivable_count ?? 0) + loadedPriorOverdue.length;
+  const priorOverdueAmount = BigInt(data?.prior_overdue_receivable_ntd ?? 0) + totalRemaining(loadedPriorOverdue);
   const undatedItems = data?.undated_items ?? [];
   const total = (key: 'expected_in_ntd' | 'expected_out_ntd' | 'remaining_in_ntd' | 'remaining_out_ntd') =>
     rows.reduce((sum, row) => sum + BigInt(row[key]), 0n);
@@ -157,6 +163,15 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const [payablesDownloading, setPayablesDownloading] = useState(false);
   const [payablesDownloadNotice, setPayablesDownloadNotice] = useState('');
   const [showPayablesModal, setShowPayablesModal] = useState(false);
+  const payablesDialog = useRef<HTMLDialogElement>(null);
+  const payablesTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const dialog = payablesDialog.current;
+    if (!showPayablesModal || !dialog) return;
+    const trigger = payablesTrigger.current;
+    dialog.showModal();
+    return () => { dialog.close(); trigger?.focus(); };
+  }, [showPayablesModal]);
   const [payablesTargetMonth, setPayablesTargetMonth] = useState(range.start_month);
   useEffect(() => () => {
     summaryDownload.current?.abort();
@@ -186,10 +201,10 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
 
   function includePriorOverdue() {
     const earliest = data?.earliest_prior_overdue_month;
-    if (!earliest || earliest >= range.start_month) return;
     setTab('receivable');
     setReceiptFilter('overdue');
-    query({ ...range, start_month: earliest });
+    if (earliest && earliest < range.start_month) query({ ...range, start_month: earliest });
+    else setSelectedMonth(undefined);
   }
 
   function saveDownload(blob: Blob, filename: string) {
@@ -244,7 +259,7 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
     <div className="finance-section-heading"><h2>每月帳務</h2>
       <div className="finance-heading-actions">
         <button type="button" className="finance-btn-secondary" disabled={summaryDownloading || !rows.some(row => row.items.length > 0)} onClick={() => void exportSummary()}>下載每月摘要 Excel</button>
-        <button type="button" className="finance-btn-secondary" data-control-id="finance.accounts-payable.export-xlsx"
+        <button type="button" className="finance-btn-secondary" data-control-id="finance.accounts-payable.export-xlsx" ref={payablesTrigger}
           disabled={payablesDownloading} onClick={() => { setPayablesTargetMonth(selectedMonth ?? range.start_month); setShowPayablesModal(true); }}>匯出應付帳款 Excel（會計十欄版）</button>
       </div>
     </div>
@@ -282,8 +297,8 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
         <FlowSummary direction="payable" label={selectedMonth ?? rangeLabel} expected={total('expected_out_ntd')}
           remaining={total('remaining_out_ntd')} count={outgoing.length} overdue={0} onSelect={() => setTab('payable')} />
       </div>
-      {data.prior_overdue_receivable_count > 0 && <div className="monthly-prior-overdue" role="status">
-        另有前期（{range.start_month} 以前）逾期未收 {data.prior_overdue_receivable_count} 筆（{financeMoney(data.prior_overdue_receivable_ntd)}），未計入本期應收。
+      {priorOverdueCount > 0 && <div className="monthly-prior-overdue" role="status">
+        另有前期（{selectedMonth ?? range.start_month} 以前）逾期未收 {priorOverdueCount} 筆（{financeMoney(priorOverdueAmount)}），未計入本期應收。
         <button type="button" className="finance-btn-secondary" onClick={includePriorOverdue}>拉進區間查看</button>
       </div>}
       {undatedItems.length > 0 && <p className="subsidy-refund-note">
@@ -322,19 +337,19 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
       </section>
     </>}
     {showPayablesModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="payables-modal-title"
-          className="finance-modal-backdrop"
-          onClick={e => { if (e.target === e.currentTarget) setShowPayablesModal(false); }}
+        <dialog
+          ref={payablesDialog}
+          aria-label="匯出應付帳款 Excel（會計十欄版）"
+          className="finance-payables-dialog"
+          onCancel={event => { event.preventDefault(); if (!payablesDownloading) setShowPayablesModal(false); }}
+          onClick={e => { if (!payablesDownloading && e.target === e.currentTarget) setShowPayablesModal(false); }}
         >
-          <div className="finance-modal-card">
+          <div className="finance-modal-card finance-payables-modal">
             <div className="finance-modal-header">
-              <h3 id="payables-modal-title">匯出應付帳款 Excel（會計十欄版）</h3>
+              <h3>匯出應付帳款 Excel（會計十欄版）</h3>
               <p>依選定出款月份產出月嫂服務費、退款與差額沖帳清冊（標準十欄格式）。</p>
             </div>
-            <div className="finance-modal-body">
+            <div className="finance-modal-body" tabIndex={0} role="region" aria-label="出款月份及預檢結果">
               <label>
                 選擇出款月份
                 <input
@@ -388,9 +403,10 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
                 {payablesDownloading ? '正在準備會計 Excel…' : '確認匯出 Excel'}
               </button>
             </div>
+            {payablesDownloadNotice && <p role="alert" className="finance-payables-download-error">{payablesDownloadNotice}</p>}
           </div>
-        </div>
+        </dialog>
       )}
-    {payablesDownloadNotice && <p role="status">{payablesDownloadNotice}</p>}
+    {!showPayablesModal && payablesDownloadNotice && <p role="status">{payablesDownloadNotice}</p>}
   </section>;
 }

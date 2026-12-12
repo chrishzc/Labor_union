@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceMonthlyAccounting } from '../../../../../../../components/FinanceMonthlyAccounting';
+import { accountsPayableExportClient } from '../../../../../../../api/accounts_payable/accounts_payable_export_client';
 import { accountsPayableQueryClient } from '../../../../../../../api/accounts_payable/accounts_payable_query_client';
 import { FinanceReceivableItems } from '../../../../../../../components/FinanceReceivableItems';
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../../../../../../../api/finance_import/monthly_accounting_client';
@@ -121,6 +122,25 @@ describe('每月帳務',()=>{
     );
   });
 
+  it('shows loaded prior arrears for a month slice and reuses the same query', async () => {
+    const data = report(), [sep, oct] = data.rows;
+    const prior = { ...sep.items[0], case_no: 'PRIOR-FROM-RANGE', actual_ntd: 0, remaining_ntd: 10000 };
+    vi.mocked(monthlyAccountingClient.query).mockResolvedValue({ ...data, rows: [
+      { ...sep, received_ntd: 0, remaining_in_ntd: 10000, items: [prior] }, oct,
+    ] });
+    render(<FinanceMonthlyAccounting initialRange={{ start_month: '2026-09', end_month: '2026-10', category: 'subsidy' }}
+      onCase={vi.fn()} />);
+    expect(screen.queryByText(/另有前期/)).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: '2026-10' }));
+    expect(screen.getByText(/另有前期.*未計入本期應收/)).toHaveTextContent('2026-10 以前');
+    expect(screen.getByText(/另有前期.*未計入本期應收/)).toHaveTextContent('NT$ 10,000');
+    expect(screen.getByLabelText('收支總覽')).not.toHaveTextContent('NT$ 10,000');
+    fireEvent.click(screen.getByRole('button', { name: '拉進區間查看' }));
+    expect(screen.getByRole('row', { name: /PRIOR-FROM-RANGE.*已逾期/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: '已逾期' })).toHaveAttribute('aria-pressed', 'true');
+    expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the last valid overview when an invalid range is entered', async () => {
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()} />);
     await screen.findByLabelText('收支總覽');
@@ -130,4 +150,26 @@ describe('每月帳務',()=>{
     expect(screen.getByLabelText('收支總覽')).toBeVisible();
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
   });
+});
+
+it('FLS-H01: opens a labelled scroll region, displays the preflight blocker and cancels without exporting', async () => {
+  const month = '2026-09';
+  vi.spyOn(accountsPayableQueryClient, 'query').mockResolvedValue({
+    target_payment_date: `${month}-15`, row_count: 0, total_amount_ntd: 0, rows: [],
+    preflight: { needs_refresh_count: 1, refresh_breakdown: '待補日期', blocked_settlement_cases: [], unselected_scheme_cases: [] },
+  });
+  const download = vi.spyOn(accountsPayableExportClient, 'download').mockRejectedValue(new Error('synthetic export rejected'));
+  render(<FinanceMonthlyAccounting initialRange={{ start_month: month, end_month: month, category: 'all' }} onCase={vi.fn()} />);
+  const trigger = screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const modal = await screen.findByRole('dialog', { name: '匯出應付帳款 Excel（會計十欄版）' });
+  const content = within(modal).getByRole('region', { name: '出款月份及預檢結果' });
+  expect(content).toHaveAttribute('tabindex', '0');
+  expect(await within(content).findByText('待補日期')).toBeVisible();
+  expect(within(modal).getByRole('button', { name: '確認匯出 Excel' })).toBeVisible();
+  fireEvent.click(within(modal).getByRole('button', { name: '取消' }));
+  expect(modal).not.toBeInTheDocument();
+  expect(download).not.toHaveBeenCalled();
+  expect(trigger).toHaveFocus();
 });

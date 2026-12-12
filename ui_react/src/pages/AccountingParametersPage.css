@@ -5,6 +5,8 @@
 .pricing-tabs button { border: 0; border-bottom: 3px solid transparent; background: none; padding: 12px 4px; color: #57423b; font: inherit; cursor: pointer; }
 .pricing-tabs button[aria-selected=true] { color: #c2410c; border-color: #c2410c; font-weight: 700; }
 .pricing-notice { background: #fff0e3; color: #6c2000; border-radius: 8px; padding: 12px 16px; font-size: .875rem; line-height: 1.6; margin: 12px 0; }
+.pricing-history-wrap .pricing-table th { white-space: nowrap; }
+.pricing-history-wrap .pricing-table td { overflow-wrap: anywhere; }
 .pricing-status { padding: 12px; margin: 12px 0; border-radius: 8px; background: #fff0e3; }
 .pricing-status[role=alert] { color: #991b1b; background: #fee2e2; }
 .pricing-section { background: white; border: 1px solid #f2e2dc; border-radius: 10px; padding: 16px; margin-top: 16px; }

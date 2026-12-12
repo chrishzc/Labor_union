@@ -4,7 +4,7 @@
  */
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { ClientBeClassWorkbookPairing } from '../components/ClientBeClassWorkbookPairing';
-import { useUnsavedDraft } from '../components/UnsavedChanges';
+import { useUnsavedDraft, useUnsavedNavigation } from '../components/UnsavedChanges';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adaptClientBeClassWorkbookPreview, type ClientBeClassWorkbookPreviewModel } from '../adapters/case_import/client_beclass_workbook_adapter';
 import { adaptHcmWorkbookPreview } from '../adapters/case_import/hcm_workbook_adapter';
@@ -129,7 +129,8 @@ function useCaseWorkbookFlow<TSnapshot, TRaw, TModel extends { previewFingerprin
   adapt: (raw: TRaw) => TModel,
   summarize: (receipt: TReceipt) => WorkbookImportResult,
   fallbackError: string,
-  scope: string
+  scope: string,
+  active: boolean,
 ) {
   const [selectedWorkbook, setSelectedWorkbook] = useState<File | null>(null);
   const [previewState, setPreviewState] = useState<CasePreviewState<TModel>>({ kind: 'idle' });
@@ -256,7 +257,7 @@ function useCaseWorkbookFlow<TSnapshot, TRaw, TModel extends { previewFingerprin
     }, 5000);
     return () => window.clearTimeout(timer);
   }, [applyState, applyWorkbook]);
-  useUnsavedDraft(({ 'hcm-current': 'HCM 案件匯入', 'client-beclass': '客戶 BeClass 匯入', 'staff-historical': '月嫂歷史匯入', 'historical-orders-authoritative-v3': '歷史訂單匯入' } as Record<string, string>)[scope] ?? '工作簿匯入', { '待匯入檔案': selectedWorkbook?.name ?? '' }, { baseline: { '待匯入檔案': '' }, enabled: applyState.kind === 'idle' && previewState.kind === 'idle' });
+  useUnsavedDraft(({ 'hcm-current': 'HCM 案件匯入', 'client-beclass': '客戶 BeClass 匯入', 'staff-historical': '月嫂歷史匯入', 'historical-orders-authoritative-v3': '歷史訂單匯入' } as Record<string, string>)[scope] ?? '工作簿匯入', { '待匯入檔案': selectedWorkbook?.name ?? '' }, { baseline: { '待匯入檔案': '' }, enabled: active && applyState.kind === 'idle' && previewState.kind === 'idle', discard: clearWorkbook });
 
 
   return { selectedWorkbook, previewState, applyState, mutationLocked, selectWorkbook, clearWorkbook, previewWorkbook, applyWorkbook };
@@ -339,7 +340,7 @@ const CaseWorkbookPreviewCard: React.FC<CaseWorkbookPreviewCardProps> = ({
       </header>
       <div className="import-simple-file-section">
         <div className="import-simple-file-text"><span>來源檔案</span><strong>{selectedWorkbook?.name ?? '未選擇任何檔案'}</strong></div>
-        <input ref={fileInputRef} id={`file-input-${id}`} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" aria-label={inputLabel} data-control-id={openPreviewControlId} disabled={mutationLocked} onChange={onSelect} className="import-file-native-hidden" />
+        <input ref={fileInputRef} id={`file-input-${id}`} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" aria-label={inputLabel} data-control-id={openPreviewControlId} disabled={mutationLocked} onChange={event => { onSelect(event); event.currentTarget.value = ''; }} className="import-file-native-hidden" />
         <button type="button" className="import-simple-secondary" disabled={mutationLocked} onClick={() => fileInputRef.current?.click()}>{selectedWorkbook ? '更換檔案' : '選擇檔案'}</button>
         {(!ready || (!historicalOrders && applyState.kind === 'error' && !unknown)) && <button type="button" data-control-id={`imports.${id}.preview`} aria-describedby={!ready ? previewGuidanceId : undefined} className="import-preview-btn" disabled={mutationLocked || selectedWorkbook === null || previewState.kind === 'reading' || previewState.kind === 'loading'} onClick={() => void onPreview()}>
           {previewState.kind === 'reading' ? '正在讀取檔案…' : previewState.kind === 'loading' ? '處理中…' : ready ? (manual ? '重新預覽' : '重新匯入') : '匯入'}
@@ -348,7 +349,7 @@ const CaseWorkbookPreviewCard: React.FC<CaseWorkbookPreviewCardProps> = ({
       </div>
       {!ready && <p id={previewGuidanceId} className="import-control-guidance">{previewControlGuidance(selectedWorkbook, previewState)}</p>}
       {previewState.kind === 'error' && <WorkbookErrorAlert message={previewState.message} details={previewState.details} />}
-      {ready && !loading && !unknown && <section data-surface-id={`imports.${id}.${done ? 'result' : 'preview-result'}`} className="import-simple-result" aria-label={done ? '匯入結果' : '預覽結果'} aria-live="polite">
+      {ready && !loading && !unknown && (!manual || done || applyState.kind === 'idle') && <section data-surface-id={`imports.${id}.${done ? 'result' : 'preview-result'}`} className="import-simple-result" aria-label={done ? '匯入結果' : '預覽結果'} aria-live="polite">
         <header className="import-simple-result-heading"><h3>{done ? '匯入結果' : '預覽結果'}</h3><span>{result?.replayedWorkbook ? '已處理過，以下為原處理結果' : done && result?.importedCount === null ? '舊紀錄未提供完整筆數' : done ? '本次處理筆數' : '匯入後顯示實際結果'}</span></header>
         {(!manual || done) && <dl className="import-simple-metrics">{metrics.map(([label, value, className]) => <div key={label} className={className}><dt>{label}</dt><dd><span>{value ?? '—'}</span>{value !== null && <small>筆</small>}</dd></div>)}</dl>}
         {beclassPreview && manual && applyState.kind === 'idle' &&
@@ -406,24 +407,24 @@ const WORKBOOK_IMPORT_OPTIONS: ReadonlyArray<{ kind: WorkbookImportKind; label: 
 export const DataImportPage: React.FC = () => {
   const historicalImportEnabled = import.meta.env.VITE_ENABLE_HISTORICAL_ORDER_IMPORT === 'true';
   const importOptions = WORKBOOK_IMPORT_OPTIONS.filter(option => option.kind !== 'historic-orders' || historicalImportEnabled);
+  const { requestLeave } = useUnsavedNavigation();
   const [activeImportKind, setActiveImportKind] = useState<WorkbookImportKind>('hcm-current');
   const hcmCurrent = useCaseWorkbookFlow(HcmWorkbookSnapshot.fromFile,
     (snapshot, options) => hcmWorkbookPreviewClient.preview(snapshot, options),
     (snapshot, fingerprint, options) => hcmWorkbookPreviewClient.apply(snapshot, fingerprint, options),
-    adaptHcmWorkbookPreview, adaptHcmImportResult, 'HCM 工作簿處理失敗。', 'hcm-current');
+    adaptHcmWorkbookPreview, adaptHcmImportResult, 'HCM 工作簿處理失敗。', 'hcm-current', activeImportKind === 'hcm-current');
   const clientBeClass = useCaseWorkbookFlow(ClientBeClassWorkbookSnapshot.fromFile,
     (snapshot, options) => clientBeClassWorkbookPreviewClient.preview(snapshot, options),
     (snapshot, fingerprint, options) => clientBeClassWorkbookPreviewClient.apply(snapshot, fingerprint, options),
-    adaptClientBeClassWorkbookPreview, adaptClientBeClassImportResult, '客戶 BeClass 工作簿處理失敗。', 'client-beclass');
+    adaptClientBeClassWorkbookPreview, adaptClientBeClassImportResult, '客戶 BeClass 工作簿處理失敗。', 'client-beclass', activeImportKind === 'client-beclass');
   const staffHistorical = useCaseWorkbookFlow(StaffHistoricalWorkbookSnapshot.fromFile,
     (snapshot, options) => staffHistoricalWorkbookPreviewClient.preview(snapshot, options),
     (snapshot, fingerprint, options) => staffHistoricalWorkbookPreviewClient.apply(snapshot, fingerprint, options),
-    adaptStaffHistoricalWorkbookPreview, adaptStaffHistoricalImportResult, '月嫂歷史工作簿處理失敗。', 'staff-historical');
+    adaptStaffHistoricalWorkbookPreview, adaptStaffHistoricalImportResult, '月嫂歷史工作簿處理失敗。', 'staff-historical', activeImportKind === 'staff-historical');
   const historicalOrders = useCaseWorkbookFlow(HistoricalOrderWorkbookSnapshot.fromFile,
     (snapshot, options) => historicalOrderWorkbookPreviewClient.preview(snapshot, options),
     (snapshot, fingerprint, options) => historicalOrderWorkbookPreviewClient.apply(snapshot, fingerprint, options),
-    adaptHistoricalOrderWorkbookPreview, adaptHistoricalOrderImportResult, '歷史訂單工作簿處理失敗。', HISTORICAL_ORDERS_IMPORT);
-  const mutationLocked = hcmCurrent.mutationLocked || clientBeClass.mutationLocked || staffHistorical.mutationLocked || historicalOrders.mutationLocked;
+    adaptHistoricalOrderWorkbookPreview, adaptHistoricalOrderImportResult, '歷史訂單工作簿處理失敗。', HISTORICAL_ORDERS_IMPORT, activeImportKind === 'historic-orders');
   const cards = {
     'hcm-current': { flow: hcmCurrent, title: 'HCM 案件匯入', inputLabel: '選擇 HCM Current Workbook' },
     'client-beclass': { flow: clientBeClass, title: '客戶 BeClass 匯入', inputLabel: '選擇客戶 BeClass Workbook' },
@@ -434,10 +435,10 @@ export const DataImportPage: React.FC = () => {
   return <div data-surface-id="imports.page">
   <ManagementPageHeader title="批次資料匯入" description="選擇檔案後按「匯入」。" />
   <div className="import-page-container import-simple-page">
-    <nav className="import-kind-selector" aria-label="選擇匯入類型"><div>{importOptions.map(option => <button type="button" key={option.kind} className={activeImportKind === option.kind ? 'active' : ''} aria-pressed={activeImportKind === option.kind} onClick={() => setActiveImportKind(option.kind)}>{option.label}</button>)}</div></nav>
+    <nav className="import-kind-selector" aria-label="選擇匯入類型"><div>{importOptions.map(option => <button type="button" key={option.kind} className={activeImportKind === option.kind ? 'active' : ''} aria-pressed={activeImportKind === option.kind} onClick={() => { if (option.kind !== activeImportKind) requestLeave(() => setActiveImportKind(option.kind)); }}>{option.label}</button>)}</div></nav>
     <CaseWorkbookPreviewCard key={activeImportKind} id={activeImportKind} title={title} inputLabel={inputLabel} openPreviewControlId={activeImportKind === 'hcm-current' ? 'imports.hcm-current.open-preview' : undefined}
       beclassPreview={activeImportKind === 'client-beclass' && clientBeClass.previewState.kind === 'ready' ? clientBeClass.previewState.preview : undefined}
-      selectedWorkbook={flow.selectedWorkbook} previewState={flow.previewState} applyState={flow.applyState} mutationLocked={mutationLocked}
+      selectedWorkbook={flow.selectedWorkbook} previewState={flow.previewState} applyState={flow.applyState} mutationLocked={flow.mutationLocked}
       onSelect={flow.selectWorkbook} onClear={flow.clearWorkbook} onPreview={flow.previewWorkbook} onApply={flow.applyWorkbook} />
   </div></div>;
 };
