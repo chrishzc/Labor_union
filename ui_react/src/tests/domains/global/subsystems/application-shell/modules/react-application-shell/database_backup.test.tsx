@@ -37,11 +37,11 @@ describe('資料庫備份時間', () => {
   });
   it('顯示備份失敗；儲存衝突不會冒充成功或重試', async () => {
     vi.mocked(client.read).mockResolvedValue({ ...initial, last_result: { status: 'failed', time: '2026-10-30T10:00:00Z' } });
-    vi.mocked(client.save).mockRejectedValue(new Error('備份時間已由其他人修改，請重新載入後再儲存。'));
+    vi.mocked(client.save).mockRejectedValue(new ApiHttpError(409, 'backup_schedule_stale', 'SYNTHETIC-INTERNAL-MARKER'));
     show();
     await screen.findByText(/最近一次備份失敗/);
     fireEvent.click(screen.getByRole('button', { name: '儲存時間' }));
-    await waitFor(() => expect(screen.getByText(/備份時間已由其他人修改/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/備份排程已更新/)).toBeInTheDocument());
     expect(client.save).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/已設定每天/)).not.toBeInTheDocument();
   });
