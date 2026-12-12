@@ -15,6 +15,17 @@
 | 後台承辦 | 匯出應付明細前的月份選擇、預覽與確認 | [匯出預檢](01_admin_desktop/07_finance_export_preflight.png) |
 | 後台承辦 | LINE 營運的身分授權、身分綁定與案件群組入口 | [LINE 營運](01_admin_desktop/08_line_operations.png) |
 | 後台承辦 | LINE 專區的通知分類與預覽入口 | [通知與發送](01_admin_desktop/09_line_notifications.png) |
+| 後台承辦 | 案件帳務的搜尋、狀態與查看案件入口 | [案件帳務總覽](01_admin_desktop/10_finance_cases_overview.png) |
+| 後台承辦 | 案件抽屜摘要、客戶帳務與計價入口 | [案件帳務抽屜](01_admin_desktop/11_finance_case_drawer.png) |
+| 後台承辦 | 匯入永豐／台新對帳單、篩選與核對入口 | [銀行對帳](01_admin_desktop/12_finance_bank_import.png) |
+| 後台承辦 | 核對交易的來源、金額與對應案件 | [核對交易](01_admin_desktop/13_finance_bank_reconcile_dialog.png) |
+| 後台承辦 | 手動補登的交易方向、金額、日期與確認欄位 | [手動補登](01_admin_desktop/14_finance_manual_supplement.png) |
+| 後台承辦 | 收付差額處理與人工金額更正 | [差額處理](01_admin_desktop/15_finance_difference_resolution.png) |
+| 後台承辦 | 月嫂應付與各期出款紀錄 | [月嫂薪資](01_admin_desktop/16_finance_staff_payable.png) |
+| 後台承辦 | 政府補助款的季度篩選與對應案件 | [政府補助清單](01_admin_desktop/17_finance_government_subsidy.png) |
+| 後台承辦 | 區分一般退款與原補助退款 | [退款項目](01_admin_desktop/18_finance_refund_vs_subsidy_return.png) |
+| 後台承辦 | 案件處理的步驟區與服務日期、排班入口 | [案件處理及排班](01_admin_desktop/19_order_sop_11_steps.png) |
+| 後台承辦 | 內部人員帳號、啟用狀態與安全管理入口 | [系統帳號與安全管理](01_admin_desktop/20_account_management.png) |
 | LINE 客戶 | 服務入口的「新竹市民／非新竹市民」選擇 | [服務入口](02_line_liff_customer/01_customer_gateway.png) |
 | LINE 客戶 | 需求調查從哪裡開始填 | [需求調查首屏](02_line_liff_customer/02_customer_register.png) |
 | LINE 客戶 | 需求調查的各段落與填寫欄位 | [需求調查完整空白表單](02_line_liff_customer/02b_customer_register_full.png) |
@@ -23,11 +34,11 @@
 
 要補新圖時，請使用可公開的測試資料或空白表單拍攝，再更新本表。
 
-## 缺圖清單（PM 盤點，2026-12-12）
+## 原缺圖清單（PM 盤點，2026-12-12）
 
-現有 14 張以入口與總覽畫面為主。對照客戶操作指南（帳務核銷、訂單 SOP、權限帳號），以下操作細節畫面尚缺，客服回答「點哪裡」時無法附圖。請以測試資料或空白表單拍攝後補入本目錄並更新上表；含真實個資者先遮罩。
+保留原盤點供後續補圖。已新增 11 張對應入口與操作畫面，見上表；未顯示的步驟仍不要用相鄰畫面代替。銀行匯入目前只有入口與交易清單，沒有檔案選擇或批次完成畫面；月嫂薪資、政府補助只有明細或核對畫面，沒有操作完成結果；案件處理只拍到當時可見步驟，不是完整 11 步。
 
-| 優先 | 缺圖畫面 | 對應問題 |
+| 原優先度 | 原盤點畫面 | 對應問題 |
 | --- | --- | --- |
 | 高 | 銀行流水匯入（檔案選擇、「匯入銀行交易明細」、批次完成狀態） | 帳務怎麼核銷 |
 | 高 | 待核對清單三標籤與「核對交易」對話框 | 為什麼沒自動核銷 |
