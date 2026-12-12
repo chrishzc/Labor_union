@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from infrastructure.mysql.finance_import_repository import MySqlFinanceImportRepository
 from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
 from subsystems.finance_import.statement_archive import (
     StatementCommandConflict, StatementCommandReceipt, StatementExportRow,
@@ -53,22 +54,31 @@ class MySqlStatementArchiveRepository:
         command = {"operation": "exclude", "candidate": candidate, "kept": kept, "actor": actor}
 
         def write(cursor):
-            self._require_existing(kept)
             if not candidate.startswith("bank:") or not candidate[5:].isdigit():
                 raise ValueError("only_later_bank_candidate_can_be_excluded")
             identity = int(candidate[5:])
-            cursor.execute("SELECT kept_identity FROM finance_statement_exclusions WHERE finance_import_row_id=%s", (identity,))
+            cursor.execute(
+                "SELECT kept_identity FROM finance_statement_exclusions WHERE finance_import_row_id=%s FOR UPDATE",
+                (identity,),
+            )
             previous = cursor.fetchone()
             if previous:
                 if previous["kept_identity"] != kept:
                     raise StatementCommandConflict("duplicate_retained_source_changed")
                 return StatementCommandReceipt(kept, 0, 1)
-            self._require_existing(candidate)
-            if kept.startswith("bank:") and int(kept[5:]) >= identity:
+            if kept.startswith("bank:") and (not kept[5:].isdigit() or int(kept[5:]) >= identity):
                 raise ValueError("keep_existing_earlier_statement")
-            cursor.execute("SELECT 1 FROM finance_statement_exclusions WHERE kept_identity=%s LIMIT 1", (candidate,))
+            cursor.execute("SELECT 1 FROM finance_statement_exclusions WHERE kept_identity=%s LIMIT 1 FOR UPDATE", (candidate,))
             if cursor.fetchone():
                 raise StatementCommandConflict("retained_statement_is_referenced")
+            result = MySqlFinanceImportRepository(self.connection).exclude_unreconciled_bank_row(
+                identity, f"duplicate_of:{kept}", actor,
+            )
+            if result == "missing":
+                raise StatementCommandConflict("successful_statement_not_found")
+            if result != "excluded":
+                raise StatementCommandConflict("statement_duplicate_requires_reversal")
+            self._require_existing(kept)
             cursor.execute(
                 "INSERT INTO finance_statement_exclusions(finance_import_row_id,kept_identity,actor) VALUES (%s,%s,%s)",
                 (identity, kept, actor),
@@ -89,7 +99,7 @@ class MySqlStatementArchiveRepository:
                 cursor.execute("SELECT version FROM finance_statement_archive_state WHERE id=1 FOR UPDATE")
                 if cursor.fetchone() is None:
                     raise RuntimeError("archive_schema_not_initialized")
-                cursor.execute("SELECT * FROM finance_statement_commands WHERE idempotency_key=%s", (key,))
+                cursor.execute("SELECT * FROM finance_statement_commands WHERE idempotency_key=%s FOR UPDATE", (key,))
                 previous = cursor.fetchone()
                 if previous:
                     if previous["command_digest"] != digest:

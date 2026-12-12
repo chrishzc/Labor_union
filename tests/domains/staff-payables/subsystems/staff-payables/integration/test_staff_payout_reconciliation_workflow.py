@@ -454,3 +454,82 @@ def test_prepare_subsidy_split_allows_uncredited_customer_gross_and_blocks_overp
     # 反例：客戶已核銷實收為全額 36,000（超過自備款 24,000）仍必須攔截
     with pytest.raises(ValueError, match="staff_subsidy_split_amount_conflict"):
         run_prepare(customer_paid_ntd=36000)
+
+
+@pytest.mark.parametrize(("second_cash", "fee"), [(4970, 30), (5000, 0)])
+def test_many_to_one_preserves_each_bank_source_and_conserves_principal(second_cash, fee):
+    from domains.staff_payables.reconciliation import build_staff_payout_candidate
+
+    banks = (OutgoingBankFact("bank-1", 7, MoneyNTD(5000)),
+             OutgoingBankFact("bank-2", 7, MoneyNTD(second_cash)))
+    obligations = (StaffPayableFacts("ob-1", 7, MoneyNTD(10000)),)
+    candidate = build_staff_payout_candidate(banks, obligations)
+    assert candidate.transfer_fee == MoneyNTD(fee)
+    assert sum(event.amount.amount for event in candidate.events) == 5000 + second_cash
+    links = {item.event_identity: item.allocated_amount.amount for item in candidate.obligation_links}
+    assert set(links) == {event.identity for event in candidate.events}
+    assert sum(links.values()) == 10000
+    assert all(links[event.identity] >= event.amount.amount for event in candidate.events)
+    assert build_staff_payout_candidate(tuple(reversed(banks)), obligations) == candidate
+
+
+@pytest.mark.parametrize(("cash", "returned", "accepted"), [
+    (9970, 9970, True), (9970, 9969, False), (9970, 10000, False), (10000, 10000, True),
+])
+def test_return_checks_original_bank_cash_and_reopens_allocated_principal(cash, returned, accepted):
+    from types import SimpleNamespace
+    from domains.staff_payables.reconciliation import StaffPayoutEvent, build_staff_payout_reopen_candidate
+    from infrastructure.mysql.staff_payout_repository import _build_reopen_fact
+
+    selection = SimpleNamespace(event_type=StaffPayoutEventType.RETURN, reopen_fact_identity="return",
+                                obligation_identities=("ob-1",))
+    reference = SimpleNamespace(event_type=StaffPayoutEventType.RETURN, source_event_id=11)
+    source = {"staff_id": 7, "event_type": "payout", "amount_ntd": cash, "reversal_of_event_id": None}
+    links = ({"obligation_identity": "ob-1", "allocated_amount_ntd": 10000},)
+    bank_rows = ({"direction": "incoming", "credit": returned, "debit": 0, "currency": "TWD",
+                  "classification_type": "staff_payout_return", "reconciliation_status": "pending",
+                  "transaction_date": "2026-01-01", "resolved_counterparty_account": "staff:7"},)
+    obligation = StaffPayableFacts("ob-1", 7, MoneyNTD(10000), (
+        StaffPayoutEvent("11", StaffPayoutEventType.PAYOUT, MoneyNTD(10000)),
+    ))
+    fact = _build_reopen_fact(selection, reference, source, links, bank_rows, (obligation,),
+                              (StaffPrimaryBankAccount("staff:7", 7),), ())
+    if not accepted:
+        with pytest.raises(ValueError, match="staff_payout_reversal_invalid"):
+            build_staff_payout_reopen_candidate(fact, (obligation,))
+        return
+    candidate = build_staff_payout_reopen_candidate(fact, (obligation,))
+    assert candidate.event.amount == MoneyNTD(returned)
+    assert candidate.obligation_links[0].allocated_amount == MoneyNTD(10000)
+    assert candidate.resulting_status is StaffPayableStatus.PAYABLE
+
+
+def test_installment_limited_exact_payout_keeps_completed_and_partial_rows():
+    from domains.staff_payables.reconciliation import build_staff_payout_candidate
+    from infrastructure.mysql.staff_payout_repository import _validate_projection_rows
+
+    bank = OutgoingBankFact("bank-1", 7, MoneyNTD(8000))
+    obligations = (StaffPayableFacts("ob-1", 7, MoneyNTD(5000)),
+                   StaffPayableFacts("ob-2", 7, MoneyNTD(10000), installment_limit=MoneyNTD(3000)))
+    candidate = build_staff_payout_candidate((bank,), obligations)
+    assert candidate.resulting_status is StaffPayableStatus.PARTIALLY_PAID
+    allocation = {link.obligation_identity: link.allocated_amount.amount for link in candidate.obligation_links}
+    assert allocation == {"ob-1": 5000, "ob-2": 3000}
+    rows = [{"obligation_amount_ntd": item.amount_due.amount, "net_paid_ntd": allocation[item.obligation_identity]}
+            for item in obligations]
+    _validate_projection_rows(rows, candidate.resulting_status, candidate.difference_mode)
+    for invalid in (-1, 10001):
+        with pytest.raises(RuntimeError, match="projection invariant"):
+            _validate_projection_rows([rows[0], {**rows[1], "net_paid_ntd": invalid}],
+                                      candidate.resulting_status, candidate.difference_mode)
+
+
+def test_multiple_taishin_banks_remain_outside_the_supported_owner_route():
+    from types import SimpleNamespace
+    from infrastructure.mysql.staff_payout_repository import MySqlStaffPayoutRepository
+
+    selection = SimpleNamespace(event_type=StaffPayoutEventType.PAYOUT, difference_mode=None)
+    repository = MySqlStaffPayoutRepository(None)
+    with pytest.raises(ValueError, match="staff_subsidy_split_selection_invalid"):
+        repository._assemble_facts(None, selection, 7, 1, ({"format_id": "taishin"}, {"format_id": "taishin"}),
+                                   ({"staff_id": 7, "case_no": "synthetic"},), False)
