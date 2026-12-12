@@ -22,10 +22,55 @@ const mount = async (onRefresh = vi.fn().mockResolvedValue(undefined)) => {
   await screen.findByLabelText('匯入虛擬帳號');
   return { onRefresh, onStateChange, ...rendered };
 };
+const summary = () => screen.getByText('歷史虛擬帳號對照（115 年以前）');
+const disclosure = () => summary().closest('details');
 const edit = () => fireEvent.change(screen.getByLabelText('匯入虛擬帳號'), { target: { value: next } });
 const save = () => fireEvent.click(screen.getByRole('button', { name: /^儲存虛擬帳號$/ }));
 
 describe('名冊虛擬帳號設定', () => {
+  it('opens eligible history from its one account query even when it has no previous mapping', async () => {
+    const pending = deferred();
+    mocks.query.mockReturnValueOnce(pending.promise);
+    render(<ClientRegistryVirtualAccount caseNo={view.case_no} disabled={false} onRefresh={vi.fn()} onStateChange={vi.fn()} />);
+    expect(disclosure()).not.toHaveAttribute('open');
+    await act(async () => pending.resolve({ ...view, imported_virtual_accounts: [], mapping_ids: [], editable: true }));
+    expect(disclosure()).toHaveAttribute('open');
+    expect(mocks.query).toHaveBeenCalledOnce();
+    expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
+  it('keeps formula-only new cases collapsed and allows a deliberate read-only expansion', async () => {
+    mocks.query.mockResolvedValue({ ...view, case_no: 'A116001', imported_virtual_accounts: [], mapping_ids: [], editable: false });
+    render(<ClientRegistryVirtualAccount caseNo="A116001" disabled={false} onRefresh={vi.fn()} onStateChange={vi.fn()} />);
+    await screen.findByText('民國 116 年起沿用內建虛擬帳號。');
+    expect(disclosure()).not.toHaveAttribute('open');
+    expect(screen.getByText('民國 116 年起沿用內建虛擬帳號。')).not.toBeVisible();
+    fireEvent.click(summary());
+    expect(disclosure()).toHaveAttribute('open');
+    expect(screen.getByRole('region', { name: '虛擬帳號設定' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '儲存虛擬帳號' })).not.toBeInTheDocument();
+    expect(mocks.query).toHaveBeenCalledOnce();
+  });
+
+  it('honors a user collapse when historical mappings arrive later without changing read-only status', async () => {
+    const pending = deferred();
+    const onRefresh = vi.fn();
+    const onStateChange = vi.fn();
+    mocks.query.mockReturnValueOnce(pending.promise);
+    const ui = render(<ClientRegistryVirtualAccount caseNo="A116001" disabled={false} onRefresh={onRefresh} onStateChange={onStateChange} />);
+    fireEvent.click(summary());
+    fireEvent.click(summary());
+    await act(async () => pending.resolve({ ...view, case_no: 'A116001', editable: false }));
+    expect(disclosure()).not.toHaveAttribute('open');
+    expect(mocks.query).toHaveBeenCalledOnce();
+
+    ui.unmount();
+    mocks.query.mockResolvedValueOnce({ ...view, case_no: 'A116001', editable: false });
+    render(<ClientRegistryVirtualAccount caseNo="A116001" disabled={false} onRefresh={onRefresh} onStateChange={onStateChange} />);
+    await waitFor(() => expect(disclosure()).toHaveAttribute('open'));
+    expect(screen.queryByRole('button', { name: '儲存虛擬帳號' })).not.toBeInTheDocument();
+  });
+
   it('shows the account source and the cancelled case after transferring its account', async () => {
     const caseNo = 'A115001';
     const builtIn = '99781699115501';
@@ -97,6 +142,10 @@ describe('名冊虛擬帳號設定', () => {
     mocks.apply.mockRejectedValueOnce(new ApiTimeoutError(10000));
     save();
     const retry = await screen.findByRole('button', { name: '確認同一筆儲存結果' });
+    const disclosure = screen.getByText('歷史虛擬帳號對照（115 年以前）');
+    fireEvent.click(disclosure);
+    expect(disclosure.closest('details')).toHaveAttribute('open');
+    expect(retry).toBeVisible();
     expect(screen.getByLabelText('匯入虛擬帳號')).toBeDisabled();
     expect(screen.getByRole('button', { name: '取消帳號變更' })).toBeDisabled();
     expect(state.onStateChange).toHaveBeenLastCalledWith({ dirty: true, busy: true });
@@ -114,6 +163,10 @@ describe('名冊虛擬帳號設定', () => {
     mocks.query.mockResolvedValue({ ...view, imported_virtual_accounts: [next], mapping_ids: [2] });
     save();
     const retry = await screen.findByRole('button', { name: '重新讀取已儲存帳號' });
+    const disclosure = screen.getByText('歷史虛擬帳號對照（115 年以前）');
+    fireEvent.click(disclosure);
+    expect(disclosure.closest('details')).toHaveAttribute('open');
+    expect(retry).toBeVisible();
     expect(state.onStateChange).toHaveBeenLastCalledWith({ dirty: true, busy: true });
     fireEvent.click(retry);
     await screen.findByText('虛擬帳號已儲存，名冊資料已更新。');

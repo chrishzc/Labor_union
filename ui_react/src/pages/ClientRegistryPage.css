@@ -21,6 +21,7 @@
 .registry-case-heading h2 { margin-top: 0; }
 .registry-editor { background: white; border: 1px solid #ead3c8; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
 .registry-editor h3 { margin: 0 0 12px; color: #7c2d12; }
+.registry-account-disclosure > summary { cursor: pointer; color: #7c2d12; font-weight: 700; }
 .registry-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
 .registry-return-row { position: sticky; top: -24px; z-index: 2; display: flex; justify-content: flex-end; padding: 12px 0; margin-bottom: 12px; background: #fffaf7; }
 .registry-return-row button { padding: 10px 16px; border: 1px solid #cfa99a; border-radius: 8px; background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); cursor: pointer; border-color: var(--md-sys-color-primary); }

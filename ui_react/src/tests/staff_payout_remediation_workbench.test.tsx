@@ -2,12 +2,12 @@
  * File: staff_payout_remediation_workbench.test.tsx
  * Description: 驗證 PAYOUT-001 工作台的 Q/P/A、Job terminal 與 fresh root 解除條件。
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StaffPayoutRemediationWorkbench } from '../components/StaffPayoutRemediationWorkbench';
 import type { StaffPayoutRemediationClient } from '../api/staff_payables/staff_payout_remediation_client';
-import type { StaffPayoutJob } from '../api/staff_payables/staff_payout_remediation_schemas';
+import type { StaffPayoutJob, StaffPayoutPreview } from '../api/staff_payables/staff_payout_remediation_schemas';
 import { StaffPayoutRemediationError, staffPayoutBlockerMessage } from '../api/staff_payables/staff_payout_remediation_errors';
 
 const initial = { staff_id: 11, staff_payables_version: 4, obligations: [{ obligation_identity: 'obligation:11:CASE-1', case_no: 'CASE-1', amount_due_ntd: 12000, due_date: '2026-08-01', net_paid_ntd: 0, balance_ntd: 12000, payout_status: 'payable' }], events: [] };
@@ -39,14 +39,23 @@ describe('PAYOUT-001 remediation workbench', () => {
     render(<StaffPayoutRemediationWorkbench target={{staffId:11,obligationIdentity:initial.obligations[0].obligation_identity}}
       sourceBank="sinopac" financeImportRowId={91} client={client} pollIntervalMs={0}/>);
     await screen.findByText(/餘額 NT\$ 12,000/);
-    expect(screen.getByRole('option',{name:/補助方案二：足額核銷/})).toBeInTheDocument();
-    expect(screen.getByRole('option',{name:/補助方案三：足額核銷/})).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('核銷方式'),{target:{value:mode}});
-    fireEvent.click(screen.getByRole('button',{name:'預覽核銷'}));
+    const daily = within(screen.getByRole('combobox', { name: '核銷方式' }));
+    expect(daily.getAllByRole('option').map(option => (option as HTMLOptionElement).value)).toEqual(['', 'underpayment', 'overpayment']);
+    fireEvent.click(screen.getByRole('button',{name:new RegExp(`^${label}：`)}));
+    expect(client.preview).toHaveBeenCalledTimes(1);
+    expect(client.preview).toHaveBeenCalledWith(expect.objectContaining({differenceMode:mode}),expect.anything());
     expect(await screen.findByText(`內扣手續費：NT$ ${fee}`)).toBeInTheDocument();
     expect(screen.getByText(new RegExp(`同步保存補助${label}`))).toBeInTheDocument();
-    if (scheme === 'advance') expect(screen.getByText(/將建立客戶補助退款：NT\$ 12,000.*2026-12-15/)).toBeInTheDocument();
-    else expect(screen.queryByText(/將建立客戶補助退款/)).not.toBeInTheDocument();
+    const targetCard = within(screen.getByRole('region', { name: '核銷目標試算' }));
+    expect(targetCard.getByText('本次應付：NT$ 12,000')).toBeInTheDocument();
+    if (scheme === 'advance') {
+      expect(targetCard.getByText('待退客戶補助：NT$ 12,000')).toBeInTheDocument();
+      expect(screen.getByText(/將建立客戶補助退款：NT\$ 12,000.*2026-12-15/)).toBeInTheDocument();
+    } else {
+      expect(targetCard.getByText('（工會經手）')).toBeInTheDocument();
+      expect(targetCard.getByText('剩餘待付：NT$ 0')).toBeInTheDocument();
+      expect(screen.queryByText(/將建立客戶補助退款/)).not.toBeInTheDocument();
+    }
     expect(client.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button',{name:`確認${label}並核銷`}));
     await waitFor(()=>expect(client.apply).toHaveBeenCalledWith(
@@ -66,9 +75,12 @@ describe('PAYOUT-001 remediation workbench', () => {
     render(<StaffPayoutRemediationWorkbench target={{staffId:11,obligationIdentity:initial.obligations[0].obligation_identity}}
       sourceBank="sinopac" financeImportRowId={91} client={client} pollIntervalMs={0}/>);
     await screen.findByText(/餘額 NT\$ 30,000/);
-    fireEvent.change(screen.getByLabelText('核銷方式'),{target:{value:'subsidy_split'}});
-    fireEvent.click(screen.getByRole('button',{name:'預覽核銷'}));
+    expect(screen.getByText('補助方案', { selector: 'summary' }).closest('details')).toHaveAttribute('open');
+    fireEvent.click(screen.getByRole('button',{name:/^方案一：/}));
     expect(await screen.findByText('正式補助款：NT$ 12,000')).toBeInTheDocument();
+    const targetCard = within(screen.getByRole('region', { name: '核銷目標試算' }));
+    expect(targetCard.getByText('本次應付：NT$ 18,000')).toBeInTheDocument();
+    expect(targetCard.getByText('補助保留待付：NT$ 12,000')).toBeInTheDocument();
     expect(client.preview).toHaveBeenCalledWith(expect.objectContaining({differenceMode:'subsidy_split'}),expect.anything());
     expect(client.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button',{name:'確認方案一並核銷'}));
@@ -94,6 +106,7 @@ describe('PAYOUT-001 remediation workbench', () => {
       sourceBank="sinopac" financeImportRowId={91} bankSource={{ transaction_date: '2026-10-15', amount_ntd: 17935, reference: '合成轉帳摘要', counterparty_name: '合成月嫂' }}
       confirmPreview client={client} onResolved={onResolved} pollIntervalMs={0} />);
     await screen.findByText('交易日：2026-10-15');
+    expect(screen.getByText('補助方案', { selector: 'summary' }).closest('details')).not.toHaveAttribute('open');
     expect(screen.getByText('收款對象：合成月嫂')).toBeInTheDocument();
     expect(screen.getByText('交易摘要：合成轉帳摘要')).toBeInTheDocument();
     expect(screen.getByText('銀行實付：NT$ 17,935')).toBeInTheDocument();
@@ -109,6 +122,68 @@ describe('PAYOUT-001 remediation workbench', () => {
     expect(onResolved).not.toHaveBeenCalled();
     expect(screen.getByText(/自備款（永豐）：應付 NT\$ 18,000 · 待付 NT\$ 0/)).toBeInTheDocument();
     expect(screen.getByText(/補助款（台新）：應付 NT\$ 12,000 · 待付 NT\$ 12,000/)).toBeInTheDocument();
+  });
+
+  it('已確認無拆分的補助方案預設收合，台新不提供永豐方案卡', async () => {
+    const target = { staffId: 11, obligationIdentity: initial.obligations[0].obligation_identity };
+    const client = clientFor({});
+    const view = render(<StaffPayoutRemediationWorkbench target={target} sourceBank="sinopac" subsidySchemeConfirmed
+      financeImportRowId={91} client={client} />);
+    await screen.findByText(/餘額 NT\$ 12,000/);
+    expect(screen.getByText('補助方案', { selector: 'summary' }).closest('details')).not.toHaveAttribute('open');
+    expect(client.preview).not.toHaveBeenCalled();
+    view.rerender(<StaffPayoutRemediationWorkbench target={target} sourceBank="taishin" financeImportRowId={91} client={client} />);
+    await screen.findByText(/餘額 NT\$ 12,000/);
+    expect(screen.queryByText('補助方案', { selector: 'summary' })).not.toBeInTheDocument();
+  });
+
+  it('切換方案立即撤掉舊試算，慢回來的舊方案不能蓋掉新方案或用來核銷', async () => {
+    const client = clientFor({ settled });
+    let resolveFirst: (value: StaffPayoutPreview) => void = () => { throw new Error('試算尚未開始'); };
+    let resolveSecond: (value: StaffPayoutPreview) => void = () => { throw new Error('試算尚未開始'); };
+    const first = { ...preview, preview_fingerprint: '1'.repeat(64), subsidy_split: {
+      case_no: 'CASE-1', total_ntd: 12000, subsidy_ntd: 8000, client_remaining_ntd: 4000,
+      subsidy_remaining_ntd: 8000, client_due_date: null, subsidy_due_date: null,
+    }, candidate: { ...preview.candidate, obligation_total: { amount: 4000 } } };
+    const second = { ...preview, preview_fingerprint: '2'.repeat(64), subsidy_confirmation: {
+      scheme: 'direct' as const, subsidy_ntd: 8000, confirmation_only: false, already_confirmed: false, refund: null, reason: null,
+    } };
+    client.preview = vi.fn()
+      .mockImplementationOnce(() => new Promise<StaffPayoutPreview>(resolve => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<StaffPayoutPreview>(resolve => { resolveSecond = resolve; }));
+    render(<StaffPayoutRemediationWorkbench target={{ staffId: 11, obligationIdentity: initial.obligations[0].obligation_identity }}
+      sourceBank="sinopac" financeImportRowId={91} client={client} pollIntervalMs={0} />);
+    await screen.findByText(/餘額 NT\$ 12,000/);
+    fireEvent.click(screen.getByRole('button', { name: /^方案一：/ }));
+    expect(screen.getByText('本次應付：試算中…')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^方案三：/ }));
+    expect(client.preview).toHaveBeenNthCalledWith(1, expect.objectContaining({ differenceMode: 'subsidy_split' }), expect.anything());
+    expect(client.preview).toHaveBeenNthCalledWith(2, expect.objectContaining({ differenceMode: 'subsidy_direct' }), expect.anything());
+    expect(screen.queryByRole('button', { name: /確認方案.*並核銷/ })).not.toBeInTheDocument();
+    expect(client.apply).not.toHaveBeenCalled();
+    await act(async () => resolveSecond(second));
+    expect(screen.getByLabelText('核銷方式')).toHaveDisplayValue('已選補助方案');
+    const targetCard = within(screen.getByRole('region', { name: '核銷目標試算' }));
+    expect(targetCard.getByText('本次應付：NT$ 12,000')).toBeInTheDocument();
+    await act(async () => resolveFirst(first));
+    expect(targetCard.queryByText('本次應付：NT$ 4,000')).not.toBeInTheDocument();
+    expect(targetCard.queryByText(/補助保留待付/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '確認方案三並核銷' }));
+    await waitFor(() => expect(client.apply).toHaveBeenCalledWith(second,
+      expect.objectContaining({ differenceMode: 'subsidy_direct' }), '', expect.anything(), expect.anything()));
+  });
+
+  it.each([[11900, false], [11899, true], [12101, true]])('可確定日常應付時，銀行實付 %s 的絕對差額只超過 100 才提示', async (amount, showsWarning) => {
+    const client = clientFor({});
+    render(<StaffPayoutRemediationWorkbench target={{ staffId: 11, obligationIdentity: initial.obligations[0].obligation_identity }}
+      sourceBank="sinopac" financeImportRowId={91} client={client}
+      bankSource={{ transaction_date: '2026-10-15', amount_ntd: amount, reference: '合成', counterparty_name: null }} />);
+    const card = within(await screen.findByRole('region', { name: '核銷目標試算' }));
+    expect(card.getByText('本次應付：NT$ 12,000')).toBeInTheDocument();
+    if (showsWarning) expect(card.getByRole('alert')).toHaveTextContent('相差 NT$ 101');
+    else expect(card.queryByRole('alert')).not.toBeInTheDocument();
+    expect(client.preview).not.toHaveBeenCalled();
+    expect(client.apply).not.toHaveBeenCalled();
   });
 
   it.each(['staff_payout_amount_mismatch','staff_obligation_not_exactly_settled','staff_payout_difference_mode_invalid'])(

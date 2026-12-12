@@ -55,7 +55,6 @@
 - `subsystems/finance_import/case_manual_supplement.py` — typed人工補登命令與完整內容冪等檢查；不含SQL或金融root writer。
 - `infrastructure/mysql/case_manual_supplement_repository.py` — 保存人工來源及命令收據，借用route的單一outer transaction呼叫Client Receipt／Staff Payout／Client Refund原正式Preview／Apply；同鍵同內容回原流水／入帳收據，不同內容typed conflict。
 - `infrastructure/mysql/manual_supplement_evidence.py` — 驗證人工來源與命令收據、exact row、案件及指定款項的關聯，供原Staff Payout／Client Refund adapter投影typed人工對象證據；不把JSON標記當權威，不補造帳號。
-- `ui_react/src/components/CaseDifferenceResolutionWorkbench.tsx` — 案件期款差額處置工作台；雙軌處置（直接銷帳／認列差額）與補繳／退補通知連動。
 - `ui_react/src/components/FinanceCaseAccounting.css`
 - `ui_react/src/components/FinanceCompactCase.css`
 - `ui_react/src/components/FinanceSubsidyPlanForm.tsx` — 原三選一表單顯示獨立補助金額及人工／銀行確認來源；保存前呼叫零寫入預檢，顯示可承接款項、原日期與阻擋原因，沿原保存送出 fingerprint。保留提前保存、CAS、原鍵結果未明恢復與草稿保護。

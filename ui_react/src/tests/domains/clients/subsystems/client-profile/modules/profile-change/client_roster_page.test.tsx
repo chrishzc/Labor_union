@@ -453,6 +453,7 @@ describe('ClientRosterPage', () => {
     render(<ClientRosterPage />);
     await screen.findByText('CASE-001');
     fireEvent.click(screen.getByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
+    fireEvent.click(await screen.findByText('歷史虛擬帳號對照（115 年以前）'));
     const panel = await screen.findByRole('region', { name: '虛擬帳號設定' });
     await within(panel).findByLabelText('匯入虛擬帳號');
     fireEvent.change(within(panel).getByLabelText('匯入虛擬帳號'), { target: { value: account } });
