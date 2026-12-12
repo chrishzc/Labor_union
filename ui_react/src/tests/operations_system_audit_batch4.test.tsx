@@ -59,6 +59,14 @@ describe('第四批營運系統回歸', () => {
     })));
   });
 
+  it('B4-D02: 已載入清單的重讀失敗會指向實際按鈕', async () => {
+    const get = vi.fn().mockResolvedValueOnce(savedSchedule).mockRejectedValueOnce(new Error('synthetic offline'));
+    render(<PaymentReminderSchedulePanel client={{ get, save: vi.fn() }} />);
+    fireEvent.click(await screen.findByRole('button', { name: '重新讀取' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('請按「重新讀取」');
+    expect(screen.getByRole('button', { name: '重新讀取' })).toBeEnabled();
+  });
+
   it('B4-05: 拒絕非 Excel 檔後重置原生欄位且不送讀取要求', async () => {
     templateQuery.mockReturnValue(new Promise(() => {}));
     render(<ContractTemplatesPage />);
