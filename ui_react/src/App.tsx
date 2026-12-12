@@ -87,7 +87,6 @@ export const HASH_ALIASES: Record<string, PageType> = {
   'line-studio': 'line-interface',
   'line-liff-studio': 'line-interface',
   'order-beta': 'order-workbench-v2',
-  'historical-service-accounting': 'clients',
 };
 
 /** 舊版 #line-management?tab= 深連結依分頁責任導向新頁面。 */
