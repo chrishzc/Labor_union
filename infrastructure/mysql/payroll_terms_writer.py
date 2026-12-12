@@ -14,6 +14,14 @@ from infrastructure.mysql.effective_case_service_rate import (
 
 
 def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
+    unpaid_closures = tuple(
+        action for action in candidate.actions
+        if action.action is PayrollTermsActionKind.CLOSE_UNPAID
+        and action.obligation_identity not in controlled
+    )
+    if not unpaid_closures:
+        return {}
+
     from infrastructure.mysql.payroll_installments import (
         has_confirmed_payroll_split, validate_unpaid_installments_for_amount,
     )
@@ -27,9 +35,7 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
     from domains.payroll.installments import rebalance_unpaid_installments
 
     rebalanced = {}
-    for action in candidate.actions:
-        if action.action is not PayrollTermsActionKind.CLOSE_UNPAID or action.obligation_identity in controlled:
-            continue
+    for action in unpaid_closures:
         matches = successors.get((action.source_assignment_id, action.staff_id), ())
         if not successors:
             continue
