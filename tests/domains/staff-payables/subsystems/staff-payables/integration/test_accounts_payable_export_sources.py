@@ -414,3 +414,56 @@ def test_preflight_reports_every_anomalous_candidate_without_exporting_it():
         assert not set(reasons).intersection(cells)
     finally:
         book.close()
+
+
+def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_create(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.accounts_payable_preflight_repository import load_export_preflight
+    from infrastructure.mysql import subsidy_confirmation_repository
+
+    target = date(2026, 3, 15)
+    cases = ("ELIGIBLE", "INELIGIBLE", "CONFIRM-CASH", "FROZEN", "NO-PORTION")
+    candidate = {"order_status": "訂單完成", "projection_status": "payable", "net_paid_ntd": 0,
+        "effective_total": 1500, "has_payment": False, "funding_not_held": True,
+        "end_date": None, "staff_payment_due_date": target, "obligation_due": target,
+        "scheme": "split", "scheme_version": 7, "obligation_amount_ntd": 1500}
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, _params):
+            if "WITH candidates AS" in sql:
+                self.rows = [
+                    {**candidate, "case_no": case, "obligation_identity": f"obligation-{case}",
+                     "frozen_obligation": case == "FROZEN"} for case in cases
+                ]
+            elif "FROM staff_obligation_installments" in sql:
+                self.rows = []
+            else:
+                raise AssertionError(f"unexpected statement {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    calls = []
+
+    def preview(_connection, case, scheme, version, *, require_effective_scheme):
+        calls.append((case, scheme, version, require_effective_scheme))
+        return SimpleNamespace(
+            blocker="blocked" if case == "INELIGIBLE" else None,
+            confirmation_only=case == "CONFIRM-CASH",
+            installments=() if case == "NO-PORTION" else (
+                SimpleNamespace(identity=f"obligation-{case}", replace_unpaid_client_only=False,
+                                portions=(object(),)),
+            ),
+        )
+
+    monkeypatch.setattr(subsidy_confirmation_repository, "preview_manual_subsidy_plan", preview)
+    result = load_export_preflight(Connection(), target)
+    assert result.needs_refresh_count == 1
+    assert "待確認分期 1 筆" in result.refresh_breakdown
+    assert {item.case_no for item in result.blocked_settlement_cases} == set(cases[1:])
+    assert calls == [(case, "split", 7, True) for case in cases if case != "FROZEN"]
