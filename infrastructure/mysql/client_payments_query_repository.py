@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
 from pymysql.cursors import DictCursor
-from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, normalize_subsidy_policy_identity
 from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from subsystems.client_finance.client_payments_query import FinanceCaseCategory
@@ -70,7 +70,7 @@ def query_case_payment_terms_batch(
     evidence, candidates = _historical_evidence_batch(connection, historical)
     cash_cases = tuple(case_no for case_no in (*historical, *current)
         if sources[case_no].order["has_client_ledger"]
-        and sources[case_no].order["client_identity_status"] in {"補助市民", "原住民"})
+        and normalize_subsidy_policy_identity(sources[case_no].order["client_identity_status"] or "") in {"補助市民", "原住民"})
     with connection.cursor() as cursor:
         full_subsidy_cash = load_full_subsidy_client_cash(cursor, cash_cases)
     obligations = load_client_stage_obligations_batch(connection, tuple(current))

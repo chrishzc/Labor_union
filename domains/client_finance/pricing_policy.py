@@ -283,13 +283,30 @@ def calculate_holiday_premium(
     payroll: bool = False,
     consumed: Decimal = Decimal(0),
 ) -> int:
+    covered, excess = calculate_holiday_premium_amounts(
+        terms, service_hours, payroll=payroll, consumed=consumed,
+    )
+    return whole_ntd(covered + excess)
+
+
+def calculate_holiday_premium_amounts(
+    terms: CasePricingTerms,
+    service_hours: tuple[tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]], ...],
+    *,
+    payroll: bool = False,
+    consumed: Decimal = Decimal(0),
+) -> tuple[Decimal, Decimal]:
     rates = terms.payroll if payroll else terms.client
-    amount = Decimal(0)
-    daily_cap = terms.daily_subsidy_hours if terms.daily_subsidy_hours is not None else terms.subsidy_hours
-    for hours, segments in service_hours:
-        day_covered = min(hours, daily_cap, max(Decimal(0), terms.subsidy_hours - consumed))
+    allocation = allocate_subsidy_hours(
+        DailyScheduleVolume(tuple((hours, False) for hours, _ in service_hours)),
+        subsidy_limit=terms.subsidy_hours,
+        daily_subsidy_limit=terms.daily_subsidy_hours,
+        consumed=consumed,
+    )
+    covered_amount = excess_amount = Decimal(0)
+    for (_, segments), day in zip(service_hours, allocation.segments, strict=True):
         for offset, premium_hours in segments:
-            covered = min(premium_hours, max(Decimal(0), day_covered - offset))
-            amount += covered * rates.covered + (premium_hours - covered) * rates.excess
-        consumed += day_covered
-    return whole_ntd(amount)
+            covered = min(premium_hours, max(Decimal(0), day.covered_hours - offset))
+            covered_amount += covered * rates.covered
+            excess_amount += (premium_hours - covered) * rates.excess
+    return covered_amount, excess_amount

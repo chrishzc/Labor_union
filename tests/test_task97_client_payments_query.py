@@ -119,3 +119,32 @@ def test_client_payments_routes_are_authenticated_and_not_connection_owners():
     assert "Dict[str, Any]" not in source
     assert "List[Dict" not in source
     assert "Depends(require_admin)" in source
+
+
+def test_payment_terms_load_full_subsidy_cash_for_policy_aliases(monkeypatch):
+    from types import SimpleNamespace
+    from infrastructure.mysql import (
+        client_payments_query_repository as repository, effective_case_service_rate, order_terms_read_model,
+    )
+
+    identities = (
+        ("補助市民", True), ("原住民", True), ("社福", True), ("低收入戶", True),
+        ("中低收入戶", True), ("原民", True), ("原住民市民", True),
+        ("一般市民", True), (None, True), ("社福", False),
+    )
+    sources = {
+        str(index): SimpleNamespace(order={
+            "status": "歷史訂單－服務完成", "client_account_case_no": f"C-{index}",
+            "client_identity_status": identity, "has_client_ledger": has_ledger,
+            "end_date": date(2026, 11, 1), "actual_end_date": None,
+        }, pricing=lambda: None, volume=None, adopted=None, legacy_pricing=None)
+        for index, (identity, has_ledger) in enumerate(identities)
+    }
+    sentinel = object()
+    monkeypatch.setattr(repository, "_historical_evidence_batch", lambda *_args: ({}, {}))
+    monkeypatch.setattr(order_terms_read_model, "load_client_stage_obligations_batch", lambda *_args: {})
+    monkeypatch.setattr(effective_case_service_rate, "load_explicit_case_service_rates_batch", lambda *_args: {})
+    monkeypatch.setattr(repository, "load_full_subsidy_client_cash", lambda _cursor, ids: dict.fromkeys(ids, sentinel))
+    monkeypatch.setattr(repository, "_historical_terms_from_facts", lambda *args: args[-1])
+    actual = repository.query_case_payment_terms_batch(_Connection([]), tuple(sources), preloaded=sources)
+    assert [actual[key] for key in sources] == [sentinel] * 7 + [None] * 3

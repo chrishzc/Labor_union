@@ -968,3 +968,30 @@ def test_cancellation_return_keeps_uniform_basis_but_caps_mixed_schedule(overrid
     impact = build_client_finance_cancellation_impact(source, order, generated, "cancel")
     assert impact.subsidy_return_plan is not None
     assert impact.subsidy_return_plan.amount.amount == expected
+
+
+@pytest.mark.parametrize(
+    ("holiday_day", "covered_premium", "excess_premium"),
+    [(1, 1200, 1600), (16, 1200, 1600), (31, 0, 3200)],
+)
+def test_holiday_staff_premium_uses_daily_and_cumulative_subsidy_limits(
+    holiday_day, covered_premium, excess_premium,
+):
+    from datetime import timedelta
+
+    rate = HourlyRates(300, 400)
+    pricing_terms = CasePricingTerms(
+        "補助市民", IdentityRule.SOCIAL, Decimal(120), rate, rate,
+        daily_subsidy_hours=Decimal(4),
+    )
+    days = tuple(
+        PricingServiceDay(date(2026, 11, 1) + timedelta(days=i), Decimal(8))
+        for i in range(holiday_day)
+    )
+    regular = CasePricingFacts("holiday-case", 0, (1,), pricing_terms, "policy", days, 0)
+    holiday = replace(regular, days=(*days[:-1], replace(days[-1], holiday_hours=Decimal(8))))
+    baseline = pricing_impact(pricing_terms, regular)
+    actual = pricing_impact(pricing_terms, holiday)
+    assert actual.staff_covered_amount - baseline.staff_covered_amount == covered_premium
+    assert actual.staff_excess_amount - baseline.staff_excess_amount == excess_premium
+    assert actual.staff_total_amount - baseline.staff_total_amount == covered_premium + excess_premium
