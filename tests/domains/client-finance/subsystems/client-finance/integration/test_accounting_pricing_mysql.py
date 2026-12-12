@@ -4823,3 +4823,69 @@ def test_staff_coverage_reversal_staff_account_lock_fails_closed_then_retries(da
         holder.rollback()
         holder.close()
         connection.close()
+
+
+def test_historical_accounting_payout_preserves_unpaid_only_installment_guard(client: TestClient) -> None:
+    from domains.payroll.installments import PayrollInstallment
+    from domains.staff_payables.historical_payout import (
+        HistoricalStaffConfirmationKind, HistoricalStaffPayoutIntent, HistoricalStaffSourceAvailability,
+    )
+    from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
+    from infrastructure.mysql.historical_staff_payout_repository import (
+        HistoricalStaffPayoutMySqlUnitOfWork, MySqlHistoricalStaffPayoutRepository,
+    )
+    from infrastructure.mysql.payroll_installments import (
+        establish_confirmed_subsidy_installments, is_unpaid_client_only_installment,
+        sync_unpaid_installments_for_amount,
+    )
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+    from subsystems.staff_payables.historical_payment_settlement import (
+        ApplyHistoricalStaffPayout, HistoricalStaffPayoutWorkflow,
+    )
+
+    case_no = 'hist-installment-guard-' + uuid4().hex[:12]
+    staff_id, _ = _seed_single_historical_accounting_correction(
+        case_no, original_hours_per_day=8, client_hourly_rate=300,
+    )
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        baseline = synchronize_historical_payroll(connection, case_no)
+        assert baseline['action'] == 'created', baseline
+        cursor.execute(
+            "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+            "WHERE case_no=%s AND obligation_kind='service_pay' AND status='open'",
+            (case_no,),
+        )
+        root = cursor.fetchone()
+        identity, amount = root['obligation_identity'], int(root['amount_due_ntd'])
+        # The fixture has no formed installment; create its legitimate client funding through the owner.
+        establish_confirmed_subsidy_installments(cursor, identity, (PayrollInstallment('client', amount, None),))
+        assert is_unpaid_client_only_installment(cursor, identity, amount, for_update=True)
+        assert not is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True)
+        connection.commit()
+
+        workflow = HistoricalStaffPayoutWorkflow(
+            MySqlHistoricalStaffPayoutRepository(connection),
+            lambda: HistoricalStaffPayoutMySqlUnitOfWork(connection),
+        )
+        intent = HistoricalStaffPayoutIntent(
+            case_no, staff_id, HistoricalStaffConfirmationKind.PAID, (identity,), date(2026, 11, 15), None,
+            HistoricalStaffSourceAvailability.UNRECOVERABLE, case_no + ':source',
+        )
+        candidate = workflow.preview(intent).candidate
+        assert candidate.can_apply and candidate.adoption_receipt_id is not None, candidate.blockers
+        key = case_no + ':paid'
+        receipt = workflow.apply(ApplyHistoricalStaffPayout(
+            intent, ExpectedVersion(candidate.staff_payables_version), candidate.adoption_receipt_id,
+            candidate.fingerprint, IdempotencyKey(key), ActorContext('synthetic'),
+            'Confirm historical payment evidence', CorrelationId(key),
+        ))
+        assert receipt.obligation_identities == (identity,)
+        assert any(p.obligation_identity == identity for p in workflow.readback(case_no, staff_id).projections)
+        cursor.execute("SELECT status,payout_history_exists FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchone() == {'status': 'open', 'payout_history_exists': 0}
+        assert is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True)
+        assert not is_unpaid_client_only_installment(cursor, identity, amount, for_update=True)
+        assert not sync_unpaid_installments_for_amount(cursor, identity, amount, amount + 100)
+        cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments WHERE obligation_identity=%s", (identity,))
+        assert cursor.fetchall() == [{'funding_kind': 'client', 'amount_ntd': amount, 'due_date': None}]
