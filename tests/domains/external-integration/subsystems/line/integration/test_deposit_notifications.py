@@ -630,14 +630,14 @@ def test_effective_subsidy_uses_shared_stage_balance_before_listing_or_preparing
         "A-cleared": (7000, 7000), "B-partial": (10000, 7000), "C-direct-cleared": (7000, 7000),
     }
     raw_amounts = {**{case: amounts[0] for case, amounts in confirmed.items()},
-                   "X-scheme-not-proven": 9000, "Y-ordinary": 9000}
+                   "X-scheme-not-proven": 9000, "Y-ordinary": 9000, "Z-projection-unavailable": 5000}
     for case, amount in raw_amounts.items():
         db.execute("INSERT INTO orders(case_no,client_id,status) VALUES (?,1,'服務中')", (case,))
         complete_contract(db, case)
         db.execute("INSERT INTO client_finance_accounts VALUES (?,2)", (case,))
         db.execute("INSERT INTO client_payment_terms VALUES (?,?)", (case, "2026-10-20"))
         db.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,status,projection_version,amount_due_ntd,due_date) VALUES (?,?,'second','receivable_from_client','open',2,?,'2026-10-20')", (case, case, amount))
-    for case in ("A-cleared", "B-partial", "X-scheme-not-proven"):
+    for case in ("A-cleared", "B-partial", "X-scheme-not-proven", "Z-projection-unavailable"):
         db.execute("INSERT INTO finance_case_subsidy_plan_events VALUES (?,1,'split')", (case,))
     db.execute("INSERT INTO finance_case_arrangement_events VALUES ('C-direct-cleared',1,'confirm_direct')")
     db.commit()
@@ -653,7 +653,9 @@ def test_effective_subsidy_uses_shared_stage_balance_before_listing_or_preparing
                 )
             else:
                 collection = ()
-            result[case] = SimpleNamespace(customer_collection=collection)
+            result[case] = SimpleNamespace(
+                customer_collection=collection, accounting_read_failed=case == "Z-projection-unavailable",
+            )
         return result
 
     monkeypatch.setattr(case_list_accounting_repository, "query_case_list_accounting_batch", projection)
@@ -674,6 +676,10 @@ def test_effective_subsidy_uses_shared_stage_balance_before_listing_or_preparing
     assert scheduled.get("B-partial", lock=True).payment.remaining_amount_ntd == 3000
     assert scheduled.get("A-cleared", lock=True).payment.remaining_amount_ntd == 0
     assert scheduled.for_case("C-direct-cleared")[0].payment.remaining_amount_ntd == 0
+    assert [item.payment.case_no for item in scheduled.candidates(target, after="Y-ordinary", limit=1)] == [CASE]
+    assert scheduled.get("Z-projection-unavailable", lock=True) is None
+    assert overdue.get("Z-projection-unavailable", lock=True) is None
+    assert scheduled.for_case("Z-projection-unavailable") == ()
 
     from infrastructure.mysql import client_reminder_collection
 

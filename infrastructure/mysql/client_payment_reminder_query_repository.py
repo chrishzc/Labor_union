@@ -51,7 +51,7 @@ class MySqlClientPaymentReminderQueryRepository:
             effective = effective_reminder_rows(self.connection, rows)
             eligible.extend(
                 _facts(row) for raw, row in zip(rows, effective, strict=True)
-                if raw['amount_due_ntd'] <= 0 or row['amount_due_ntd'] > 0
+                if not row.get('collection_unavailable') and (raw['amount_due_ntd'] <= 0 or row['amount_due_ntd'] > 0)
             )
             if len(rows) < limit:
                 break
@@ -62,7 +62,10 @@ class MySqlClientPaymentReminderQueryRepository:
         with self.connection.cursor() as cursor:
             cursor.execute(_SELECT+_FROM+'AND o.case_no=%s ORDER BY o.obligation_identity',(case_no,))
             rows = cursor.fetchall()
-        return tuple(_facts(row) for row in effective_reminder_rows(self.connection, rows))
+        return tuple(
+            _facts(row) for row in effective_reminder_rows(self.connection, rows)
+            if not row.get("collection_unavailable")
+        )
 
     def get(self, identity, *, lock=False):
         fence = None
@@ -83,7 +86,7 @@ class MySqlClientPaymentReminderQueryRepository:
             (effective,) = effective_reminder_rows(self.connection, (row,))
         else:
             effective = effective_locked_reminder_row(self.connection, row, fence)
-        return _facts(effective) if effective is not None else None
+        return _facts(effective) if effective is not None and not effective.get('collection_unavailable') else None
 
 
 def _facts(row):

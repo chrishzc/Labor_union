@@ -57,7 +57,7 @@ class MySqlOverduePaymentQueryRepository:
             if not rows:
                 break
             for row in effective_reminder_rows(self.connection, rows):
-                if row['amount_due_ntd'] <= 0:
+                if row.get('collection_unavailable') or row['amount_due_ntd'] <= 0:
                     continue
                 if skip <= total < skip + page_size:
                     eligible.append(_payment(row))
@@ -87,7 +87,8 @@ class MySqlOverduePaymentQueryRepository:
             (effective,) = effective_reminder_rows(self.connection, (row,))
         else:
             effective = effective_locked_reminder_row(self.connection, row, fence)
-        return _payment(effective) if effective is not None and effective['amount_due_ntd'] > 0 else None
+        return (_payment(effective) if effective is not None and not effective.get('collection_unavailable')
+                and effective['amount_due_ntd'] > 0 else None)
 
 
 def _payment(row):

@@ -53,22 +53,31 @@ def reminder_subsidy_candidate_sql(order_alias: str) -> str:
     )
 
 
-def effective_reminder_rows(connection: Any, rows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
+def _collection_sources(connection: Any, cases: dict[str, str]):
     from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
 
+    return query_case_list_accounting_batch(connection, cases)
+
+
+def effective_reminder_rows(connection: Any, rows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
     cases = {row["case_no"]: row["case_status"] for row in rows if row["subsidy_candidate"]}
     if not cases:
         return tuple(rows)
-    amounts = {
-        (case_no, item.identity): item.remaining_ntd
-        for case_no, source in query_case_list_accounting_batch(connection, cases).items()
-        if source is not None
-        for item in source.customer_collection
-    }
+    sources = _collection_sources(connection, cases)
     return tuple(
-        {**row, "amount_due_ntd": amounts.get((row["case_no"], row["obligation_identity"]), row["amount_due_ntd"])}
+        _effective_reminder_row(row, sources.get(row["case_no"])) if row["case_no"] in cases else row
         for row in rows
     )
+
+
+def _effective_reminder_row(row, source):
+    if source is None or source.accounting_read_failed:
+        return {**row, "collection_unavailable": True}
+    projected = next(
+        (item.remaining_ntd for item in source.customer_collection if item.identity == row["obligation_identity"]),
+        row["amount_due_ntd"],
+    )
+    return {**row, "amount_due_ntd": min(projected, row["amount_due_ntd"])}
 
 
 def effective_locked_reminder_row(connection: Any, row: Mapping[str, Any], fence: CollectionFence) -> Mapping[str, Any] | None:
@@ -79,4 +88,4 @@ def effective_locked_reminder_row(connection: Any, row: Mapping[str, Any], fence
             if read_collection_fence(cursor, str(row["case_no"])) != fence:
                 return None
     (effective,) = effective_reminder_rows(connection, ({**row, "subsidy_candidate": fence.candidate},))
-    return effective
+    return effective if not effective.get("collection_unavailable") else None
