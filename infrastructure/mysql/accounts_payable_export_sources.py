@@ -78,15 +78,18 @@ class MySqlStaffPayableExportSource:
             case = None
             if self._case_query is not None:
                 case_no = row['case_no']
-                if case_no in failed_cases:
-                    continue
-                if case_no not in cases:
+                if case_no not in cases and case_no not in failed_cases:
                     try:
                         cases[case_no] = self._case_query(case_no)
                     except (ValueError, LookupError) as error:
                         _logger.warning("Accounts payable case unavailable: case_no=%s reason=%s", case_no, error)
                         failed_cases.add(case_no)
-                        continue
+                if case_no in failed_cases:
+                    routed.append(_staff_fact({
+                        **row, 'payout_status': 'anomaly',
+                        'funding_reason': '月嫂應付的案件帳務暫無法核對。',
+                    }))
+                    continue
                 case = cases[case_no]
             routed.append(_staff_fact(_staff_payment_route(row, case)))
         facts = tuple(routed)
@@ -250,11 +253,15 @@ class MySqlClientRefundExportSource:
                         cases[fact.case_no] = None
                 handoff = cases[fact.case_no]
                 if handoff is None:
-                    continue
-                if handoff.client_subsidy_reason is not None or (handoff.confirmed and
-                    subsidy_refund_amount_reason(handoff.subsidy_ntd, fact.amount.amount, int(row['net_refunded_ntd'])) is not None):
-                    from dataclasses import replace
-                    fact = replace(fact, payable=False, anomaly=True)
+                    fact = replace(fact, payable=False, anomaly=True, block_reason='補助退款的案件帳務暫無法核對。')
+                else:
+                    reason = handoff.client_subsidy_reason or (
+                        subsidy_refund_amount_reason(
+                            handoff.subsidy_ntd, fact.amount.amount, int(row['net_refunded_ntd'])
+                        ) if handoff.confirmed else None
+                    )
+                    if reason is not None:
+                        fact = replace(fact, payable=False, anomaly=True, block_reason=reason)
             facts.append(fact)
         return tuple(facts)
 
@@ -326,6 +333,7 @@ def _staff_fact(row) -> StaffPayableExportFact:
         recipient_identity_card=_clean_text(row.get("identity_card")),
         outgoing_bank=row.get('outgoing_bank', '31'),
         staff_union_no=_clean_text(row.get('union_no')),
+        block_reason=_staff_export_block_reason(row, status),
     )
 
 
@@ -403,6 +411,18 @@ def _staff_status(row) -> StaffPayableStatus:
     return projected_status if _staff_recipient_is_ready(row) else StaffPayableStatus.ANOMALY
 
 
+def _staff_export_block_reason(row, status: StaffPayableStatus) -> str | None:
+    if status is StaffPayableStatus.RECOVERY_REQUIRED:
+        return "月嫂應付尚有待處理的追償。"
+    if status is not StaffPayableStatus.ANOMALY:
+        return None
+    if row.get("funding_reason"):
+        return row["funding_reason"]
+    if not _staff_recipient_is_ready(row):
+        return "月嫂收款資料缺少有效主帳戶或有多個主帳戶。"
+    return "月嫂應付金額或付款來源尚待核對。"
+
+
 def _staff_recipient_is_ready(row) -> bool:
     return _integer(row["primary_account_count"], "primary account count") == 1 and all(
         _clean_text(row.get(key)) for key in ("recipient_name", "bank_code", "account_no")
@@ -416,39 +436,24 @@ def _refund_fact(row) -> ClientRefundExportFact:
     bank_code = _clean_text(row.get("refund_bank_code"))
     bank_account = _clean_text(row.get("refund_account_no"))
     recipient_name = _clean_text(row.get("recipient_name"))
-    anomaly = _refund_has_anomaly(
-        amount_due,
-        net_refunded,
-        recipient_name,
-        bank_code,
-        bank_account,
-    )
+    reason = None
+    if not recipient_name or not bank_code or not bank_account:
+        reason = "客戶退款缺少有效受款資料或帳戶。"
+    elif net_refunded < 0:
+        reason = "客戶退款的入帳與沖正金額尚待核對。"
     return ClientRefundExportFact(
         obligation_identity=str(row["obligation_identity"]),
         case_no=str(row["case_no"]),
         recipient_name=recipient_name or "missing",
-        bank_code=bank_code or "missing",
-        bank_account=bank_account or "missing",
+        bank_code=bank_code,
+        bank_account=bank_account,
         amount=MoneyNTD(amount_due),
         payment_date=_date_value(row["due_date"]),
-        payable=not anomaly,
-        anomaly=anomaly,
+        payable=reason is None,
+        anomaly=reason is not None,
         refund_type=_export_refund_type(row["obligation_type"]),
+        block_reason=reason,
     )
-
-
-def _refund_has_anomaly(
-    amount_due: int,
-    net_refunded: int,
-    recipient_name: str,
-    bank_code: str,
-    bank_account: str,
-) -> bool:
-    if not recipient_name or not bank_code or not bank_account:
-        return True
-    # The projection stores the remaining amount.  A prior canonical partial
-    # refund is therefore valid and the remaining amount must reappear next month.
-    return net_refunded < 0
 
 
 def _export_refund_type(obligation_type: object) -> str:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from io import BytesIO
 from typing import Literal, Protocol
@@ -16,7 +16,7 @@ from domains.staff_payables.reconciliation import StaffPayableStatus
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import require_canonical_text, require_positive_integer
 from subsystems.staff_payables.accounts_payable_preflight import (
-    AccountsPayablePreflight,
+    AccountsPayablePreflight, BlockedSettlementCase,
 )
 
 _TEXT_MAXIMUM_LENGTH = 191
@@ -49,6 +49,7 @@ class StaffPayableExportFact:
     recipient_identity_card: str = ""
     outgoing_bank: Literal["31", "633"] = "31"
     staff_union_no: str = ""
+    block_reason: str | None = None
 
     def __post_init__(self) -> None:
         _validate_export_identity(self)
@@ -99,16 +100,18 @@ class ClientRefundExportFact:
     payable: bool
     anomaly: bool
     refund_type: str = "customer_refund"
+    block_reason: str | None = None
 
     def __post_init__(self) -> None:
         for value, field_name in (
             (self.obligation_identity, "obligation identity"),
             (self.case_no, "case number"),
             (self.recipient_name, "recipient name"),
-            (self.bank_code, "bank code"),
-            (self.bank_account, "bank account"),
         ):
             require_canonical_text(value, field_name, _TEXT_MAXIMUM_LENGTH)
+        if not self.anomaly:
+            require_canonical_text(self.bank_code, "bank code", _TEXT_MAXIMUM_LENGTH)
+            require_canonical_text(self.bank_account, "bank account", _TEXT_MAXIMUM_LENGTH)
         _require_positive_money(self.amount)
         if not isinstance(self.payable, bool) or not isinstance(self.anomaly, bool):
             raise TypeError("refund workflow flags must be bool")
@@ -210,7 +213,7 @@ class AccountsPayableExportWorkflow:
             staff = self._staff_source.load(target_payment_date)
             refunds = self._refund_source.load(target_payment_date)
             preflight = self._preflight_source(target_payment_date) if self._preflight_source else AccountsPayablePreflight()
-        return aggregate_accounts_payable_rows(staff, refunds), preflight
+        return aggregate_accounts_payable_rows(staff, refunds), _with_export_exclusions(preflight, staff, refunds)
 
     def query_case(
         self, case_no: str, target_payment_date: date
@@ -232,6 +235,28 @@ class AccountsPayableExportWorkflow:
             staff = self._staff_source.load(target_payment_date)
             refunds = self._refund_source.load(target_payment_date)
         return aggregate_accounts_payable_rows(staff, refunds)
+
+
+def _with_export_exclusions(
+    preflight: AccountsPayablePreflight,
+    staff_facts: tuple[StaffPayableExportFact, ...],
+    refund_facts: tuple[ClientRefundExportFact, ...],
+) -> AccountsPayablePreflight:
+    reasons: dict[str, list[str]] = {}
+    for item in preflight.blocked_settlement_cases:
+        reasons.setdefault(item.case_no, []).append(item.reason)
+    for item in (*staff_facts, *refund_facts):
+        if item.block_reason is not None:
+            case_reasons = reasons.setdefault(item.case_no, [])
+            if item.block_reason not in case_reasons:
+                case_reasons.append(item.block_reason)
+    return replace(
+        preflight,
+        blocked_settlement_cases=tuple(
+            BlockedSettlementCase(case_no, "；".join(case_reasons))
+            for case_no, case_reasons in sorted(reasons.items())
+        ),
+    )
 
 
 def aggregate_accounts_payable_rows(staff_facts: tuple[StaffPayableExportFact, ...], refund_facts: tuple[ClientRefundExportFact, ...]) -> tuple[AccountsPayableRow, ...]:

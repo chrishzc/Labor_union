@@ -348,3 +348,69 @@ def test_missing_or_ambiguous_customer_account_stays_pending_without_inventing_a
     with pytest.raises(ValueError,match='client_refund_recipient_snapshot_missing'):
         _insert_refund_recipient_snapshot(cursor,'refund:1','CASE-1','receipt_overage')
     assert cursor.inserts == []
+
+
+def test_preflight_reports_every_anomalous_candidate_without_exporting_it():
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from infrastructure.mysql.payroll_installments import installment_export_sql
+    from subsystems.staff_payables.accounts_payable_export import AccountsPayableExportWorkflow, ArchivedWorkbook
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, _params):
+            if sql == installment_export_sql(_STAFF_PAYABLES_SQL):
+                self.rows = (
+                    _partially_paid_staff_row(case_no="STAFF-NO-ACCOUNT", primary_account_count=0),
+                    _partially_paid_staff_row(case_no="STAFF-LOOKUP", obligation_identity="staff:2"),
+                )
+            elif sql == _CLIENT_REFUNDS_SQL:
+                self.rows = (
+                    {**_row(obligation_type="refund"), "case_no": "REFUND-NO-ACCOUNT", "refund_account_no": None},
+                    {**_row(), "case_no": "REFUND-LOOKUP"},
+                    {**_row(obligation_type="refund"), "case_no": "HEALTHY"},
+                )
+            else:
+                raise AssertionError(f"unexpected statement {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    class Archive:
+        def save(self, _year, filename, _payload, digest):
+            return ArchivedWorkbook(f"/test/{filename}", digest)
+
+    def lookup(case_no):
+        if case_no.endswith("LOOKUP"):
+            raise LookupError("diagnostic-not-for-export")
+        return SubsidyPayableHandoff("direct", True, True, 0, False)
+
+    connection = Connection()
+    workflow = AccountsPayableExportWorkflow(
+        MySqlStaffPayableExportSource(connection, case_query=lookup),
+        MySqlClientRefundExportSource(connection, case_query=lookup),
+        Archive(), nullcontext, lambda: datetime(2026, 3, 1, tzinfo=timezone.utc),
+    )
+    target = date(2026, 3, 15)
+    eligible, preflight = workflow.preview(target)
+    reasons = {row.case_no: row.reason for row in preflight.blocked_settlement_cases}
+    assert set(reasons) == {"STAFF-NO-ACCOUNT", "STAFF-LOOKUP", "REFUND-NO-ACCOUNT", "REFUND-LOOKUP"}
+    assert "主帳戶" in reasons["STAFF-NO-ACCOUNT"]
+    assert "帳戶" in reasons["REFUND-NO-ACCOUNT"]
+    assert all("diagnostic-not-for-export" not in reason for reason in reasons.values())
+    assert [row.case_numbers for row in eligible] == [("HEALTHY",)]
+    receipt = workflow.export(target)
+    assert receipt.row_count == 1
+    book = load_workbook(BytesIO(receipt.workbook_bytes), read_only=True)
+    try:
+        cells = [value for page in book for row in page.values for value in row]
+        assert "HEALTHY" in cells
+        assert not set(reasons).intersection(cells)
+    finally:
+        book.close()
