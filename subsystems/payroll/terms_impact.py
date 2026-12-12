@@ -225,9 +225,7 @@ class PayrollTermsImpactCandidate:
 def build_payroll_terms_impact_candidate(facts: PayrollTermsImpactFacts, change_identity: str) -> PayrollTermsImpactCandidate:
     require_canonical_text(change_identity, "change identity", _IDENTITY_MAXIMUM_LENGTH)
     payroll, rates = _calculate_payroll(facts)
-    if _has_handover_corrections(facts) or any(
-        item.payout_history_exists for item in facts.existing_obligations
-    ):
+    if _requires_frozen_entitlement_correction(facts):
         # A paid root already represents its full legal entitlement. Correct
         # that entitlement; appending the unpaid remainder would bill it twice.
         return _handover_candidate(facts, payroll, rates, change_identity)
@@ -244,6 +242,8 @@ def build_payroll_rate_correction_impact(source_facts: PayrollTermsSourceFacts, 
     require_canonical_text(change_identity, "change identity", _IDENTITY_MAXIMUM_LENGTH)
     facts = _impact_facts(source_facts, scheduling, order_terms)
     payroll, rates = _calculate_payroll(facts)
+    if _requires_frozen_entitlement_correction(facts):
+        return _handover_candidate(facts, payroll, rates, change_identity, reuse_existing_assignments=True)
     # An unchanged assignment/generation can be corrected more than once.
     # Each replacement obligation belongs to its immutable correction event.
     actions = tuple(
@@ -348,6 +348,12 @@ def build_historical_payroll_attribution_impact(
     )
     return _handover_candidate(
         facts, payroll, rates, change_identity, confirmed_zero_service=confirmed_zero_service,
+    )
+
+
+def _requires_frozen_entitlement_correction(facts):
+    return _has_handover_corrections(facts) or any(
+        item.payout_history_exists for item in facts.existing_obligations
     )
 
 

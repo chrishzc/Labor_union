@@ -138,6 +138,12 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
     Number(isOverdue(b, asOf)) - Number(isOverdue(a, asOf)) || (a.due_date ?? '').localeCompare(b.due_date ?? ''));
   const outgoing = items.filter(item => item.direction === 'payable');
   const overdue = incoming.filter(item => isOverdue(item, asOf)).length;
+  const loadedPriorOverdue = selectedMonth
+    ? (data?.rows ?? []).filter(row => row.month < selectedMonth).flatMap(row => row.items)
+      .filter(item => item.direction === 'receivable' && BigInt(item.remaining_ntd) > 0n && isOverdue(item, asOf))
+    : [];
+  const priorOverdueCount = (data?.prior_overdue_receivable_count ?? 0) + loadedPriorOverdue.length;
+  const priorOverdueAmount = BigInt(data?.prior_overdue_receivable_ntd ?? 0) + totalRemaining(loadedPriorOverdue);
   const undatedItems = data?.undated_items ?? [];
   const total = (key: 'expected_in_ntd' | 'expected_out_ntd' | 'remaining_in_ntd' | 'remaining_out_ntd') =>
     rows.reduce((sum, row) => sum + BigInt(row[key]), 0n);
@@ -186,10 +192,10 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
 
   function includePriorOverdue() {
     const earliest = data?.earliest_prior_overdue_month;
-    if (!earliest || earliest >= range.start_month) return;
     setTab('receivable');
     setReceiptFilter('overdue');
-    query({ ...range, start_month: earliest });
+    if (earliest && earliest < range.start_month) query({ ...range, start_month: earliest });
+    else setSelectedMonth(undefined);
   }
 
   function saveDownload(blob: Blob, filename: string) {
@@ -282,8 +288,8 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
         <FlowSummary direction="payable" label={selectedMonth ?? rangeLabel} expected={total('expected_out_ntd')}
           remaining={total('remaining_out_ntd')} count={outgoing.length} overdue={0} onSelect={() => setTab('payable')} />
       </div>
-      {data.prior_overdue_receivable_count > 0 && <div className="monthly-prior-overdue" role="status">
-        另有前期（{range.start_month} 以前）逾期未收 {data.prior_overdue_receivable_count} 筆（{financeMoney(data.prior_overdue_receivable_ntd)}），未計入本期應收。
+      {priorOverdueCount > 0 && <div className="monthly-prior-overdue" role="status">
+        另有前期（{selectedMonth ?? range.start_month} 以前）逾期未收 {priorOverdueCount} 筆（{financeMoney(priorOverdueAmount)}），未計入本期應收。
         <button type="button" className="finance-btn-secondary" onClick={includePriorOverdue}>拉進區間查看</button>
       </div>}
       {undatedItems.length > 0 && <p className="subsidy-refund-note">

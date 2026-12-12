@@ -15,11 +15,10 @@ const VARIABLE_NAMES: Record<string, string> = {
   leave_start_date: '請假日期', leave_end_date: '補班日期',
 };
 
-export function LineCardCopyEditor({ fields, content, variables, disabled, onChange, bodyRef }: {
-  fields: CardCopyField[]; content: string; variables: string[]; disabled: boolean;
+export function LineCardCopyEditor({ fields, values, variables, disabled, onChange, bodyRef }: {
+  fields: CardCopyField[]; values: Record<string, string>; variables: string[]; disabled: boolean;
   onChange(value: string): void; bodyRef: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const values = JSON.parse(content) as Record<string, string>;
   const textareas = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const kind = (field: CardCopyField) => field.kind ?? (field.label === '卡片標題' ? 'title' : field.label === '卡片文字' || field.label === '說明內容' ? 'body' : field.label === '按鈕名稱' ? 'button' : 'label');
   const titles = fields.filter(field => kind(field) === 'title');

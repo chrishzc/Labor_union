@@ -3,7 +3,7 @@ import { useUnsavedDraft } from '../UnsavedChanges';
  * File: WeeklyMetricsEditor.tsx
  * Description: 依查詢期間涵蓋的週一至週日週次，編輯該週推廣次數與詢問人次。
  */
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import {
   weeklyReportMetricsClient,
   type WeeklyReportMetric,
@@ -32,8 +32,14 @@ function draftOf(metric: WeeklyReportMetric): Draft {
 function nullableCount(value: string): number | null {
   return value.trim() === '' ? null : Number(value);
 }
+function invalidCount(value: string): boolean {
+  const count = nullableCount(value);
+  return count !== null && (!Number.isSafeInteger(count) || count < 0);
+}
 
 export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metrics, canSave, onSaved, visible, savingWeek, setSavingWeek }) => {
+  const validationId = useId();
+  const [invalidWeek, setInvalidWeek] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Partial<Record<keyof Draft, DraftChange>>>>({});
   const [message, setMessage] = useState<string | null>(null);
 
@@ -71,6 +77,12 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
   const save = async (metric: WeeklyReportMetric) => {
     if (!canSave || savingWeek !== null) return;
     const draft = displayedDraft(metric);
+    if (invalidCount(draft.promotion) || invalidCount(draft.inquiry)) {
+      setMessage(null);
+      setInvalidWeek(metric.week_start_date);
+      return;
+    }
+    setInvalidWeek(null);
     setSavingWeek(metric.week_start_date);
     setMessage(null);
     try {
@@ -102,10 +114,17 @@ export const WeeklyMetricsEditor: React.FC<WeeklyMetricsEditorProps> = ({ metric
     <div className="reports-metrics-grid">
       {metrics.map((metric) => {
         const draft = displayedDraft(metric);
+        const validation = invalidWeek === metric.week_start_date;
+        const promotionId = `${validationId}-promotion`;
+        const inquiryId = `${validationId}-inquiry`;
+        const showPromotionError = validation && invalidCount(draft.promotion);
+        const showInquiryError = validation && invalidCount(draft.inquiry);
         return <fieldset key={metric.week_start_date} disabled={savingWeek !== null}>
           <legend>{metric.week_start_date}～{metric.week_end_date}</legend>
-          <label>推廣次數<input type="number" min="0" step="1" value={draft.promotion} onChange={(event) => change(metric, 'promotion', event.target.value)} /></label>
-          <label>詢問人次<input type="number" min="0" step="1" value={draft.inquiry} onChange={(event) => change(metric, 'inquiry', event.target.value)} /></label>
+          <label>推廣次數<input type="number" min="0" step="1" value={draft.promotion} aria-invalid={showPromotionError} aria-describedby={showPromotionError ? promotionId : undefined} onChange={(event) => change(metric, 'promotion', event.target.value)} /></label>
+          {showPromotionError && <p id={promotionId} role="alert">推廣次數請填 0 或正整數，也可留白。</p>}
+          <label>詢問人次<input type="number" min="0" step="1" value={draft.inquiry} aria-invalid={showInquiryError} aria-describedby={showInquiryError ? inquiryId : undefined} onChange={(event) => change(metric, 'inquiry', event.target.value)} /></label>
+          {showInquiryError && <p id={inquiryId} role="alert">詢問人次請填 0 或正整數，也可留白。</p>}
           <button type="button" disabled={!canSave} onClick={() => void save(metric)}>{savingWeek === metric.week_start_date ? '儲存中…' : '儲存此週'}</button>
         </fieldset>;
       })}

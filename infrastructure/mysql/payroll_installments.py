@@ -15,12 +15,18 @@ def query_subsidy_completion_date(cursor, case_no, *, for_update=False):
     return row["completed_on"] if row else None
 
 
+_HAS_INSTALLMENT_PAYOUT = (
+    "(EXISTS(SELECT 1 FROM staff_payout_obligation_links l WHERE l.obligation_identity=o.obligation_identity)"
+    " OR EXISTS(SELECT 1 FROM historical_staff_payout_obligation_links l WHERE l.obligation_identity=o.obligation_identity)"
+    " OR EXISTS(SELECT 1 FROM historical_staff_payout_projections p WHERE p.obligation_identity=o.obligation_identity))"
+)
+
+
 def _unpaid_installment_source(cursor, identity, *, for_update):
     suffix = " FOR UPDATE" if for_update else ""
     cursor.execute(
         "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,"
-        "EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
-        "WHERE l.obligation_identity=o.obligation_identity) AS has_payout "
+        f"{_HAS_INSTALLMENT_PAYOUT} AS has_payout "
         "FROM staff_obligations o LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity "
         "WHERE o.obligation_identity=%s AND o.obligation_kind='service_pay'" + suffix, (identity,))
     root = cursor.fetchone()
@@ -70,8 +76,7 @@ def carry_rebalanced_installments(cursor, identity, portions):
 
 def is_unpaid_client_only_installment(cursor, identity, total, *, for_update=False):
     cursor.execute(
-        "SELECT o.payout_history_exists, EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
-        "WHERE l.obligation_identity=o.obligation_identity) has_payout "
+        f"SELECT o.payout_history_exists, {_HAS_INSTALLMENT_PAYOUT} AS has_payout "
         "FROM staff_obligations o WHERE o.obligation_identity=%s "
         "AND o.obligation_kind='service_pay' AND o.status='open'"
         + (" FOR UPDATE" if for_update else ""), (identity,))

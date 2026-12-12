@@ -4,7 +4,7 @@
  */
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft, useUnsavedNavigation } from '../components/UnsavedChanges';
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import './StaffPage.css';
 import { Drawer } from '../components/Drawer';
 import {
@@ -684,6 +684,18 @@ const StaffRosterPage: React.FC = () => {
     views.staff.selection.lifecycle = rosterLifecycle;
   }, [views, searchQuery, rosterLifecycle]);
 
+  const previousRosterLifecycle = useRef(rosterLifecycle);
+  useLayoutEffect(() => {
+    if (previousRosterLifecycle.current === rosterLifecycle) return;
+    previousRosterLifecycle.current = rosterLifecycle;
+    requestGenerationRef.current += 1;
+    searchGenerationRef.current += 1;
+    activeControllerRef.current?.abort();
+    searchControllerRef.current?.abort();
+    setDirectory({ status: 'loading', items: [] });
+    setDirectorySearch({ status: 'idle', items: [] });
+  }, [rosterLifecycle]);
+
   const loadInitialDirectory = useCallback(async () => {
     const cached = views.staff.directory.read(rosterLifecycle);
     if (isFresh(cached)) {
@@ -1181,12 +1193,15 @@ const StaffRosterPage: React.FC = () => {
   if (canReviewStaff) rosterTabs.push({ id: 'applications', label: '新月嫂申請' });
   const selectedRosterTab: StaffRosterTab = showApplications ? 'applications' : showWebProfiles ? 'web' : rosterLifecycle;
 
+  const latestRosterTab = useRef(selectedRosterTab);
+  useLayoutEffect(() => { latestRosterTab.current = selectedRosterTab; }, [selectedRosterTab]);
+
   useEffect(() => {
     const openApplicationLink = () => {
       if (!canReviewStaff || window.location.hash.split('?')[0] !== '#staff') return;
       const query = staffHashQuery();
       if (query.get('tab') === 'applications') {
-        requestLeave(() => { setApplicationId(query.get('id')); setSpecialTab('applications'); });
+        requestLeave(() => { latestRosterTab.current = 'applications'; setApplicationId(query.get('id')); setSpecialTab('applications'); });
       }
     };
     window.addEventListener('hashchange', openApplicationLink);
@@ -1194,20 +1209,16 @@ const StaffRosterPage: React.FC = () => {
   }, [canReviewStaff, requestLeave]);
 
   function selectRosterTab(id: StaffRosterTab, focus?: () => void) {
-    if (id === selectedRosterTab) return;
+    const priorTab = latestRosterTab.current;
+    if (id === priorTab) return;
     const select = () => {
+      latestRosterTab.current = id;
       if (id === 'applications' || id === 'web') {
         setApplicationId(null);
         setSpecialTab(id);
       } else {
         setSpecialTab(null);
-        if (id !== rosterLifecycle) {
-          activeControllerRef.current?.abort();
-          searchControllerRef.current?.abort();
-          setDirectory({ status: 'loading', items: [] });
-          setDirectorySearch({ status: 'idle', items: [] });
-          setRosterLifecycle(id);
-        }
+        setRosterLifecycle(id);
       }
       // A previously opened notification can target the same exact hash again.
       if (staffHashQuery().get('tab') === 'applications' && window.location.hash.split('?')[0] === '#staff') {
@@ -1215,7 +1226,7 @@ const StaffRosterPage: React.FC = () => {
       }
       focus?.();
     };
-    if (id === 'web' || id === 'applications' || showWebProfiles || showApplications) requestLeave(select);
+    if (id === 'web' || id === 'applications' || priorTab === 'web' || priorTab === 'applications') requestLeave(select);
     else select();
   }
   const openStaffDetail = (staff: StaffDirectoryCardViewModel) => {
@@ -1462,16 +1473,16 @@ const StaffRosterPage: React.FC = () => {
           {filteredStaffItems.length > 0 && (
             <div className="staff-directory-frame">
               <div className="staff-directory-toolbar">
-                <span>月嫂名冊清單（顯示 {filteredStaffItems.length} 位）</span>
+                <span><span id={`${rosterTabsId}-directory-title`}>月嫂名冊清單</span>（顯示 {filteredStaffItems.length} 位）</span>
                 <RosterColumnPicker layout={staffTableLayout} disabled={interactionLocked} />
               </div>
               <div className="staff-directory-table-wrap" role="region" aria-label="月嫂完整主檔清單，可橫向捲動" tabIndex={0} aria-busy={directory.status === 'loading-more'}>
                 <table
                   ref={staffTableRef}
+                  aria-labelledby={`${rosterTabsId}-directory-title`}
                   className="staff-directory-table roster-table-adjustable"
                   style={{ width: `${staffTableLayout.totalWidth}px` }}
                 >
-                  <caption>月嫂名冊清單</caption>
                   <RosterColGroup layout={staffTableLayout} />
                   <thead>
                     <tr>

@@ -1423,6 +1423,10 @@ def _build_reopen_fact(
     source_amount = _source_link_total(links, obligations)
     amount, bank_valid = _reopen_amount(reference, bank_rows, source_amount)
     source_valid = _source_payout_is_valid(source, links, selection)
+    source_bank_amount = (
+        MoneyNTD(int(source["amount_ntd"]))
+        if source is not None and source_valid and selection.event_type is StaffPayoutEventType.RETURN else None
+    )
     account_valid = _return_account_is_valid(
         reference,
         bank_rows,
@@ -1437,6 +1441,7 @@ def _build_reopen_fact(
         str(reference.source_event_id),
         succeeded=source_valid and bank_valid and account_valid and not blockers,
         blocking_anomalies=blockers,
+        source_bank_amount=source_bank_amount,
     )
 
 
@@ -1658,8 +1663,11 @@ def _validate_projection_rows(rows, expected_status, difference_mode) -> None:
         if all(status is StaffPayableStatus.COMPLETED for status in statuses):
             return
         raise RuntimeError("staff payable overpayment projection invariant failed")
-    if expected_status is StaffPayableStatus.PARTIALLY_PAID and all(
-        status in (StaffPayableStatus.PAYABLE, StaffPayableStatus.PARTIALLY_PAID) for status in statuses
+    if expected_status is StaffPayableStatus.PARTIALLY_PAID and (
+        StaffPayableStatus.PARTIALLY_PAID in statuses
+        and all(status in (
+            StaffPayableStatus.PAYABLE, StaffPayableStatus.PARTIALLY_PAID, StaffPayableStatus.COMPLETED,
+        ) for status in statuses)
     ):
         return
     if any(status is not expected_status for status in statuses):
@@ -1673,7 +1681,7 @@ def _projection_status(row) -> StaffPayableStatus:
         return StaffPayableStatus.COMPLETED
     if net_paid == 0:
         return StaffPayableStatus.PAYABLE
-    if net_paid > obligation:
+    if net_paid < 0 or net_paid > obligation:
         return StaffPayableStatus.ANOMALY
     return StaffPayableStatus.PARTIALLY_PAID
 

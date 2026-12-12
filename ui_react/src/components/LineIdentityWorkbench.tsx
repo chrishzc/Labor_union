@@ -100,11 +100,24 @@ function SearchField({ value, onChange, label }: { value: string; onChange: (val
   return <label className="identity-search"><span className="sr-only">{label}</span><Search aria-hidden="true" /><input type="search" maxLength={191} placeholder={label} value={value} onChange={event => onChange(event.target.value)} /></label>;
 }
 
+type UnverifiedBinding = { item: LineIdentityBindingView; version: number; requireRevocation: boolean };
+const bindingKey = (item: LineIdentityBindingView) => `${item.line_user_id}:${item.subject_type}`;
+const UNCONFIRMED_BINDING = '目前仍無法確認這筆綁定操作。可繼續處理其他綁定，請勿重送這筆操作。';
+const UNCONFIRMED_REVIEW = '目前仍無法確認這筆審核。可關閉明細後再開啟查詢，請勿重新提交。';
+
 export function LineIdentityWorkbench({ client }: { client: Client }) {
   const { requestLeave } = useUnsavedNavigation();
   const initial = useRef(new URLSearchParams(window.location.hash.split('?', 2)[1] ?? '')).current;
   const [section, setSection] = useState<Section>(() => initial.get('identity') === 'reviews' ? 'reviews' : initial.get('identity') === 'pairing' ? 'pairing' : 'bindings');
   const [reload, setReload] = useState(0);
+  const [unverifiedBindings, setUnverifiedBindings] = useState<Record<string, UnverifiedBinding>>({});
+  const unverifiedReviews = useRef(new Map<number, number>()).current;
+  const updateUnverifiedBinding = (item: LineIdentityBindingView, value: UnverifiedBinding | null) => {
+    setUnverifiedBindings(previous => {
+      const { [bindingKey(item)]: _previous, ...rest } = previous;
+      return value ? { ...rest, [bindingKey(item)]: value } : rest;
+    });
+  };
   const [pending, setPending] = useState<number | null>(null);
   useEffect(() => {
     const controller = new AbortController(); setPending(null);
@@ -120,8 +133,8 @@ export function LineIdentityWorkbench({ client }: { client: Client }) {
   const changed = () => setReload(value => value + 1);
   const labels = [['bindings', '身分綁定'], ['reviews', '待審核'], ['pairing', '待配對']] as const;
   return <section className="line-identity-workspace" aria-label="LINE 身分工作區"><h2>身分與授權</h2><div className="identity-card"><div className="identity-top"><div className="identity-tabs" role="tablist" aria-label="身分工作">{labels.map(([key, label], index) => <button type="button" key={key} id={`identity-tab-${key}`} role="tab" aria-selected={section === key} aria-controls="identity-panel" tabIndex={section === key ? 0 : -1} onClick={() => { if ((key) !== section) requestLeave(() => setSection(key)); }} onKeyDown={event => { const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0; if (direction) { event.preventDefault(); const next = labels[(index + direction + labels.length) % labels.length][0]; requestLeave(() => { setSection(next); document.getElementById(`identity-tab-${next}`)?.focus(); }); } }}>{label}{key === 'reviews' && pending !== null && pending > 0 && <span className="identity-count">{pending}</span>}</button>)}</div><button type="button" className="identity-button" onClick={changed}><RefreshCw aria-hidden="true" />重新整理</button></div><section id="identity-panel" role="tabpanel" aria-labelledby={`identity-tab-${section}`}>
-    {section === 'bindings' && <BindingPanel client={client} reload={reload} onChanged={changed} />}
-    {section === 'reviews' && <ReviewPanel client={client} reload={reload} onChanged={changed} />}
+    {section === 'bindings' && <BindingPanel client={client} reload={reload} onChanged={changed} unverified={unverifiedBindings} onUnverified={updateUnverifiedBinding} />}
+    {section === 'reviews' && <ReviewPanel client={client} reload={reload} onChanged={changed} unverified={unverifiedReviews} />}
     {section === 'pairing' && <PairingPanel client={client} reload={reload} onChanged={changed} />}
   </section></div></section>;
 }
@@ -136,7 +149,10 @@ function useLineSubjectLabels() {
   };
 }
 
-function BindingPanel({ client, reload, onChanged }: { client: Client; reload: number; onChanged: () => void }) {
+function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
+  client: Client; reload: number; onChanged: () => void;
+  unverified: Record<string, UnverifiedBinding>; onUnverified(item: LineIdentityBindingView, value: UnverifiedBinding | null): void;
+}) {
   const subjectLabel = useLineSubjectLabels();
   const initial = useRef(new URLSearchParams(window.location.hash.split('?', 2)[1] ?? '')).current;
   const initialRole = initial.get('binding_role');
@@ -149,7 +165,6 @@ function BindingPanel({ client, reload, onChanged }: { client: Client; reload: n
   const [rowBusy, setRowBusy] = useState(false);
   const [rowNotice, setRowNotice] = useState<string | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
-  const [unverifiedRow, setUnverifiedRow] = useState<{ item: LineIdentityBindingView; version: number } | null>(null);
   const confirmationDialog = useRef<HTMLDialogElement>(null);
   const rowController = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -213,14 +228,15 @@ function BindingPanel({ client, reload, onChanged }: { client: Client; reload: n
   };
 
   const runRowAction = async (item: LineIdentityBindingView, action: 'revoke' | 'restore' | 'resync' | 'delete' | 'read') => {
-    if (rowController.current) return;
+    const uncertain = unverified[bindingKey(item)];
+    if (rowController.current || (uncertain && action !== 'read')) return;
     const abort = new AbortController();
     rowController.current = abort;
     setRowBusy(true);
     setRowError(null);
     setRowNotice(null);
     let submitted = false;
-    let version = action === 'read' ? unverifiedRow?.version ?? item.version : item.version;
+    let version = uncertain?.version ?? item.version;
     try {
       const options = { subjectType: item.subject_type, signal: abort.signal };
       if (action === 'delete') {
@@ -272,7 +288,12 @@ function BindingPanel({ client, reload, onChanged }: { client: Client; reload: n
         current = await readBinding(item, abort.signal, version);
       }
       if (abort.signal.aborted) return;
-      setUnverifiedRow(null);
+      if (uncertain?.requireRevocation && (!current.revocation_request_id || current.subject_reference !== item.subject_reference
+        || (current.status !== 'revocation_pending' && current.status !== 'revoked'))) {
+        setRowError(UNCONFIRMED_BINDING);
+        return;
+      }
+      if (uncertain) onUnverified(item, null);
       setResult(previous => previous && {
         ...previous,
         items: previous.items.map(row => row.line_user_id === current.line_user_id && row.subject_type === current.subject_type ? current : row),
@@ -280,11 +301,11 @@ function BindingPanel({ client, reload, onChanged }: { client: Client; reload: n
       onChanged();
     } catch (error) {
       if (!abort.signal.aborted) {
-        setRowError(errorText(error));
+        setRowError(uncertain ? UNCONFIRMED_BINDING : errorText(error));
         if (action === 'delete' && error instanceof LineIdentityClientError && error.outcomeUnknown) {
           onChanged();
-        } else if (submitted || (error instanceof LineIdentityClientError && error.outcomeUnknown)) {
-          setUnverifiedRow({ item, version: !submitted && action === 'revoke' ? item.version + 1 : version });
+        } else if (action !== 'read' && (submitted || (error instanceof LineIdentityClientError && error.outcomeUnknown))) {
+          onUnverified(item, { item, version: !submitted && action === 'revoke' ? item.version + 1 : version, requireRevocation: action === 'revoke' });
         }
       }
     } finally {
@@ -300,21 +321,24 @@ function BindingPanel({ client, reload, onChanged }: { client: Client; reload: n
     <div className="identity-filters"><SearchField value={search} onChange={value=>{setSearch(value);setPage(1);}} label="搜尋姓名或案件編號" /><select aria-label="篩選身分角色" value={role} onChange={event=>{setRole(event.target.value as typeof role);setPage(1);}}><option value="all">全部身分角色</option>{Object.entries(roles).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></div>
     {rowNotice && <p className="identity-message" role="status">{rowNotice}</p>}
     {rowError && !confirmation && <p className="identity-message identity-error" role="alert">{rowError}</p>}
-    {unverifiedRow && <button type="button" className="identity-button" disabled={rowBusy} onClick={() => void runRowAction(unverifiedRow.item, 'read')}>重新查詢綁定狀態</button>}
+    {Object.values(unverified).map(({ item }) => <div key={bindingKey(item)} className="identity-message">
+      <p>{subjectLabel(item)} · {roles[item.subject_type]}：操作結果尚未確認</p>
+      <button type="button" className="identity-button" disabled={rowBusy} onClick={() => void runRowAction(item, 'read')}>重新查詢綁定狀態</button>
+    </div>)}
     {loading && <p className="identity-message" role="status">正在載入身分綁定…</p>}{listError && <p className="identity-message identity-error" role="alert">{listError}</p>}
     {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th>對象</th><th>角色</th><th>狀態</th><th>更新時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small></td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
         {item.status === 'bound' && client.resyncMenu && <button type="button" className="identity-button"
-          disabled={rowBusy || !!unverifiedRow || item.rich_menu_sync_status === 'pending'}
+          disabled={rowBusy || !!unverified[bindingKey(item)] || item.rich_menu_sync_status === 'pending'}
           onClick={() => void runRowAction(item, 'resync')}>重新同步選單</button>}
         {!!item.revocation_request_id && (item.revocation_status === 'menu_reset_failed' || item.revocation_status === 'manual_completed') &&
-          <button type="button" className="identity-button" disabled={rowBusy || !!unverifiedRow || !client.retryRevocation} onClick={() => void runRowAction(item, 'restore')}>修復訪客選單</button>}
+          <button type="button" className="identity-button" disabled={rowBusy || !!unverified[bindingKey(item)] || !client.retryRevocation} onClick={() => void runRowAction(item, 'restore')}>修復訪客選單</button>}
       </div></td><td data-label="更新時間">{date(item.updated_at)}</td><td className="identity-binding-actions"><div>
       {item.status === 'bound' && <>
-        {item.subject_type === 'customer' && client.listReplacementCandidates && client.previewReplacement && client.applyReplacement && <button type="button" className="identity-button" disabled={rowBusy || !!unverifiedRow} onClick={() => setReplacement(item)}>更正綁定對象</button>}
-        <button type="button" className="identity-button" disabled={rowBusy || !!unverifiedRow || !client.previewRevocation || !client.applyRevocation} onClick={() => { setRowError(null); setConfirmDelete(false); setConfirmation(item); }}>解除綁定</button>
+        {item.subject_type === 'customer' && client.listReplacementCandidates && client.previewReplacement && client.applyReplacement && <button type="button" className="identity-button" disabled={rowBusy || !!unverified[bindingKey(item)]} onClick={() => setReplacement(item)}>更正綁定對象</button>}
+        <button type="button" className="identity-button" disabled={rowBusy || !!unverified[bindingKey(item)] || !client.previewRevocation || !client.applyRevocation} onClick={() => { setRowError(null); setConfirmDelete(false); setConfirmation(item); }}>解除綁定</button>
       </>}
       {(item.status === 'revoked' || item.status === 'revocation_pending') && client.deleteRevokedBinding && <button type="button" className="identity-button identity-delete-action"
-        disabled={rowBusy || !!unverifiedRow || !item.updated_at}
+        disabled={rowBusy || !!unverified[bindingKey(item)] || !item.updated_at}
         onClick={() => { setRowError(null); setConfirmDelete(true); setConfirmation(item); }}>刪除停用資料</button>}
     </div></td></tr>)}</tbody></table></div><Pagination page={result.page} pageSize={result.page_size} total={result.total} onPage={setPage} /></> : <Empty filtered={!!search.trim()||role!=='all'} label="目前沒有身分綁定紀錄" onClear={()=>{setSearch('');setRole('all');setPage(1);}} />)}
     {replacement && <ReplacementDialog item={replacement} client={client} onClose={() => setReplacement(null)} onChanged={() => { setReplacement(null); setRowNotice('綁定對象已更正，並已重新查詢確認。'); onChanged(); }} />}
@@ -483,16 +507,46 @@ function DeletePendingRequest({ label, title, remove, onChanged }: {
   </>;
 }
 
-function ReviewPanel({ client, reload, onChanged }: { client: Client; reload: number; onChanged: () => void }) {
+function ReviewPanel({ client, reload, onChanged, unverified }: { client: Client; reload: number; onChanged: () => void; unverified: Map<number, number> }) {
   const subjectLabel = useLineSubjectLabels();
   const [search,setSearch]=useState(''); const [type,setType]=useState<'all'|LineIdentityReviewType>('all'); const [page,setPage]=useState(1);
   const [result,setResult]=useState<LineIdentityReviewPageView|null>(null); const [loading,setLoading]=useState(true);const [listError,setListError]=useState<string|null>(null);
   const [requestId,setRequestId]=useState<number|null>(null);const [detail,setDetail]=useState<LineIdentityReviewView|null>(null);const [decision,setDecision]=useState<LineIdentityReviewDecision|null>(null);const [reason,setReason]=useState('');const [busy,setBusy]=useState(false);const [applying,setApplying]=useState(false);const [error,setError]=useState<string|null>(null);const [notice,setNotice]=useState<string|null>(null);const [uncertain,setUncertain]=useState(false);
-  const controller=useRef<AbortController|null>(null);const key=useRef<string|null>(null);const locked=useRef(false);const minimumVersion=useRef<number|null>(null);
+  const controller=useRef<AbortController|null>(null);const key=useRef<string|null>(null);const locked=useRef(false);
   useEffect(()=>{const abort=new AbortController();setLoading(true);setResult(null);setListError(null);const timer=window.setTimeout(()=>{void(client.listReviews?.({review_status:'pending',review_type:type==='all'?undefined:type,search:search.trim()||undefined,page,page_size:pageSize},{signal:abort.signal})??Promise.reject(unavailable())).then(value=>{if(!abort.signal.aborted)setResult(value);}).catch(error=>{if(!abort.signal.aborted)setListError(errorText(error));}).finally(()=>{if(!abort.signal.aborted)setLoading(false);});},150);return()=>{abort.abort();window.clearTimeout(timer);};},[client,type,search,page,reload]);
   useEffect(()=>()=>controller.current?.abort(),[]);
-  const load=async(id:number)=>{controller.current?.abort();const abort=new AbortController();controller.current=abort;setBusy(true);setError(null);try{const value=await(client.getReview?.(id,{signal:abort.signal})??Promise.reject(unavailable()));if(!abort.signal.aborted){if(value.request_id!==id||(minimumVersion.current!==null&&value.version<minimumVersion.current))throw unavailable();setDetail(value);setUncertain(false);minimumVersion.current=null;}}catch(error){if(!abort.signal.aborted)setError(errorText(error));}finally{if(!abort.signal.aborted)setBusy(false);}};
-  const open=(id:number)=>{minimumVersion.current=null;setRequestId(id);setDetail(null);setDecision(null);setReason('');setNotice(null);setUncertain(false);void load(id);};
+  const load = async (id: number) => {
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
+    setBusy(true);
+    setError(null);
+    try {
+      const value = await (client.getReview?.(id, { signal: abort.signal }) ?? Promise.reject(unavailable()));
+      if (abort.signal.aborted) return;
+      const minimumVersion = unverified.get(id);
+      if (value.request_id !== id || (minimumVersion !== undefined && (value.version < minimumVersion || value.status === 'pending'))) {
+        throw unavailable();
+      }
+      setDetail(value);
+      setUncertain(false);
+      if (unverified.delete(id)) onChanged();
+    } catch (error) {
+      if (!abort.signal.aborted) setError(unverified.has(id) ? UNCONFIRMED_REVIEW : errorText(error));
+    } finally {
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  };
+  const open = (id: number) => {
+    if (locked.current) return;
+    setRequestId(id);
+    setDetail(null);
+    setDecision(null);
+    setReason('');
+    setNotice(null);
+    setUncertain(unverified.has(id));
+    void load(id);
+  };
   const openReviewFromLink = useEffectEvent((id: number) => open(id));
   useEffect(() => {
     const id = Number(new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('review'));
@@ -500,13 +554,18 @@ function ReviewPanel({ client, reload, onChanged }: { client: Client; reload: nu
   }, []);
   const close=()=>{if(locked.current)return;controller.current?.abort();setRequestId(null);};
   const runPreview=async()=>{if(!detail||detail.status!=='pending'||!decision||busy||uncertain)return;const abort=new AbortController();controller.current=abort;setBusy(true);setError(null);try{const value=await(client.previewReviewDecision?.(detail.request_id,decision,{expected_version:detail.version,reason:reason.trim()},{signal:abort.signal})??Promise.reject(unavailable()));if(!abort.signal.aborted){if(value.request_id!==detail.request_id||value.decision!==decision)throw unavailable();key.current=identity();await apply(value);}}catch(error){if(!abort.signal.aborted)setError(errorText(error));}finally{if(!abort.signal.aborted)setBusy(false);}};
-  const apply=async(preview:LineIdentityReviewPreviewView)=>{if(!key.current||locked.current||uncertain)return;locked.current=true;setBusy(true);setApplying(true);setError(null);const abort=new AbortController();controller.current=abort;try{const receipt=await(client.applyReviewDecision?.(preview.request_id,preview.decision,{expected_version:preview.expected_version,reason:reason.trim(),preview_fingerprint:preview.preview_fingerprint,idempotency_key:key.current},{signal:abort.signal})??Promise.reject(unavailable()));minimumVersion.current=receipt.version;setDetail(null);setNotice('審核決定已受理，請以最新查詢結果確認。');setUncertain(true);onChanged();await load(preview.request_id);}catch(error){if(!abort.signal.aborted){setError(errorText(error));if(error instanceof LineIdentityClientError&&error.outcomeUnknown){minimumVersion.current=preview.expected_version+1;setUncertain(true);}}}finally{locked.current=false;setBusy(false);setApplying(false);}};
-  useUnsavedDraft('LINE 身分審核', { '決定': decision, '原因': reason }, { enabled: !!requestId, busy: applying || uncertain, resetKey: notice });
+  const apply=async(preview:LineIdentityReviewPreviewView)=>{if(!key.current||locked.current||uncertain)return;locked.current=true;setBusy(true);setApplying(true);setError(null);const abort=new AbortController();controller.current=abort;try{const receipt=await(client.applyReviewDecision?.(preview.request_id,preview.decision,{expected_version:preview.expected_version,reason:reason.trim(),preview_fingerprint:preview.preview_fingerprint,idempotency_key:key.current},{signal:abort.signal})??Promise.reject(unavailable()));unverified.set(preview.request_id,receipt.version);setDetail(null);setNotice('審核決定已受理，請以最新查詢結果確認。');setUncertain(true);onChanged();await load(preview.request_id);}catch(error){if(!abort.signal.aborted){setError(errorText(error));if(error instanceof LineIdentityClientError&&error.outcomeUnknown){unverified.set(preview.request_id,preview.expected_version+1);setUncertain(true);}}}finally{locked.current=false;setBusy(false);setApplying(false);}};
+  useUnsavedDraft('LINE 身分審核', { '決定': decision, '原因': reason }, { enabled: !!requestId && !uncertain, busy: applying, resetKey: notice });
 
   return <><div className="identity-filters"><SearchField value={search} onChange={value=>{setSearch(value);setPage(1);}} label="搜尋申請人或案件編號" /><select aria-label="篩選審核類型" value={type} onChange={event=>{setType(event.target.value as typeof type);setPage(1);}}><option value="all">全部審核類型</option>{reviewTypeFilters.map(key=><option key={key} value={key}>{reviewTypes[key]}</option>)}</select></div>
+    {requestId === null && [...unverified.keys()].map(id => <div className="identity-message" key={id}>
+      <p>申請 #{id} 的審核結果尚未確認。</p>
+      <button type="button" className="identity-button" onClick={() => open(id)}>重新查詢申請 #{id} 的審核結果</button>
+    </div>)}
     {loading&&<p className="identity-message" role="status">正在載入待審核申請…</p>}{listError&&<p className="identity-message identity-error" role="alert">{listError}</p>}
     {result&&(result.items.length?<><table className="identity-table"><caption className="sr-only">LINE 待審核清單</caption><thead><tr><th>申請對象</th><th>申請事項</th><th>申請時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={item.request_id}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_display_reference||`申請 #${item.request_id}`}</small></td><td data-label="申請事項">{reviewTypes[item.review_type]}</td><td data-label="申請時間">{date(item.created_at)}</td><td><div className="identity-pending-actions"><button type="button" className="identity-row-action" aria-label={`審核${subjectLabel(item)}的綁定申請`} onClick={()=>open(item.request_id)}>審核</button>
-      {client.deletePendingReview && <DeletePendingRequest label={subjectLabel(item)} title={`刪除${subjectLabel(item)}的待審核申請`}
+      {unverified.has(item.request_id) && <small>審核結果尚未確認</small>}
+      {client.deletePendingReview && !unverified.has(item.request_id) && <DeletePendingRequest label={subjectLabel(item)} title={`刪除${subjectLabel(item)}的待審核申請`}
         remove={key => client.deletePendingReview!(item.request_id, {expected_version: item.version, idempotency_key: key})}
         onChanged={() => { if (result.items.length === 1 && page > 1) setPage(page - 1); onChanged(); }} />}
     </div></td></tr>)}</tbody></table><Pagination page={result.page} pageSize={result.page_size} total={result.total} onPage={setPage} /></>:<Empty filtered={!!search.trim()||type!=='all'} label="目前沒有待審核申請" onClear={()=>{setSearch('');setType('all');setPage(1);}} />)}
