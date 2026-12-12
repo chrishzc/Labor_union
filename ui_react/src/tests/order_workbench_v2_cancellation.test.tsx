@@ -66,6 +66,20 @@ describe('Beta 取消與歷史取消服務補登', () => {
     mocks.apply.mockImplementation(async () => { commitFacts(); return receipt(); });
   });
 
+  it('localizes a bare unknown preview error and preserves an explicit rejection reason', async () => {
+    const unknownCode = 'future_cancellation_blocker';
+    mocks.preview.mockRejectedValueOnce(new ApiHttpError(422, unknownCode, unknownCode))
+      .mockRejectedValueOnce(new ApiHttpError(422, unknownCode, '尚有未核銷退款，請先核對帳務。'));
+    render(<OrderCancellationPanel caseNo={CASE} />);
+    await open();
+    await requestPreview();
+    expect(await screen.findByText('取消預覽失敗。請核對案件資料後重試。')).toBeInTheDocument();
+    expect(screen.queryByText(unknownCode)).not.toBeInTheDocument();
+    await requestPreview();
+    expect(await screen.findByText('尚有未核銷退款，請先核對帳務。')).toBeInTheDocument();
+    expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
   it('取消完成後直接提供帶入新非市民案入口，不自動建案', async () => {
     render(<OrderCancellationPanel caseNo={CASE} />);
     await open(); await apply();

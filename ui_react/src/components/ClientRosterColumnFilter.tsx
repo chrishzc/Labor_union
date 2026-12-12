@@ -14,6 +14,7 @@ interface Props {
   column: RosterFilterColumn;
   active?: ClientRegistryColumnFilter;
   disabled: boolean;
+  drawerOpen?: boolean;
   isFrozen?: boolean;
   canHide?: boolean;
   onApply: (predicate: ClientRegistryColumnFilter | undefined) => void;
@@ -24,18 +25,25 @@ interface Props {
 }
 
 export function ClientRosterColumnFilter({
-  column, active, disabled, isFrozen = false, canHide = true,
+  column, active, disabled, drawerOpen = false, isFrozen = false, canHide = true,
   onApply, onSort, onToggleFreeze, onHideColumn, onAutoFitWidth,
 }: Props) {
   const trigger = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
-  const [open, setOpen] = useState(false);
+  const [requestedOpen, setOpen] = useState(false);
+  const open = requestedOpen && !drawerOpen;
+  useLayoutEffect(() => {
+    if (drawerOpen) {
+      restoreFocus.current = false;
+      setOpen(false);
+    }
+  }, [drawerOpen]);
   const close = useCallback(() => { restoreFocus.current = true; setOpen(false); }, []);
   useEffect(() => {
     if (!open && !disabled && restoreFocus.current) { trigger.current?.focus(); restoreFocus.current = false; }
   }, [open, disabled]);
   return <>
-    <button type="button" ref={trigger} className={`client-roster-filter-trigger${active ? ' is-active' : ''}`} disabled={disabled}
+    <button type="button" ref={trigger} className={`client-roster-filter-trigger${active ? ' is-active' : ''}`} disabled={disabled || drawerOpen}
       aria-label={`${column.label}篩選${active ? '（已套用）' : ''}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => { if (open) close(); else setOpen(true); }}>
       {active ? <Filter size={15} aria-hidden="true" /> : <span aria-hidden="true">▾</span>}
     </button>
@@ -84,7 +92,6 @@ function FilterPanel({
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', reposition);
       window.removeEventListener('scroll', reposition, true);
-      triggerElement?.focus();
     };
   }, [trigger, onClose, reposition]);
 

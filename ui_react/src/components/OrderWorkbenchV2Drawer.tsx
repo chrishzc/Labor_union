@@ -922,7 +922,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           <button type="button" disabled={operationBusy} onClick={() => requestLeave(() => setOperation(null))}>返回案件處理</button>
         </header>
         {operationBusy && <p role="status">操作結果或正式回讀尚未確認，請先完成確認再返回案件。</p>}
-        {caseOperation && <OrderCancellationPanel key={`${caseNo}:${operation}`} caseNo={caseNo} historicalUnservedCorrection={operation === 'historical-unserved'} onObserved={refreshSchedulingFacts} onBusyChange={onOperationBusyChange} />}
+        {caseOperation && <OrderCancellationPanel key={`${caseNo}:${operation}`} caseNo={caseNo} hideCancellationHeading historicalUnservedCorrection={operation === 'historical-unserved'} onObserved={refreshSchedulingFacts} onBusyChange={onOperationBusyChange} />}
       </dialog>
     </div>
   );

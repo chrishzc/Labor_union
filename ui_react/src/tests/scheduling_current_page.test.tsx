@@ -387,6 +387,47 @@ describe('SchedulingPage query-only presentation', () => {
     });
   });
 
+  it('positions the first calendar viewport at the current month once delayed rows give it a width', async () => {
+    const directory = vi.mocked(staffDirectoryClient.queryPage);
+    const fixtures = await staffDirectoryClient.queryPage();
+    let resolveDirectory!: (data: typeof fixtures) => void;
+    let hasRows = false;
+    directory.mockImplementationOnce(() => new Promise(resolve => { resolveDirectory = resolve; }));
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('gantt-matrix-scroll-wrapper') ? 620 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('gantt-matrix-scroll-wrapper') ? (hasRows ? 260 + 36 * 136 : 620) : 0;
+    });
+    render(<SchedulingPage />);
+    await waitFor(() => expect(resolveDirectory).toBeTypeOf('function'));
+    const body = document.querySelector<HTMLElement>('.gantt-matrix-scroll-wrapper')!;
+    const header = document.querySelector<HTMLElement>('.gantt-matrix-sticky-header')!;
+    expect(body.scrollLeft).toBe(0);
+    await act(async () => { hasRows = true; resolveDirectory(fixtures); });
+    expect(body.scrollLeft).toBe(7 * 3 * 136 - 20);
+    expect(header.scrollLeft).toBe(body.scrollLeft);
+    const slider = screen.getByRole('slider', { name: '左右捲動排班日曆' });
+    fireEvent.change(slider, { target: { value: '720' } });
+    expect(body.scrollLeft).toBe(720);
+    expect(header.scrollLeft).toBe(720);
+  });
+
+  it('asks for a case before offering to add an unpaired caregiver to the candidate pool', async () => {
+    render(<SchedulingPage />);
+    const caseSelector = await screen.findByRole('combobox', { name: '資格查詢案件編號' });
+    await waitFor(() => expect(caseSelector).toBeEnabled());
+    fireEvent.change(caseSelector, { target: { value: '115000003' } });
+    fireEvent.click(await screen.findByRole('button', { name: '檢查 去敏人員乙 的資格與檔期' }));
+    const drawer = screen.getByRole('dialog', { name: /需求與檔期排查/ });
+    fireEvent.change(within(drawer).getByRole('combobox', { name: '資格查詢案件編號' }), { target: { value: '' } });
+    expect(drawer).toHaveAccessibleName('需求與檔期排查');
+    expect(within(drawer).getByText('請先選擇排查案件。')).toBeInTheDocument();
+    expect(within(drawer).queryByRole('button', { name: /立即加入該訂單的候選池/ })).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close drawer' }));
+    expect(drawer).not.toBeInTheDocument();
+  });
+
   it('returns from another month and brings today into view with a synchronized date header', async () => {
     render(<SchedulingPage />);
     await waitFor(() => expect(document.querySelector('.gantt-matrix-scroll-wrapper')).toBeInTheDocument());
