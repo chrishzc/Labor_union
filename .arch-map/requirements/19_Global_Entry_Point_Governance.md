@@ -55,7 +55,7 @@ API endpoint 與 operator CLI 不得僅因前端無 static caller 即刪除，�
 依各條區分：明定 `410 Gone` 的停用入口仍按原契約回應；明定自路由與 OpenAPI 移除的入口，不應拿 `410` 當作驗收結果。保留或替代入口只依各條明載的範圍。
 
 - **銀行無案件人工新增**：`POST /api/v1/finance-import/statements/manual` 經認證後固定回 typed 410；案件手動補登改用案件抽屜正式補登入口。既有備查紀錄另保留 `GET /api/v1/finance-import/statements/manual/export` 唯讀下載。
-- **政府補助舊逐案入口**：改用 `/api/v1/government-subsidy/periods` 月／季／年整期核銷；原 claim planning／submission／approval、逐案 receipt、offset 與 advance settlement POST 端點回 410，durable worker 拒絕建立舊命令；歷史 Query 與原交易沖正保留。
+- **政府補助舊逐案入口**：改用 `/api/v1/government-subsidy/periods` 月／季／年整期核銷；原 claim planning／submission／approval、逐案 receipt、`/api/v1/government-subsidy/overpayments/offset/{preview,apply}` 與逐案 advance settlement POST 端點回 410，durable worker 拒絕建立舊命令。歷史未清案件仍可依既有合法條件新增抵扣，沿用 `POST /api/v1/government-subsidy/overpayments/disposition/{preview,apply}`；不恢復舊 `/offset` 入口或政府溢付款退回。歷史 Query 與原交易沖正保留。
 - **舊帳戶維護端點**：`/api/v1/client-finance/payment-destination`（GET、`/preview`、`/apply`）已自路由與 OpenAPI 移除。
 - **LINE 簽署提醒**。`/api/v1/orders/{case_no}/contract-external-signing` 下的 `POST /reminders`、`POST /staff-segments/{segment_id}/reminders` 及 `GET /staff-segments/{segment_id}/reminder-readiness` 自路由與 OpenAPI 移除。工會人員在 LINE 官方帳號聊天後台手動選用範本，送交記錄與簽回確認繼續使用既有工會系統入口。
 - **LINE 契約下載通知**。`/api/v1/orders/{case_no}/contract-signing` 下的 `POST /client/send` 及 `POST /staff-segments/{segment_id}/send` 自路由與 OpenAPI 移除。歷史文件的授權下載、簽回與人工證據入口繼續沿用。
