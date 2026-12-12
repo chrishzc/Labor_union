@@ -62,6 +62,8 @@ def _error(error):
         return typed_http_error(409, "conflict", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
     if isinstance(error, ValueError) and str(error).startswith("historical_accounting_"):
         return typed_http_error(422, "validation", str(error), "本案不符合歷史無佐證結案條件，請核對案件狀態與銀行核銷紀錄。", "finance-workspace")
+    if isinstance(error, StatementCommandConflict) and str(error) == "statement_duplicate_requires_reversal":
+        return typed_http_error(409, "conflict", str(error), "已入帳的重複明細須先由原帳務流程沖正；此處只能排除尚未核銷的明細。", "finance-workspace")
     if isinstance(error, (AccountingConflict, StatementCommandConflict)):
         return typed_http_error(409, "conflict", "accounting_source_changed", "資料已變更，請重新整理後再確認。", "finance-workspace")
     if isinstance(error, LookupError):

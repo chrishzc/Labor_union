@@ -1705,3 +1705,50 @@ def test_staff_payout_transfer_fee_limit_boundaries(bank_amount: int, expected: 
     from domains.staff_payables.reconciliation import is_within_staff_payout_transfer_fee_limit
 
     assert is_within_staff_payout_transfer_fee_limit(36000, bank_amount) is expected
+
+
+def test_exclusion_guard_recognizes_formal_owner_postings_not_just_mutable_status():
+    from unittest.mock import MagicMock
+    from infrastructure.mysql.finance_import_repository import MySqlFinanceImportRepository
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = []
+    cursor.fetchone.return_value = {"batch_id": 4, "reconciliation_status": "pending", "posted": True}
+    assert MySqlFinanceImportRepository(connection).exclude_unreconciled_bank_row(7, "duplicate", "admin") == "conflict"
+    guarding_read = next(call.args[0] for call in cursor.execute.call_args_list if "AS posted" in call.args[0])
+    assert "government_subsidy_transactions" in guarding_read and "transaction_status='succeeded'" in guarding_read
+    assert "staff_overpayment_recovery_events" in guarding_read and "event_type='cash_recovered'" in guarding_read
+    assert "client_over_refund_recovery_events" in guarding_read and "event_type='collected'" in guarding_read
+    assert not any(call.args[0].startswith(("UPDATE", "INSERT", "DELETE")) for call in cursor.execute.call_args_list)
+
+
+@pytest.mark.parametrize("guard_result", ["conflict", "excluded"])
+def test_archive_duplicate_uses_canonical_exclusion_without_hiding_posted_cash(monkeypatch, guard_result):
+    from unittest.mock import MagicMock
+    from infrastructure.mysql.finance_import_repository import MySqlFinanceImportRepository
+    from infrastructure.mysql.finance_statement_archive_repository import MySqlStatementArchiveRepository
+    from subsystems.finance_import.statement_archive import StatementCommandConflict
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.side_effect = [{"version": 1}, None, None, None]
+    archive = MySqlStatementArchiveRepository(connection)
+    require_kept = MagicMock()
+    monkeypatch.setattr(archive, "_require_existing", require_kept)
+    guard = MagicMock(return_value=guard_result)
+    monkeypatch.setattr(MySqlFinanceImportRepository, "exclude_unreconciled_bank_row", guard)
+    if guard_result == "conflict":
+        with pytest.raises(StatementCommandConflict, match="statement_duplicate_requires_reversal"):
+            archive.exclude_duplicate("bank:7", "bank:4", "synthetic-command", "admin")
+        assert not connection.commit.called
+        assert connection.rollback.called
+        assert not any(call.args[0].startswith("INSERT") for call in cursor.execute.call_args_list)
+        require_kept.assert_not_called()
+    else:
+        receipt = archive.exclude_duplicate("bank:7", "bank:4", "synthetic-command", "admin")
+        assert receipt.identity == "bank:4" and receipt.excluded_count == 1
+        assert connection.commit.called
+        assert any(call.args[0].startswith("INSERT INTO finance_statement_exclusions") for call in cursor.execute.call_args_list)
+        require_kept.assert_called_once_with("bank:4")
+    guard.assert_called_once_with(7, "duplicate_of:bank:4", "admin")

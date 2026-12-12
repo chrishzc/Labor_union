@@ -580,3 +580,70 @@ def test_taishin_combined_apply_rolls_back_splits_plans_events_and_links(connect
     with connection.cursor() as cursor:
         cursor.execute('SELECT reconciliation_status FROM finance_import_rows WHERE id=%s', (int(row_id),))
         assert cursor.fetchone() == {'reconciliation_status': 'pending'}
+
+
+def test_many_to_one_with_fee_and_full_bank_return_on_disposable_mysql(connection):
+    from infrastructure.mysql.staff_payout_repository import build_return_reopen_identity
+
+    data = seed(connection, subsidy=None)
+    rows = tuple(sorted(source(connection, data, cash) for cash in (15000, 14970)))
+    application = build_staff_payout_application(connection)
+    selection = StaffPayoutSelection(StaffPayoutEventType.PAYOUT, rows, (data["identity"],))
+    preview = application.preview(selection, CorrelationId("fin-h09-preview"))
+    before = counts(connection, data)
+    command = request(selection, preview)
+    receipt = application.apply(command)
+    assert receipt.resulting_status.value == "completed"
+    assert application.apply(command) == receipt
+    assert counts(connection, data)["staff_payout_events"] == before["staff_payout_events"] + 2
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT e.id,e.finance_import_row_id,e.amount_ntd,l.allocated_amount_ntd "
+            "FROM staff_payout_events e LEFT JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+            "WHERE e.staff_id=%s AND e.event_type='payout' ORDER BY e.finance_import_row_id",
+            (data["staff"],),
+        )
+        posted = cursor.fetchall()
+    assert {str(row["finance_import_row_id"]) for row in posted} == set(rows)
+    assert sum(row["amount_ntd"] for row in posted) == 29970
+    assert all(row["allocated_amount_ntd"] is not None for row in posted)
+    assert sum(row["allocated_amount_ntd"] for row in posted) == 30000
+    assert all(row["allocated_amount_ntd"] >= row["amount_ntd"] > 0 for row in posted)
+    original = next(row for row in posted if row["allocated_amount_ntd"] > row["amount_ntd"])
+
+    def returned_row(amount):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,currency,"
+                "resolved_counterparty_account,bank_references,warnings,raw_payload,classification_type,reconciliation_status) "
+                "VALUES(%s,'sinopac','2026-10-16','incoming',%s,0,'TWD',%s,'{}','[]','{}','staff_payout_return','pending')",
+                (uuid4().hex * 2, amount, data["account"]),
+            )
+            row_id = cursor.lastrowid
+        connection.commit()
+        return StaffPayoutSelection(
+            StaffPayoutEventType.RETURN, (), (data["identity"],),
+            reopen_fact_identity=build_return_reopen_identity(row_id, original["id"]),
+        )
+
+    bad = returned_row(original["allocated_amount_ntd"])
+    with pytest.raises(StaffPayoutReconciliationError) as mismatch:
+        application.preview(bad, CorrelationId("fin-h10-mismatch"))
+    assert mismatch.value.error.code == "staff_payout_reversal_invalid"
+    assert counts(connection, data)["staff_payout_events"] == before["staff_payout_events"] + 2
+
+    good = returned_row(original["amount_ntd"])
+    reopening = application.preview(good, CorrelationId("fin-h10-return"))
+    assert reopening.candidate.event.amount.amount == original["amount_ntd"]
+    assert reopening.candidate.obligation_links[0].allocated_amount.amount == original["allocated_amount_ntd"]
+    return_command = request(good, reopening)
+    returned = application.apply(return_command)
+    assert returned.resulting_status.value == "partially_paid"
+    assert application.apply(return_command) == returned
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT net_paid_ntd FROM staff_payable_projections WHERE obligation_identity=%s",
+            (data["identity"],),
+        )
+        assert cursor.fetchone()["net_paid_ntd"] == 30000 - original["allocated_amount_ntd"]
