@@ -26,6 +26,13 @@
 | 後台承辦 | 區分一般退款與原補助退款 | [退款項目](01_admin_desktop/18_finance_refund_vs_subsidy_return.png) |
 | 後台承辦 | 案件處理的步驟區與服務日期、排班入口 | [案件處理及排班](01_admin_desktop/19_order_sop_11_steps.png) |
 | 後台承辦 | 內部人員帳號、啟用狀態與安全管理入口 | [系統帳號與安全管理](01_admin_desktop/20_account_management.png) |
+| 後台承辦 | 銀行對帳展開檔案選擇與「匯入銀行交易明細」送出面板 | [銀行匯入檔案選擇](01_admin_desktop/21_finance_bank_import_upload.png) |
+| 後台承辦 | 銀行對帳匯入完成後的自動核銷、新增流水與略過重複統計 | [銀行匯入批次完成](01_admin_desktop/22_finance_bank_import_batch_complete.png) |
+| 後台承辦 | 匯入紀錄抽屜的歷次上傳檔案、結果與筆數統計 | [銀行匯入紀錄](01_admin_desktop/23_finance_bank_import_history.png) |
+| 後台承辦 | 核對完成後的已核銷交易明細（唯讀查閱與核對紀錄） | [已核銷交易明細](01_admin_desktop/24_finance_bank_reconcile_result.png) |
+| 後台承辦 | 月嫂應付核銷完成後的已結清總覽與雙期出款紀錄 | [月嫂薪資核銷完成](01_admin_desktop/25_finance_staff_payable_reconcile_result.png) |
+| 後台承辦 | 政府補助整期核銷完成後的已核銷摘要與本期原款結清 | [政府補助整期核銷完成](01_admin_desktop/26_finance_government_subsidy_reconcile_result.png) |
+| 後台承辦 | 案件處理 5 大辦理事項（對應 11 步）與服務完成結案確認 | [案件處理完整步驟與結案](01_admin_desktop/27_order_sop_completion_steps.png) |
 | LINE 客戶 | 服務入口的「新竹市民／非新竹市民」選擇 | [服務入口](02_line_liff_customer/01_customer_gateway.png) |
 | LINE 客戶 | 需求調查從哪裡開始填 | [需求調查首屏](02_line_liff_customer/02_customer_register.png) |
 | LINE 客戶 | 需求調查的各段落與填寫欄位 | [需求調查完整空白表單](02_line_liff_customer/02b_customer_register_full.png) |
@@ -36,7 +43,7 @@
 
 ## 原缺圖清單（PM 盤點，2026-12-12）
 
-保留原盤點供後續補圖。已新增 11 張對應入口與操作畫面，見上表；未顯示的步驟仍不要用相鄰畫面代替。銀行匯入目前只有入口與交易清單，沒有檔案選擇或批次完成畫面；月嫂薪資、政府補助只有明細或核對畫面，沒有操作完成結果；案件處理只拍到當時可見步驟，不是完整 11 步。
+保留原盤點供後續核對。第二批新增 11 張入口與操作畫面（10～20），第三批補入 7 張步驟層級與操作完成結果畫面（21～27；附件記載以 `main` `12cd96cc1` 及測試資料擷取），涵蓋銀行匯入檔案選擇／批次完成／匯入紀錄、已核銷交易明細、月嫂薪資核銷結清、政府補助整期核銷完成，以及案件處理完整 5 大辦理事項（對應 11 步）與結案確認。
 
 | 原優先度 | 原盤點畫面 | 對應問題 |
 | --- | --- | --- |
