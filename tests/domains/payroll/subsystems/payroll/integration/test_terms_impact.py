@@ -164,3 +164,59 @@ def test_legacy_initial_holiday_recomputes_entitlement_even_when_funding_limit_i
     candidate = build_payroll_handover_impact(source, _scheduling(), replace(_terms(), floor_fee=MoneyNTD(500)), "unknown-limit")
     assert sum(action.amount.amount for action in candidate.actions) == 7700
     assert candidate.resulting_payroll_version == candidate.expected_payroll_version + 1
+
+
+@pytest.mark.parametrize(("principal", "paid", "delta", "recovery"), [
+    (5400, 2000, 400, 0),
+    (6200, 2000, -400, 0),
+    (8200, 6800, -2400, 1000),
+])
+def test_rate_correction_uses_frozen_entitlement_after_partial_payout(principal, paid, delta, recovery):
+    from subsystems.payroll.terms_impact import build_payroll_rate_correction_impact
+
+    root = ExistingStaffObligationTermsFact(
+        "root", 1, 7, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(principal), MoneyNTD(principal - paid), MoneyNTD(paid), True, date(2026, 1, 31),
+    )
+    result = build_payroll_rate_correction_impact(_source_facts((root,)), _scheduling(), _terms(), "rated")
+    (action,) = result.actions
+    (settlement,) = result.frozen_settlements
+    assert action.action is PayrollTermsActionKind.APPEND_FROZEN_DIFFERENCE
+    assert action.source_obligation_identity == "root"
+    assert action.amount == MoneyNTD(abs(delta))
+    assert action.direction is (StaffObligationDirection.PAYABLE_TO_STAFF if delta > 0
+                                else StaffObligationDirection.RECEIVABLE_FROM_STAFF)
+    assert (settlement.previous_entitlement, settlement.revised_entitlement, settlement.recovery_increase) == (
+        MoneyNTD(principal), MoneyNTD(5800), MoneyNTD(recovery),
+    )
+
+
+def test_rate_correction_counts_previous_frozen_difference_once():
+    from subsystems.payroll.terms_impact import build_payroll_rate_correction_impact
+
+    due = date(2026, 1, 31)
+    root = ExistingStaffObligationTermsFact(
+        "root", 1, 7, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5400), MoneyNTD(3400), MoneyNTD(2000), True, due,
+    )
+    earlier = ExistingStaffObligationTermsFact(
+        "staff-handover:earlier", 1, 7, StaffObligationKind.ADJUSTMENT, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(200), MoneyNTD(200), MoneyNTD(0), False, due, source_obligation_identity="root",
+    )
+    result = build_payroll_rate_correction_impact(_source_facts((root, earlier)), _scheduling(), _terms(), "rated")
+    (action,) = result.actions
+    assert action.amount == MoneyNTD(200)
+    assert result.frozen_settlements[0].previous_entitlement == MoneyNTD(5600)
+
+
+def test_rate_correction_still_rebuilds_unpaid_root():
+    from subsystems.payroll.terms_impact import build_payroll_rate_correction_impact
+
+    root = ExistingStaffObligationTermsFact(
+        "root", 1, 7, StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5400), MoneyNTD(5400), MoneyNTD(0), False, date(2026, 1, 31),
+    )
+    ret = build_payroll_rate_correction_impact(_source_facts((root,)), _scheduling(), _terms(), "rated")
+    assert not ret.frozen_settlements
+    assert [a.action for a in ret.actions] == [PayrollTermsActionKind.CLOSE_UNPAID, PayrollTermsActionKind.ESTABLISH]
+    assert ret.actions[-1].amount == MoneyNTD(5800)

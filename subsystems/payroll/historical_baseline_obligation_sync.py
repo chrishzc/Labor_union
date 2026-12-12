@@ -48,6 +48,7 @@ from subsystems.payroll.rebuild_workflow import (
 _COMPLETED = ("歷史訂單－服務完成", "歷史訂單－帳務完成")
 _SKIP_DETAILS = {
     "historical_service_not_completed": "本案尚未達到歷史服務完成條件。",
+    "historical_payroll_root_accounting_closed": "本案已由 Root 結案，保留原有月嫂帳務。",
     "historical_payroll_unique_assignment_required": "請查核原歷史採納紀錄及月嫂指派歸屬。",
     "historical_payroll_obligation_binding_conflict": "現有應付與歷史指派不一致，請查核原應付歸屬。",
     "historical_payroll_original_payment_preserved": "原款項已有付款或結清紀錄，請查核原付款證據。",
@@ -176,14 +177,18 @@ def synchronize_historical_payroll(
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT o.case_no,o.status,o.service_days,o.service_hours_per_day,o.floor_fee,o.actual_end_date,"
-            "o.staff_payment_due_date,o.pricing_policy_id,o.pricing_override_event_id,c.identity_status "
-            "FROM orders o LEFT JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s"
+            "o.staff_payment_due_date,o.pricing_policy_id,o.pricing_override_event_id,c.identity_status,"
+            "(marker.case_no IS NOT NULL) AS root_accounting_closed "
+            "FROM orders o LEFT JOIN clients c ON c.case_no=o.case_no "
+            "LEFT JOIN finance_case_accounting_markers marker ON marker.case_no=o.case_no WHERE o.case_no=%s"
             + ("" if dry_run else " FOR UPDATE"),
             (case_no,),
         )
         order = cursor.fetchone()
         if order is None or order["status"] not in _COMPLETED:
             return _skipped("historical_service_not_completed")
+        if order.get("root_accounting_closed"):
+            return _skipped("historical_payroll_root_accounting_closed")
         lock = " FOR UPDATE" if _backfill_scope is not None else ""
         cursor.execute(
             "SELECT e.id AS event_id,e.result_snapshot,p.historical_adoption_receipt_id, "

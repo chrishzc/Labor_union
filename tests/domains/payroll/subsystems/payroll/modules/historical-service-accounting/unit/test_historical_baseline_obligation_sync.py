@@ -897,3 +897,15 @@ def test_missing_date_skips_zero_effective_amount_instead_of_using_original_amou
 
     assert result["action"] == "skipped"
     assert result["reason"] == "historical_payroll_nonpositive_amount"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_historical_payroll_defensively_preserves_root_accounting_close(dry_run):
+    connection = ReadOnlyConnection({**_ORDER, "root_accounting_closed": True})
+    result = synchronize_historical_payroll(connection, "CASE-1", dry_run=dry_run)
+    assert result["action"] == "skipped"
+    assert result["reason"] == "historical_payroll_root_accounting_closed"
+    ((sql, params),) = connection.selects
+    assert params == ("CASE-1",)
+    assert "LEFT JOIN finance_case_accounting_markers marker ON marker.case_no=o.case_no" in sql
+    assert sql.endswith(" FOR UPDATE") is (not dry_run)

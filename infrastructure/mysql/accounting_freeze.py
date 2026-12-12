@@ -104,6 +104,7 @@ def is_subsidy_plan_accounting_frozen(cursor: DictCursor, case_no: str, *, lock:
         or has_staff_manual_override(cursor, case_no, lock=lock)
         or has_client_manual_override(cursor, case_no, lock=lock)
         or _case_has_fact(cursor, case_no, _STAFF_PAYOUT_LINK, lock=lock)
+        or _case_has_fact(cursor, case_no, _HISTORICAL_STAFF_PAYOUT, lock=lock)
         or _case_has_fact(
             cursor, case_no,
             "SELECT 1 FROM staff_obligations "
