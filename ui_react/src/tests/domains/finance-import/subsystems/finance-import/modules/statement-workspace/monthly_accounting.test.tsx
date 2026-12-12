@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceMonthlyAccounting } from '../../../../../../../components/FinanceMonthlyAccounting';
+import { accountsPayableExportClient } from '../../../../../../../api/accounts_payable/accounts_payable_export_client';
 import { accountsPayableQueryClient } from '../../../../../../../api/accounts_payable/accounts_payable_query_client';
 import { FinanceReceivableItems } from '../../../../../../../components/FinanceReceivableItems';
 import { monthlyAccountingClient, type MonthlyAccountingReport } from '../../../../../../../api/finance_import/monthly_accounting_client';
@@ -149,4 +150,26 @@ describe('每月帳務',()=>{
     expect(screen.getByLabelText('收支總覽')).toBeVisible();
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
   });
+});
+
+it('FLS-H01: opens a labelled scroll region, displays the preflight blocker and cancels without exporting', async () => {
+  const month = '2026-09';
+  vi.spyOn(accountsPayableQueryClient, 'query').mockResolvedValue({
+    target_payment_date: `${month}-15`, row_count: 0, total_amount_ntd: 0, rows: [],
+    preflight: { needs_refresh_count: 1, refresh_breakdown: '待補日期', blocked_settlement_cases: [], unselected_scheme_cases: [] },
+  });
+  const download = vi.spyOn(accountsPayableExportClient, 'download').mockRejectedValue(new Error('synthetic export rejected'));
+  render(<FinanceMonthlyAccounting initialRange={{ start_month: month, end_month: month, category: 'all' }} onCase={vi.fn()} />);
+  const trigger = screen.getByRole('button', { name: '匯出應付帳款 Excel（會計十欄版）' });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const modal = await screen.findByRole('dialog', { name: '匯出應付帳款 Excel（會計十欄版）' });
+  const content = within(modal).getByRole('region', { name: '出款月份及預檢結果' });
+  expect(content).toHaveAttribute('tabindex', '0');
+  expect(await within(content).findByText('待補日期')).toBeVisible();
+  expect(within(modal).getByRole('button', { name: '確認匯出 Excel' })).toBeVisible();
+  fireEvent.click(within(modal).getByRole('button', { name: '取消' }));
+  expect(modal).not.toBeInTheDocument();
+  expect(download).not.toHaveBeenCalled();
+  expect(trigger).toHaveFocus();
 });

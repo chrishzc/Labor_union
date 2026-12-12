@@ -94,9 +94,14 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     post.mockRejectedValueOnce(new Error('connection lost'));
     fireEvent.click(refresh);
-    expect(await screen.findByRole('alert')).toHaveTextContent('現有資料仍保留');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('無法確認帳務整理是否完成');
+    expect(alert).toHaveTextContent('畫面上的現有資料仍保留');
+    expect(alert).not.toHaveTextContent('connection lost');
+    expect(screen.queryByText(/已掃描/)).not.toBeInTheDocument();
     expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
     expect(read).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it('reuses 30s FinanceCaseList cache across remount, invalidates on case accounting change, and resets on 401', async () => {

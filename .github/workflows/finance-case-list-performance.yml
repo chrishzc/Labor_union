@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - 'ui_react/src/components/FinanceCaseList.tsx'
+      - 'ui_react/src/components/FinanceMonthlyAccounting.*'
+      - 'ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/accounts_payable_dialog_browser.mjs'
       - 'ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_browser.mjs'
       - 'ui_react/src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/finance_case_list_progressive.test.tsx'
       - 'ui_react/src/tests/domains/client-finance/subsystems/client-finance/integration/finance_workspaces.test.tsx'
@@ -152,6 +154,13 @@ jobs:
           test "$actual" = "$CANDIDATE_SHA"
           printf 'stale-positive candidate %s\n' "$actual" | tee -a "$FINANCE_EVIDENCE_DIR/checkouts.txt"
           PLAYWRIGHT_PACKAGE_DIR="$RUNNER_TEMP/finance-browser-tools" FINANCE_BROWSER_MODE=stale FINANCE_SIDE=candidate FINANCE_REPETITION=stale FINANCE_CHECKOUT_SHA="$actual" node "$RUNNER_TEMP/finance-harness/finance_case_list_browser.mjs" 2>&1 | tee "$FINANCE_EVIDENCE_DIR/stale-positive-browser.log"
+      - name: Verify payable preflight dialog scroll and keyboard flow (FLS-H01)
+        env:
+          PLAYWRIGHT_PACKAGE_DIR: ${{ runner.temp }}/finance-browser-tools
+        working-directory: ui_react
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          node src/tests/domains/finance-import/subsystems/finance-import/modules/statement-workspace/accounts_payable_dialog_browser.mjs
       - name: Run directly related existing regressions
         working-directory: ui_react
         run: >-

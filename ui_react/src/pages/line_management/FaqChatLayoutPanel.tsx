@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ChevronDown, ChevronRight, FolderTree, LayoutTemplate, Smartphone } from 'lucide-react';
-import { useUnsavedDraft, useUnsavedNavigation } from '../../components/UnsavedChanges';
+import { useUnsavedChanges, useUnsavedNavigation, type UnsavedChange } from '../../components/UnsavedChanges';
 import {
   FaqRequestError, faqLayoutPath, faqRequest, getFaqLayout, getPublishedFaq,
   type FaqCard, type FaqLayout, type FaqLayoutState, type FaqPreview, type FaqReceipt, type PublishedFaq,
@@ -31,8 +31,25 @@ type EditorSelection = {
   outlineOpen: boolean;
 };
 const emptyLayout: FaqLayout = { categories: [] };
+const cardFieldLabels = { title: '標題', description: '說明', footer_label: '底部提示' } as const;
+const cardFields = ['title', 'description', 'footer_label'] as const;
+
+function layoutChanges(before: FaqLayout, after: FaqLayout, question: (id: string) => string): UnsavedChange[] {
+  return after.categories.flatMap(card => {
+    const previous = before.categories.find(item => item.category_id === card.category_id);
+    if (!previous) return [];
+    const changes = cardFields.filter(field => previous[field] !== card[field])
+      .map(field => ({ label: `${card.name}：${cardFieldLabels[field]}`, before: previous[field] || '未填寫', after: card[field] || '未填寫' }));
+    if (JSON.stringify(previous.questions) !== JSON.stringify(card.questions)) {
+      const labels = (links: FaqCard['questions']) => links.map(link => link.label || question(link.qa_id)).join('、') || '無';
+      changes.push({ label: `${card.name}：題目、順序與按鈕文字`, before: labels(previous.questions), after: labels(card.questions) });
+    }
+    return changes;
+  });
+}
+
 const errorText = (error: unknown) => error instanceof FaqRequestError
-  ? [error.message, error.field].filter(Boolean).join(' ')
+  ? (error.status >= 500 ? error.message : [error.message, error.field].filter(Boolean).join(' '))
   : '連線中斷或操作逾時，請再次確認。';
 
 export function FaqChatLayoutPanel() {
@@ -67,10 +84,11 @@ export function FaqChatLayoutPanel() {
   const openQuestion = qaId === null || card?.questions.some(link => link.qa_id === qaId)
     ? qaId : card?.questions[0]?.qa_id;
   const disabled = busy || Boolean(pending) || Boolean(remote);
-  const guard = useUnsavedDraft('LINE 聊天室版面', { '分類卡片': layout.categories }, {
-    baseline: { '分類卡片': state?.draft_layout.categories ?? [] },
-    busy,
-  });
+  const guard = useUnsavedChanges('LINE 聊天室版面',
+    state && !pending ? layoutChanges(state.draft_layout, layout, questionText) : [], {
+      busy,
+      discard: () => { if (state) setLayout(state.draft_layout); resetPreview(); },
+    });
 
   function resetPreview() {
     previewRequest.current += 1;
@@ -206,19 +224,26 @@ export function FaqChatLayoutPanel() {
     ]);
     if (receipt.status === 'fulfilled' && current.status === 'fulfilled') {
       await complete(command, receipt.value, current.value);
-      return true;
+      return 'confirmed';
     }
-    return false;
+    if (receipt.status === 'rejected' && receipt.reason instanceof FaqRequestError &&
+      receipt.reason.status === 404 && receipt.reason.code === 'faq_layout_operation_not_found') return 'no_receipt';
+    return 'unknown';
   }
 
   async function checkOperation(operation: Operation) {
     setBusy(true);
     setError('');
     try {
-      if (await readOperation(operation)) return;
+      const outcome = await readOperation(operation);
+      if (outcome === 'confirmed') return;
+      if (outcome === 'no_receipt') {
+        setError('尚無法確認原操作結果。找不到回執不代表未寫入。請稍後查詢原操作；若一直無法確認，請提供操作識別給管理員核對。');
+        return;
+      }
     } catch { /* Keep the original reference if readback is incomplete. */ }
     finally { setBusy(false); }
-    setError('尚無法確認原操作結果。可先離開此頁，稍後再回來查詢原操作。');
+    setError('尚無法確認原操作結果。請稍後查詢原操作；若一直無法確認，請提供操作識別給管理員核對。');
   }
 
   async function submit(command: Command) {
@@ -281,7 +306,11 @@ export function FaqChatLayoutPanel() {
   return <div className="faq-layout-workspace" ref={guard}>
     {error && <p className="line-error" role="alert">{error}</p>}
     {notice && <p className="line-success" role="status">{notice}</p>}
-    {pending && <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => void checkOperation(pending)}>查詢原操作結果</button>}
+    {pending && <div>
+      <p role="status">原操作待確認，暫不接受新的變更。畫面保留目前可讀取的版面。</p>
+      <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => void checkOperation(pending)}>{busy ? '查詢中…' : '查詢原操作結果'}</button>
+      <details><summary>查看原操作識別</summary><code>{pending.key}</code></details>
+    </div>}
     {remote && <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => requestLeave(() => adopt(remote, selected))}>載入目前草稿（版本 {remote.draft_revision}）</button>}
     <div className="faq-layout-columns">
       <section className="ai-editor-card" aria-labelledby="faq-layout-categories">

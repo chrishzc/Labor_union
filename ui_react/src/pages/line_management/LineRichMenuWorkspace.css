@@ -31,7 +31,7 @@
 .richmenu-clean-workspace .richmenu-btn-text{font-size:.95rem;font-weight:700;color:#1f1916;white-space:normal;line-height:1.25}
 .richmenu-clean-workspace .richmenu-card{padding:0;background:transparent;border:0;box-shadow:none;border-radius:0}
 .richmenu-editor-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
-.richmenu-editor-heading h3{margin:0;font-size:.95rem}.richmenu-editor-heading>span{font-size:.75rem;color:var(--line-color-text-muted)}
+.richmenu-editor-heading h3{margin:0;font-size:.95rem;flex:none}.richmenu-editor-heading>span{min-width:0;overflow-wrap:anywhere;text-align:right;font-size:.75rem;color:var(--line-color-text-muted)}
 .richmenu-editor-fields{border:0;padding:0;min-width:0;margin:0}
 .richmenu-editor-switch{display:flex;padding:4px;background:var(--md-sys-color-surface-container-high);border-radius:9px;gap:4px;margin-bottom:21px}
 .richmenu-editor-switch button{flex:1;min-height:37px;padding:7px 12px;border:0;border-radius:6px;background:none;color:var(--line-color-text-muted);font:inherit;font-size:.8125rem;cursor:pointer}
