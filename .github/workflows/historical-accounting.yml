@@ -90,6 +90,8 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
           tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
+          tests/domains/payroll/subsystems/payroll/integration/test_payroll_terms_writer.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_deposit_skip.py
           tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
           tests/test_private_runtime_operations.py
           tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py

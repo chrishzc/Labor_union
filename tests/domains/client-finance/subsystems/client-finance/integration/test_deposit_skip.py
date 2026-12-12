@@ -106,7 +106,8 @@ def test_fully_settled_deposit_does_not_need_override() -> None:
 def test_assignment_gate_accepts_override_without_marking_deposit_settled() -> None:
     workflow_facts = SimpleNamespace(
         assignment_plan=SimpleNamespace(
-            current_waiting_lock_ids=(1,), effective_assignments=(), office_schedule=False
+            current_waiting_lock_ids=(1,), effective_assignments=(), office_schedule=False,
+            automatic_first_schedule=False, explicit_service_start_result=False,
         ),
         lifecycle=SimpleNamespace(contract_completed=True),
         order_terms=SimpleNamespace(service_time=SimpleNamespace(complete=True)),

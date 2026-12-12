@@ -5,6 +5,7 @@ import pytest
 
 from infrastructure.mysql.payroll_terms_writer import (
     _action_requires_event,
+    _rebalanced_successor_installments,
 )
 from shared_kernel.money import MoneyNTD
 from subsystems.payroll.terms_impact import (
@@ -66,8 +67,8 @@ class InstallmentCursor:
         self.calls.append((statement, parameters))
 
     def fetchone(self):
-        if "AS actual_end_date" in self.statement:
-            return {"actual_end_date": date(2026, 10, 2)}
+        if "AS effective_end_date" in self.statement:
+            return {"effective_end_date": date(2026, 10, 2)}
         return None
 
     def fetchall(self):
@@ -84,7 +85,7 @@ def _tiered_terms_command(frozen):
 
     assignment = SimpleNamespace(
         assignment_identity="tiered:g2:a1", staff_id=7, tiered_pricing=True,
-        directly_subsidized=True, covered_salary=2400, total_payable=MoneyNTD(5800),
+        directly_subsidized=True, covered_salary=2400, covered_holiday_salary=0, total_payable=MoneyNTD(5800),
     )
     candidate = PayrollTermsImpactCandidate(
         "TIERED", 2, 3, SimpleNamespace(assignments=(assignment,)), (), (), (),
@@ -151,6 +152,55 @@ def test_tiered_unpaid_replacement_still_persists_the_owner_installment_plan(mon
         ("new-unpaid-root", "subsidy", 2400, date(2026, 12, 15)),
     ]
     assert calls == ["version", "outbox"]
+
+
+@pytest.mark.parametrize("kind,controlled", [
+    (PayrollTermsActionKind.KEEP_FROZEN, set()),
+    (PayrollTermsActionKind.CLOSE_UNPAID, {"old-root"}),
+])
+def test_successor_rebalance_skips_split_query_without_an_eligible_closure(kind, controlled):
+    action = SimpleNamespace(action=kind, obligation_identity="old-root")
+    candidate = SimpleNamespace(case_no="TIERED", actions=(action,))
+    cursor = InstallmentCursor()
+
+    assert _rebalanced_successor_installments(cursor, candidate, controlled, {}) == {}
+    assert cursor.calls == []
+
+
+def test_successor_rebalance_preserves_confirmed_subsidy_and_due_dates():
+    client_due = date(2026, 11, 15)
+    subsidy_due = date(2026, 12, 15)
+
+    class ConfirmedSplitCursor(InstallmentCursor):
+        def fetchone(self):
+            if "FROM finance_case_subsidy_plan_events" in self.statement:
+                return {"scheme": "split"}
+            assert "FROM staff_obligations" in self.statement
+            return {"status": "open", "payout_history_exists": False,
+                    "has_payout": False, "settlement_base_ntd": None}
+
+        def fetchall(self):
+            assert "FROM staff_obligation_installments" in self.statement
+            return (
+                {"funding_kind": "client", "amount_ntd": 3400, "due_date": client_due},
+                {"funding_kind": "subsidy", "amount_ntd": 2400, "due_date": subsidy_due},
+            )
+
+    close = SimpleNamespace(action=PayrollTermsActionKind.CLOSE_UNPAID, source_assignment_id=200,
+                            staff_id=7, obligation_identity="old-root", amount=MoneyNTD(5800))
+    successor = SimpleNamespace(action=PayrollTermsActionKind.ESTABLISH, source_assignment_id=200,
+                                staff_id=7, obligation_identity="new-root", amount=MoneyNTD(6800))
+    candidate = SimpleNamespace(case_no="TIERED", actions=(close, successor))
+    cursor = ConfirmedSplitCursor()
+
+    result = _rebalanced_successor_installments(cursor, candidate, set(), {})
+
+    assert list(result) == ["new-root"]
+    assert [(p.funding_kind, p.amount, p.due_date) for p in result["new-root"]] == [
+        ("client", 4400, client_due), ("subsidy", 2400, subsidy_due),
+    ]
+    assert [params for _, params in cursor.calls] == [("TIERED",), ("old-root",), ("old-root",)]
+    assert "FROM finance_case_subsidy_plan_events" in cursor.calls[0][0]
 
 
 def test_preserved_funding_mismatch_stays_unknown_for_original_confirmation(monkeypatch):
