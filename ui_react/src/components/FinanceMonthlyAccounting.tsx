@@ -157,6 +157,15 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const [payablesDownloading, setPayablesDownloading] = useState(false);
   const [payablesDownloadNotice, setPayablesDownloadNotice] = useState('');
   const [showPayablesModal, setShowPayablesModal] = useState(false);
+  const payablesDialog = useRef<HTMLDialogElement>(null);
+  const payablesTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const dialog = payablesDialog.current;
+    if (!showPayablesModal || !dialog) return;
+    const trigger = payablesTrigger.current;
+    dialog.showModal();
+    return () => { dialog.close(); trigger?.focus(); };
+  }, [showPayablesModal]);
   const [payablesTargetMonth, setPayablesTargetMonth] = useState(range.start_month);
   useEffect(() => () => {
     summaryDownload.current?.abort();
@@ -244,7 +253,7 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
     <div className="finance-section-heading"><h2>每月帳務</h2>
       <div className="finance-heading-actions">
         <button type="button" className="finance-btn-secondary" disabled={summaryDownloading || !rows.some(row => row.items.length > 0)} onClick={() => void exportSummary()}>下載每月摘要 Excel</button>
-        <button type="button" className="finance-btn-secondary" data-control-id="finance.accounts-payable.export-xlsx"
+        <button type="button" className="finance-btn-secondary" data-control-id="finance.accounts-payable.export-xlsx" ref={payablesTrigger}
           disabled={payablesDownloading} onClick={() => { setPayablesTargetMonth(selectedMonth ?? range.start_month); setShowPayablesModal(true); }}>匯出應付帳款 Excel（會計十欄版）</button>
       </div>
     </div>
@@ -322,19 +331,19 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
       </section>
     </>}
     {showPayablesModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="payables-modal-title"
-          className="finance-modal-backdrop"
-          onClick={e => { if (e.target === e.currentTarget) setShowPayablesModal(false); }}
+        <dialog
+          ref={payablesDialog}
+          aria-label="匯出應付帳款 Excel（會計十欄版）"
+          className="finance-payables-dialog"
+          onCancel={event => { event.preventDefault(); if (!payablesDownloading) setShowPayablesModal(false); }}
+          onClick={e => { if (!payablesDownloading && e.target === e.currentTarget) setShowPayablesModal(false); }}
         >
-          <div className="finance-modal-card">
+          <div className="finance-modal-card finance-payables-modal">
             <div className="finance-modal-header">
-              <h3 id="payables-modal-title">匯出應付帳款 Excel（會計十欄版）</h3>
+              <h3>匯出應付帳款 Excel（會計十欄版）</h3>
               <p>依選定出款月份產出月嫂服務費、退款與差額沖帳清冊（標準十欄格式）。</p>
             </div>
-            <div className="finance-modal-body">
+            <div className="finance-modal-body" tabIndex={0} role="region" aria-label="出款月份及預檢結果">
               <label>
                 選擇出款月份
                 <input
@@ -388,9 +397,10 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
                 {payablesDownloading ? '正在準備會計 Excel…' : '確認匯出 Excel'}
               </button>
             </div>
+            {payablesDownloadNotice && <p role="alert" className="finance-payables-download-error">{payablesDownloadNotice}</p>}
           </div>
-        </div>
+        </dialog>
       )}
-    {payablesDownloadNotice && <p role="status">{payablesDownloadNotice}</p>}
+    {!showPayablesModal && payablesDownloadNotice && <p role="status">{payablesDownloadNotice}</p>}
   </section>;
 }

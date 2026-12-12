@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { useUnsavedDraft, useUnsavedNavigation } from '../../components/UnsavedChanges';
 import { applicationFetch } from '../../api/shared/application_fetch';
 import { sessionClient } from '../../api/auth/session_client';
 import {
@@ -203,11 +204,26 @@ export const AiEventStudio: React.FC = () => {
 
   const previewedRule = groupedRules.find((rule) => rule.previewable && rule.routeKey === routerPreview?.route_key);
 
-  const selectRule = (routeKey: string) => {
-    setSelectedRouteKey(routeKey);
+  const { requestLeave } = useUnsavedNavigation();
+  const aliasGuard = useUnsavedDraft('引導動作觸發指令', {
+    '觸發指令': editingAliases, '尚未加入的指令': newAliasInput.trim(),
+  }, {
+    enabled: isEditingAliases,
+    baseline: { '觸發指令': selectedRule?.catalogAliases ?? [], '尚未加入的指令': '' },
+    busy: aliasSaveBusy,
+    save: editingAliases.length && !newAliasInput.trim() ? handleSaveAliases : undefined,
+    discard: closeAliasEditor,
+  });
+
+  function closeAliasEditor() {
     setIsEditingAliases(false);
     setAliasEditError(null);
     setNewAliasInput('');
+  }
+
+  const selectRule = (routeKey: string) => {
+    if (selectedRule?.routeKey === routeKey) return;
+    requestLeave(() => { setSelectedRouteKey(routeKey); closeAliasEditor(); });
   };
 
   const startEditing = () => {
@@ -243,8 +259,8 @@ export const AiEventStudio: React.FC = () => {
     setAliasEditError(null);
   };
 
-  const handleSaveAliases = async () => {
-    if (!selectedRule) return;
+  async function handleSaveAliases() {
+    if (!selectedRule || aliasSaveBusy) return;
     if (editingAliases.length === 0) {
       setAliasEditError('至少需保留一個觸發指令');
       return;
@@ -281,7 +297,7 @@ export const AiEventStudio: React.FC = () => {
     } finally {
       setAliasSaveBusy(false);
     }
-  };
+  }
 
   const handleResetAliases = async () => {
     if (!selectedRule) return;
@@ -350,7 +366,7 @@ export const AiEventStudio: React.FC = () => {
   };
 
   return (
-    <div className="ai-studio-container studio-guidance-layout">
+    <div className="ai-studio-container studio-guidance-layout" ref={aliasGuard}>
       <aside className="ai-studio-sidebar">
         <div className="ai-sidebar-top">
           <h3><Bot aria-hidden="true" />聊天室觸發指令</h3>
@@ -567,10 +583,7 @@ export const AiEventStudio: React.FC = () => {
                     type="button"
                     className="line-secondary-btn"
                     disabled={aliasSaveBusy}
-                    onClick={() => {
-                      setIsEditingAliases(false);
-                      setAliasEditError(null);
-                    }}
+                    onClick={() => requestLeave(closeAliasEditor)}
                   >
                     取消
                   </button>

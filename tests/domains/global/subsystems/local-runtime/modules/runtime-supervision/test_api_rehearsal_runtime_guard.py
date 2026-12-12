@@ -2,30 +2,75 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
+import logging
+from contextlib import nullcontext
+
+import pytest
+from fastapi.testclient import TestClient
 
 from api import main
 
 
-def test_api_lifespan_runs_bounded_seeds_then_validates_runtime_without_workers(monkeypatch) -> None:
-    from api.dependencies import knowledge_retrieval
+@pytest.mark.parametrize(
+    ("failures", "nas_calls"),
+    [
+        ((), ["connect", "initialize", "close"]),
+        (("connect",), ["connect"]),
+        (("initialize",), ["connect", "initialize", "close"]),
+        (("close",), ["connect", "initialize", "close"]),
+        (("initialize", "close"), ["connect", "initialize", "close"]),
+    ],
+    ids=["healthy", "connect", "initialize", "close", "initialize-and-close"],
+)
+def test_api_lifespan_keeps_health_live_and_reports_nas_startup_phase(
+    monkeypatch, caplog, failures, nas_calls,
+) -> None:
+    from api.dependencies import knowledge_retrieval, registration_runtime
+    from infrastructure.mysql import mysql_adapter, nas_mutations
 
     calls: list[str] = []
+
+    def stage(phase):
+        calls.append(phase)
+        if phase in failures:
+            raise OSError("synthetic startup exception detail")
+
+    class Connection:
+        def close(self):
+            stage("close")
+
+    connection = Connection()
+
+    def connect():
+        stage("connect")
+        return connection
+
+    def initialize(open_connection):
+        assert open_connection is connection
+        stage("initialize")
+
+    monkeypatch.setattr(mysql_adapter, "get_connection", connect)
+    monkeypatch.setattr(nas_mutations, "ensure_nas_procedures", initialize)
+    monkeypatch.setattr(mysql_adapter, "close_connection_pools", lambda: calls.append("pools_closed"))
+    monkeypatch.setattr(registration_runtime, "registration_maintenance_runtime", nullcontext)
     monkeypatch.setattr(knowledge_retrieval, "ensure_builtin_knowledge_catalog", lambda: calls.append("knowledge_seed"))
     monkeypatch.setattr(main, "ensure_development_line_configuration", lambda: calls.append("line_seed"))
     monkeypatch.setattr(main, "line_webhook_runtime_mode", lambda: calls.append("validated"))
 
-    async def exercise_lifespan() -> None:
-        async with main.lifespan(main.app):
-            calls.append("running")
+    caplog.set_level(logging.WARNING, logger="uvicorn.error")
+    with TestClient(main.app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["data"] == {"status": "healthy", "service": "Labor Union API"}
+        calls.append("running")
 
-    asyncio.run(exercise_lifespan())
-
-    assert calls == ["knowledge_seed", "line_seed", "validated", "running"]
-
-
-import pytest
+    assert calls == [*nas_calls, "knowledge_seed", "line_seed", "validated", "running", "pools_closed"]
+    records = [
+        record.getMessage() for record in caplog.records
+        if record.name == "uvicorn.error" and record.levelno >= logging.WARNING
+    ]
+    assert records == [f"NAS procedure startup failed phase={phase} error_type=OSError" for phase in failures]
 
 
 def test_api_main_has_no_embedded_worker_startup() -> None:

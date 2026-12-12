@@ -22,7 +22,7 @@ export const LineFaqStudioPage: React.FC = () => {
       </ManagementPageHeader>
 
       <nav className="line-hub-section-tabs" aria-label="LINE 常見問答功能">
-        <button type="button" className={activeTab === 'qa' ? 'active' : ''} aria-current={activeTab === 'qa' ? 'page' : undefined} onClick={() => requestLeave(() => setActiveTab('qa'))}>
+        <button type="button" className={activeTab === 'qa' ? 'active' : ''} aria-current={activeTab === 'qa' ? 'page' : undefined} onClick={() => { if (activeTab !== 'qa') requestLeave(() => setActiveTab('qa')); }}>
           <BookOpenText aria-hidden="true" />常見問答題庫
         </button>
         <button type="button" className={activeTab === 'layout' ? 'active' : ''} aria-current={activeTab === 'layout' ? 'page' : undefined} onClick={() => { if (activeTab !== 'layout') requestLeave(() => setActiveTab('layout')); }}>

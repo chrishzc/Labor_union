@@ -229,3 +229,31 @@ describe('Rich Menu publication actions', () => {
   });
 
 });
+
+it('FLS-L02: a 503 reports delivery as unconfirmed without exposing an internal detail', async () => {
+  sessionClient.setSession('synthetic-session', {
+    id: 7, username: 'synthetic-admin', display_name: '測試帳號', role: 'system_admin',
+    capabilities: ['line.menu.publish'], is_root: true, access_control_version: 1,
+  });
+  const preview = vi.fn().mockResolvedValue({ preview_id: 40, config_revision: '7', config_fingerprint: FINGERPRINT });
+  const publish = vi.fn().mockRejectedValue(new LineRichMenuPublicationError('unavailable', 'synthetic_code', 'SYNTHETIC_INTERNAL_DETAIL', 503));
+  render(<LineRichMenuPublicationActions selectedMenu={{ id: 'test-menu', name: '測試選單' }} client={{ preview, publish, retry: vi.fn() }} />);
+  fireEvent.click(screen.getByRole('button', { name: '發布至 LINE' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('尚無法確認是否已排入發布');
+  expect(screen.queryByText(/synthetic_code|SYNTHETIC_INTERNAL_DETAIL|選單發布：已排入/)).not.toBeInTheDocument();
+  expect(publish).toHaveBeenCalledTimes(1);
+});
+
+it('FLS-L02: a failed read-only preview reports that no publication was submitted', async () => {
+  sessionClient.setSession('synthetic-session', {
+    id: 7, username: 'synthetic-admin', display_name: '測試帳號', role: 'system_admin',
+    capabilities: ['line.menu.publish'], is_root: true, access_control_version: 1,
+  });
+  const preview = vi.fn().mockRejectedValue(new LineRichMenuPublicationError('unavailable', 'synthetic_code', 'SYNTHETIC_INTERNAL_DETAIL', 503));
+  const publish = vi.fn();
+  render(<LineRichMenuPublicationActions selectedMenu={{ id: 'test-menu', name: '測試選單' }} client={{ preview, publish, retry: vi.fn() }} />);
+  fireEvent.click(screen.getByRole('button', { name: '發布至 LINE' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('尚未送出發布');
+  expect(screen.queryByText(/synthetic_code|SYNTHETIC_INTERNAL_DETAIL/)).not.toBeInTheDocument();
+  expect(publish).not.toHaveBeenCalled();
+});

@@ -232,7 +232,9 @@ export const FinancePage: React.FC = () => {
       });
     } catch (error) {
       setOpenAccountingNotice({
-        message: error instanceof ApiHttpError ? extractErrorMessage(error) : '無法確認帳務整理是否完成。現有資料仍保留，請稍後重新查詢。',
+        message: error instanceof ApiHttpError && error.status >= 400 && error.status < 500 && error.status !== 408
+          ? extractErrorMessage(error)
+          : '無法確認帳務整理是否完成。請稍後重新查詢目前帳務。',
         error: true,
       });
     } finally {

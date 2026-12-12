@@ -537,7 +537,11 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
         <div className="qa-catalog-actions">
           <details className="studio-more-actions">
             <summary className="line-secondary-btn">更多操作<ChevronDown aria-hidden="true" /></summary>
-            <div className="studio-action-menu">
+            <div className="studio-action-menu" onClick={event => {
+              if (!(event.target instanceof Element) || !event.target.closest('button:not(:disabled)')) return;
+              const menu = event.currentTarget.closest('details');
+              if (menu) { menu.open = false; menu.querySelector('summary')?.focus(); }
+            }}>
               <button type="button" disabled={operationPending} onClick={() => void importBuiltinCatalog()}><Download aria-hidden="true" />匯入／補齊內建 54 題</button>
               <button type="button" disabled={operationPending || publishedCount === 0} onClick={() => void requestIndex()}><SearchCheck aria-hidden="true" />更新問答搜尋資料</button>
               <button type="button" disabled={operationPending || readStatus === 'loading'} onClick={() => void loadState()}><RefreshCw aria-hidden="true" />重新整理</button>

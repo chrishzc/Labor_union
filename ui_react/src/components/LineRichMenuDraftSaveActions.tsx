@@ -98,7 +98,9 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
       if (!controller.signal.aborted) { setFailed(true); setMessage(error instanceof Error ? error.message : '草稿儲存或重新載入失敗，請查詢目前版本後再試。'); }
     } finally { finish(controller); }
   };
-  useUnsavedDraft('圖文選單草稿', { '變更內容': changedFields(draft.definition, definition), '原因': reason }, { baseline: { '變更內容': [], '原因': '' }, busy });
+  const changes = changedFields(draft.definition, definition);
+  useUnsavedDraft('圖文選單草稿', { '變更內容': dirty && !changes.length ? ['選單定義已變更'] : changes, '原因': reason }, { baseline: { '變更內容': [], '原因': '' }, busy, save: dirty ? apply : undefined,
+    discard: () => { onCancel(); setMessage(null); setReason(''); } });
 
 
   return <>

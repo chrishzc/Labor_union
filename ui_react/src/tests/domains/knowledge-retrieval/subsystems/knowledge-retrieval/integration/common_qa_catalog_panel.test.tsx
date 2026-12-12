@@ -1,6 +1,8 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { UnsavedChangesProvider } from '../../../../../../components/UnsavedChanges';
+import { LineFaqStudioPage } from '../../../../../../pages/line_management/LineFaqStudioPage';
 import { CommonQaCatalogPanel } from '../../../../../../pages/line_management/CommonQaCatalogPanel';
 
 
@@ -157,8 +159,11 @@ describe('正式 Knowledge QA 管理 panel', () => {
     fireEvent.change(screen.getByLabelText('標準回答'), { target: { value: '尚未儲存的答案' } });
 
     catalog = items.slice(1);
-    fireEvent.click(screen.getByText('更多操作'));
+    const summary = screen.getByText('更多操作');
+    fireEvent.click(summary);
     fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
+    expect(summary.closest('details')).not.toHaveAttribute('open');
+    expect(summary).toHaveFocus();
 
     expect(await screen.findByText(/清單已找不到這則問答/)).toBeInTheDocument();
     const heading = screen.getByRole('heading', { name: '編輯問答（QA-001）' });
@@ -322,4 +327,19 @@ describe('正式 Knowledge QA 管理 panel', () => {
     const publish = requests.mock.calls.find(([url]) => String(url).endsWith('/knowledge/items/7/publish'));
     expect(JSON.parse(String(publish?.[1]?.body)).expected_version).toBe(1);
   });
+});
+
+it('FLS-M03: clicking the current FAQ tab keeps a dirty draft open without a leave prompt', async () => {
+  try {
+    mockKnowledgeApi();
+    render(<UnsavedChangesProvider><LineFaqStudioPage /></UnsavedChangesProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: '編輯問答：QA-001 的標準問題' }));
+    const input = screen.getByLabelText('標準回答');
+    fireEvent.change(input, { target: { value: '隔離測試草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '常見問答題庫' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(input).toHaveValue('隔離測試草稿');
+    fireEvent.click(screen.getByRole('button', { name: 'LINE 聊天室版面' }));
+    expect(await screen.findByRole('dialog')).toBeVisible();
+  } finally { vi.restoreAllMocks(); }
 });

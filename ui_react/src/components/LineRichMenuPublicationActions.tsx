@@ -53,8 +53,12 @@ function uniqueOperationIdentity(prefix: string): string {
   return `${prefix}-${suffix}`;
 }
 
-function displayError(error: unknown): string {
+function displayError(error: unknown, phase: 'preview' | 'submit'): string {
+  const unavailable = phase === 'submit'
+    ? '發布服務暫時無法使用，尚無法確認是否已排入發布。請先重新查詢目前狀態。'
+    : '目前無法檢查發布條件，尚未送出發布。請稍後再試。';
   if (error instanceof LineRichMenuPublicationError) {
+    if (error.status === undefined || error.status >= 500 || error.status === 408) return unavailable;
     if (error.category === 'forbidden') {
       return '目前登入狀態不能排入發布工作；本機免驗證模式不可發布，其他情況請重新登入已啟用的內部使用者帳號。';
     }
@@ -63,7 +67,7 @@ function displayError(error: unknown): string {
     }
     return `${error.code}：${error.message}`;
   }
-  return error instanceof Error ? error.message : 'Rich Menu 發布操作失敗，請重新查詢後再試。';
+  return unavailable;
 }
 
 export const LineRichMenuPublicationActions: React.FC<LineRichMenuPublicationActionsProps> = ({
@@ -109,6 +113,7 @@ export const LineRichMenuPublicationActions: React.FC<LineRichMenuPublicationAct
     setPublishState('loading');
     setReceipt(null);
     setErrorMessage(null);
+    let phase: 'preview' | 'submit' = 'preview';
     try {
       const signature = JSON.stringify([selectedMenu.id, effectiveReason]);
       if (publishIntent.current?.signature !== signature) {
@@ -120,6 +125,7 @@ export const LineRichMenuPublicationActions: React.FC<LineRichMenuPublicationAct
           correlation_id: uniqueOperationIdentity('line-rich-menu-publish-corr'),
         } };
       }
+      phase = 'submit';
       const result = await client.publish(selectedMenu.id, publishIntent.current.command, { signal: controller.signal });
 
       if (controller.signal.aborted) return;
@@ -133,7 +139,7 @@ export const LineRichMenuPublicationActions: React.FC<LineRichMenuPublicationAct
 
       if (error instanceof LineRichMenuPublicationError && error.category === 'conflict') publishIntent.current = null;
       setPublishState('error');
-      setErrorMessage(displayError(error));
+      setErrorMessage(displayError(error, phase));
     }
   };
 
@@ -164,7 +170,7 @@ export const LineRichMenuPublicationActions: React.FC<LineRichMenuPublicationAct
     } catch (error) {
       if (controller.signal.aborted) return;
       setRetryState('error');
-      setErrorMessage(displayError(error));
+      setErrorMessage(displayError(error, 'submit'));
     }
   };
 

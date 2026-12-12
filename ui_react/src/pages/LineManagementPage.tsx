@@ -349,6 +349,9 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
     setParam('tab', activeTab, scope === 'service' ? 'binding' : '');
     params.delete('rich');
     params.delete('rich_page');
+    if (activeTab !== 'liff') {
+      ['asset', 'role', 'q', 'type'].forEach(key => params.delete(key));
+    }
     setParam('rule_q', notificationRuleSearch, '');
     setParam('message', notificationMessageId ?? '', '');
     if (activeTab === 'push_queue') {
@@ -677,9 +680,17 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
                     aria-pressed={activeMenu?.id === menu.id}
                     disabled={richMenuBusy}
                     onClick={() => {
-                      setSelectedMenuId(menu.id);
-                      setActiveSimLiff(null);
-                      setSimChatMessages([]);
+                      if (activeMenu?.id === menu.id) return;
+                      const targetLock = richMenuDraftSnapshot?.publication_locks.find(lock =>
+                        lock.menu_definition_id === menu.id && lock.configuration_revision === richMenuDraftSnapshot.revision
+                      );
+                      const select = () => {
+                        setSelectedMenuId(menu.id);
+                        setActiveSimLiff(null);
+                        setSimChatMessages([]);
+                      };
+                      if (targetLock?.state === 'editable' || targetLock?.state === 'published') select();
+                      else requestLeave(select);
                     }}
                   >
                     {menu.audienceRoleLabel}
