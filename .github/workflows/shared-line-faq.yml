@@ -22,7 +22,6 @@ on:
       - 'infrastructure/knowledge/**'
       - 'infrastructure/mysql/knowledge_retrieval*.py'
       - 'infrastructure/mysql/line_configuration_publication_repository.py'
-      - 'line/static/service_help.html'
       - 'scripts/backfill_shared_line_faq.py'
       - 'scripts/nas_database_maintenance.py'
       - 'api/dependencies/line_worker_operation.py'
