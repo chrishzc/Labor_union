@@ -243,6 +243,7 @@ class StaffPayoutReopenFact:
     source_payout_event_identity: str
     succeeded: bool = True
     blocking_anomalies: tuple[str, ...] = ()
+    source_bank_amount: MoneyNTD | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.identity, "payout reopen fact identity")
@@ -253,6 +254,8 @@ class StaffPayoutReopenFact:
         )
         require_positive_integer(self.staff_id, "payout reopen staff id")
         _require_positive_money(self.amount, "payout reopen amount")
+        if self.source_bank_amount is not None:
+            _require_positive_money(self.source_bank_amount, "source payout bank amount")
         if self.event_type is StaffPayoutEventType.PAYOUT:
             raise ValueError("staff_payout_reversal_invalid")
         if not isinstance(self.succeeded, bool):
@@ -374,7 +377,10 @@ def _build_exact_payout(staff_id, ordered_banks, ordered_payables):
             transfer_fee=MoneyNTD(0),
         )
     else:
-        allocations = _allocate_settlement(ordered_banks, ordered_payables)
+        allocations = _allocate(
+            ordered_banks, ordered_payables, use_remaining_balance=True,
+            first_bank_transfer_fee=diff,
+        )
         candidate = _payout_candidate(
             staff_id,
             bank_total,
@@ -386,21 +392,6 @@ def _build_exact_payout(staff_id, ordered_banks, ordered_payables):
     if bank_total.amount + diff < sum(project_staff_payable(item).balance.amount for item in ordered_payables):
         return replace(candidate, resulting_status=StaffPayableStatus.PARTIALLY_PAID)
     return candidate
-
-
-def _allocate_settlement(ordered_banks, ordered_payables):
-    allocations = []
-    primary_bank = ordered_banks[0]
-    for payable in ordered_payables:
-        amount = _allocatable_amount(payable, True)
-        allocations.append(
-            StaffPayoutAllocation(
-                primary_bank.identity,
-                payable.obligation_identity,
-                MoneyNTD(amount),
-            )
-        )
-    return tuple(allocations)
 
 
 def _build_difference_payout(staff_id, ordered_banks, ordered_payables, mode):
@@ -561,9 +552,12 @@ def _is_matching_primary_account(account, account_identity) -> bool:
     )
 
 
-def _allocate(bank_facts, payable_facts, *, use_remaining_balance=False) -> tuple[StaffPayoutAllocation, ...]:
+def _allocate(
+    bank_facts, payable_facts, *, use_remaining_balance=False, first_bank_transfer_fee=0,
+) -> tuple[StaffPayoutAllocation, ...]:
     allocations: list[StaffPayoutAllocation] = []
     remaining_banks = [[item, item.amount.amount] for item in bank_facts]
+    remaining_banks[0][1] += first_bank_transfer_fee
     remaining_payables = [[item, _allocatable_amount(item, use_remaining_balance)] for item in payable_facts]
     while remaining_banks and remaining_payables:
         allocation, amount = _next_allocation(remaining_banks, remaining_payables)
@@ -722,6 +716,12 @@ def _validate_reopen_total(reopen_fact, links) -> None:
     allocated_total = MoneyNTD(
         sum(item.allocated_amount.amount for item in links)
     )
+    if reopen_fact.event_type is StaffPayoutEventType.RETURN and reopen_fact.source_bank_amount is not None:
+        if reopen_fact.amount == reopen_fact.source_bank_amount and is_within_staff_payout_transfer_fee_limit(
+            allocated_total.amount, reopen_fact.source_bank_amount.amount,
+        ):
+            return
+        raise ValueError("staff_payout_reversal_invalid")
     if allocated_total != reopen_fact.amount:
         raise ValueError("staff_payout_reversal_invalid")
 
