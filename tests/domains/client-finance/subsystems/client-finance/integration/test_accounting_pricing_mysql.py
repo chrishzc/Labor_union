@@ -588,6 +588,67 @@ def test_historical_accounting_preserves_refund_and_refund_reversal_kinds(databa
         connection.close()
 
 
+def test_historical_accounting_monthly_cash_counts_customer_refund_return_through_mysql(database):
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    case_no = "history-refund-bank-return-" + uuid4().hex[:12]
+    seed_historical_accounting_case(case_no, "補助市民", 80, 120)
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            # Persist the same source/lineage shape as the refund-return and generic reversal writers.
+            def bank_row(direction, credit, debit, day):
+                cursor.execute(
+                    "INSERT INTO finance_import_rows"
+                    "(dedup_fingerprint,format_id,transaction_date,credit,debit,direction,bank_references,warnings,raw_payload,reconciliation_status) "
+                    "VALUES(%s,'sinopac',%s,%s,%s,%s,'{}','[]','{}','reconciled')",
+                    (uuid4().hex + uuid4().hex, day, credit, debit, direction),
+                )
+                return cursor.lastrowid
+
+            def entry(entry_type, amount, day, bank_id, target=None):
+                key = case_no + ":" + day
+                cursor.execute(
+                    "INSERT INTO client_ledger_entries"
+                    "(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,reconciliation_reference,idempotency_key,actor,reason,reversal_of_entry_id) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,%s,'synthetic','monthly refund return case',%s)",
+                    (case_no, bank_id, entry_type, amount, day, key, key, target),
+                )
+                return cursor.lastrowid
+
+            refund_bank = bank_row("outgoing", 0, 400, "2032-02-01")
+            return_bank = bank_row("incoming", 400, 0, "2032-02-02")
+            refund = entry("refund", 400, "2032-02-01", refund_bank)
+            entry("refund_reversal", 400, "2032-02-02", return_bank, refund)
+            ledger_only = entry("refund", 900, "2032-02-03", None)
+            entry("refund_reversal", 900, "2032-02-04", None, ledger_only)
+        connection.commit()
+
+        source = MySqlMonthlyAccountingSource(connection)
+
+        class ThisCaseSource(MySqlMonthlyAccountingSource):
+            def case_categories(self):
+                return {case_no: "subsidy"}
+
+            def reporting_cases(self, start, end):
+                return ()
+
+            def prior_receivable_cases(self, before):
+                return ()
+
+        query = MonthlyAccountingQuery(ThisCaseSource(connection), lambda _: pytest.fail("no due rows in this case"))
+        monthly = query.query("2032-02", "2032-02", "subsidy", today=date(2032, 2, 28)).rows[0]
+        assert monthly.cash_in_ntd == monthly.cash_out_ntd == 400
+        assert monthly.cash_by_flow is not None and monthly.cash_by_flow["RS"] == 0
+        assert {fact.identity for fact in monthly.bank_facts} == {f"bank:{refund_bank}", f"bank:{return_bank}"}
+        assert {fact.identity: fact.cash_flow for fact in source.case_bank_facts(case_no)} == {
+            f"bank:{refund_bank}": "RS", f"bank:{return_bank}": None,
+        }
+    finally:
+        connection.close()
+
+
 def test_historical_accounting_keeps_over_refund_and_recovery_collection_in_their_formal_grains(database):
     from infrastructure.mysql.client_payments_query_repository import query_case_accounting
 
