@@ -267,6 +267,11 @@ jobs:
         run: >-
           python -m pytest -q
           tests/domains/global/subsystems/local-runtime/modules/no-auth-development-launch/test_no_auth_source_runtime.py::test_no_auth_launchers_keep_api_and_vite_on_loopback
+      - name: Verify retired entry cleanup and mounted API routes
+        run: >-
+          python -m pytest -vv
+          tests/test_retired_entry_cleanup.py
+          tests/test_production_module_caller_graph.py::test_every_api_route_module_is_mounted_by_the_application
       - name: Verify retired standalone migration entrypoints
         run: python -m unittest discover -s tests -p test_migrate_admin_capability_grants_schema.py
       - name: Verify validation schema manifest
