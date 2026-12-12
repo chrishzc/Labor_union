@@ -192,7 +192,7 @@ describe('Data Import simple result flows', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('keeps automatic confirmation and the original command when switching import tabs', async () => {
+  it('OPS-B2-M04：未明匯入只保護本分頁，其他分頁能選檔，原命令確認沿用相同識別', async () => {
     vi.mocked(clientBeClassWorkbookPreviewClient.apply).mockRejectedValueOnce(new ClientBeClassWorkbookApplyError('client_beclass_workbook_coordinator_lock_timeout', '等待鎖逾時', true, 503));
     render(<DataImportPage />);
     const card = await selectWorkbook('客戶 BeClass', '選擇客戶 BeClass Workbook', 'client-beclass');
@@ -201,7 +201,7 @@ describe('Data Import simple result flows', () => {
       expect(within(card).queryByLabelText('我已核對檔案名稱與預覽筆數')).not.toBeInTheDocument();
       await act(async () => { fireEvent.click(within(card).getByRole('button', { name: '匯入' })); });
       fireEvent.click(screen.getByRole('button', { name: '歷史訂單' }));
-      expect(screen.getByLabelText('選擇歷史訂單 Workbook')).toBeDisabled();
+      expect(screen.getByLabelText('選擇歷史訂單 Workbook')).toBeEnabled();
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       fireEvent.click(screen.getByRole('button', { name: '客戶 BeClass' }));
       expect(screen.getByText('匯入結果')).toBeInTheDocument();
@@ -346,7 +346,25 @@ describe('Data Import simple result flows', () => {
     expect(within(card).queryByText(/需檢查|問題列|第.*列/)).not.toBeInTheDocument();
   });
 
-  it('shows the blocked BeClass row and the available pairing in the same preview', async () => {
+  it('OPS-B2-M03：切換有待匯入檔案的分頁可取消或捨棄，捨棄才清空原選檔', async () => {
+    render(<UnsavedChangesProvider><DataImportPage /></UnsavedChangesProvider>);
+    const current = 'HCM 案件';
+    const next = '客戶 BeClass';
+    fireEvent.change(screen.getByLabelText('選擇 HCM Current Workbook'), { target: { files: [workbook('synthetic-a')] } });
+    expect(screen.getByText('import.xlsx')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: next }));
+    fireEvent.click(await screen.findByRole('button', { name: '繼續編輯' }));
+    expect(screen.getByRole('button', { name: current })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('import.xlsx')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: next }));
+    fireEvent.click(await screen.findByRole('button', { name: '捨棄變更並離開' }));
+    expect(screen.getByRole('button', { name: next })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: current }));
+    expect(screen.getByText('未選擇任何檔案')).toBeInTheDocument();
+    expect(screen.queryByText('import.xlsx')).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])('OPS-B2-L01：BeClass 人工配對失敗控制 %s，明確失敗不留下空白預覽', async fail => {
     vi.mocked(clientBeClassWorkbookPreviewClient.preview).mockResolvedValueOnce({
       source_content_digest: digest, sheet_identity: identity, source_row_count: 2,
       create_count: 0, review_required_count: 0, existing_conflict_count: 1,
@@ -372,8 +390,43 @@ describe('Data Import simple result flows', () => {
     expect(within(details).getByText('BC-BLOCKED')).toBeInTheDocument();
     expect(within(details).getByText('此案件已有 BeClass 人工補登資料')).toBeInTheDocument();
     expect(within(details).queryByText('BC-PENDING')).not.toBeInTheDocument();
-    expect(within(card).getByRole('button', { name: '開啟人工配對' })).toBeEnabled();
-    expect(clientBeClassWorkbookPreviewClient.apply).not.toHaveBeenCalled();
+    fireEvent.click(within(card).getByRole('button', { name: '開啟人工配對' }));
+    expect(await screen.findByRole('dialog', { name: '客戶 BeClass 人工配對' })).toBeInTheDocument();
+    if (!fail) {
+      fireEvent.click(screen.getByRole('button', { name: '關閉配對抽屜' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(clientBeClassWorkbookPreviewClient.apply).not.toHaveBeenCalled();
+      return;
+    }
+    vi.mocked(clientBeClassWorkbookPreviewClient.apply).mockRejectedValueOnce(new ClientBeClassWorkbookApplyError('client_beclass_workbook_pairing_stale', '配對資料已變更。', false, 409));
+    fireEvent.click(screen.getByRole('button', { name: '捨棄 Excel 第 3 列' }));
+    fireEvent.click(screen.getByRole('button', { name: '檢查配對' }));
+    fireEvent.click(screen.getByRole('button', { name: '確認匯入' }));
+    await within(card).findByRole('alert');
+    expect(within(card).queryByRole('region', { name: '預覽結果' })).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: '重新預覽' })).toBeEnabled();
+    expect(clientBeClassWorkbookPreviewClient.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('OPS-B2-L02：選取後清空原生欄位，React 仍保留工作簿，可再選同名新檔案', async () => {
+    render(<DataImportPage />);
+    fireEvent.click(screen.getByRole('button', { name: '客戶 BeClass' }));
+    const input = screen.getByLabelText('選擇客戶 BeClass Workbook') as HTMLInputElement;
+    const reset = vi.spyOn(input, 'value', 'set');
+    const first = workbook('synthetic-first');
+    const second = workbook('synthetic-second');
+    const snapshots = vi.spyOn(ClientBeClassWorkbookSnapshot, 'fromFile');
+    fireEvent.change(input, { target: { files: [first] } });
+    expect(reset).toHaveBeenCalledWith('');
+    expect(screen.getByText('import.xlsx')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '匯入' }));
+    await screen.findByText('匯入結果');
+    fireEvent.change(input, { target: { files: [second] } });
+    expect(reset).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: '匯入' }));
+    await waitFor(() => expect(snapshots).toHaveBeenNthCalledWith(2, second));
+    expect(snapshots).toHaveBeenNthCalledWith(1, first);
+    await screen.findByText('匯入結果');
   });
 
   it('keeps one operation identity and file lock while allowing navigation for an unknown result', async () => {

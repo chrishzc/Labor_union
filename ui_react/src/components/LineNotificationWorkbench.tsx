@@ -120,6 +120,19 @@ function readableRuleName(rule: LineNotificationRuleModel): string {
   return name !== rule.id ? name.replace(/^M\d+：/, '') : rule.eventLabel !== rule.eventCode ? rule.eventLabel : '通知內容';
 }
 
+const INVALID_COPY = '卡片文案格式不正確。請修正原內容後再儲存。';
+function parseCardCopy(content: string): Record<string, string> | null {
+  try {
+    const value: unknown = JSON.parse(content);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const entries = Object.entries(value);
+    return entries.every(([, text]) => typeof text === 'string')
+      ? Object.assign(Object.create(null) as Record<string, string>, Object.fromEntries(entries)) : null;
+  } catch {
+    return null;
+  }
+}
+
 export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
   configuration = lineConfigurationQueryClient,
   templates = lineNotificationTemplateClient,
@@ -144,6 +157,7 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<NotificationEntry | null>(null);
   const [content, setContent] = useState('');
+  const cardValues = selected?.data?.fields?.length ? parseCardCopy(content) : undefined;
   const saveValidation = useSaveValidation();
   const saveFieldRef = useValidationRef<HTMLTextAreaElement>(null);
   const [saving, setSaving] = useState(false);
@@ -289,9 +303,10 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
 
   const save = async () => {
     if (!selected?.data || !contentDirty || saving) return;
+    if (cardValues === null) { setSaveError(INVALID_COPY); return; }
     if (!saveValidation.validate([{ value: content, label: '通知內容', ref: saveFieldRef }])) return;
-    if (selected.data.fields?.length) {
-      const values = JSON.parse(content) as Record<string, string>;
+    if (cardValues && selected.data.fields) {
+      const values = cardValues;
       const invalid = selected.data.fields.find(field => (!field.optional && !values[field.id]?.trim()) || (values[field.id]?.length ?? 0) > field.max_length);
       if (invalid) {
         window.requestAnimationFrame(() => {
@@ -345,7 +360,6 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
     setSelected(entry);
     setContent(entry.data?.content ?? '');
     setSaveError(null);
-    onSearchChange('');
   }, [selectedEntryId, entries, descriptors, builtinContents, loading, previewCatalogLoading]);
 
   const query = search.trim().toLowerCase();
@@ -365,7 +379,8 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
   if (otherEntries.length) sidebar.push({ id: 'other', label: '其他通知', stages: [{ label: '未歸入流程', entries: otherEntries }] });
   if (initialCategory === 'accounting') sidebar.push({ id: 'accounting', label: '帳務', stages: [{ label: '帳務範本', entries: allEntries.filter(entry => PAYMENT_REMINDER_MESSAGE_IDS.has(entry.id)) }] });
 
-  const selectedJourney = selected && sidebar.find(group => group.stages.some(stage => stage.entries.some(entry => entry.id === selected.id)));
+  const includesSelected = (group: SidebarJourney) => group.stages.some(stage => stage.entries.some(entry => entry.id === selected?.id));
+  const selectedJourney = selected && (sidebar.find(group => group.id === 'accounting' && includesSelected(group)) ?? sidebar.find(includesSelected));
   const selectedGroup = selectedJourney ? selectedJourney.id : null;
   const selectedStage = selectedJourney && selected ? selectedJourney.stages.findIndex(stage => stage.entries.some(entry => entry.id === selected.id)) : null;
   useEffect(() => {
@@ -433,11 +448,15 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
               </div>;
             })}</div>}
         </section>
-        {selected ? <LineMessagePreviewWorkspace key={selected.id} descriptor={descriptor} entryId={selected.id} content={selected.data ? content : undefined} client={previews}
+        {selected ? <LineMessagePreviewWorkspace key={selected.id} descriptor={descriptor} entryId={selected.id} content={selected.data && cardValues !== null ? content : undefined} client={previews}
           editor={<>
             <div className="notification-inline-title"><span>{formatOf(selected) === 'flex' ? '互動卡片' : '純文字'}</span><h3 ref={editorHeading} tabIndex={-1}>{selected.name}</h3><p>{selected.recipient}</p></div>
             {helperMenuAlternative && <button type="button" className="notification-text-button" disabled={saving} onClick={event => open(helperMenuAlternative, event.currentTarget)}>{previewOnly ? '返回小幫手選單文案' : '查看完工後選單公版'}</button>}
             {selected.error && !(selected.textEditingUnsupported && formatOf(selected) === 'flex') && <p className="notification-feedback error" role="alert">{selected.error}</p>}
+            {selected.kind === 'card' && selected.error && <button type="button" className="notification-button" onClick={() => {
+              setSelected({ ...selected, error: null });
+              setBuiltinContents(({ [selected.id]: _error, ...remaining }) => remaining);
+            }}>重試讀取此卡片</button>}
             {selected.textEditingUnsupported && formatOf(selected) === 'flex' && <p className="notification-help">此卡片使用結構化內容，請查看手機預覽。</p>}
             {selected.id === 'card-candidate-information-package' && <p className="notification-help">表格圖片由系統資料自動產生。這裡可編輯最後一張卡片的文案。</p>}
             {['card-customer-confirmation', 'card-candidate-information-1', 'card-candidate-information-2'].includes(selected.id) && <p className="notification-help">表格圖片由系統資料自動產生。這裡可編輯最後一張卡片的文案與按鈕名稱。</p>}
@@ -458,14 +477,14 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
               const entry = allEntries.find(item => item.id === flow.id);
               return entry && <button key={flow.id} type="button" aria-pressed={selected.id === flow.id} disabled={saving} onClick={event => open(entry, event.currentTarget)}>{flow.label}</button>;
             })}<span>不同流程的文案各自儲存</span></nav>}
-            {contentLoading && <p className="notification-feedback" role="status">正在載入訊息內容…</p>}{selected.data && !contentLoading ? <>{fields.length > 0 ? <LineCardCopyEditor fields={fields} content={content} variables={selected.data.variables} disabled={saving} bodyRef={saveFieldRef} onChange={value => { setContent(value); setSaveError(null); }} /> : <label className="notification-content-field" htmlFor="notification-message-content">{managed ? '通知說明文字' : '通知內容'}<textarea ref={saveFieldRef} aria-required="true" id="notification-message-content" rows={16} value={content} maxLength={5000} disabled={saving} onChange={event => { setContent(event.target.value); setSaveError(null); }} /></label>}{saveValidation.feedback}
+            {contentLoading && <p className="notification-feedback" role="status">正在載入訊息內容…</p>}{selected.data && !contentLoading ? <>{fields.length > 0 ? (cardValues ? <LineCardCopyEditor fields={fields} values={cardValues} variables={selected.data.variables} disabled={saving} bodyRef={saveFieldRef} onChange={value => { setContent(value); setSaveError(null); }} /> : <><p className="notification-feedback error" role="alert">{INVALID_COPY}</p><label className="notification-content-field">卡片文案原內容<textarea ref={saveFieldRef} aria-invalid="true" rows={8} value={content} disabled={saving} onChange={event => { setContent(event.target.value); setSaveError(null); }} /></label></>) : <label className="notification-content-field" htmlFor="notification-message-content">{managed ? '通知說明文字' : '通知內容'}<textarea ref={saveFieldRef} aria-required="true" id="notification-message-content" rows={16} value={content} maxLength={5000} disabled={saving} onChange={event => { setContent(event.target.value); setSaveError(null); }} /></label>}{saveValidation.feedback}
               {managed && <p className="notification-help">說明文字會用於新建立的通知。系統會自動帶入案件資料與互動按鈕。</p>}
               {fields.length === 0 && selected.data.variables.length > 0 && <p className="notification-help">系統會帶入這些變數的值 {selected.data.variables.map(variable => <code key={variable}>{`{${variable}}`}</code>)}</p>}
               {CANCELLATION_NOTICE_MESSAGE_IDS.has(selected.id) && <p className="notification-help">取消結算相關通知由工會人員於案件取消時在帳務頁手動預覽發送，系統於帳務結算時不會自動推播。</p>}
             </> : selected.kind === 'card' && !contentLoading && !selected.error && <p className="notification-help">這則訊息僅供預覽。</p>}
             {saveError && <p className="notification-feedback error" role="alert">{saveError}</p>}
           </>}
-          footer={<><button type="button" className="notification-button" disabled={saving} onClick={close}>取消</button>{selected.data && <><button type="button" className="notification-text-button" disabled={saving || !contentDirty} onClick={() => { setContent(selected.data!.content); setSaveError(null); }}>還原內容</button><button type="button" className="notification-button primary" disabled={saving || !contentDirty} onClick={() => void save()}>{saving ? '儲存中…' : '儲存內容'}</button></>}</>}
+          footer={<><button type="button" className="notification-button" disabled={saving} onClick={close}>取消</button>{selected.data && <><button type="button" className="notification-text-button" disabled={saving || !contentDirty} onClick={() => { setContent(selected.data!.content); setSaveError(null); }}>還原內容</button><button type="button" className="notification-button primary" disabled={saving || !contentDirty || cardValues === null} onClick={() => void save()}>{saving ? '儲存中…' : '儲存內容'}</button></>}</>}
         /> : <div className="notification-editor-placeholder"><MessageSquare /><h3>從左側選擇訊息</h3></div>}
       </div>
     </section>

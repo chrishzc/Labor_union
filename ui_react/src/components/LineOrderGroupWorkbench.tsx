@@ -163,7 +163,8 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
             <thead><tr><th scope="col">案件</th><th scope="col">客戶與月嫂</th><th scope="col">群組狀態</th><th scope="col">綁定與動態</th><th scope="col">操作</th></tr></thead>
             <tbody>{list.value.items.map((item, index) => {
               const currentAction = pendingAction?.caseNo === item.case_no ? pendingAction.action : null;
-              const deleteDescriptionId = `${actionDescriptionId}-${index}`;
+              const unbindDescriptionId = `${actionDescriptionId}-unbind-${index}`;
+              const deleteDescriptionId = `${actionDescriptionId}-delete-${index}`;
               const hasCustomer = item.members.some(member => member.role === 'customer');
               return (
                 <tr key={item.case_no} data-attention={item.status === 'attention'}>
@@ -196,14 +197,17 @@ export const LineOrderGroupWorkbench: FC<Props> = ({ client = lineOrderGroupQuer
                   <td className="order-group-actions-cell">
                     <div className="order-group-row-actions">
                       <button type="button" className="order-group-row-button" aria-label={`查看案件 ${item.case_no} 群組歷程`} disabled={pendingAction !== null} onClick={() => open(item.case_no)}>群組歷程</button>
-                      {item.can_unbind && <button type="button" className="order-group-row-button" disabled={pendingAction !== null} onClick={() => void applyGroupAction(item, 'unbind')}>
-                        {currentAction === 'unbind' ? '正在解除綁定…' : '解除群組綁定'}
-                      </button>}
+                      {item.can_unbind && <>
+                        <button type="button" className="order-group-row-button" aria-describedby={unbindDescriptionId} disabled={pendingAction !== null} onClick={() => void applyGroupAction(item, 'unbind')}>
+                          {currentAction === 'unbind' ? '正在解除綁定…' : '解除群組綁定'}
+                        </button>
+                        <small id={unbindDescriptionId}>舊群組將失去本案小幫手權限。案件與群組歷程保留。</small>
+                      </>}
                       {item.can_delete_history && <>
                         <button type="button" className="order-group-row-button order-group-danger-button" aria-describedby={deleteDescriptionId} disabled={pendingAction !== null} onClick={() => void applyGroupAction(item, 'delete-history')}>
                           {currentAction === 'delete-history' ? '正在刪除群組歷程…' : '永久刪除群組歷程'}
                         </button>
-                        <small id={deleteDescriptionId}>刪除本案全部群組歷程，刪除後無法復原。</small>
+                        <small id={deleteDescriptionId}>刪除本案的綁定、邀請及成員進出等群組歷程，刪除後無法復原。案件與 LINE 對話保留。</small>
                       </>}
                     </div>
                   </td>

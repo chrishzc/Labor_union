@@ -94,36 +94,33 @@ def test_line_ai_qa_catalog_crud_operations() -> None:
         assert all(item.id != "QA-001" for item in reloaded)
 
 
-def test_fastapi_qa_catalog_put_endpoint() -> None:
+def test_fastapi_file_qa_catalog_put_remains_retired(monkeypatch) -> None:
     from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import require_admin
     from api.main import app
-    from api.dependencies.admin_auth import require_line_configuration_reader
     from subsystems.access.authentication_session import AdminPrincipal
 
-    def mock_auth():
-        return AdminPrincipal(
-            id=1,
-            username="admin",
-            display_name="Admin",
-            role="system_admin",
-            is_root=True,
-        )
+    def authenticated_internal_user():
+        return AdminPrincipal(id=1, username="test-admin", display_name="Test Admin", role="system_admin")
 
-    app.dependency_overrides[require_line_configuration_reader] = mock_auth
-    try:
-        client = TestClient(app)
-        res = client.put(
-            "/api/v1/line/ai-events/qa-catalog/QA-001",
-            json={
-                "question": "如果和月嫂合作不適合，可以更換月嫂嗎？",
-                "answer": "目前指派的人員都是符合工會標準後才會推薦給媽媽。如果後續實際服務遇到問題，且經協調仍無法解決，會再依相關規定辦理服務人員更換。",
-                "category": "月嫂媒合",
-                "tag": "更換月嫂",
-                "aliases": ["可以換月嫂嗎？"],
-                "enabled": True,
-            },
-        )
-        assert res.status_code == 200, res.text
-        assert res.json()["data"]["id"] == "QA-001"
-    finally:
-        app.dependency_overrides.clear()
+    monkeypatch.setitem(app.dependency_overrides, require_admin, authenticated_internal_user)
+    correlation = "retired-file-qa-catalog"
+    result = TestClient(app).put(
+        "/api/v1/line/ai-events/qa-catalog/QA-001",
+        headers={"X-Correlation-ID": correlation},
+        json={
+            "question": "測試題目？",
+            "answer": "測試答案。",
+            "category": "測試分類",
+            "tag": "測試",
+            "aliases": ["測試別名"],
+            "enabled": True,
+        },
+    )
+
+    assert result.status_code == 410
+    error = result.json()["detail"]["error"]
+    assert error["code"] == "resource_retired"
+    assert error["category"] == "not_found"
+    assert error["correlation_id"] == result.headers["X-Correlation-ID"] == correlation

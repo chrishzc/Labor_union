@@ -254,6 +254,58 @@ describe('身分與授權精簡工作區', () => {
     expect(screen.getByRole('button', { name: '重新查詢綁定狀態' })).toBeEnabled();
     expect(document.body.textContent).not.toContain('private provider error');
   });
+  it('OPS-B2-H01：未知解除只鎖原角色，刷新與一次 404 不解鎖，晚到正式狀態不重送', async () => {
+    const api = client([binding, staff]);
+    const completed: LineIdentityBindingView = { ...binding, status: 'revocation_pending', version: 8, revocation_status: 'pending_menu_reset', revocation_request_id: 901 };
+    api.applyRevocation.mockRejectedValue(new LineIdentityClientError('TIMEOUT', 'test', { status: 503, outcomeUnknown: true }));
+    api.getBinding.mockResolvedValueOnce(binding)
+      .mockRejectedValueOnce(new LineIdentityClientError('NOT_FOUND', 'test', { status: 404 }))
+      .mockImplementationOnce(async () => {
+        api.listBindings.mockResolvedValue({ items: [completed, staff], total: 2, page: 1, page_size: 25 });
+        return completed;
+      });
+    render(<LineIdentityWorkbench client={api} />);
+    const original = async () => within(await screen.findByRole('row', { name: /測試客戶甲/ })).getByRole('button', { name: '解除綁定' });
+    fireEvent.click(await original());
+    fireEvent.click(within(await screen.findByRole('dialog', { name: '是否確認解除綁定？' })).getByRole('button', { name: '確認解除綁定' }));
+    const read = () => screen.getByRole('button', { name: '重新查詢綁定狀態' });
+    await screen.findByRole('alert');
+    expect(await original()).toBeDisabled();
+    expect(within(screen.getByRole('row', { name: /同帳號月嫂/ })).getByRole('button', { name: '解除綁定' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
+    expect(await original()).toBeDisabled();
+    for (let count = 1; count <= 2; count++) {
+      fireEvent.click(read());
+      await waitFor(() => expect(api.getBinding).toHaveBeenCalledTimes(count));
+      expect(await original()).toBeDisabled();
+    }
+    fireEvent.click(read());
+    await screen.findByText('訪客選單回復中');
+    expect(screen.queryByRole('button', { name: '重新查詢綁定狀態' })).not.toBeInTheDocument();
+    expect(api.applyRevocation).toHaveBeenCalledTimes(1);
+  });
+
+  it('OPS-B2-H02：未知審核可退出再重開，原版本不能重新寫，終態到達只顯示正式結果', async () => {
+    const api = { ...client(), deletePendingReview: vi.fn() };
+    api.applyReviewDecision.mockRejectedValue(new LineIdentityClientError('TIMEOUT', 'test', { status: 503, outcomeUnknown: true }));
+    api.getReview.mockResolvedValueOnce(review).mockResolvedValueOnce(review).mockResolvedValue({ ...review, status: 'approved', version: 4 });
+    render(<LineIdentityWorkbench client={api} />);
+    fireEvent.click(screen.getByRole('tab', { name: /待審核/ }));
+    const open = () => screen.findByRole('button', { name: '審核審核對象甲的綁定申請' });
+    fireEvent.click(await open());
+    fireEvent.click(await screen.findByRole('radio', { name: '核准' }));
+    await confirmReason('審核原因（選填）', '已核對');
+    fireEvent.click(await screen.findByRole('button', { name: '重新查詢審核結果' }));
+    await screen.findByText(/目前仍無法確認這筆審核/);
+    expect(screen.queryByRole('button', { name: '提交審核決定' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '關閉審核明細' }));
+    expect(screen.queryByRole('button', { name: '刪除審核對象甲的待審核申請' })).not.toBeInTheDocument();
+    fireEvent.click(await open());
+    await screen.findByText('已核准');
+    expect(api.applyReviewDecision).toHaveBeenCalledTimes(1);
+    expect(api.deletePendingReview).not.toHaveBeenCalled();
+  });
+
   it('失敗列直接修復訪客選單，不開啟抽屜或要求原因', async () => {
     const failed: LineIdentityBindingView = { ...binding, status: 'revocation_pending', version: 8, revocation_status: 'menu_reset_failed', revocation_request_id: 901 };
     const api = client([failed]); api.getBinding.mockResolvedValue(failed);

@@ -759,7 +759,7 @@ describe('通知內容統一工作區', () => {
     const workspace = within(await screen.findByRole('region', { name: '通知內容設定' }));
     const field = await workspace.findByRole('textbox', { name: format === 'flex' ? '說明內容' : '通知內容' });
     const sidebar = screen.getByRole('region', { name: 'LINE 流程圖' });
-    expect(within(sidebar).getByRole('button', { name: '媒合到服務' })).toHaveAttribute('aria-expanded', 'true');
+    expect(within(sidebar).getByRole('button', { name: '帳務' })).toHaveAttribute('aria-expanded', 'true');
     expect(within(sidebar).getByRole('button', { pressed: true })).toHaveAttribute('data-notification-id', id);
     expect(workspace.getByRole('heading', { name: '通知與發送' })).toBeInTheDocument();
     expect(screen.queryByRole('button',{name:'發送設定'})).not.toBeInTheDocument();
@@ -777,6 +777,59 @@ describe('通知內容統一工作區', () => {
     }, expect.any(Object)));
     await screen.findByText('通知內容已儲存。');
     expect(clients.previews.subjects).not.toHaveBeenCalled();
+  });
+
+  it.each(['', '{未完成', 'null', '{"body":42}'])('OPS-B2-H03：保留無法編輯的 Flex 原值 %j，不提交，修正後才可儲存', async invalid => {
+    const clients = flowWorkbench();
+    const id = 'deposit-reminder';
+    const name = '訂金繳費提醒卡';
+    const template: LineNotificationTemplateData = {
+      rule_id: id, template_id: id, name, revision: 19, content: invalid,
+      variables: [], sample_preview: '公版範例',
+      fields: [{ id: 'body', label: '說明內容', content: '', max_length: 100, kind: 'body' }],
+    };
+    vi.mocked(clients.templates.get).mockResolvedValue(template);
+    vi.mocked(clients.templates.update).mockResolvedValue(template);
+    vi.mocked(clients.previews.catalog).mockResolvedValue(paymentDescriptors);
+    function Harness() {
+      const [search, setSearch] = useState(name);
+      const [selectedId, setSelectedId] = useState<string | null>(null);
+      return <UnsavedChangesProvider><LineNotificationWorkbench configuration={clients.configuration}
+        templates={clients.templates} previews={clients.previews} search={search} onSearchChange={setSearch}
+        selectedEntryId={selectedId ?? undefined} onSelectedEntryChange={setSelectedId} /></UnsavedChangesProvider>;
+    }
+    render(<Harness />);
+    fireEvent.click(await screen.findByRole('button', { name: `查看${name}內容` }));
+    const original = await screen.findByRole('textbox', { name: '卡片文案原內容' });
+    expect(original).toHaveValue(invalid);
+    expect(screen.getByText(/卡片文案格式不正確/)).toBeInTheDocument();
+    expect(screen.getByRole('searchbox')).toHaveValue(name);
+    expect(screen.getByRole('button', { name: '儲存內容' })).toBeDisabled();
+    expect(clients.templates.update).not.toHaveBeenCalled();
+    fireEvent.change(original, { target: { value: '{"body":"已修正內容"}' } });
+    expect(screen.getByRole('textbox', { name: '說明內容' })).toHaveValue('已修正內容');
+    fireEvent.click(screen.getByRole('button', { name: '儲存內容' }));
+    await waitFor(() => expect(clients.templates.update).toHaveBeenCalledExactlyOnceWith(id, { content: '{"body":"已修正內容"}', expected_revision: 19 }, expect.any(Object)));
+  });
+
+  it('OPS-B2-M09：卡片 503 可單卡重試，成功內容讀回後離開再開不重查', async () => {
+    const clients = contentWorkbench();
+    const id = 'deposit-reminder';
+    const name = '訂金繳費提醒卡';
+    const getOriginal = vi.mocked(clients.templates.get).getMockImplementation()!;
+    const getCard = vi.fn().mockRejectedValueOnce(new ApiHttpError(503, 'unavailable', 'test', true))
+      .mockResolvedValue({ rule_id: id, template_id: id, name, revision: 19, content: '恢復後卡片內容', variables: [], sample_preview: '' });
+    vi.mocked(clients.templates.get).mockImplementation((key, options) => key === id ? getCard() : getOriginal(key, options));
+    vi.mocked(clients.previews.catalog).mockResolvedValue([...(await clients.previews.catalog()), ...paymentDescriptors]);
+    render(<clients.Harness />);
+    fireEvent.change(await screen.findByRole('searchbox'), { target: { value: name } });
+    fireEvent.click(await screen.findByRole('button', { name: `查看${name}內容` }));
+    fireEvent.click(await screen.findByRole('button', { name: '重試讀取此卡片' }));
+    expect(await screen.findByRole('textbox', { name: '通知內容' })).toHaveValue('恢復後卡片內容');
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    fireEvent.click(await screen.findByRole('button', { name: `編輯${name}內容` }));
+    expect(await screen.findByRole('textbox', { name: '通知內容' })).toHaveValue('恢復後卡片內容');
+    expect(getCard).toHaveBeenCalledTimes(2);
   });
 
   it('依業務流程及步驟展開，隱藏已退役通知', async () => {

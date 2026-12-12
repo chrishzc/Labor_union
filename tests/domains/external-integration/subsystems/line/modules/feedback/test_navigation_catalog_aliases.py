@@ -5,16 +5,23 @@ Description: 測試 LINE 導覽目錄的觸發指令更新、持久化與確定�
 
 from __future__ import annotations
 
+import errno
+import inspect
 import json
+import logging
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.dependencies.admin_auth import require_line_configuration_reader
+from api.dependencies.admin_auth import (
+    require_admin,
+    require_line_configuration_manager,
+    require_line_configuration_reader,
+)
 from api.routes.line_ai_events import router as ai_events_router
-from subsystems.access.authentication_session import AdminPrincipal
+from subsystems.access.authentication_session import AdminPrincipal, has_required_capability
 from subsystems.line.ai_router_contracts import DeterministicRoute
 from subsystems.line.deterministic_ai_router import DeterministicLineRouter
 from subsystems.line.navigation_catalog import (
@@ -24,6 +31,91 @@ from subsystems.line.navigation_catalog import (
     reset_route_aliases,
     update_route_aliases,
 )
+
+
+def _internal_line_viewer() -> AdminPrincipal:
+    # A persisted legacy role keeps the same business rights as other internal roles.
+    return AdminPrincipal(id=1, username="test-viewer", display_name="Test Viewer", role="line_viewer")
+
+
+def test_navigation_catalog_wires_read_and_manage_capabilities_separately():
+    catalog = "/api/v1/line/ai-events/catalog"
+    routes = {
+        (method, route.path): route.endpoint
+        for route in ai_events_router.routes
+        for method in route.methods
+    }
+    for method, path, guard in (
+        ("GET", catalog, require_line_configuration_reader),
+        ("PUT", catalog + "/{route_key}/aliases", require_line_configuration_manager),
+        ("POST", catalog + "/{route_key}/reset", require_line_configuration_manager),
+    ):
+        principal_dependency = inspect.signature(routes[method, path]).parameters["_"].default
+        assert principal_dependency.dependency is guard
+
+    scoped_principal = AdminPrincipal(
+        id=None, username="test-scoped", display_name="Test Scoped", role="line_viewer",
+        capabilities=frozenset({"line.config.read"}),
+    )
+    assert has_required_capability(scoped_principal, "line.config.read")
+    assert not has_required_capability(scoped_principal, "line.config.manage")
+    assert has_required_capability(_internal_line_viewer(), "line.config.read")
+    assert has_required_capability(_internal_line_viewer(), "line.config.manage")
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "operation", "headers"),
+    [
+        ("PUT", "aliases", "update", {"X-Correlation-ID": "nav-storage-update"}),
+        ("POST", "reset", "reset", {}),
+    ],
+)
+def test_navigation_catalog_storage_failure_logs_request_correlation_without_disclosing_path(
+    monkeypatch, tmp_path, caplog, method, suffix, operation, headers,
+):
+    from api.exception_handlers import typed_errors
+    from api.main import app
+    from subsystems.line import navigation_catalog
+
+    storage = tmp_path / "synthetic-private-name.json"
+    monkeypatch.setattr(navigation_catalog, "CATALOG_STORAGE_PATH", storage)
+    monkeypatch.setattr(navigation_catalog, "_cached_catalog", None)
+    monkeypatch.setitem(app.dependency_overrides, require_admin, _internal_line_viewer)
+    # Keep the global failure audit in memory; the real error and correlation middleware still run.
+    audit_events = []
+    monkeypatch.setattr(typed_errors, "record_runtime_failure", lambda *args: audit_events.append(args))
+
+    def fail_to_save(_revision, _routes, _path):
+        raise OSError(errno.EIO, "synthetic storage failure", storage)
+
+    monkeypatch.setattr(navigation_catalog, "save_persisted_aliases", fail_to_save)
+
+    caplog.set_level(logging.ERROR, logger="uvicorn.error")
+    response = TestClient(app).request(
+        method, f"/api/v1/line/ai-events/catalog/profile_update/{suffix}",
+        headers=headers, json={"aliases": ["替換測試指令"]} if method == "PUT" else None,
+    )
+
+    assert response.status_code == 500
+    error = response.json()["detail"]["error"]
+    assert error["category"] == "internal"
+    assert error["code"] == "internal_error"
+    correlation = response.headers["X-Correlation-ID"]
+    assert correlation and error["correlation_id"] == correlation
+    if headers:
+        assert correlation == headers["X-Correlation-ID"]
+    assert storage.name not in response.text
+    assert "synthetic storage failure" not in response.text
+    records = [
+        record.getMessage() for record in caplog.records
+        if record.name == "uvicorn.error" and "LINE navigation catalog storage failed" in record.getMessage()
+    ]
+    assert records == [
+        f"LINE navigation catalog storage failed operation={operation} phase=storage "
+        f"errno={errno.EIO} correlation_id={correlation}"
+    ]
+    assert len(audit_events) == 1
+    assert not storage.exists()
 
 
 def test_custom_navigation_aliases_lifecycle(tmp_path: Path):
@@ -87,13 +179,7 @@ def test_navigation_catalog_api_endpoint(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
     app = FastAPI()
     app.include_router(ai_events_router)
-    app.dependency_overrides[require_line_configuration_reader] = lambda: AdminPrincipal(
-        id=1,
-        username="admin",
-        display_name="Admin",
-        role="admin",
-        capabilities=frozenset({"line.configuration.manage", "line.configuration.read"}),
-    )
+    app.dependency_overrides[require_admin] = _internal_line_viewer
     client = TestClient(app)
 
     # GET catalog
