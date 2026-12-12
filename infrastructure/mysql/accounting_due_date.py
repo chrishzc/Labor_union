@@ -12,6 +12,7 @@ from typing import Any
 from domains.client_finance.obligation_planning import refund_due_date
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.payroll.tiered_rates import funding_due_date
+from infrastructure.mysql.client_ledger_allocation_sql import REFUND_PAYOUT_HISTORY_TYPES_SQL
 
 
 def _identifier(alias: str) -> str:
@@ -264,7 +265,7 @@ def _sync_general_refunds(
         "AND r.status='open' AND NOT EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
         "JOIN client_ledger_entries cash ON cash.id=a.ledger_entry_id "
         "WHERE a.obligation_identity=r.obligation_identity AND cash.entry_type IN "
-        "('refund','refund_reversal','subsidy_return','subsidy_return_reversal')) "
+        f"({REFUND_PAYOUT_HISTORY_TYPES_SQL})) "
         "ORDER BY r.obligation_identity FOR UPDATE",
         (case_no,),
     )

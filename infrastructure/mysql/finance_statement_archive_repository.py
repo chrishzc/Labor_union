@@ -2,6 +2,10 @@
 import hashlib
 import json
 
+from domains.client_finance.ledger_entry_types import (
+    CLIENT_ALLOCATION_REVERSAL_TYPES,
+    CLIENT_SUBSIDY_PAYOUT_TYPES,
+)
 from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
 from subsystems.finance_import.statement_archive import (
     StatementCommandConflict, StatementCommandReceipt, StatementExportRow,
@@ -138,9 +142,9 @@ def format_export_purpose(bank: str, proofs: list[dict]) -> str:
             if has_over_refund_recovery and obligation_type is None:
                 continue
             is_gov_only = False
-            if entry_type in ("reversal", "subsidy_return_reversal"):
+            if entry_type in CLIENT_ALLOCATION_REVERSAL_TYPES:
                 label = "客戶退匯"
-            elif entry_type in ("subsidy_return", "subsidy_advance") or obligation_type == "subsidy_return":
+            elif entry_type in CLIENT_SUBSIDY_PAYOUT_TYPES or obligation_type == "subsidy_return":
                 label = "退客戶先墊補助"
             elif entry_type == "refund" or obligation_type == "refund":
                 label = "取消結算退款" if item_identity.startswith("client-cancellation:") else "客戶退款"
