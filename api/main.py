@@ -3,6 +3,7 @@ File: main.py
 Description: 掛載 FastAPI 管理、業務、LINE 與 Access Control API router。
 """
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -174,6 +175,9 @@ from infrastructure.runtime.react_admin_artifact import (
 from line.line_bot import router as line_router
 
 
+logger = logging.getLogger("uvicorn.error")
+
+
 REACT_ADMIN_RUNTIME = load_react_admin_runtime_from_environment(
     workspace_root=PROJECT_ROOT
 )
@@ -202,18 +206,30 @@ def _allowed_origins() -> list[str]:
     return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
+def _prepare_nas_procedures() -> None:
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from infrastructure.mysql.nas_mutations import ensure_nas_procedures
+
+    try:
+        connection = get_connection()
+    except Exception as error:
+        logger.warning("NAS procedure startup failed phase=connect error_type=%s", type(error).__name__)
+        return
+
+    try:
+        ensure_nas_procedures(connection)
+    except Exception as error:
+        logger.warning("NAS procedure startup failed phase=initialize error_type=%s", type(error).__name__)
+    finally:
+        try:
+            connection.close()
+        except Exception as error:
+            logger.warning("NAS procedure startup failed phase=close error_type=%s", type(error).__name__)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    from infrastructure.mysql.nas_mutations import ensure_nas_procedures
-    from infrastructure.mysql.mysql_adapter import get_connection
-    try:
-        _conn = get_connection()
-        try:
-            ensure_nas_procedures(_conn)
-        finally:
-            _conn.close()
-    except Exception:
-        pass
+    _prepare_nas_procedures()
     from api.dependencies.knowledge_retrieval import ensure_builtin_knowledge_catalog
     ensure_builtin_knowledge_catalog()
     ensure_development_line_configuration()
