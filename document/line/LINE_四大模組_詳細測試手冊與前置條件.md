@@ -4,6 +4,7 @@
 > **原始對齊程式版本**：`main @ 0988f6c430472343662aa1f8989ab2af9732bde3`；包含 PR #299 及後續對齊修訂。開始測試前須確認實際執行版本已包含修正，PR 存在不等於 main 已合併或環境已部署。
 > **適用範圍**：LINE 官方帳號、LIFF、Rich Menu、LINE OA 與 React 管理介面的人工／手機／provider 驗收；FastAPI、MySQL、owner/readback 只作人測前置或證據背景，#313／#314 的程式 acceptance 留在 Issue。
 > **權威依據**：`document/架構重整/01_規格基線/26_LINE四大模組Eraser流程圖轉錄與驗收基線.md`、`.arch-map/requirements/` 的現行正式規格及其後續修訂；最新明確使用者決定優先。M3-04 幹部群簽約通知、Zero Pool 幹部群告警、M4-01 告警群與 M4-03 告警 Safe Review Link 已取消，不得因舊手冊或舊實作恢復。
+> **M2 退役提醒**：下方 §2.5.1–2.5.2 與 §5「模組二」的 FAQ／AI 問答 LIFF、模型檢索及舊回饋驗收為歷史證據，不再執行。現行依[規格 29 §3–4](../../.arch-map/requirements/29_LINE服務說明、客服互動與選單角色正式規格.md#3-服務說明與聊天室常見問答)驗收：在官方帳號一對一聊天室點「常見問題」，依序選分類及題目；以 Reply 收到該題已發布答案的原文，未找到時提示留言，不開 LIFF、不呼叫模型、不使用 Push。若操作舊網址 `/line-service-help` 或舊公開 FAQ／問答 API，應回 410 與聊天室指引，而非題庫或模型答案。
 > **目的**：本手冊集中記錄真人／手機／provider 可見效果的驗收步驟。Agent 段落只負責準備人測前置資料與測試包，不承擔 #313／#314 的程式驗收；程式、DB、owner receipt/readback 的 acceptance 留在對應 Issue。
 
 ---

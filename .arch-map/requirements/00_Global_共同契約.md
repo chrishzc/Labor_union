@@ -21,7 +21,7 @@
 11. 所有服務日期、完成時刻與到期日政策以 `Asia/Taipei` 解讀；測試注入 clock。前端顯示的業務日期與時間固定使用台灣時間，純日期欄位保留原日曆日期。MySQL 執行期連線及本機 Docker MySQL 伺服器的預設 SQL 時區固定為 UTC，`_utc`、事件時刻、租約及重試紀錄維持 UTC；顯示時轉為台灣時間。若 SQL 需要業務當日，明確由 UTC 時刻計算台灣日期。
 12. Alert／Anomalies 不是 Domain mutation gate；它只投影 owner predicate。
 13. 無法從 current root facts 唯一判定原因或修復方式時，停止自動更正，不得猜測 adjustment／reversal／target status。
-14. `#anomalies` 概念僅限 current issue；一般 owner review／work item 留在 owning page，且皆只能呼叫 owning typed command，不直接寫 Domain root。
+14. 管理端 `#anomalies` 已[退役](19_Global_Entry_Point_Governance.md#22-相容-deep-link-解析規則)，舊連結回待辦看板，不重建獨立頁。入口退役不影響 [Anomalies Domain](06_Anomalies_Domain.md) 的現行異常投影及既有受權限保護的去敏查詢；一般 owner review／work item 留在 owning page。人工修復須用 owning typed command，不直接寫 Domain root。
 15. 人工正式操作遵守 actor／authorization、必要業務 evidence、fresh owner concurrency token、idempotency、receipt/readback；管理端人工原因依 §2.4 為選填。
 16. UI 可顯示 draft／loading／pending，但只有 server receipt／owner readback 可表示正式 Apply 成功。
 17. Cache、read model、HTTP conditional response、background notification 都不是 SSOT；cache unavailable 只影響速度，不改 current fact。

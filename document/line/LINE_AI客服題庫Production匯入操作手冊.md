@@ -1,4 +1,4 @@
-# LINE AI 客服題庫 Production 匯入操作手冊
+# LINE 常見問答題庫 Production 匯入操作手冊
 
 ## 用途與邊界
 
@@ -17,11 +17,11 @@
 
 ## 1. 從管理端一鍵匯入
 
-1. 登入管理端，進入「LINE 專區 → AI 客服工作室 → 常見 QA」。
+1. 登入管理端，進入「LINE 常見問答 → 常見問答題庫」。
 2. 按「匯入／補齊內建 54 題」。
 3. 確認提示中的「不覆寫既有編修」後執行。
 4. 等畫面重新載入，確認總數、本次補入數與發布數。
-5. 等「AI 索引」成為 `READY`；未 READY 前題目尚未正式供 AI 客服使用。
+5. 核對本次發布的正式版本。聊天室 Reply 使用已發布答案，不等待搜尋索引。另在同一頁以「問答搜尋資料」核對索引狀態。
 
 操作帳號必須同時具有 Knowledge 管理、發布與重建索引權限。重複執行是安全的：已存在的題目會跳過，人工修訂不會被內建內容覆寫；若沒有可發布的新草稿，也不會建立多餘的索引工作。
 
@@ -63,16 +63,16 @@ Apply 前工具會重新讀取 source 與 target；題庫檔案、資料庫狀�
 
 匯入與初始發布是兩個可恢復階段：如果題目已補入但發布階段失敗，不可手動刪除資料；修正原因後重新產生 plan，再重跑同一工具。已存在題目會被跳過，仍為原始 v1 draft 的 enabled 題目可繼續發布。
 
-## 4. 建立索引並驗收
+## 4. 正式發布驗收與搜尋索引讀回
 
-Apply 成功且 `published_count` 大於 0 時，receipt 會包含 `index_job_id`。啟動該環境既有的 Knowledge worker，直到管理端「AI 索引」顯示 `READY`；只有 READY 後才可宣稱 AI 客服已啟用題庫。
+Apply 成功且 `published_count` 大於 0 時，receipt 會包含 `index_job_id`。以該 ID 查核這次 Knowledge worker 工作與索引版本；`READY` 只證明搜尋索引可用，不是 LINE 聊天室 Reply 的發布或生效條件。
 
 驗收項目：
 
-1. 管理端常見 QA 顯示 54 題。
+1. 初次空庫匯入後，管理端「常見問答題庫」顯示 54 題。
 2. 初次空庫匯入應有 40 題「已發布」；14 題維持不可自動回答狀態。
-3. index terminal readback 為 `READY`。
-4. 使用一個已發布題目的 exact question／alias 做 read-only answer 測試，答案帶有核准來源且 `authoritative=false`。
+3. 透過受權限保護的[正式題庫讀取](../../.arch-map/requirements/29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面)核對該題發布版本。在已發布分類點該題，聊天室 Reply 只回一則與正式答案逐字一致的純文字。未發布的題目不得回草稿；既存正式版仍生效時，須回該正式版。
+4. 若有索引工作，獨立記錄該次索引的終態。不得以搜尋索引狀態或舊公開問答 API 替代正式答案驗收。
 5. 保留 plan、backup、apply receipt 與驗收結果，供本次 production 測試追溯。
 
 ## 失敗與停止條件
@@ -80,5 +80,5 @@ Apply 成功且 `published_count` 大於 0 時，receipt 會包含 `index_job_id
 - schema incomplete、actor 不存在／停用、target 不一致：停止，先修正環境。
 - plan drift：重新 dry-run 及人工確認，不得沿用舊 plan。
 - `preserved_modified_count` 超出預期：停止並由 Knowledge owner 審核，不得強制覆寫。
-- worker 或 index failed：題庫資料不回滾；依 worker failure readback 處理，未 READY 前不得對外宣稱啟用。
+- worker 或 index failed：題庫資料不回滾。依工作回執處理搜尋索引失敗；不得宣稱本次索引可用。LINE 聊天室 Reply 仍依正式版本獨立驗收。
 - 需要回復時，透過正式 Knowledge retire 流程停用已發布題目並保留歷程；不得直接刪除 Knowledge tables 或 revisions。
