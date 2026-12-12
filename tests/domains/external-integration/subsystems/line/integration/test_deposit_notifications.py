@@ -127,6 +127,10 @@ def db():
         scheduling_command_receipt_id INTEGER,actual_start_date TEXT);
     CREATE TABLE order_contract_flow_events(case_no TEXT,contract_identity TEXT,event_type TEXT);
     CREATE TABLE client_finance_accounts(case_no TEXT PRIMARY KEY,aggregate_version INTEGER);
+    CREATE TABLE order_terms_apply_receipts(id INTEGER PRIMARY KEY,case_no TEXT,result_snapshot TEXT);
+    CREATE TABLE finance_case_subsidy_plan_events(case_no TEXT,version INTEGER,scheme TEXT);
+    CREATE TABLE finance_case_arrangement_events(case_no TEXT,version INTEGER,action TEXT);
+    CREATE TABLE client_payment_terms(case_no TEXT,second_payment_due_date TEXT);
     CREATE TABLE line_order_group_bindings(case_no TEXT,group_id TEXT,binding_status TEXT,aggregate_version INTEGER);
     CREATE TABLE clients(id INTEGER PRIMARY KEY,line_user_id TEXT);
     CREATE TABLE line_identity_role_bindings(line_user_id TEXT,subject_type TEXT,subject_reference TEXT,binding_status TEXT);
@@ -612,3 +616,71 @@ def test_reminder_blocker_names_exact_missing_item_without_enqueuing(db,field,la
     for other in ('繳費到期日','案件虛擬帳號','銀行代碼','LINE 繳費頁面設定'):
         if other!=label:assert other not in reason
     assert db.execute('SELECT COUNT(*) FROM line_delivery_tasks').fetchone()[0]==before
+
+
+def test_effective_subsidy_uses_shared_stage_balance_before_listing_or_preparing_a_reminder(db, monkeypatch):
+    from domains.client_finance.obligation_balance_projection import (
+        CustomerCollectionStage, project_customer_subsidy_collection,
+    )
+    from infrastructure.mysql import case_list_accounting_repository
+    from infrastructure.mysql.client_payment_reminder_query_repository import MySqlClientPaymentReminderQueryRepository
+
+    target = date(2026, 10, 22)
+    confirmed = {
+        "A-cleared": (7000, 7000), "B-partial": (10000, 7000), "C-direct-cleared": (7000, 7000),
+    }
+    raw_amounts = {**{case: amounts[0] for case, amounts in confirmed.items()},
+                   "X-scheme-not-proven": 9000, "Y-ordinary": 9000}
+    for case, amount in raw_amounts.items():
+        db.execute("INSERT INTO orders(case_no,client_id,status) VALUES (?,1,'服務中')", (case,))
+        complete_contract(db, case)
+        db.execute("INSERT INTO client_finance_accounts VALUES (?,2)", (case,))
+        db.execute("INSERT INTO client_payment_terms VALUES (?,?)", (case, "2026-10-20"))
+        db.execute("INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,status,projection_version,amount_due_ntd,due_date) VALUES (?,?,'second','receivable_from_client','open',2,?,'2026-10-20')", (case, case, amount))
+    for case in ("A-cleared", "B-partial", "X-scheme-not-proven"):
+        db.execute("INSERT INTO finance_case_subsidy_plan_events VALUES (?,1,'split')", (case,))
+    db.execute("INSERT INTO finance_case_arrangement_events VALUES ('C-direct-cleared',1,'confirm_direct')")
+    db.commit()
+
+    def projection(_connection, cases):
+        result = {}
+        for case in cases:
+            if case in confirmed:
+                amount, subsidy = confirmed[case]
+                collection = project_customer_subsidy_collection(
+                    (CustomerCollectionStage(case, "second", 15000, amount, 0),),
+                    case_total_ntd=15000, subsidy_ntd=subsidy,
+                )
+            else:
+                collection = ()
+            result[case] = SimpleNamespace(customer_collection=collection)
+        return result
+
+    monkeypatch.setattr(case_list_accounting_repository, "query_case_list_accounting_batch", projection)
+    monkeypatch.setattr("infrastructure.mysql.overdue_payment_query_repository._PAGE_SIZE", 2, raising=False)
+    overdue = MySqlOverduePaymentQueryRepository(Connection(db))
+    manual, total = overdue.list(target, 1, 10)
+    assert total == 3
+    assert [(item.case_no, item.remaining_amount_ntd) for item in manual] == [
+        ("B-partial", 3000), ("X-scheme-not-proven", 9000), ("Y-ordinary", 9000),
+    ]
+    assert overdue.list(target, 2, 1)[0][0].case_no == "X-scheme-not-proven"
+    assert overdue.get("A-cleared", lock=True) is None
+    assert overdue.get("B-partial", lock=True).remaining_amount_ntd == 3000
+
+    scheduled = MySqlClientPaymentReminderQueryRepository(Connection(db))
+    assert [item.payment.case_no for item in scheduled.candidates(target, limit=1)] == ["B-partial"]
+    assert [item.payment.case_no for item in scheduled.candidates(target, after="B-partial", limit=1)] == ["X-scheme-not-proven"]
+    assert scheduled.get("B-partial", lock=True).payment.remaining_amount_ntd == 3000
+    assert scheduled.get("A-cleared", lock=True).payment.remaining_amount_ntd == 0
+    assert scheduled.for_case("C-direct-cleared")[0].payment.remaining_amount_ntd == 0
+
+    from infrastructure.mysql import client_reminder_collection
+
+    def stale_snapshot(*_args, **_kwargs):
+        return client_reminder_collection.CollectionFence(1, None, None)
+
+    monkeypatch.setattr(client_reminder_collection, "read_collection_fence", stale_snapshot, raising=False)
+    assert overdue.get("B-partial", lock=True) is None
+    assert scheduled.get("B-partial", lock=True) is None
+    assert not rows(db, "line_delivery_tasks")

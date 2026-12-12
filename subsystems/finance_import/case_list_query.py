@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import date
 from typing import Literal, TypeAlias
 
+from domains.client_finance.obligation_balance_projection import CustomerCollectionAmount
 from domains.finance_import.statement_archive import CollectionProgress
 from domains.orders.lifecycle import OrderLifecycleStatus
 from subsystems.orders.core_stage_projection_query import project_core_stage_timeline
@@ -112,6 +113,7 @@ class CaseListSource:
     accounting: CaseListAccounting
     staff_parties: str | None = None
     accounting_read_failed: bool = False
+    customer_collection: tuple[CustomerCollectionAmount, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
