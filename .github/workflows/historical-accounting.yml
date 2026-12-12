@@ -70,6 +70,7 @@ jobs:
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_query_api.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_api.py
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_query.py
+          tests/test_task97_client_payments_query.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_owning_domain_composite.py
           tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_source_projection.py
           tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py
