@@ -64,14 +64,14 @@
 .client-roster-table-wrap th { position: sticky; top: 0; background: #fff7ed; color: #7c2d12; white-space: nowrap; }
 .client-roster-table-wrap th button { padding: 0; border: 0; background: transparent; font: inherit; font-weight: 700; color: var(--md-sys-color-primary); }
 .client-roster-column-heading { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.client-roster-column-heading > button:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.client-roster-column-heading > :first-child { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .client-roster-table-wrap th .client-roster-filter-trigger { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 1px solid #d8b9a7; border-radius: 5px; }
 .client-roster-table-wrap th .client-roster-filter-trigger:hover, .client-roster-table-wrap th .client-roster-filter-trigger.is-active { color: white; background: #9a3412; border-color: #9a3412; }
 .client-roster-active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; font-size: .86rem; }
 .client-roster-filter-help { flex-basis: 100%; color: #74593f; }
 .client-roster-filter-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 7px 4px 10px; border: 1px solid #e5bca3; border-radius: 6px; background: #fff7ed; }
 .client-roster-filter-chip button { padding: 0 5px; border: 0; background: transparent; font-size: 1.1rem; color: var(--md-sys-color-primary); }
-.client-roster-column-panel { position: fixed; z-index: 1100; box-sizing: border-box; width: min(320px, calc(100vw - 16px)); overflow: auto; padding: 16px; border: 1px solid #d8b9a7; border-radius: 10px; background: #fffdfa; color: #432c23; box-shadow: 0 8px 28px #432c232b; font-family: inherit; font-size: .88rem; }
+.client-roster-column-panel { position: fixed; z-index: 998; box-sizing: border-box; width: min(320px, calc(100vw - 16px)); overflow: auto; padding: 16px; border: 1px solid #d8b9a7; border-radius: 10px; background: #fffdfa; color: #432c23; box-shadow: 0 8px 28px #432c232b; font-family: inherit; font-size: .88rem; }
 .client-roster-column-panel form { display: grid; gap: 12px; }
 .client-roster-column-panel label { display: grid; gap: 5px; }
 .client-roster-column-panel input:not([type=checkbox]), .client-roster-column-panel select { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; border: 1px solid #cfa99a; border-radius: 6px; color: #432c23; background: white; font: inherit; }

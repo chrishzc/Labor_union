@@ -13,9 +13,6 @@
 .scheduling-tab-bar {
   display: flex;
   gap: 12px;
-  position: sticky;
-  top: 64px;
-  z-index: 50;
   background: rgba(255, 248, 246, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -618,8 +615,8 @@
 
 .gantt-matrix-sticky-header {
   position: sticky;
-  top: 136px;
-  z-index: 40;
+  top: 64px;
+  z-index: 46;
   overflow-x: hidden;
   border-radius: 14px 14px 0 0;
   background: #fff8f6;
@@ -839,6 +836,7 @@
 .gantt-staff-info-cell {
   width: 260px;
   min-width: 260px;
+  overflow-wrap: anywhere;
   padding: 12px 14px;
   border-right: 2px solid #dec0b6;
   background: #ffffff;
@@ -859,6 +857,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .staff-avatar {
@@ -868,6 +867,7 @@
 .staff-name-line strong {
   font-size: 0.95rem;
   color: #1e1b19;
+  min-width: 0;
 }
 
 .staff-code-badge {

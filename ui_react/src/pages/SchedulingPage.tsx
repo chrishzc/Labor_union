@@ -1552,7 +1552,8 @@ const SchedulingWorkbench: React.FC = () => {
   const directorySentinelRef = useRef<HTMLDivElement | null>(null);
   const calendarHeaderScrollRef = useRef<HTMLDivElement | null>(null);
   const calendarBodyScrollRef = useRef<HTMLDivElement | null>(null);
-  const pendingTodayScrollRef = useRef(false);
+  const pendingTodayScrollRef = useRef<MonthSelection | null>(null);
+  const positionedCalendarRef = useRef<{ body: HTMLDivElement; month: MonthSelection } | null>(null);
   const restoreHorizontalScroll = useRef(selection?.scrollLeft);
   const [scrollLeftValue, setScrollLeftValue] = useState(selection?.scrollLeft ?? 0);
   useOperationsScroll(views, 'scheduling', true);
@@ -1909,18 +1910,22 @@ const SchedulingWorkbench: React.FC = () => {
     setScrollLeftValue(clamped);
   }, []);
 
-  const scrollToMonthColumn = useCallback((targetMonth: number) => {
+  const markCalendarPositioned = () => {
     const body = calendarBodyScrollRef.current;
-    if (!body || body.scrollWidth <= body.clientWidth) return;
-    const thirdWidth = calendarHeaderScrollRef.current?.querySelector('.gantt-third-header-col')?.getBoundingClientRect().width || GANTT_THIRD_COL_WIDTH;
-    const monthOffset = Math.max(0, (targetMonth - 1) * 3 * thirdWidth - 20);
-    applyHorizontalScroll(monthOffset);
-  }, [applyHorizontalScroll]);
+    if (!body) return;
+    restoreHorizontalScroll.current = undefined;
+    pendingTodayScrollRef.current = null;
+    positionedCalendarRef.current = { body, month };
+  };
+  const scrollCalendarManually = (left: number) => {
+    markCalendarPositioned();
+    applyHorizontalScroll(left);
+  };
 
-  const stepScrollByThird = useCallback((deltaThirds: number) => {
+  const stepScrollByThird = (deltaThirds: number) => {
     const current = calendarBodyScrollRef.current?.scrollLeft ?? scrollLeftValue;
-    applyHorizontalScroll(current + deltaThirds * scrollMetrics.thirdWidth);
-  }, [applyHorizontalScroll, scrollLeftValue, scrollMetrics.thirdWidth]);
+    scrollCalendarManually(current + deltaThirds * scrollMetrics.thirdWidth);
+  };
 
   const visibleMonthRange = useMemo(() => {
     const { clientTimelineWidth, thirdWidth } = scrollMetrics;
@@ -1940,27 +1945,32 @@ const SchedulingWorkbench: React.FC = () => {
 
   useLayoutEffect(() => {
     if (activeTab !== 'calendar') return;
-    if (restoreHorizontalScroll.current !== undefined) {
-      applyHorizontalScroll(restoreHorizontalScroll.current);
-      restoreHorizontalScroll.current = undefined;
-      return;
-    }
-    if (!pendingTodayScrollRef.current) {
-      scrollToMonthColumn(month.month);
-      return;
-    }
-    pendingTodayScrollRef.current = false;
-    const header = calendarHeaderScrollRef.current;
     const body = calendarBodyScrollRef.current;
-    const today = header?.querySelector<HTMLElement>(`[data-date="${taipeiToday}"]`);
-    const staffColumn = header?.querySelector<HTMLElement>('.gantt-staff-header-cell');
-    if (!header || !body || !today || !staffColumn) return;
-    const staffWidth = staffColumn.getBoundingClientRect().width;
-    const todayRect = today.getBoundingClientRect();
-    const left = Math.max(0, todayRect.left - header.getBoundingClientRect().left
-      + header.scrollLeft - staffWidth - (body.clientWidth - staffWidth - todayRect.width) / 2);
+    const header = calendarHeaderScrollRef.current;
+    if (!body?.clientWidth || !header) return;
+    const positioned = positionedCalendarRef.current;
+    if (positioned?.body === body && positioned.month === month) return;
+
+    let left = restoreHorizontalScroll.current;
+    if (pendingTodayScrollRef.current === month) {
+      const today = header.querySelector<HTMLElement>(`[data-date="${taipeiToday}"]`);
+      const staffColumn = header.querySelector<HTMLElement>('.gantt-staff-header-cell');
+      if (!today || !staffColumn) return;
+      const staffWidth = staffColumn.getBoundingClientRect().width;
+      const todayRect = today.getBoundingClientRect();
+      if (todayRect.width <= 0 || body.clientWidth <= staffWidth) return;
+      left = todayRect.left - header.getBoundingClientRect().left + header.scrollLeft
+        - staffWidth - (body.clientWidth - staffWidth - todayRect.width) / 2;
+    } else {
+      if (body.scrollWidth <= body.clientWidth) return;
+      const thirdWidth = header.querySelector('.gantt-third-header-col')?.getBoundingClientRect().width || GANTT_THIRD_COL_WIDTH;
+      left ??= (month.month - 1) * 3 * thirdWidth - 20;
+    }
+    restoreHorizontalScroll.current = undefined;
+    pendingTodayScrollRef.current = null;
+    positionedCalendarRef.current = { body, month };
     applyHorizontalScroll(left);
-  }, [activeTab, applyHorizontalScroll, month, scrollToMonthColumn, taipeiToday]);
+  }, [activeTab, applyHorizontalScroll, directoryLoading, month, scrollMetrics.clientTimelineWidth, staffList.length, taipeiToday]);
 
   const { startMonth, endMonth } = visibleMonthRange;
   const diagnosticMonth = month.month >= startMonth && month.month <= endMonth ? month.month : startMonth;
@@ -2096,6 +2106,9 @@ const SchedulingWorkbench: React.FC = () => {
   const activeCaseOption = caseOptionsState.kind === 'ready'
     ? caseOptionsState.options.find((option) => option.caseNo === selectedCaseNo.trim())
     : undefined;
+  const collisionStaff = staffList.find((staff) => staff.id === selectedStaffId);
+  const collisionStaffLabel = collisionStaff ? staffDisplayLabel(collisionStaff.unionNo, collisionStaff.displayName) : null;
+  const candidateCase = activeCaseOption && activeCaseOption.caseNo === eligibilityCaseNo ? activeCaseOption : null;
   const caseDemandMonths = useMemo(() => Array.from({ length: 12 }, (_, index) =>
     visibleCaseInterval(activeCaseOption, { year: month.year, month: index + 1 }),
   ).filter(interval => interval !== null), [activeCaseOption, month.year]);
@@ -2244,8 +2257,9 @@ const SchedulingWorkbench: React.FC = () => {
                 className="gantt-today-btn"
                 data-control-id="scheduling.calendar.today"
                 onClick={() => {
-                  pendingTodayScrollRef.current = true;
-                  setMonth(currentMonth());
+                  const todayMonth = currentMonth();
+                  pendingTodayScrollRef.current = todayMonth;
+                  setMonth(todayMonth);
                 }}
               >
                 🗓 今天 ({Number(taipeiMonth)}/{Number(taipeiDay)})
@@ -2567,6 +2581,7 @@ const SchedulingWorkbench: React.FC = () => {
                 aria-describedby="gantt-scroll-guidance"
                 onScroll={(event) => {
                   const nextLeft = event.currentTarget.scrollLeft;
+                  if (nextLeft !== 0) markCalendarPositioned();
                   if (calendarHeaderScrollRef.current) {
                     calendarHeaderScrollRef.current.scrollLeft = nextLeft;
                   }
@@ -2834,7 +2849,7 @@ const SchedulingWorkbench: React.FC = () => {
                     max={scrollMetrics.max}
                     value={Math.min(scrollLeftValue, scrollMetrics.max)}
                     disabled={scrollMetrics.measuredZeroOverflow}
-                    onChange={(event) => applyHorizontalScroll(Number(event.target.value))}
+                    onChange={(event) => scrollCalendarManually(Number(event.target.value))}
                     style={{ '--gantt-thumb-width': `${scrollMetrics.thumbWidth}px` } as React.CSSProperties}
                   />
                 </div>
@@ -2863,25 +2878,26 @@ const SchedulingWorkbench: React.FC = () => {
       <Drawer
         isOpen={collisionDrawerOpen}
         onClose={() => setCollisionDrawerOpen(false)}
-        title={`🔮 案件 #${eligibilityCaseNo || selectedCaseNo || '---'} ✕ 月嫂 ${staffDisplayLabel(staffList.find((s) => s.id === selectedStaffId)?.unionNo, staffList.find((s) => s.id === selectedStaffId)?.displayName ?? '姓名未設定')} 需求與檔期排查`}
+        title={candidateCase && collisionStaffLabel
+          ? `案件 #${candidateCase.caseNo} × 月嫂 ${collisionStaffLabel} 需求與檔期排查`
+          : '需求與檔期排查'}
         size="wide"
       >
         <div className="collision-drawer-content">
-          {/* Candidate Pool Action Card */}
-          <div style={{ padding: '16px 20px', background: 'linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%)', border: '1.5px solid #fed7aa', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 2px 8px rgba(234, 88, 12, 0.05)' }}>
+          {candidateCase && collisionStaffLabel ? <div style={{ padding: '16px 20px', background: 'linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%)', border: '1.5px solid #fed7aa', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', boxShadow: '0 2px 8px rgba(234, 88, 12, 0.05)' }}>
             <div>
               <strong style={{ fontSize: '1rem', color: '#9a3412', display: 'flex', alignItems: 'center', gap: '6px' }}>
                 👥 媒合候選人推薦工作池
               </strong>
               <p style={{ margin: '4px 0 0', fontSize: '0.84rem', color: '#7c2d12' }}>
-                將 <strong>{staffDisplayLabel(staffList.find((s) => s.id === selectedStaffId)?.unionNo, staffList.find((s) => s.id === selectedStaffId)?.displayName ?? '姓名未設定')}</strong> 推薦加入案件 <strong>#{eligibilityCaseNo || selectedCaseNo}</strong> 的候選人聯繫名單。
+                將 <strong>{collisionStaffLabel}</strong> 推薦加入案件 <strong>#{candidateCase.caseNo}</strong> 的候選人聯繫名單。
               </p>
             </div>
             <button
               type="button"
               className="btn-primary-action"
               data-control-id="scheduling.candidate-pool.add"
-              disabled={candidatePoolAdding || !activeCaseOption || selectedStaffId === null}
+              disabled={candidatePoolAdding}
               onClick={() => void handleAddToCandidatePool()}
               style={{ padding: '9px 18px', fontSize: '0.92rem', borderRadius: '8px', boxShadow: '0 2px 8px rgba(255, 127, 80, 0.25)' }}
             >
@@ -2910,7 +2926,7 @@ const SchedulingWorkbench: React.FC = () => {
                 {candidatePoolError}
               </div>
             )}
-          </div>
+          </div> : <p>{!candidateCase ? '請先選擇排查案件。' : '請先選擇服務人員。'}</p>}
 
           {/* Top Query & Staff Selector Bar */}
           <div className="collision-drawer-query-bar">

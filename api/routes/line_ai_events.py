@@ -1,13 +1,19 @@
 """M2 deterministic catalog, curated QA, and feedback readback routes."""
 
+import logging
 import os
 from dataclasses import asdict
 from datetime import datetime, time, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from api.dependencies.admin_auth import optional_admin, require_line_configuration_reader
+from api.dependencies.admin_auth import (
+    optional_admin,
+    require_line_configuration_manager,
+    require_line_configuration_reader,
+)
 from api.dependencies.line_runtime import get_line_feedback_application
+from api.error_contracts import query_correlation_id
 from api.schemas.base import BaseResponse
 from api.schemas.line_ai_events import (
     LineNavigationAliasesUpdateRequest,
@@ -37,6 +43,7 @@ from subsystems.line.navigation_catalog import (
 )
 
 
+logger = logging.getLogger("uvicorn.error")
 router = APIRouter(prefix="/api/v1/line/ai-events", tags=["LINE AI Events"])
 
 
@@ -75,7 +82,8 @@ def get_navigation_catalog(
 def update_catalog_aliases(
     route_key: str,
     payload: LineNavigationAliasesUpdateRequest,
-    _: AdminPrincipal = Depends(require_line_configuration_reader),
+    request: Request,
+    _: AdminPrincipal = Depends(require_line_configuration_manager),
 ):
     try:
         new_revision, entries = update_route_aliases(route_key, list(payload.aliases))
@@ -84,7 +92,7 @@ def update_catalog_aliases(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except OSError as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise _catalog_storage_error(request, "update", error) from error
     return BaseResponse(
         data=LineNavigationCatalogView(
             revision=new_revision,
@@ -97,7 +105,8 @@ def update_catalog_aliases(
 @router.post("/catalog/{route_key}/reset", response_model=BaseResponse[LineNavigationCatalogView])
 def reset_catalog_aliases(
     route_key: str,
-    _: AdminPrincipal = Depends(require_line_configuration_reader),
+    request: Request,
+    _: AdminPrincipal = Depends(require_line_configuration_manager),
 ):
     try:
         new_revision, entries = reset_route_aliases(route_key)
@@ -106,7 +115,7 @@ def reset_catalog_aliases(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except OSError as error:
-        raise HTTPException(status_code=500, detail=str(error))
+        raise _catalog_storage_error(request, "reset", error) from error
     return BaseResponse(
         data=LineNavigationCatalogView(
             revision=new_revision,
@@ -114,6 +123,16 @@ def reset_catalog_aliases(
         ),
         message=f"已將「{route_key}」的觸發指令恢復預設",
     )
+
+
+def _catalog_storage_error(request: Request, operation: str, error: OSError) -> HTTPException:
+    logger.error(
+        "LINE navigation catalog storage failed operation=%s phase=storage errno=%s correlation_id=%s",
+        operation,
+        error.errno,
+        query_correlation_id(request),
+    )
+    return HTTPException(status_code=500)
 
 
 @router.get("/qa-catalog", include_in_schema=False)

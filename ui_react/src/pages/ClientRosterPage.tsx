@@ -271,6 +271,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
               column={filterCol}
               active={appliedFilters.columnFilters.find((item) => item.field === filterCol.field)}
               disabled={loading}
+              drawerOpen={selectedCaseNo !== null}
               isFrozen={isFrozen}
               canHide={!col.locked}
               onApply={(predicate) => applyColumn(filterCol.field, predicate)}

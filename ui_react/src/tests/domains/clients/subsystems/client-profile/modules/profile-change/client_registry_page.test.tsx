@@ -16,7 +16,7 @@ vi.mock('../../../../../../../components/CaseArchitectureBootstrapRepairPanel', 
   CaseArchitectureBootstrapRepairPanel: ({ caseNo }: { caseNo: string }) => <div aria-label="案件初始資料修復">{caseNo}</div>,
 }));
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), preview: vi.fn(), apply: vi.fn(), filterOptions: vi.fn().mockResolvedValue({ values: [], next_offset: null }) }));
 const completionMocks = vi.hoisted(() => ({ previewCompletion: vi.fn() }));
 vi.mock('../../../../../../../api/orders/order_intake_completion_client', async (original) => ({
   ...await original<typeof import('../../../../../../../api/orders/order_intake_completion_client')>(), orderIntakeCompletionClient: completionMocks,
@@ -147,6 +147,37 @@ describe('Client registry owner editing', () => {
     expect(screen.getByText('請確認生產方式')).toBeInTheDocument();
     rerender(<ClientRegistryDetailEditor detail={{ ...next, import_field_issues: [] }} onRefresh={async () => next} onStateChange={() => undefined} />);
     expect(screen.queryByText('請確認生產方式')).not.toBeInTheDocument();
+  });
+
+  it('honors the final batched registry tab selection in the panel and URL', async () => {
+    render(<ClientRegistryPage />);
+    const rowName = '開啟案件 CASE-001 詳細資料';
+    expect(await screen.findByRole('row', { name: rowName })).toBeInTheDocument();
+    const roster = screen.getByRole('tab', { name: '客戶清單' });
+    const importAccounts = screen.getByRole('tab', { name: '虛擬帳號匯入' });
+    act(() => {
+      importAccounts.click();
+      roster.click();
+    });
+    expect(roster).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel', { name: '客戶清單' })).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: rowName })).toBeInTheDocument();
+    expect(new URLSearchParams(window.location.hash.split('?')[1]).get('tab')).toBe('roster');
+    fireEvent.click(importAccounts);
+    expect(screen.getByRole('tabpanel', { name: '虛擬帳號匯入' })).toBeInTheDocument();
+  });
+
+  it('closes an open column filter when keyboard users open a case drawer', async () => {
+    render(<ClientRegistryPage />);
+    const row = await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' });
+    const filter = screen.getAllByRole('button', { name: /篩選$/ }).find(button => button.hasAttribute('aria-expanded'))!;
+    fireEvent.click(filter);
+    expect(filter).toHaveAttribute('aria-expanded', 'true');
+    expect(document.querySelector('.client-roster-column-panel')).toBeInTheDocument();
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(filter).toHaveAttribute('aria-expanded', 'false');
+    expect(document.querySelector('.client-roster-column-panel')).not.toBeInTheDocument();
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
   });
 
   beforeEach(() => {
