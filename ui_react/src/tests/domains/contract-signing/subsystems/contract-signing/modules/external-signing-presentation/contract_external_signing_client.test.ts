@@ -311,6 +311,28 @@ describe('contractExternalSigningClient', () => {
     await expect(contractExternalSigningClient.stageFinalDocument('CASE-001', file, identity, signedTarget, { session_id: finalInput.session_id, expected_status_version: 3 })).rejects.toThrow();
   });
 
+  it('forwards typed retirement from all three legacy unsigned-PDF helpers', async () => {
+    const identity = createExternalSigningCommandIdentity('unsigned-retired');
+    const message = '未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。';
+    const fetchStub = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      const correlationId = new Headers(init.headers).get('X-Correlation-ID');
+      return Promise.resolve(Response.json({ detail: { error: {
+        category: 'not_found', code: 'resource_retired', message, correlation_id: correlationId,
+        retryable: false, field_errors: [], domain_blockers: [], current_version: null,
+      } } }, { status: 410 }));
+    });
+    vi.stubGlobal('fetch', fetchStub);
+    const assertRetired = { status: 410, code: 'resource_retired', message, retryable: false };
+    await expect(contractExternalSigningClient.prepareClientUnsignedPdf('CASE-001', identity)).rejects.toMatchObject(assertRetired);
+    await expect(contractExternalSigningClient.prepareStaffUnsignedPdf('CASE-001', 41, identity)).rejects.toMatchObject(assertRetired);
+    await expect(contractExternalSigningClient.downloadUnsignedPdf('CASE-001', 31)).rejects.toMatchObject(assertRetired);
+    expect(fetchStub.mock.calls.map(([url, init]) => [url, init.method])).toEqual([
+      ['/api/v1/orders/CASE-001/contract-external-signing/client/unsigned-pdf', 'POST'],
+      ['/api/v1/orders/CASE-001/contract-external-signing/staff-segments/41/unsigned-pdf', 'POST'],
+      ['/api/v1/orders/CASE-001/contract-external-signing/unsigned-pdf', 'GET'],
+    ]);
+  });
+
   it('downloads only a current no-store PDF attachment with PDF magic and EOF', async () => {
     const pdf = new Blob(['%PDF-1.7\ncontract\n%%EOF'], { type: 'application/pdf' });
     const fetchStub = vi.fn().mockImplementation((_: string, init: RequestInit) => {
