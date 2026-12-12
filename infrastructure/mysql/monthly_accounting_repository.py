@@ -21,17 +21,40 @@ _CASH_FACT_COLUMNS = """b.id,b.transaction_date,b.direction,b.credit,b.debit,b.f
  OR EXISTS(SELECT 1 FROM government_subsidy_period_entries e WHERE e.finance_import_row_id=b.id)) government_proof
 """
 
-def _cash_flow(row):
+def _reversal_proof_sql(predicates: str, alias: str) -> str:
+    return (
+        "EXISTS(SELECT 1 FROM client_ledger_entries e JOIN client_ledger_entries original "
+        "ON original.id=e.reversal_of_entry_id AND original.case_no=e.case_no "
+        "WHERE e.finance_import_row_id=b.id "
+        "AND (original.finance_import_row_id IS NULL OR original.finance_import_row_id<>b.id) "
+        f"AND ({predicates})) {alias}"
+    )
+
+
+_MONTHLY_REVERSAL_COLUMNS = ", " + ", ".join((
+    _reversal_proof_sql("e.entry_type='reversal' AND original.entry_type='receipt'", "receipt_reversal_proof"),
+    _reversal_proof_sql("e.entry_type='refund_reversal' AND original.entry_type='refund'", "refund_reversal_proof"),
+    _reversal_proof_sql(
+        "(e.entry_type='subsidy_return_reversal' AND original.entry_type='subsidy_return') OR "
+        "(e.entry_type='subsidy_advance_reversal' AND original.entry_type='subsidy_advance')",
+        "subsidy_return_reversal_proof",
+    ),
+))
+
+
+def _cash_flow(row, *, allow_reversals=False):
     bank = row.get("format_id") if row.get("format_id") in {"sinopac", "taishin"} else None
-    proofs = [name for name in ("receipt", "refund", "subsidy_return", "staff", "government") if row.get(name + "_proof")]
+    proofs = [(name, False) for name in ("receipt", "refund", "subsidy_return", "staff", "government") if row.get(name + "_proof")]
+    if allow_reversals:
+        proofs.extend((name, True) for name in ("receipt", "refund", "subsidy_return") if row.get(name + "_reversal_proof"))
     if bank is None or len(proofs) != 1:
         return bank, None
-    owner = proofs[0]
+    owner, reversed_payment = proofs[0]
     incoming = row["direction"] == "incoming"
     flow = {("sinopac", True, "receipt"): "C", ("taishin", True, "government"): "G",
             ("sinopac", False, "staff"): "PS", ("taishin", False, "staff"): "PT",
             ("sinopac", False, "refund"): "RS", ("taishin", False, "subsidy_return"): "RT"}
-    return bank, flow.get((bank, incoming, owner))
+    return bank, flow.get((bank, incoming != reversed_payment, owner))
 
 
 def _cancellation_fee_recognitions(rows, start, end):
@@ -141,11 +164,11 @@ class MySqlMonthlyAccountingSource:
         end_date = date(end.year, end.month, calendar.monthrange(end.year, end.month)[1])
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT " + _CASH_FACT_COLUMNS + " FROM finance_import_rows b JOIN (" + BANK_CASE_PROOFS_SQL + ") p ON p.row_id=b.id "
+                "SELECT " + _CASH_FACT_COLUMNS + _MONTHLY_REVERSAL_COLUMNS + " FROM finance_import_rows b JOIN (" + BANK_CASE_PROOFS_SQL + ") p ON p.row_id=b.id "
                 "WHERE b.transaction_date BETWEEN %s AND %s "
                 "ORDER BY b.id,p.case_no", (start, end_date))
             rows = cursor.fetchall()
-        return self._facts(rows)
+        return self._facts(rows, allow_reversals=True)
 
     def case_bank_facts(self, case_no):
         with self.connection.cursor() as cursor:
@@ -156,7 +179,7 @@ class MySqlMonthlyAccountingSource:
             return self._facts(cursor.fetchall())
 
     @staticmethod
-    def _facts(rows):
+    def _facts(rows, *, allow_reversals=False):
         grouped = {}
         for row in rows:
             if row["direction"] not in {"incoming", "outgoing"} or row["transaction_date"] is None:
@@ -164,4 +187,4 @@ class MySqlMonthlyAccountingSource:
             grouped.setdefault(row["id"], {"row": row, "cases": set()})["cases"].add(row["case_no"])
         return tuple(AccountingBankFact(f"bank:{identity}", str(entry["row"]["transaction_date"]),
             "in" if entry["row"]["direction"] == "incoming" else "out", _integer_bank_amount(entry["row"]["credit"], entry["row"]["debit"]),
-            tuple(sorted(entry["cases"])), *_cash_flow(entry["row"])) for identity, entry in grouped.items())
+            tuple(sorted(entry["cases"])), *_cash_flow(entry["row"], allow_reversals=allow_reversals)) for identity, entry in grouped.items())

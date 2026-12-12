@@ -243,7 +243,10 @@ class MonthlyAccountingQuery:
                 None if cash_unavailable else sum(b.amount_ntd for b in cash if b.direction == "out"), cohort, cash,
                 sum(i.noncash_ntd for i in incoming), sum(i.noncash_ntd for i in outgoing),
                 None if cash_unavailable or any(bank.cash_flow is None for bank in cash) else
-                {flow: sum(bank.amount_ntd for bank in cash if bank.cash_flow == flow) for flow in ("C", "G", "PS", "PT", "RS", "RT")},
+                {flow: sum(
+                    bank.amount_ntd if (bank.direction == "in") == (flow in {"C", "G"}) else -bank.amount_ntd
+                    for bank in cash if bank.cash_flow == flow
+                ) for flow in ("C", "G", "PS", "PT", "RS", "RT")},
                 sinopac_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "sinopac"),
                 taishin_out_ntd=sum(item.remaining_ntd for item in outgoing if item.payout_account == "taishin")))
             if current == end:

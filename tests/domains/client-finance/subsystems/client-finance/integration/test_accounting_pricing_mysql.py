@@ -47,6 +47,24 @@ def database():
         connection.close()
 
 
+def test_historical_accounting_all_months_reporting_bound_under_strict_mysql(database):
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    connection = mysql_adapter.get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'")
+        source = MySqlMonthlyAccountingSource(connection)
+        query = MonthlyAccountingQuery(source, lambda _: ())
+        query.receivables(None, "all")
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW WARNINGS")
+            assert cursor.fetchall() == ()
+    finally:
+        connection.close()
+
+
 @pytest.fixture(scope="module")
 def client(database):
     app = FastAPI()

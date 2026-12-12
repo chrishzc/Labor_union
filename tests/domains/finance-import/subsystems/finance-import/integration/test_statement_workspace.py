@@ -1332,6 +1332,42 @@ def test_monthly_six_cash_channels_keep_original_bank_month_and_count_shared_sou
     assert unknown.cash_by_flow is None and unknown.cash_out_ntd==500
 
 
+
+@pytest.mark.parametrize("bank,direction,proof,flow", [
+    ("sinopac", "outgoing", "receipt", "C"),
+    ("sinopac", "incoming", "refund", "RS"),
+    ("taishin", "incoming", "subsidy_return", "RT"),
+])
+def test_monthly_cash_classifies_formal_opposite_direction_reversal_without_double_count(bank, direction, proof, flow):
+    from datetime import date
+    from unittest.mock import MagicMock
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+
+    query, today = _monthly_query()
+    is_incoming = direction == "incoming"
+    row = {
+        "id": 85, "transaction_date": "2026-10-14", "direction": direction, "format_id": bank,
+        "credit": 50 if is_incoming else 0, "debit": 0 if is_incoming else 50, "case_no": "S1",
+        f"{proof}_reversal_proof": True,
+    }
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [row]
+    source = MySqlMonthlyAccountingSource(connection)
+    query.source.bank_facts = source.bank_facts
+    october = query.query("2026-09", "2026-10", "subsidy", today=today).rows[1]
+    assert october.cash_by_flow[flow] == -50
+    assert (october.cash_in_ntd, october.cash_out_ntd) == ((50, 0) if is_incoming else (0, 50))
+    assert len(october.bank_facts) == 1 and october.bank_facts[0].amount_ntd == 50
+    assert MySqlMonthlyAccountingSource._facts((row,))[0].cash_flow is None
+    wrong_direction = {**row, "direction": "outgoing" if is_incoming else "incoming"}
+    cursor.fetchall.return_value = [wrong_direction]
+    assert source.bank_facts(date(2026, 10, 1), date(2026, 10, 1))[0].cash_flow is None
+    conflicting = {**row, "staff_proof": True}
+    cursor.fetchall.return_value = [conflicting]
+    assert source.bank_facts(date(2026, 10, 1), date(2026, 10, 1))[0].cash_flow is None
+
+
 def _direct_arrangement_workspace():
     from subsystems.client_finance.case_accounting_query import ClientAccountingItem
     from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
