@@ -507,7 +507,10 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     openFinance();
     fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
     expect(screen.getByRole('button', { name: '重新整理中…' })).toBeDisabled();
-    expect(await screen.findByText('無法確認帳務整理是否完成。請稍後重新查詢目前帳務。')).toHaveAttribute('role', 'alert');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('無法確認帳務整理是否完成');
+    expect(alert).toHaveTextContent('畫面上的現有資料仍保留');
+    expect(alert).toHaveTextContent('請稍後重新查詢目前帳務');
     expect(screen.queryByText(/SYNTHETIC_INTERNAL_DETAIL/)).not.toBeInTheDocument();
     expect(screen.queryByText(/已掃描/)).not.toBeInTheDocument();
     expect(refresh).toHaveBeenCalledTimes(1);
