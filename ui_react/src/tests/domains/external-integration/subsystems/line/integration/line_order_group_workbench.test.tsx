@@ -224,7 +224,9 @@ describe('案件群組精簡工作區', () => {
     const otherRow = within(await screen.findByRole('row', { name: /CASE-2/ }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(otherRow.queryByRole('button', { name: '永久刪除群組歷程' })).not.toBeInTheDocument();
-    fireEvent.click(otherRow.getByRole('button', { name: '解除群組綁定' }));
+    const unbind = otherRow.getByRole('button', { name: '解除群組綁定' });
+    expect(unbind).toHaveAccessibleDescription(/失去本案小幫手權限.*歷程保留/);
+    fireEvent.click(unbind);
 
     await screen.findByText('案件 CASE-2 已解除群組綁定，歷程已保留。');
     expect(api.workspaceUnbind).toHaveBeenCalledExactlyOnceWith('CASE-2', 12);
@@ -237,7 +239,7 @@ describe('案件群組精簡工作區', () => {
 
     const releasedRow = within(screen.getByRole('row', { name: /CASE-2/ }));
     const deleteHistory = releasedRow.getByRole('button', { name: '永久刪除群組歷程' });
-    expect(deleteHistory).toHaveAccessibleDescription(/刪除後無法復原/);
+    expect(deleteHistory).toHaveAccessibleDescription(/刪除後無法復原.*案件與 LINE 對話保留/);
     fireEvent.click(deleteHistory);
 
     await screen.findByText('已永久刪除案件 CASE-2 的群組歷程。');
