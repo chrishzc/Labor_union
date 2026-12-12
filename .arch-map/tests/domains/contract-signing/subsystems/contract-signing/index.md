@@ -14,7 +14,7 @@ modules:
     test_root: tests/test_staff_contract_signing_application.py
 
 # Routing notes
-Owner-local coverage includes external-signing domain/contracts/workflow, legacy manual recovery, final-document Q/P/A and preview token, Contract Signing API/download routes, contract renderer/LibreOffice adapter, unsigned-PDF application/storage/persistence/repository, external-signing repository, borrowed staff-completion adapter, and the Contract Signing-specific historical-baseline owner adapter.
+Owner-local coverage includes external-signing domain/contracts/workflow, legacy manual recovery, final-document Q/P/A and preview token, Contract Signing API/download routes, contract renderer, unsigned-PDF application/storage/persistence/repository, external-signing repository, borrowed staff-completion adapter, and the Contract Signing-specific historical-baseline owner adapter.
 
 # Deferred / higher-boundary
 - `tests/test_contract_external_signing_schema_contract.py` — migration/release/schema contract and repo-relative `Path(__file__)` consumer; keep at the release/schema boundary.

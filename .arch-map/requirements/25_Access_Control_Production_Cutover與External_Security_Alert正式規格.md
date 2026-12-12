@@ -14,7 +14,7 @@
 本機已驗證的帳密、TOTP、root 帳號中心、Bearer-only human transport 及 durable security-alert outbox，不能替代真正 production target 的可用性與外部告警責任。production cutover 必須同時證明：
 
 1. 有明確、已授權的 target、operator、時窗與 rollback owner；不得從 `.env`、本機 Docker database 或任意 host 名稱推論 production target。
-2. human authentication 永遠不接受 shared key；local/test 的 machine-only `INTERNAL_SERVICE_SHARED_KEY` 與 production Google-signed OIDC 僅代表受 allowlist 約束的 machine caller，不得冒充 `AdminPrincipal`。
+2. human authentication 永遠不接受 shared key，不得以 machine caller 冒充 `AdminPrincipal`。現行 Private Operations 依規格 17 與 18，僅在 loopback 接受受端點與服務身分綁定的 `local_shared_key`；不對外暴露。未來若另有遠端部署需求，須另行裁決機器身分與信任邊界，不得沿用本文件推導授權。
 3. production 不允許 auth bypass；遺失 root 不建立 HTTP break-glass endpoint，而是走受控、可稽核的離線復原程序。
 4. 依規格 17 保留的 security decision audit 與主交易原子保存。外部告警只能在 commit 後由 durable outbox 投影，sink 不可用不得偽造告警已送達，也不得回滾已提交的安全決策。
 5. keyring、資料庫 migration、時鐘與至少兩位可用的人員 MFA 均有可驗證的 cutover evidence；不得在 Git、UI、receipt 或 log 保存 password、Bearer、TOTP seed、recovery code 或 keyring 原文。

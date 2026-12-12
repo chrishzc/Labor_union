@@ -34,7 +34,7 @@ cd ..
 
 `pyproject.toml` 設定 certifi 的安全版本下限；`requirements.txt` 固定部署版本，Docker／CI 依此安裝，並不讀取 `uv.lock`。`uv.lock` 保留為 uv 重建依據，本次僅更新 certifi。使用 uv 者須先確認 `uv --version` 至少為 0.13.4，再執行 `uv sync --locked`；未使用 uv 者不需安裝。
 
-CA 驗收須分別確認獨立 certifi、`pip._vendor.certifi` 及系統 CA／自訂 CA bundle。certifi 2026.10.18 已移除受影響 roots，2026.10.19 恢復未受影響 roots，故本專案採用後者。容器改用固定 digest 的 Python 3.14.9 基底（含修補後 pip 與系統 CA），仍須以 `--pull --no-cache` 重建及檢查新映像；更新宿主機 pip 不會修補既有容器。歷史 web-setup 薄層若重建，會檢查其 `BASE_IMAGE` 的三份 CA，受影響時拒絕建置，必須先重建底層應用映像。NAS 換版沿用 [保留資料換版程序](deployment/nas/README.md)，舊映像不得視為已修補。依據：[Python 官方公告](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576)。
+CA 驗收須分別確認獨立 certifi、`pip._vendor.certifi` 及系統 CA／自訂 CA bundle。certifi 2026.10.18 已移除受影響 roots，2026.10.19 恢復未受影響 roots，故本專案採用後者。容器改用固定 digest 的 Python 3.14.9 基底（含修補後 pip 與系統 CA），仍須以 `--pull --no-cache` 重建及檢查新映像；更新宿主機 pip 不會修補既有容器。歷史 web-setup 薄層若重建，會檢查其 `BASE_IMAGE` 的三份 CA，受影響時拒絕建置，必須先重建底層應用映像。退役的遠端 NAS 發布流程不再提供換版指引；舊映像不得視為已修補。依據：[Python 官方公告](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576)。
 
 Windows 啟動：
 
