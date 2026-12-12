@@ -76,12 +76,25 @@ try {
     const rect = node.getBoundingClientRect();
     return rect.top >= 0 && rect.bottom <= innerHeight;
   };
+  const assertCentered = async phase => {
+    const offset = await dialog.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return {
+        x: rect.left + rect.width / 2 - innerWidth / 2,
+        y: rect.top + rect.height / 2 - innerHeight / 2,
+      };
+    });
+    assert(Math.abs(offset.x) <= 2 && Math.abs(offset.y) <= 2,
+      'PAYABLE_DIALOG_NOT_CENTERED (' + phase + '): ' + JSON.stringify(offset));
+    return offset;
+  };
   const heading = dialog.getByRole('heading', { name });
   const cancel = dialog.getByRole('button', { name: '取消', exact: true });
   const confirm = dialog.getByRole('button', { name: '確認匯出 Excel', exact: true });
   for (const control of [heading, cancel, confirm]) {
     assert(await control.evaluate(insideViewport), 'PAYABLE_DIALOG_CLIPPED: ' + await control.textContent());
   }
+  const centerBefore = await assertCentered('initial');
   const scroll = dialog.getByRole('region', { name: '出款月份及預檢結果' });
   const measurements = node => ({ client: node.clientHeight, scroll: node.scrollHeight, top: node.scrollTop });
   const before = await scroll.evaluate(measurements);
@@ -92,6 +105,7 @@ try {
   assert(after.scroll > before.scroll && after.top > 0);
   for (const control of [heading, cancel, confirm]) assert(await control.evaluate(insideViewport), 'PAYABLE_DIALOG_CLIPPED_AFTER_EXPAND');
 
+  const centerAfter = await assertCentered('expanded');
   const focused = node => node === document.activeElement;
   await cancel.focus();
   await page.keyboard.press('Tab');
@@ -110,7 +124,7 @@ try {
   assert.equal(calls.filter(call => call.path === exportPath).length, 1);
   assert.deepEqual(downloads, []);
   assert(calls.every(call => call.method === 'GET'));
-  console.log(JSON.stringify({ check: 'FLS-H01', viewport: '1440x900', before, after, cancelledWithoutDownload: true, blockedExportWithoutDownload: true }));
+  console.log(JSON.stringify({ check: 'FLS-H01', viewport: '1440x900', before, after, centerBefore, centerAfter, cancelledWithoutDownload: true, blockedExportWithoutDownload: true }));
 } finally {
   await browser?.close();
   await server.close();
