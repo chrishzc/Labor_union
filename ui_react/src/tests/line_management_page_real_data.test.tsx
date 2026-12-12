@@ -5,7 +5,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LineIdentityClient } from '../api/line_identity/line_identity_client';
-import { lineRuntimeTargetClient } from '../api/line_runtime_targets/line_runtime_target_client';
 import { sessionClient } from '../api/auth/session_client';
 import { lineDeliveryQueryClient } from '../api/line_delivery/line_delivery_query_client';
 import { lineOrderGroupQueryClient } from '../api/line_order_groups/line_order_group_query_client';
@@ -86,36 +85,6 @@ describe('LINE 管理頁真實資料呈現', () => {
     expect(document.body.textContent).not.toContain(staffLineUserId);
   });
 
-  it('安全工作區不再提供人工升級建單入口', () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
-    const { identity } = clients();
-    render(<LineManagementPage lineIdentity={identity} runtimeOnly />);
-    expect(screen.queryByRole('heading', { name: '人工客服升級' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '建立人工客服升級' })).not.toBeInTheDocument();
-  });
-
-  it('沒有已連結 LINE 的管理員候選時顯示明確原因，不留下無說明的停用控制', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
-    const { identity } = clients();
-    const runtimeTarget = {
-      ...lineRuntimeTargetClient,
-      listTargets: vi.fn(async () => []),
-      listAdminCandidates: vi.fn(async () => []),
-    } as typeof lineRuntimeTargetClient;
-
-    render(
-      <LineManagementPage
-        lineIdentity={identity}
-        runtimeTarget={runtimeTarget}
-        runtimeOnly
-      />
-    );
-
-    await screen.findByText(/目前沒有已連結 LINE 且可加入的管理員/);
-    expect(screen.queryByLabelText('新增管理員對象：')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '➕ 預覽新增通知對象' })).not.toBeInTheDocument();
-  });
-
   it('案件群組依 server metadata 翻到第 2 頁並鎖定末頁', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
     const { identity } = clients();
@@ -153,84 +122,6 @@ describe('LINE 管理頁真實資料呈現', () => {
       expect.any(Object),
     );
     expect(screen.getByRole('button', { name: '下一頁案件群組' })).toBeDisabled();
-  });
-
-  it('切離安全分頁會取消未完成 Preview，晚到結果不得重新掛回', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
-    const { identity } = clients();
-    let resolvePreview!: (value: {
-      operation: 'disable'; target_id: number; previous_state: 'active';
-      resulting_state: 'disabled'; current_version: string;
-      preview_fingerprint: string; apply_ready: true;
-    }) => void;
-    const previewPromise = new Promise<Parameters<typeof resolvePreview>[0]>((resolve) => {
-      resolvePreview = resolve;
-    });
-    const runtimeTarget = {
-      listTargets: vi.fn(async () => [{
-        target_id: 8,
-        target_kind: 'admin_user' as const,
-        display_label: '跨分頁測試管理員',
-        state: 'active' as const,
-        minimum_status: 'critical' as const,
-        current_version: 'version-8',
-        updated_at: '2026-08-25T01:02:03+08:00',
-      }, {
-        target_id: 9, target_kind: 'group' as const, display_label: '已退役群組',
-        state: 'active' as const, minimum_status: 'critical' as const,
-        current_version: 'version-9', updated_at: '2026-08-25T01:02:03+08:00',
-      }]),
-      listAdminCandidates: vi.fn(async () => []),
-      getPreferences: vi.fn(async () => ({
-        customer_service: true,
-        dispatch_matching: true,
-        staff_leave_urgent: true,
-        system_health: false,
-        contract_signing: true,
-      })),
-      updatePreferences: vi.fn(async (_targetId, preferences) => preferences),
-      previewSetEnabled: vi.fn(() => previewPromise),
-      previewAddAdminTarget: vi.fn(),
-      previewResetGroup: vi.fn(),
-      addAdminTarget: vi.fn(),
-      resetGroup: vi.fn(),
-      setEnabled: vi.fn(),
-    } as typeof lineRuntimeTargetClient;
-
-    const { unmount } = render(
-      <LineManagementPage
-        lineIdentity={identity}
-        runtimeTarget={runtimeTarget}
-        runtimeOnly
-      />
-    );
-    await screen.findByText('跨分頁測試管理員');
-    expect(screen.queryByText('已退役群組')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '重設群組' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '停用' }));
-
-    const requestOptions = vi.mocked(runtimeTarget.previewSetEnabled).mock.calls[0][2];
-    expect(requestOptions?.signal?.aborted).toBe(false);
-    unmount();
-    expect(requestOptions?.signal?.aborted).toBe(true);
-
-    resolvePreview({
-      operation: 'disable',
-      target_id: 8,
-      previous_state: 'active',
-      resulting_state: 'disabled',
-      current_version: 'version-8',
-      preview_fingerprint: 'a'.repeat(64),
-      apply_ready: true,
-    });
-    await Promise.resolve();
-    render(<LineManagementPage lineIdentity={identity} runtimeTarget={runtimeTarget} runtimeOnly />);
-    await screen.findByText('跨分頁測試管理員');
-    expect(screen.queryByText(/尚未建立.*停用/)).not.toBeInTheDocument();
-    expect(screen.queryByRole('checkbox', { name: /我已確認此通知對象異動/ })).not.toBeInTheDocument();
-    expect(runtimeTarget.setEnabled).not.toHaveBeenCalled();
-    expect(runtimeTarget.previewResetGroup).not.toHaveBeenCalled();
-    expect(runtimeTarget.resetGroup).not.toHaveBeenCalled();
   });
 
   it('通知頁不再查詢或顯示歡迎詞，舊發送連結不再查詢獨立發送紀錄', async () => {

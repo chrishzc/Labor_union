@@ -2676,7 +2676,6 @@
 .line-page-wrapper > *,
 .line-table-container,
 .line-workspace-card,
-.line-runtime-workspace,
 .richmenu-studio-grid,
 .richmenu-inspector-column,
 .ai-studio-container,
@@ -3924,7 +3923,6 @@
 .line-field-top-spacing { margin-top: 4px; }
 .line-actions-end { justify-content: flex-end; }
 .line-compact-button { padding: 7px 12px; font-size: 0.82rem; }
-.runtime-candidate-row { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line-color-border); border-radius: 10px; background: var(--line-color-page); }
 .line-details-full,
 .line-grid-full { grid-column: 1 / -1; }
 .line-advanced-help { margin: 8px 0; color: var(--line-color-text-muted); font-size: 0.82rem; }
@@ -4029,10 +4027,6 @@
 .real-llm-feedback-status.is-success { color: #166534; }
 .real-llm-feedback-status.is-error { color: #b91c1c; }
 .real-llm-feedback-status.is-submitting { color: var(--line-color-text-muted); }
-
-.line-runtime-embedded {
-  gap: 16px;
-}
 
 .ai-sidebar-top h3,
 .ai-editor-heading-group,
