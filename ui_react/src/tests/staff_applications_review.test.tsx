@@ -42,6 +42,18 @@ function setup() {
 describe('new caregiver application review', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('renders application details and the decision together without duplicate keys', async () => {
+    const error = vi.spyOn(console, 'error');
+    try {
+      setup();
+      expect(await screen.findByText(/戶名與申請人姓名不同/)).toBeVisible();
+      expect(screen.getByRole('button', { name: '核准申請' })).toBeVisible();
+      expect(error.mock.calls.filter(([message]) => /same key|unique.*key.*prop/i.test(String(message)))).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it('uses the notification ID, masks by default, and checks a duplicate number before approval', async () => {
     const { query, onPendingCount, availability } = setup();
     expect(await screen.findByRole('heading', { name: '申請 #1042' })).toBeInTheDocument();

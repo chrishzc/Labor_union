@@ -529,7 +529,9 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
               <dt>應退款</dt><dd>NT$ {settlement.refund_due_ntd}</dd>
               <dt>應補收</dt><dd>NT$ {settlement.additional_charge_due_ntd}</dd>
             </dl>}
-            {!settlement && preview.client_finance_impact?.actions.map(action => <p key={action.obligation_identity}>
+            {!settlement && preview.client_finance_impact?.actions.map((action, index) => <p key={action.obligation_identity != null
+              ? `obligation:${action.obligation_identity}`
+              : `client:${action.payment_stage ?? 'stage'}:${action.direction}:${index}`}>
               {({ refund_due: '應退款', additional_charge_due: '應補收', no_finance_change: '無帳務差額' } as const)[action.direction]} NT$ {action.direction_amount_ntd}
             </p>)}
             {preview.payroll_impact?.actions.map((action, index) => <p key={`staff-${index}`}>{staffIdentity.label(action.staff_id)}：{({ payable_to_staff: '應付薪資', receivable_from_staff: '應收回款項' } as Record<string, string>)[action.direction] ?? '薪資調整'} NT$ {action.amount.amount}</p>)}

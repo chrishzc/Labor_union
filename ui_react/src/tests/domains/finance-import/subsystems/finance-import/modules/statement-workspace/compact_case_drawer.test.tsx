@@ -1472,6 +1472,27 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
   });
 });
 
+it('收款項目 identity 等於另一期佔位列時仍各自顯示且沒有重複 key',async()=>{
+ const error=vi.spyOn(console,'error');
+ try{
+  const original=facts();
+  const first=original.client_items.find(item=>item.payment_stage==='first')!;
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+   ...original,client_items:[{...first,identity:'deposit'}],transactions:[],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  const table=within(await screen.findByRole('region',{name:'客戶收款與補助退款明細'}));
+  const placeholder=table.getByRole('row',{name:/訂金/});
+  const receipt=table.getByRole('row',{name:/第一期/});
+  expect(placeholder).toHaveTextContent('尚未建帳');
+  expect(placeholder).not.toHaveAttribute('data-payment-identity');
+  expect(receipt).toHaveAttribute('data-payment-identity','deposit');
+  expect(within(receipt).getByText('NT$ 15,000',{exact:true})).toBeVisible();
+  expect(error.mock.calls.filter(([message])=>/same key|unique.*key.*prop/i.test(String(message)))).toEqual([]);
+ }finally{
+  error.mockRestore();
+ }
+});
 it('逐期正式零額證據只免除指定一期，歷史缺漏不補零',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),client_items:[],customer_amount_ntd:null,customer_fully_received:null,zero_stages:['deposit']});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
