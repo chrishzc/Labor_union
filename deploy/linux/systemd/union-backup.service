@@ -1,0 +1,10 @@
+[Unit]
+Description=Labor Union backup
+ConditionPathIsExecutable=/etc/union/backup-snapshot
+OnFailure=union-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/union/backup-snapshot
+PrivateTmp=true
+NoNewPrivileges=yes

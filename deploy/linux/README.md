@@ -1,0 +1,28 @@
+# Ubuntu 原生安裝與維運候選
+
+此目錄提供隔離配置與首次啟動工具；既有 Windows 正式入口、資料遷移治理與 Cloudflare 設定都不變。合併程式並不代表已在 Ubuntu 主機部署。
+
+## 安裝入口
+
+- 不帶參數執行 `deploy/linux/install.sh` 只顯示計畫。它不會安裝軟體、啟動程序或改設定。先以可信任的 Ubuntu LTS 套件來源安裝 MySQL **8.0**、Redis 7 與所需的 cloudflared（公開 Tunnel 不由安裝器啟用）。不承接 MariaDB 或現行 Windows 資料庫。
+- 用 `--prepare-only --root /tmp/<現有專用資料夾>` 查看隔離的 FHS 配置。這模式會生成測試秘密，但完全不連 MySQL、不執行 systemd、不啟用排程。相同配置可以重跑，保留已產生的秘密；同名但不同的設定不覆寫。
+- `--wizard --prepare-only --root <隔離目錄>` 可互動輸入 HTTPS 網域及預覽；`--config <0600 檔案>` 可非互動提供其他外部整合欄位。使用純文字 `KEY=VALUE`；不支援 shell 注入或覆寫認證／資料庫設定。公開來源需為 HTTPS hostname。預覽只輸出設定路徑，不顯示秘密，也不打開公開網路。
+- 首裝條件：經審查的 Ubuntu LTS 專用主機與空的 MySQL root Unix socket；不得佔用預定的 Redis／應用埠（Ubuntu 預裝的 Redis 預設服務若占用埠，須由操作者先確認並處理，工具不會代為停機）。準備兩個不同版號、獨立 React manifest 的已簽 release，與可信公鑰。供已授權的操作員明確啟動：`sudo deploy/linux/install.sh --apply --release <current bundle dir> --previous-release <previous bundle dir> --public-key <offline trust anchor> --confirm-fresh 'INSTALL union_db'`。單一 bundle 不會繞過現行正式 artifact contract。
+- 首裝先驗兩份包和 artifact，後以既有 owner 在不存在的本機 `union_db` 建 canonical schema，建同一庫範圍的非 root 應用帳號。對已存在的業務 DB 一律停止；不自動 migration、不 DROP、不接管。新程式與舊日誌不共用 Windows 路徑。若任一步出錯，保留寫入前後受控狀態供人工核對，不重新初始化。兩個版本及秘密檔位於 `/opt/union`、`/etc/union`、業務資料在 `/var/lib/union`；TOTP 和回執 HMAC 應另行離線保存，不在終端輸出值。
+
+## 服務與維運
+
+- 主站 FastAPI 與已驗 React 共用 `127.0.0.1:8000`。主站與登記 Redis 分開，登記使用雙 ACL；登記服務帳戶不讀主站 DB 環境，也不能向外連線。驗證 relay 仍走既有固定 LINE 驗證契約。無反向代理、Docker、Node.js 或 uv 的主機建置。預打包 runtime 路徑為 `runtime/bin/python3`，依賴位於 `vendor/`。
+- `unionctl status`、`unionctl logs app -n 50`、`unionctl restart intake`。只可經本入口重啟應用服務；不經通用重啟指令停止或重啟原生 MySQL/Redis。 `unionctl config check` 不顯示內容；`unionctl config edit` 使用系統 `sudoedit`，不自動重啟。
+- `unionctl update`、`rollback`、`backup` 轉交各子工具。未配置簽章更新 hooks 或異地憑證時，不假裝已完成；更新與備份 timer 預設不開。診斷包只匯出固定服務狀態，不包含原始日誌或秘密。公開端只提供待審的精確登記路徑設定；不自改原 Tunnel、SSH、OS 更新、公開部署或外部告警。復原仍須有另外審查過的離線復原操作，`--restore` 不會在既有 DB 匯入。
+- 隔離驗收：`python -m pytest -q tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py`。涵蓋 prefix 受控寫入、同次重跑、設定拒絕、具名日誌路由、單包不得啟動與空庫 SQL／唯讀 gate 接線。沒有 Ubuntu 原生 MySQL/systemd 或現行 Windows 正式站的實跑證據。
+
+
+## 發版、備份與正式啟用界線
+
+- [發版驗證與更新](RELEASE_CLIENT.md)：CI 建立含獨立 Python、依賴與已驗 React 靜態檔的套件。PR／一般 tag 只交一次性測試公鑰的 build 證據，不是可發布成品。R2 發布須由操作者選定同名 tag、明確執行受保護的 `linux-release` 環境，先配置並保護 R2 寫入與簽章秘密、固定正式 origin 與已信任公鑰；安裝主機不信任從下載站取得的任意公鑰。成品地址不可覆寫；清單與簽章混讀時會拒絕啟用。
+- Chroma 搜尋索引 worker 及 browser PDF 工具不含在此精簡包。啟動設定不開索引 worker，不變更 Windows 既有依賴或 FAQ 已發布 Reply。還需要搜尋索引或其他 server renderer 功能時，必須另驗其相容套件／入口。
+- `unionctl backup now` 要提供現行工具產生的 canonical SQL ZIP、已停止寫入的受控檔案快照與已完成且通過檢查的登記 Redis RDB，並明確確認快照一致性。只加密封裝已取得的快照，不在背景自動擷取線上目錄。定時備份樣板預設不啟用；沒有可信的 `/etc/union/backup-snapshot` 就不執行。
+- `unionctl backup upload --bucket BUCKET --token-file PATH FILE` 先重驗加密備份再以 create-only 向固定 GCS HTTPS 端點寫入。不跟 redirects、不刪或覆寫舊物；以寫入回覆核對物件 identity／長度／MD5。這不是雲端 SHA-256 獨立驗證；不要求老主機具有讀權。短效 token 取得／輪替與真 Bucket 權限、生命週期由部署端另配置，未啟用。
+- `unionctl backup restore-plan` 驗證加密、檔案與受控的測試庫目標，不連或回復資料庫、不替換儲存、不啟動 Tunnel。處理實體主機及完整未備份使用者可用性仍須完成離線演練；正式資料庫異動沿既有保留資料升級／驗證／切換流程。
+- 主站與 worker 使用獨立非登入系統身分，只把內部 API 憑證交給 worker，不讀資料庫或 TOTP 密鑰。設定先限制 loopback，公開入口模板仍待正式驗證與啟用。服務重啟設限、容量上限是防失效，不是對低規格主機的容量保證。現機停電自啟（BIOS）與外部告警未代為更改。

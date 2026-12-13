@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Verify and upload an encrypted local backup to GCS, without overwrite or read access."""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import sys
+import tempfile
+from urllib.parse import quote, urlencode
+
+
+HOST = "storage.googleapis.com"
+BUCKET = re.compile(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]\Z")
+PREFIX = re.compile(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\Z")
+TOKEN = re.compile(rb"[A-Za-z0-9._~+/-]+=*\Z")
+MAX_RESPONSE = 64 * 1024
+
+
+class UploadError(Exception):
+    """An upload did not return independently verified completion."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise UploadError(reason)
+
+
+def load_backup():
+    return runpy.run_path(str(Path(__file__).resolve().with_name("union-backup")))
+
+
+def read_token(backend, path):
+    with backend["readonly"](path) as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                "access token must be an owned 0600 file")
+        data = stream.read(8193)
+    token = data.rstrip(b"\r\n")
+    require(len(data) <= 8192 and TOKEN.fullmatch(token), "invalid access token file")
+    return token.decode("ascii")
+
+
+def upload(archive, bucket, name, token, connect=http.client.HTTPSConnection):
+    """Stream the verified snapshot and compare GCS's response with locally hashed bytes."""
+    require(BUCKET.fullmatch(bucket), "invalid GCS bucket name")
+    params = urlencode({
+        "uploadType": "media", "name": name, "ifGenerationMatch": "0",
+        "fields": "bucket,name,generation,size,md5Hash",
+    })
+    endpoint = f"/upload/storage/v1/b/{quote(bucket, safe='')}/o?{params}"
+    with archive.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        require(size > 0, "empty backup snapshot")
+        # MD5 here is GCS's transport checksum, not the authenticated backup manifest.
+        md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).digest()
+        stream.seek(0)
+        local_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        connection = connect(HOST, 443, timeout=120)
+        try:
+            connection.request("POST", endpoint, body=stream, headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(size),
+                "X-Goog-Hash": "md5=" + base64.b64encode(md5).decode("ascii"),
+            })
+            response = connection.getresponse()
+            if response.status in (409, 412):
+                raise UploadError("destination already exists or create condition failed; never overwritten")
+            if not 200 <= response.status < 300:
+                raise UploadError(f"GCS returned HTTP {response.status}; upload not verified")
+            received = response.read(MAX_RESPONSE + 1)
+            require(len(received) <= MAX_RESPONSE, "oversized upload receipt")
+            try:
+                receipt = json.loads(received)
+            except (UnicodeError, ValueError):
+                raise UploadError("invalid upload receipt") from None
+            require(
+                isinstance(receipt, dict)
+                and receipt.get("bucket") == bucket and receipt.get("name") == name
+                and receipt.get("size") == str(size)
+                and receipt.get("md5Hash") == base64.b64encode(md5).decode("ascii")
+                and re.fullmatch(r"[1-9][0-9]*", str(receipt.get("generation", ""))),
+                "destination, generation or checksum differs; object may exist, no verified receipt",
+            )
+        finally:
+            connection.close()
+    return {"status": "verified_upload", "bucket": bucket, "object": name,
+            "generation": receipt["generation"], "bytes": size, "local_sha256": local_sha}
+
+
+def run(args, *, backup=None, connect=http.client.HTTPSConnection):
+    backend = backup if backup is not None else load_backup()
+    require(backend["BACKUP_NAME"].fullmatch(args.archive), "use an archive name from the backup root")
+    require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
+    require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
+    root = backend["checked_path"](args.root, directory=True)
+    info = root.stat()
+    require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+            "backup root must be an owned 0700 directory")
+    with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as work:
+        snapshot = Path(work) / args.archive
+        with backend["readonly"](root / args.archive) as source:
+            fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        # Existing verifier checks AES-GCM, exact contents, and internal SHA-256.
+        try:
+            backend["verify"](snapshot, backend["read_key"](args.key_file))
+        except Exception:
+            raise UploadError("local encrypted backup verification failed; no upload attempted") from None
+        token = read_token(backend, args.token_file)
+        return upload(snapshot, args.bucket, f"{args.prefix}/{args.archive}", token, connect)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", help="encrypted archive basename")
+    parser.add_argument("--root", type=Path, default=Path("/var/lib/union/backups"))
+    parser.add_argument("--key-file", type=Path, default=Path("/etc/union/secrets/backup-passphrase"))
+    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--prefix", default="union-encrypted")
+    parser.add_argument("--token-file", type=Path, required=True, help="owned 0600 short-lived OAuth access token file")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(run(args)))
+        return 0
+    except UploadError as error:
+        print(f"upload stopped: {error}", file=sys.stderr)
+    except Exception:
+        # Do not emit transport traces, provider response bodies, or credential values.
+        print("upload stopped: local verification or transport failed; no verified receipt", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

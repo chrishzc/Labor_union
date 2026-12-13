@@ -1,0 +1,9 @@
+[mysqld]
+bind-address = 127.0.0.1
+mysqlx = OFF
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+default-time-zone = +00:00
+skip-log-bin
+performance_schema = OFF
+innodb-buffer-pool-size = 256M

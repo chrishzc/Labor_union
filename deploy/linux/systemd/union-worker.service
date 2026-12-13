@@ -1,0 +1,32 @@
+[Unit]
+Description=Labor Union durable worker and local supervisors
+Requires=union-app.service
+After=union-app.service
+ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+OnFailure=union-alert@%n.service
+StartLimitIntervalSec=300s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=union-worker
+Group=union-worker
+WorkingDirectory=/opt/union/current
+EnvironmentFile=/etc/union/worker.env
+LoadCredential=internal-shared-key:/etc/union/secrets/internal-shared-key
+Environment=PYTHONPATH=/opt/union/current:/opt/union/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/union/bin/union-runtime worker
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+StateDirectory=union-worker
+InaccessiblePaths=/etc/union/union.env /etc/union/secrets
+MemoryMax=320M
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -8,7 +8,6 @@ import re
 from difflib import SequenceMatcher
 from typing import Callable
 
-from chromadb.errors import NotFoundError
 
 from domains.knowledge_retrieval.knowledge import (
     KnowledgeAnswer,
@@ -191,6 +190,8 @@ class ChromaKnowledgeGateway:
         }
         if name not in existing:
             return False
+        from chromadb.errors import NotFoundError
+
         try:
             self._client().delete_collection(name)
         except NotFoundError:

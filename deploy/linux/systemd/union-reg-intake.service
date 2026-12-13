@@ -1,0 +1,33 @@
+[Unit]
+Description=Labor Union registration intake
+Requires=redis-server@registration.service union-reg-verifier.service
+After=redis-server@registration.service union-reg-verifier.service
+ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+OnFailure=union-alert@%n.service
+StartLimitIntervalSec=300s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=union-intake
+Group=union-intake
+WorkingDirectory=/opt/union/current
+EnvironmentFile=/etc/union/registration.env
+Environment=PYTHONPATH=/opt/union/current:/opt/union/current/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=reg-intake-redis-pass:/etc/union/secrets/reg-intake-redis-pass
+ExecStart=/opt/union/bin/union-runtime intake
+ProtectSystem=strict
+BindReadOnlyPaths=/etc/union/registration-hosts:/etc/hosts
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=160M
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

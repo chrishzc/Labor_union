@@ -1,0 +1,7 @@
+[Unit]
+Description=Record Labor Union unit failure without sending external requests
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t union-alert -- "Labor Union unit failed: %i"
+NoNewPrivileges=yes

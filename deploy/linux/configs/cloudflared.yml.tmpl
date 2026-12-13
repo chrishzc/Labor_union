@@ -1,0 +1,8 @@
+# Review with the operator before applying this configuration to a Tunnel.
+# The administrator's existing protected ingress and exact webhook boundaries
+# remain configured separately; this does not widen either public route.
+ingress:
+  - hostname: @LINE_HOST@
+    path: ^/api/v1/line/identity/registration(/.*)?$
+    service: http://127.0.0.1:8080
+  - service: http_status:404
