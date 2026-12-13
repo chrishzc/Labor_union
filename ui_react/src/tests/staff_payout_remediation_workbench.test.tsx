@@ -137,6 +137,44 @@ describe('PAYOUT-001 remediation workbench', () => {
     expect(screen.queryByText('補助方案', { selector: 'summary' })).not.toBeInTheDocument();
   });
 
+  it('已確認的方案手動展開後，選取方案、編輯備註與更新確認狀態不會收合', async () => {
+    const client = clientFor({});
+    client.preview = vi.fn().mockResolvedValue({
+      ...preview, subsidy_confirmation: { scheme: 'direct', subsidy_ntd: 12000, already_confirmed: true,
+        confirmation_only: false, reason: null, refund: null },
+    });
+    const target = { staffId: 11, obligationIdentity: initial.obligations[0].obligation_identity };
+    const workbench = (confirmed: boolean) => (
+      <StaffPayoutRemediationWorkbench target={target} sourceBank="sinopac" subsidySchemeConfirmed={confirmed}
+        financeImportRowId={91} client={client} />
+    );
+    const view = render(workbench(true));
+    await screen.findByText(/餘額 NT\$ 12,000/);
+    const summary = screen.getByText(/^補助方案/, { selector: 'summary' });
+    const details = summary.closest('details');
+    expect(details).not.toHaveAttribute('open');
+
+    fireEvent.click(summary);
+    expect(details).toHaveAttribute('open');
+    fireEvent.click(screen.getByRole('button', { name: /^方案三：/ }));
+    expect(await screen.findByRole('button', { name: '確認方案三並核銷' })).toBeInTheDocument();
+    expect(client.preview).toHaveBeenCalledWith(expect.objectContaining({ differenceMode: 'subsidy_direct' }), expect.anything());
+    expect(details).toHaveAttribute('open');
+
+    fireEvent.change(screen.getByRole('textbox', { name: '人工核對理由' }), { target: { value: '測試備註' } });
+    expect(details).toHaveAttribute('open');
+    view.rerender(workbench(false));
+    view.rerender(workbench(true));
+    expect(details).toHaveAttribute('open');
+
+    fireEvent.click(summary);
+    expect(details).not.toHaveAttribute('open');
+    view.rerender(workbench(false));
+    expect(details).not.toHaveAttribute('open');
+    expect(client.preview).toHaveBeenCalledTimes(1);
+    expect(client.apply).not.toHaveBeenCalled();
+  });
+
   it('切換方案立即撤掉舊試算，慢回來的舊方案不能蓋掉新方案或用來核銷', async () => {
     const client = clientFor({ settled });
     let resolveFirst: (value: StaffPayoutPreview) => void = () => { throw new Error('試算尚未開始'); };

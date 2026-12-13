@@ -190,6 +190,11 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [unknownOutcome, setUnknownOutcome] = useState(false);
+  const [subsidyDisclosure, setSubsidyDisclosure] = useState<{
+    obligationIdentity: string;
+    financeImportRowId: number | undefined;
+    open: boolean;
+  } | null>(null);
   const command = useRef<{ fingerprint: string; value: ReturnType<typeof createStaffPayoutRemediationCommand> } | null>(null);
   const generation = useRef(0);
   const previewRequest = useRef(0);
@@ -256,6 +261,10 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
   const needsConfirmation = selectTaishinSubsidies || confirmPreview || subsidySelected;
   const selectedSubsidyOption = SUBSIDY_OPTIONS.find(option => option.mode === differenceMode);
   const hasFundingPortions = obligations.some(item => item.funding_portions?.length);
+  const subsidyDetailsOpen = subsidyDisclosure?.obligationIdentity === target.obligationIdentity
+    && subsidyDisclosure.financeImportRowId === financeImportRowId
+    ? subsidyDisclosure.open
+    : !subsidySchemeConfirmed && !hasFundingPortions;
   const currentDue = payoutCandidate?.obligation_total.amount
     ?? (subsidySelected || requiresFundingSplit || hasFundingPortions ? undefined : remainingTotal);
   const currentRemaining = payoutCandidate
@@ -595,8 +604,15 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
               改用日常核銷
             </button>}
           </fieldset>
-          {sourceBank === 'sinopac' && <details open={!subsidySchemeConfirmed && !hasFundingPortions}>
-            <summary>補助方案{selectedSubsidyOption && `｜${selectedSubsidyOption.label}`}</summary>
+          {sourceBank === 'sinopac' && <details open={subsidyDetailsOpen}>
+            <summary onClickCapture={event => {
+              event.preventDefault();
+              setSubsidyDisclosure({
+                obligationIdentity: target.obligationIdentity,
+                financeImportRowId,
+                open: !subsidyDetailsOpen,
+              });
+            }}>補助方案{selectedSubsidyOption && `｜${selectedSubsidyOption.label}`}</summary>
             <div role="group" aria-label="永豐補助方案" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '8px 0' }}>
               {SUBSIDY_OPTIONS.map(option => <button
                 key={option.mode}
