@@ -66,6 +66,25 @@ describe('Beta 取消與歷史取消服務補登', () => {
     mocks.apply.mockImplementation(async () => { commitFacts(); return receipt(); });
   });
 
+  it('shows multiple preview actions without identities and does not warn about missing keys', async () => {
+    const error = vi.spyOn(console, 'error');
+    try {
+      const candidate = preview();
+      const [refund] = candidate.client_finance_impact.actions;
+      candidate.client_finance_impact.actions = [refund, { ...refund, direction_amount_ntd: 2000 }];
+      mocks.preview.mockResolvedValueOnce(candidate);
+      render(<OrderCancellationPanel caseNo={CASE} />);
+      await open();
+      await requestPreview();
+      expect(await screen.findByText('應退款 NT$ 1000')).toBeVisible();
+      expect(screen.getByText('應退款 NT$ 2000')).toBeVisible();
+      expect(mocks.apply).not.toHaveBeenCalled();
+      expect(error.mock.calls.filter(([message]) => /same key|unique.*key.*prop/i.test(String(message)))).toEqual([]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it('localizes a bare unknown preview error and preserves an explicit rejection reason', async () => {
     const unknownCode = 'future_cancellation_blocker';
     mocks.preview.mockRejectedValueOnce(new ApiHttpError(422, unknownCode, unknownCode))

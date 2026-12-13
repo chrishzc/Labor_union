@@ -70,6 +70,7 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
   const [queryError, setQueryError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [action, setAction] = useState<Action>('matching');
+  const manualSelection = useRef<{ caseNo: string; recoveryIdentity: string; action: Action } | null>(null);
   const [rowId, setRowId] = useState(initialFinanceImportRowId ? String(initialFinanceImportRowId) : '');
   const [matchingIdentity, setMatchingIdentity] = useState('');
   const [matchingVersion, setMatchingVersion] = useState('');
@@ -102,13 +103,18 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
 
   useEffect(() => { void readOwner(); return () => { requestSequence.current += 1; }; }, [readOwner]);
   useEffect(() => {
-    if (applyCommand.current !== null) return;
-    const first = query?.current_matchings[0];
-    if (query && first) {
-      setAction('collection');
+    if (applyCommand.current !== null || !query) return;
+    const first = query.current_matchings[0];
+    const selected = manualSelection.current;
+    const sameRecovery = selected?.caseNo === query.case_no && selected.recoveryIdentity === query.recovery_identity;
+    if (!sameRecovery || (selected.action === 'collection' && !first)) {
+      manualSelection.current = null;
+      setAction(first ? 'collection' : 'matching');
+    }
+    if (first) {
       setMatchingIdentity(first.matching_identity);
       setMatchingVersion(String(first.matching_version));
-    } else if (query) setAction('matching');
+    }
   }, [query]);
 
   const key = useMemo(() => JSON.stringify({ action, rowId, matchingIdentity, matchingVersion, amount, reason, evidence, recoveryVersion: query?.recovery_version, accountVersion: query?.account_version }), [action, rowId, matchingIdentity, matchingVersion, amount, reason, evidence, query?.recovery_version, query?.account_version]);
@@ -185,15 +191,20 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
   if (!query) return null;
   if (terminal(query)) return <section aria-label="客戶退款超額追償處理"><h3>客戶退款超額追償已解除</h3><p>目前餘額：0 元｜狀態：{recoveryStatusLabel(query.status)}</p></section>;
 
+  const chooseAction = (next: Action) => {
+    manualSelection.current = { caseNo: query.case_no, recoveryIdentity: query.recovery_identity, action: next };
+    setAction(next); setPreview(null); setPreviewKey(null); applyCommand.current = null;
+  };
+
   return <section aria-label="客戶退款超額追償處理" data-recovery-status={query.status}>
     <h3>客戶退款超額追償</h3>
     <p>案件：{query.case_no}</p>
     <p>目前餘額：{query.remaining_amount_ntd.toLocaleString()} 元｜狀態：{recoveryStatusLabel(query.status)}</p>
     <p>完成條件：追償餘額歸零，且款項已收回或授權調整已完成；只有建立配對不會解除異常。</p>
     <div role="group" aria-label="處置方式">
-      <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'matching'} onClick={() => { setAction('matching'); setPreview(null); setPreviewKey(null); applyCommand.current = null; }}>建立入款配對</button>
-      {query.current_matchings.length > 0 && <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'collection'} onClick={() => { setAction('collection'); setPreview(null); setPreviewKey(null); applyCommand.current = null; }}>核銷已配對入款</button>}
-      {!cashOnly && <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'adjustment'} onClick={() => { setAction('adjustment'); setPreview(null); setPreviewKey(null); applyCommand.current = null; }}>授權人工調整</button>}
+      <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'matching'} onClick={() => chooseAction('matching')}>建立入款配對</button>
+      {query.current_matchings.length > 0 && <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'collection'} onClick={() => chooseAction('collection')}>核銷已配對入款</button>}
+      {!cashOnly && <button type="button" className="finance-btn-secondary" disabled={busy || applyCommand.current !== null} aria-pressed={action === 'adjustment'} onClick={() => chooseAction('adjustment')}>授權人工調整</button>}
     </div>
     {action !== 'adjustment' && <label>入款流水紀錄編號<input disabled={busy || applyCommand.current !== null} inputMode="numeric" value={rowId} onChange={invalidate(setRowId)} /></label>}
     {action === 'adjustment' && <label>調整金額（元）<input disabled={busy || applyCommand.current !== null} inputMode="numeric" value={amount} onChange={invalidate(setAmount)} /></label>}

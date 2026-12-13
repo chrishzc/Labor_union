@@ -265,9 +265,9 @@ export function StaffApplicationsReview({
         <p>{statusLabels[detail.status]}｜{submittedDate(detail.submitted_at)}</p>
         {detail.approved_union_no && <p>核准公會編號：{detail.approved_union_no}</p>}
         {detail.reason && <p>拒絕原因：{detail.reason}</p>}
-        <ApplicationInformation key={`${detail.id}:${detail.version}`} detail={detail} />
+        <ApplicationInformation key={`info:${detail.id}:${detail.version}`} detail={detail} />
         {((detail.status === 'pending' && detail.application) || detail.status === 'approving') &&
-          <ReviewDecision key={`${detail.id}:${detail.version}`} detail={detail} busy={busy} onDecide={decide}
+          <ReviewDecision key={`decision:${detail.id}:${detail.version}`} detail={detail} busy={busy} onDecide={decide}
             originalUnionNo={lastApproval.current?.id === detail.id ? lastApproval.current.unionNo : undefined} />}
       </>}
     </div>

@@ -3,7 +3,7 @@
  * Description: 驗證 client recovery workbench 的分支、Preview invalidation 與 root predicate readback。
  */
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ClientOverRefundRecoveryWorkbench } from '../components/ClientOverRefundRecoveryWorkbench';
 import type { ClientOverRefundRecoveryClient } from '../api/client_finance/client_over_refund_recovery_client';
 
@@ -69,4 +69,53 @@ describe('ClientOverRefundRecoveryWorkbench', () => {
     expect(screen.queryByDisplayValue('match:1')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /解除異常/ })).not.toBeInTheDocument();
   });
+  it('keeps a manual adjustment through a delayed owner readback and syncs the latest matching', async () => {
+    const initial = client({ query: vi.fn().mockResolvedValue(matchedQuery) });
+    const refreshed = {
+      ...matchedQuery,
+      recovery_version: 4,
+      current_matchings: [{ ...matchedQuery.current_matchings[0], matching_identity: 'match:2', matching_version: 7 }],
+    };
+    let resolveReadback!: (value: typeof refreshed) => void;
+    const readback = client({
+      query: vi.fn(() => new Promise<typeof refreshed>((resolve) => { resolveReadback = resolve; })),
+      previewCollection: vi.fn().mockRejectedValue(new Error('preview stopped before apply')),
+    });
+    const { rerender } = render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" initialFinanceImportRowId={10} client={initial} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '核銷已配對入款', pressed: true })).toBeVisible());
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" initialFinanceImportRowId={10} client={readback} />);
+    expect(readback.query).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'phone-log:1' } });
+    await act(async () => resolveReadback(refreshed));
+    expect(screen.getByRole('button', { name: '授權人工調整', pressed: true })).toBeVisible();
+    expect(screen.getByLabelText(/調整金額/)).toHaveValue('500');
+    expect(readback.applyAdjustment).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '核銷已配對入款' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
+    await waitFor(() => expect(readback.previewCollection).toHaveBeenCalledWith('CASE-1', {
+      recovery_identity: 'recovery:1', finance_import_row_id: 10, matching_identity: 'match:2',
+      matching_version: 7, evidence_reference: 'phone-log:1',
+    }));
+    expect(readback.applyCollection).not.toHaveBeenCalled();
+  });
+
+  it('falls back when a selected collection loses its matching and resets on a different recovery', async () => {
+    const initial = client({ query: vi.fn().mockResolvedValue(matchedQuery) });
+    const refreshed = client({ query: vi.fn().mockResolvedValue(openQuery) });
+    const other = client({ query: vi.fn().mockResolvedValue({ ...matchedQuery, recovery_identity: 'recovery:2' }) });
+    const { rerender } = render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" client={initial} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '核銷已配對入款', pressed: true })).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: '核銷已配對入款' }));
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" client={refreshed} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '建立入款配對', pressed: true })).toBeVisible());
+    expect(screen.queryByRole('button', { name: '核銷已配對入款' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:2" client={other} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '核銷已配對入款', pressed: true })).toBeVisible());
+    expect(other.query).toHaveBeenCalledWith('CASE-1', 'recovery:2');
+  });
+
 });
