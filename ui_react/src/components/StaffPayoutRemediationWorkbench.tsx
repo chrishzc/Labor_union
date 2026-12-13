@@ -37,6 +37,7 @@ export interface StaffPayoutRemediationWorkbenchProps {
   sourceBank?: 'sinopac' | 'taishin';
   bankSource?: Pick<FinanceBankTransaction, 'transaction_date' | 'amount_ntd' | 'reference' | 'counterparty_name'>;
   requiresFundingSplit?: boolean;
+  subsidySchemeConfirmed?: boolean;
   confirmPreview?: boolean;
   selectTaishinSubsidies?: boolean;
   onBusyChange?: (busy: boolean) => void;
@@ -48,6 +49,16 @@ export interface StaffPayoutRemediationWorkbenchProps {
 
 type Busy = 'query' | 'preview' | 'apply' | 'poll' | 'reconcile' | null;
 const EMPTY_REQUEST_OPTIONS: StaffPayoutRemediationOptions = {};
+const SUBSIDY_OPTIONS = [
+  { mode: 'subsidy_split', label: '方案一：自備款核銷，補助保留待付' },
+  { mode: 'subsidy_advance', label: '方案二：全額核銷，先墊後退' },
+  { mode: 'subsidy_direct', label: '方案三：政府直發' },
+] as const;
+type SubsidyPayoutMode = (typeof SUBSIDY_OPTIONS)[number]['mode'];
+
+function isSubsidyMode(mode: '' | StaffPayoutMode): mode is SubsidyPayoutMode {
+  return SUBSIDY_OPTIONS.some(option => option.mode === mode);
+}
 
 function parseRowIds(value: string): number[] | null {
   const parts = value.trim().split(/[\s,]+/).filter(Boolean);
@@ -156,6 +167,7 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
   sourceBank,
   bankSource,
   requiresFundingSplit = false,
+  subsidySchemeConfirmed = false,
   confirmPreview = false,
   selectTaishinSubsidies = false,
   onBusyChange,
@@ -178,8 +190,14 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [unknownOutcome, setUnknownOutcome] = useState(false);
+  const [subsidyDisclosure, setSubsidyDisclosure] = useState<{
+    obligationIdentity: string;
+    financeImportRowId: number | undefined;
+    open: boolean;
+  } | null>(null);
   const command = useRef<{ fingerprint: string; value: ReturnType<typeof createStaffPayoutRemediationCommand> } | null>(null);
   const generation = useRef(0);
+  const previewRequest = useRef(0);
   const mounted = useRef(false);
 
   useEffect(() => {
@@ -209,7 +227,7 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
 
   useEffect(() => {
     generation.current += 1;
-    setSelectedIds([]); setQuery(null); setPreview(null); setJob(null); setAccepted(null);
+    setBusy('query'); setSelectedIds([]); setQuery(null); setPreview(null); setJob(null); setAccepted(null);
     setRowIdsText(financeImportRowId === undefined ? '' : String(financeImportRowId)); setDifferenceMode(''); setReason(''); setError(null); setNotice(null); setUnknownOutcome(false); command.current = null;
     const current = generation.current;
     void client.query(target.staffId, requestOptions).then((fresh) => {
@@ -221,7 +239,10 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
     return () => { generation.current += 1; };
   }, [client, requestOptions, target, financeImportRowId, sourceBank]);
 
-  const invalidatePreview = () => { setPreview(null); setNotice(null); command.current = null; };
+  const invalidatePreview = () => {
+    previewRequest.current += 1;
+    setPreview(null); setNotice(null); command.current = null;
+  };
   const candidateObligations = activeObligations(query, target);
   const obligations = selectTaishinSubsidies
     ? (target.obligationIdentities ?? []).flatMap(id => candidateObligations.filter(item => item.obligation_identity === id))
@@ -229,43 +250,72 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
   const selectedObligations = selectTaishinSubsidies
     ? obligations.filter(item => selectedIds.includes(item.obligation_identity))
     : obligations;
-  const obligation = obligations[0] ?? null;
   const active = obligations.some((item) => item.balance_ntd > 0 && item.payout_status !== 'completed');
   const payoutCandidate = preview && 'allocations' in preview.candidate ? preview.candidate : null;
   const remainingTotal = selectedObligations.reduce((sum, item) => sum + item.balance_ntd, 0);
-  const selectedScheme = payoutSubsidyScheme(differenceMode || undefined);
+  const subsidySelected = isSubsidyMode(differenceMode);
+  const previewingSubsidy = subsidySelected && busy === 'preview';
+  const locked = unknownOutcome || accepted !== null || !active;
   const subsidyConfirmation = preview?.subsidy_confirmation;
   const subsidyConfirmationLabel = subsidyConfirmation?.scheme === 'advance' ? '方案二' : '方案三';
-  const needsConfirmation = selectTaishinSubsidies || confirmPreview || differenceMode === 'subsidy_split' || selectedScheme !== undefined;
-  const selection = (): StaffPayoutSelection | null => {
+  const needsConfirmation = selectTaishinSubsidies || confirmPreview || subsidySelected;
+  const selectedSubsidyOption = SUBSIDY_OPTIONS.find(option => option.mode === differenceMode);
+  const hasFundingPortions = obligations.some(item => item.funding_portions?.length);
+  const subsidyDetailsOpen = subsidyDisclosure?.obligationIdentity === target.obligationIdentity
+    && subsidyDisclosure.financeImportRowId === financeImportRowId
+    ? subsidyDisclosure.open
+    : !subsidySchemeConfirmed && !hasFundingPortions;
+  const currentDue = payoutCandidate?.obligation_total.amount
+    ?? (subsidySelected || requiresFundingSplit || hasFundingPortions ? undefined : remainingTotal);
+  const currentRemaining = payoutCandidate
+    ? Math.max(0, previewRemainingBefore - payoutCandidate.allocations.reduce((sum, item) => sum + item.amount.amount, 0))
+    : undefined;
+  const bankPaid = payoutCandidate?.bank_total.amount ?? bankSource?.amount_ntd;
+  const amountDifference = currentDue === undefined || bankPaid === undefined ? undefined : Math.abs(currentDue - bankPaid);
+  const selection = (mode = differenceMode): StaffPayoutSelection | null => {
     if (selectTaishinSubsidies && (!taishinSubsidyPayout || financeImportRowId === undefined)) return null;
     const financeImportRowIds = parseRowIds(rowIdsText);
     if (!financeImportRowIds || !active || (financeImportRowId !== undefined && (financeImportRowIds.length !== 1 || financeImportRowIds[0] !== financeImportRowId))) return null;
     const eligible = selectedObligations.filter(item => item.balance_ntd > 0);
     const obligationIdentities = eligible.map(item => item.obligation_identity);
     if (!obligationIdentities.length) return null;
-    if (selectedScheme && (sourceBank !== 'sinopac' || financeImportRowIds.length !== 1 || obligationIdentities.length !== 1)) return null;
+    if (isSubsidyMode(mode) && (sourceBank !== 'sinopac' || financeImportRowIds.length !== 1 || obligationIdentities.length !== 1)) return null;
     const combine = selectTaishinSubsidies && new Set(eligible.map(item => item.case_no)).size > 1;
-    return { financeImportRowIds, obligationIdentities, ...(differenceMode ? { differenceMode } : {}),
+    return { financeImportRowIds, obligationIdentities, ...(mode ? { differenceMode: mode } : {}),
       ...(combine ? { confirmTaishinCombined: true } : {}) };
   };
-  const runPreview = async () => {
-    const selected = selection();
-    if (!selected || !query || busy !== null || unknownOutcome) return;
+  const runPreview = async (mode = differenceMode) => {
+    const selected = selection(mode);
+    const subsidyMode = isSubsidyMode(mode);
+    if (!selected || !query || locked || (busy !== null && !(previewingSubsidy && subsidyMode))) return;
+    const request = ++previewRequest.current;
+    const targetGeneration = generation.current;
+    const isCurrent = () => mounted.current && request === previewRequest.current && targetGeneration === generation.current;
     setBusy('preview'); setError(null); setNotice(null); setPreview(null);
     try {
       const value = await client.preview(selected, requestOptions);
-      if (selected.differenceMode === 'subsidy_split' && !value.subsidy_split) throw new StaffPayoutRemediationError('STAFF_PAYOUT_SCHEMA_MISMATCH', '方案一預覽缺少正式補助分配。');
+      if (!isCurrent()) return;
+      if (mode === 'subsidy_split' && !value.subsidy_split) throw new StaffPayoutRemediationError('STAFF_PAYOUT_SCHEMA_MISMATCH', '方案一預覽缺少正式補助分配。');
       const scheme = payoutSubsidyScheme(selected.differenceMode);
       if (scheme && value.subsidy_confirmation?.scheme !== scheme) throw new StaffPayoutRemediationError('STAFF_PAYOUT_SCHEMA_MISMATCH', '預覽未回傳所選的補助方案。');
-      if (!previewMatchesTarget(value, target, query, selectTaishinSubsidies ? selected.obligationIdentities : undefined)) {
+      if (!previewMatchesTarget(value, target, query, selectTaishinSubsidies || subsidyMode ? selected.obligationIdentities : undefined)) {
         throw new StaffPayoutRemediationError('STAFF_PAYOUT_PREVIEW_IDENTITY_MISMATCH', '預覽未回傳同一月嫂與原應付項目。');
       }
       setPreviewRemainingBefore(remainingTotal);
       setPreview(value);
-      if (!needsConfirmation) await runApply(value);
-    } catch (caught) { setError(displayError(caught,sourceBank)); }
-    finally { if (mounted.current) setBusy(null); }
+      if (!(selectTaishinSubsidies || confirmPreview || subsidyMode)) await runApply(value, selected);
+    } catch (caught) {
+      if (isCurrent()) setError(displayError(caught,sourceBank));
+    } finally {
+      if (isCurrent()) setBusy(null);
+    }
+  };
+
+  const changeMode = (mode: '' | StaffPayoutMode) => {
+    invalidatePreview();
+    setDifferenceMode(mode);
+    setError(null);
+    if (isSubsidyMode(mode) && selection(mode)) void runPreview(mode);
   };
 
   const readbackAfterSuccess = async (): Promise<void> => {
@@ -316,9 +366,8 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
     await readbackAfterSuccess();
   };
 
-  const runApply = async (checked: StaffPayoutPreview | null = preview) => {
+  const runApply = async (checked: StaffPayoutPreview | null = preview, selected = selection()) => {
     const preview = checked;
-    const selected = selection();
     if (!selected || !preview || (unknownOutcome && accepted !== null)) return;
     setBusy('apply'); setError(null); setNotice(null);
     const fingerprint = preview.preview_fingerprint;
@@ -366,7 +415,7 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
     setAccepted(null); setJob(null); setPreview(null); setRowIdsText(''); setDifferenceMode(''); setReason(''); setNotice(null); setError(null); command.current = null;
   };
   useEffect(() => { onBusyChange?.(busy !== null || unknownOutcome); return () => onBusyChange?.(false); }, [busy, unknownOutcome, onBusyChange]);
-  useUnsavedDraft('月嫂付款核銷', { '銀行交易資料列': rowIdsText, '核銷方式': differenceMode, '原因': reason }, { busy: busy !== null || unknownOutcome || (accepted !== null && !['succeeded', 'failed', 'cancelled'].includes(job?.status ?? '')), resetKey: busy === null && !unknownOutcome && job?.status === 'succeeded' ? job : null, save: runPreview, discard: () => { setRowIdsText(''); setDifferenceMode(''); setReason(''); invalidatePreview(); } });
+  useUnsavedDraft('月嫂付款核銷', { '銀行交易資料列': rowIdsText, '核銷方式': differenceMode, '原因': reason }, { busy: busy !== null || unknownOutcome || (accepted !== null && !['succeeded', 'failed', 'cancelled'].includes(job?.status ?? '')), resetKey: busy === null && !unknownOutcome && job?.status === 'succeeded' ? job : null, save: () => runPreview(), discard: () => { setRowIdsText(''); setDifferenceMode(''); setReason(''); invalidatePreview(); } });
 
 
   if (!query) return (
@@ -405,15 +454,6 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
           重新讀取
         </button>
       </div>
-
-      <div className="finance-advanced-reconciliation-guide">
-        <strong>💡 作用說明：</strong>銀行對帳單已辨識到本案的月嫂款項出款（如下左側）。請確認要將此筆款項<strong>{selectTaishinSubsidies ? '合併沖抵哪些案件的補助款' : '沖抵哪一筆應付款項'}</strong>（如下右側）。核對確認後，系統將正式記錄實付並更新應付款狀態。
-        <span style={{ display: 'block', marginTop: '4px', fontSize: '0.8rem', color: '#6b5f54' }}>
-          <strong>核銷結果：</strong>只核對既有銀行出款資料，不會發動銀行匯款。完成後重新讀取待付餘額；方案一依自備款、補助款分別核銷，兩部分清償後才整筆結清。
-        </span>
-      </div>
-
-      <p style={{ display: 'none' }}>服務人員：已指定{obligation ? `｜案件 ${obligation.case_no}` : ''}</p>
 
       {error && <div role="alert">{error}</div>}
       {notice && <div role="status">{notice}</div>}
@@ -492,8 +532,6 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
                       {obligation.funding_portions?.filter(portion => !selectTaishinSubsidies || portion.funding_kind === 'subsidy').map(portion => <small key={portion.funding_kind}>
                         {portion.funding_kind === 'client' ? '自備款（永豐）' : '補助款（台新）'}：應付 NT$ {portion.amount_ntd.toLocaleString('zh-TW')} · 待付 NT$ {(portion.remaining_ntd === null ? '待確認' : portion.remaining_ntd.toLocaleString('zh-TW'))} · {portion.due_date ?? '未設定撥款日'}
                       </small>)}
-                      {!!obligation.funding_portions?.length && <small>方案一分別核銷：永豐核銷自備款，剩餘補助由台新轉付；兩部分完成後才結清。</small>}
-                      {!obligation.funding_portions?.length && sourceBank === 'sinopac' && <small>若本案為補助方案一，可在下方核銷方式選擇「補助方案一：核銷自備款，補助款保留待付」預覽確認。</small>}
                       {requiresFundingSplit && !obligation.funding_portions?.length && !taishinSubsidyPayout && sourceBank !== 'sinopac' && <small>補助分配待確認，請先由原永豐自備款核對或案件帳務確認來源。</small>}
                     </div>
                     {taishinSubsidyPayout && !obligation.funding_portions?.length && <small>補助金額以預覽為準。</small>}
@@ -506,7 +544,22 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
               ))}
             </div>
             <div className="finance-recon-col-summary">
-              {selectTaishinSubsidies ? <span>已選 {selectedObligations.length} 筆，補助合計以預覽為準。</span> : <span>應付待付合計：<strong>NT$ {obligations.reduce((sum, item) => sum + item.balance_ntd, 0).toLocaleString('zh-TW')}</strong></span>}
+              {selectTaishinSubsidies
+                ? <span>已選 {selectedObligations.length} 筆，補助合計以預覽為準。</span>
+                : <section aria-label="核銷目標試算" aria-live="polite">
+                    <strong>本次應付：{currentDue === undefined ? (previewingSubsidy ? '試算中…' : '待正式預覽') : `NT$ ${currentDue.toLocaleString('zh-TW')}`}</strong>
+                    {currentDue !== undefined && differenceMode === 'subsidy_direct' && <small>（工會經手）</small>}
+                    {subsidySelected && currentRemaining !== undefined && <div>剩餘待付：NT$ {currentRemaining.toLocaleString('zh-TW')}</div>}
+                    {differenceMode === 'subsidy_split' && preview?.subsidy_split && (
+                      <div>補助保留待付：NT$ {preview.subsidy_split.subsidy_remaining_ntd.toLocaleString('zh-TW')}</div>
+                    )}
+                    {differenceMode === 'subsidy_advance' && subsidyConfirmation?.refund && (
+                      <div>待退客戶補助：NT$ {subsidyConfirmation.refund.amount_ntd.toLocaleString('zh-TW')}</div>
+                    )}
+                    {amountDifference !== undefined && amountDifference > 100 && (
+                      <div role="alert">銀行實付與本次應付相差 NT$ {amountDifference.toLocaleString('zh-TW')}。</div>
+                    )}
+                  </section>}
             </div>
           </div>
         </div>
@@ -523,24 +576,20 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
                 <span style={{ display: 'block', fontSize: '0.84rem', fontWeight: 600, marginBottom: 4 }}>核銷方式</span>
                 <select
                   aria-label="核銷方式"
-                  value={differenceMode}
-                  onChange={(event) => { setDifferenceMode(staffPayoutMode(event.target.value) ?? ''); invalidatePreview(); }}
+                  value={subsidySelected ? 'subsidy-selected' : differenceMode}
+                  onChange={(event) => changeMode(staffPayoutMode(event.target.value) ?? '')}
                   style={{ width: '100%', padding: '6px 10px', border: '1px solid #ebdcd1', borderRadius: 6 }}
                 >
-                  <option value="">足額核銷本次款項（含 100 元內手續費）</option>
+                  {subsidySelected && <option value="subsidy-selected" disabled>已選補助方案</option>}
+                  <option value="">足額核銷（含 100 元內手續費）</option>
                   {!selectTaishinSubsidies && <>
                     <option value="underpayment">付款不足，先核銷實付</option>
                     <option value="overpayment">付款超額，另列追收</option>
                   </>}
-                  {sourceBank === 'sinopac' && <>
-                    <option value="subsidy_split">補助方案一：核銷自備款，補助款保留待付</option>
-                    <option value="subsidy_advance">補助方案二：足額核銷並設為先墊後退（含 100 元內手續費）</option>
-                    <option value="subsidy_direct">補助方案三：足額核銷並設為政府直接發放（含 100 元內手續費）</option>
-                  </>}
                 </select>
               </label>
               <label style={{ flex: 2, minWidth: 260 }}>
-                <span style={{ display: 'block', fontSize: '0.84rem', fontWeight: 600, marginBottom: 4 }}>人工核對理由（選填）</span>
+                <span style={{ display: 'block', fontSize: '0.84rem', fontWeight: 600, marginBottom: 4 }}>備註（選填）</span>
                 <textarea
                   aria-label="人工核對理由"
                   maxLength={500}
@@ -551,10 +600,31 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
                 />
               </label>
             </div>
-            <p>內扣手續費：待預覽確認。符合條件的 0～100 元差額由收款方負擔；補助待付款另列，不列為手續費。</p>
-            {differenceMode === 'subsidy_split' && <p>確認後會一併保存補助方案一、核銷本次自備款，並保留補助待付；請先預覽本案正式金額。</p>}
-            {selectedScheme && <p>此方式只適用同一案件的一筆月嫂應付與一筆永豐出款。請先預覽再確認。</p>}
-            <div className="finance-recon-action-row">
+            {subsidySelected && <button type="button" className="finance-btn-secondary" onClick={() => changeMode('')}>
+              改用日常核銷
+            </button>}
+          </fieldset>
+          {sourceBank === 'sinopac' && <details open={subsidyDetailsOpen}>
+            <summary onClickCapture={event => {
+              event.preventDefault();
+              setSubsidyDisclosure({
+                obligationIdentity: target.obligationIdentity,
+                financeImportRowId,
+                open: !subsidyDetailsOpen,
+              });
+            }}>補助方案{selectedSubsidyOption && `｜${selectedSubsidyOption.label}`}</summary>
+            <div role="group" aria-label="永豐補助方案" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '8px 0' }}>
+              {SUBSIDY_OPTIONS.map(option => <button
+                key={option.mode}
+                type="button"
+                className={differenceMode === option.mode ? 'finance-btn-primary' : 'finance-btn-secondary'}
+                aria-pressed={differenceMode === option.mode}
+                disabled={locked || (busy !== null && !previewingSubsidy) || (previewingSubsidy && differenceMode === option.mode)}
+                onClick={() => changeMode(option.mode)}
+              >{option.label}</button>)}
+            </div>
+          </details>}
+          {(!subsidySelected || !payoutCandidate) && <div className="finance-recon-action-row">
               <button
                 type="button"
                 className="finance-btn-primary finance-btn-lg"
@@ -563,8 +633,7 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
               >
                 {needsConfirmation ? '預覽核銷' : '儲存核銷'}
               </button>
-            </div>
-          </fieldset>
+          </div>}
         </div>
 
         {/* 預覽與確認核銷結果 */}
@@ -603,7 +672,7 @@ export const StaffPayoutRemediationWorkbench: React.FC<StaffPayoutRemediationWor
               {subsidyConfirmation.refund && <p>將建立客戶補助退款：NT$ {subsidyConfirmation.refund.amount_ntd.toLocaleString('zh-TW')} · 預計退款日 {subsidyConfirmation.refund.due_date}</p>}
               {subsidyConfirmation.reason && <p>{staffPayoutBlockerMessage(subsidyConfirmation.reason, sourceBank) ?? subsidyConfirmation.reason}</p>}
             </div>}
-            <p>{selectTaishinSubsidies ? '所選案件核銷後整筆剩餘待付（含自備款）：' : '核銷後剩餘待付：'}NT$ {Math.max(0, previewRemainingBefore - payoutCandidate.allocations.reduce((sum, item) => sum + item.amount.amount, 0)).toLocaleString('zh-TW')}</p>
+            <p>{selectTaishinSubsidies ? '所選案件核銷後整筆剩餘待付（含自備款）：' : '核銷後剩餘待付：'}NT$ {currentRemaining?.toLocaleString('zh-TW')}</p>
             {sourceBank === 'sinopac' && obligations.some(item => item.funding_portions?.some(p => p.funding_kind === 'subsidy' && p.remaining_ntd !== null && p.remaining_ntd > 0)) &&
               <p>剩餘補助待付：NT$ {obligations.reduce((sum, item) => sum + (item.funding_portions?.filter(p => p.funding_kind === 'subsidy').reduce((total, p) => total + (p.remaining_ntd ?? 0), 0) ?? 0), 0).toLocaleString('zh-TW')}，由方案一補助款經台新轉付，本次不結清補助部分。</p>}
             {needsConfirmation && preview && !accepted && !unknownOutcome && (

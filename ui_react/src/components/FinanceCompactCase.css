@@ -575,3 +575,21 @@
 .finance-payroll-table th:nth-child(6){width:16%}
 .finance-payroll-transfer+.finance-payroll-transfer{margin-top:8px}
 @media(max-width:650px){.finance-accounting-equation{grid-template-columns:1fr}.finance-accounting-equation>span{text-align:center}}
+
+
+.finance-case-advanced-tools .finance-case-block-body:not([hidden]) {
+  display: grid;
+  gap: 12px;
+}
+.finance-case-advanced-tools .finance-case-block-body > button {
+  justify-self: start;
+}
+.accounting-manual-correction {
+  margin-block: 12px;
+}
+.accounting-manual-correction > summary {
+  cursor: pointer;
+}
+.accounting-manual-correction > div:not([hidden]) {
+  margin-block-start: 8px;
+}

@@ -54,12 +54,30 @@ function WorkbenchRevision() {
 }
 const caseNo='115000701';
 const plan={case_no:caseNo,version:0,events:[]};
+async function openAdvancedTools(){
+ const summary=await screen.findByText('進階／歷史操作');
+ if(!summary.closest('details')?.hasAttribute('open'))fireEvent.click(summary);
+}
+it('案件主操作只留計價與差額，補登預設收合', async () => {
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  const primary = await screen.findByLabelText('案件主要操作');
+  expect(within(primary).getAllByRole('button').map(button => button.textContent)).toEqual([
+    '調整服務與計價參數','差額調整',
+  ]);
+  const advanced = screen.getByText('進階／歷史操作');
+  expect(advanced.closest('details')).not.toHaveAttribute('open');
+  expect(screen.queryByRole('button',{name:'手動補登款項'})).not.toBeInTheDocument();
+  fireEvent.click(advanced);
+  fireEvent.click(screen.getByRole('button',{name:'手動補登款項'}));
+  expect(screen.getByRole('region',{name:'手動補登款項'})).toBeVisible();
+});
 it('補登套用正式回執，不再重抓單案的五份資料', async () => {
   const onChanged=vi.fn();
   const base=facts();
   const updated={...base,client_name:'回執上的客戶'};
   vi.mocked(financeAccountingClient.manualSupplement).mockResolvedValue(updated);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
+  await openAdvancedTools();
   fireEvent.click(await screen.findByRole('button',{name:'手動補登款項'}));
   const form=screen.getByRole('region',{name:'手動補登款項'});
   fireEvent.change(within(form).getByLabelText('補登金額 (NT$)'),{target:{value:'1000'}});
@@ -1093,6 +1111,7 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
 
       fireEvent.click(screen.getByRole('button', { name: '查看本案帳務' }));
       expect(await screen.findByRole('button', { name: '調整服務與計價參數' })).toBeVisible();
+      await openAdvancedTools();
       expect(screen.getByRole('button', { name: '手動補登款項' })).toBeVisible();
       fireEvent.click(screen.getByRole('button', { name: '返回核對交易' }));
 
@@ -1299,6 +1318,7 @@ describe('帳務核對之 E2E、黑箱、猴子與探索性測試', () => {
       // 黑箱：點擊查看本案帳務，切換至帳務檢視
       fireEvent.click(screen.getByRole('button', { name: '查看本案帳務' }));
       expect(await screen.findByRole('button', { name: '調整服務與計價參數' })).toBeVisible();
+      await openAdvancedTools();
       expect(screen.getByRole('button', { name: '手動補登款項' })).toBeVisible();
 
       // 黑箱：點擊返回核對交易，返回對核視圖
@@ -1637,12 +1657,14 @@ it('Root 可標記歷史無佐證結案，非 Root 不顯示按鈕',async()=>{
   current.mockReturnValue({is_root:false} as never);
   const first=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
   await screen.findByRole('region',{name:'客戶收款與補助退款明細'});
+  await openAdvancedTools();
   expect(screen.queryByRole('button',{name:'標記歷史結案（Root）'})).not.toBeInTheDocument();
   first.unmount();
   current.mockReturnValue({is_root:true} as never);
   const marker={case_no:caseNo,reason:'歷史案件查無銀行銷帳佐證，人工確認結案',actor:'admin_user_id:1',created_at:'2026-12-04T00:00:00+08:00'};
   vi.mocked(monthlyAccountingClient.mark).mockResolvedValue(marker as never);
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  await openAdvancedTools();
   fireEvent.click(await screen.findByRole('button',{name:'標記歷史結案（Root）'}));
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
@@ -1674,6 +1696,7 @@ it.each(['refund-only', 'bank-only'] as const)('Root 可結案已有 %s 證據�
   try {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
     const open = () => fireEvent.click(screen.getByRole('button', {name: '標記歷史結案（Root）'}));
+    await openAdvancedTools();
     await screen.findByRole('button', {name: '標記歷史結案（Root）'});
     open();
     expect(screen.getByText('本案已有既有的交易／銀行紀錄，請確認後再結案。')).toBeVisible();
@@ -1724,6 +1747,7 @@ it.each([
   );
   try {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    await openAdvancedTools();
     fireEvent.click(await screen.findByRole('button', {name: '標記帳務結案（Root）'}));
     expect(screen.getByText(/Root 將逐筆結清未清金額/)).toBeVisible();
     fireEvent.change(screen.getByLabelText('結案原因（選填）'), {target: {value: reason}});
@@ -1773,6 +1797,7 @@ it('案件重讀發現新銀行紀錄時要求重新確認', async () => {
   const current = vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue({is_root: true} as never);
   try {
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    await openAdvancedTools();
     fireEvent.click(await screen.findByRole('button', {name: '標記歷史結案（Root）'}));
     fireEvent.click(screen.getByRole('checkbox', {name: '確認查無銷帳證據，將移出進行中案件與帳務統計'}));
     fireEvent.click(screen.getByRole('button', {name: '確認標記結案'}));
@@ -1793,6 +1818,7 @@ it('Root 的不符合資格案件不顯示結案按鈕', async () => {
     });
     wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
     await screen.findByRole('region', {name: '客戶收款與補助退款明細'});
+    await openAdvancedTools();
     expect(screen.queryByRole('button', {name: '標記歷史結案（Root）'})).not.toBeInTheDocument();
     expect(screen.queryByRole('button', {name: '標記帳務結案（Root）'})).not.toBeInTheDocument();
   } finally {
@@ -1820,11 +1846,13 @@ it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
  const current=vi.spyOn(sessionClient,'getCurrentUser').mockReturnValue({is_root:true} as never);
  try{
   const view=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+  await openAdvancedTools();
   fireEvent.click(await screen.findByRole('button',{name:'標記歷史結案（Root）'}));
   fireEvent.click(screen.getByLabelText('確認查無銷帳證據，將移出進行中案件與帳務統計'));
   fireEvent.click(screen.getByRole('button',{name:'確認標記結案'}));
   await waitFor(()=>expect(screen.getByText(/標記為歷史結案/)).toBeVisible());
   view.rerender(<UnsavedChangesProvider><FinanceCaseAccounting initialCase={caseB} embedded/></UnsavedChangesProvider>);
+  await openAdvancedTools();
   expect(await screen.findByRole('button',{name:'標記歷史結案（Root）'})).toBeVisible();
   expect(screen.queryByText(/標記為歷史結案/)).not.toBeInTheDocument();
  }finally{current.mockRestore();}
