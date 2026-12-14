@@ -118,7 +118,7 @@ test('gateway shows exactly two inert cards before LIFF initialization', async (
   assert.ok(!nodes['go-new-staff'].disabled && !nodes['go-existing-bind'].disabled);
   nodes['go-new-staff'].events.click();
   nodes['go-existing-bind'].events.click();
-  assert.deepEqual(navigation, ['/line-staff-application', '/line-identity?target=staff_verification']);
+  assert.deepEqual(navigation, ['/line-staff-application', '/line-identity?target=staff_verification&direct=1']);
 });
 
 test('app validates before submit, masks preview and replays a lost response on the same UUID', async () => {
