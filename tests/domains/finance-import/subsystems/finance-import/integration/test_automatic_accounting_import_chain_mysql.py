@@ -285,8 +285,8 @@ def test_subsidy_funding_is_checked_before_dispatch_and_updates_after_government
     refund_bytes = source()
     before = accounting_snapshot(case)
     pending = ingest_and_preview(refund_bytes,case+':refund-source')
-    assert pending['counts']['ready_dispatch']==0 and pending['counts']['business_pending']==1,pending
-    assert pending['rows'][0]['pending_reason'] == 'subsidy_advance_not_due'
+    assert pending['counts']['ready_dispatch']==1 and pending['counts']['business_pending']==0,pending
+    assert pending['rows'][0]['pending_reason'] is None
     assert accounting_snapshot(case)==before
     government = ingest_and_preview(source(government=True),case+':government-source')
     assert government['counts']['ready_dispatch']==0,government

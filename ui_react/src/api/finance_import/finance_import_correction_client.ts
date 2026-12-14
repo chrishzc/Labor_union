@@ -70,7 +70,7 @@ export const REFUND_BLOCKERS: Readonly<Record<string, string>> = {
   client_refund_recipient_account_mismatch: '銀行出款的收款帳號缺少，或與待退款項的收款帳戶不符，請核對原流水與退款帳戶。',
   bank_transaction_date_missing: '原銀行流水缺少交易日，無法核銷退款／補助，請先查核來源資料。',
   bank_currency_not_twd: '原銀行流水幣別不是新臺幣，無法核銷退款／補助，請先查核來源資料。',
-  subsidy_advance_not_due: '銀行出款日早於補助款到期日，且當時尚無政府撥款涵蓋，無法核銷工會代墊。',
+  subsidy_advance_not_due: '銀行出款日在正式預計退款月份之前，且當時尚無政府撥款涵蓋，無法核銷工會代墊。',
   subsidy_advance_settlement_ambiguous: '補助款的服務結束日、到期日或政府入款／代墊資料不完整、不一致或不唯一，請查核本案補助資料。',
   due_date_missing: '待核銷款項缺少到期或預計付款日期，請查核本案補助資料。',
   client_subsidy_memo_recipient_unconfirmed: '銀行備註無法確認本案客戶補助對象，請核對原始備註六碼及月嫂姓名。',
@@ -96,6 +96,12 @@ export const SINOPAC_REFUND_BLOCKERS: Readonly<Record<string, string>> = {
 };
 
 export const TAISHIN_SUBSIDY_REFUND_BLOCKERS: Readonly<Record<string, string>> = {
+  subsidy_confirmation_plan_conflict: '案件目前不是方案二，與退還客戶先墊補助的用途衝突。請至案件帳務核對補助方案。',
+  subsidy_scheme_selection_required: '案件尚未確認補助方案。請至案件帳務核對補助方案。',
+  subsidy_direct_arrangement_active: '案件已確認政府直接撥款（方案三），不能核銷成退還客戶先墊補助。請至案件帳務查閱。',
+  subsidy_service_not_completed: '案件尚未完成服務，不能核銷補助退還。請至案件帳務核對服務狀態。',
+  subsidy_amount_not_positive: '案件沒有正額補助可退還，請至案件帳務核對補助金額。',
+  client_subsidy_multiple_same_month_cases: '同月有多筆客戶補助退款案件。請比對原始銀行備註與案件後再核對。',
   bank_transaction_date_missing: '原銀行流水缺少交易日，無法核銷客戶補助退款。',
   bank_currency_not_twd: '原銀行流水幣別不是新臺幣，無法核銷客戶補助退款。',
   outgoing_client_refund_no_open_obligation: '本案沒有可供本次核對的未清客戶補助退款單，請重新查詢款項。',
@@ -106,7 +112,7 @@ export const TAISHIN_SUBSIDY_REFUND_BLOCKERS: Readonly<Record<string, string>> =
   client_subsidy_memo_recipient_unconfirmed: '原銀行備註六碼無法經正式虛擬帳號對照唯一定位案件，無法確認客戶補助退款對象。',
   client_subsidy_memo_case_mismatch: '原銀行備註六碼定位的案件與所選案件不同，無法核銷本案補助退款。',
   client_subsidy_memo_staff_matched: '原銀行備註先命中月嫂姓名，應依月嫂款核對，不能改走客戶補助退款。',
-  subsidy_advance_not_due: '出款當時尚無政府資金支應，且早於本筆正式到期日，未符合代墊核銷條件。',
+  subsidy_advance_not_due: '出款當時尚無政府資金支應，且出款日在正式預計退款月份之前，未符合代墊核銷條件。',
   subsidy_advance_settlement_ambiguous: '補助退款的正式款項或政府整期資金來源缺漏、衝突或不唯一，無法確認本次出款的資金歸屬。',
   refund_requires_exact_settlement: '實付少於待退金額超過100元；若為實際少退，請明確選擇部分退款並保留原款項餘額。',
   allocation_exceeds_obligation: '實付超過所選待退金額；確認實際超退時，請選擇「退款超出，另列待追回款」。',

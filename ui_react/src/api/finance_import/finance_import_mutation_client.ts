@@ -26,6 +26,7 @@ const previewRowSchema = z.strictObject({
   classification_type: z.string(), disposition: z.string(), target_identities: z.array(z.string()), evidence: z.array(z.string()),
   available_actions: z.array(z.string()), integrity_violations: z.array(z.string()), fingerprint_collision: z.boolean(),
   formal_reference_conflict: z.boolean(), client_receipt_review: FinanceClientReceiptReviewSchema.nullish(), pending_reason: z.string().nullish(),
+  verified_subsidy_case_no: z.string().nullish(),
   staff_subsidy_cases: z.array(z.strictObject({
     case_no: z.string(), payable_due_date: z.string(), payable_amount_ntd: exactNtd,
   })).nullish(),

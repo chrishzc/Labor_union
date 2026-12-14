@@ -98,6 +98,7 @@ class CanonicalFinanceImportRow:
     subsidy_preflight: SubsidyConfirmationPreflight | None = None
     staff_subsidy_cases: tuple[StaffSubsidyCaseCandidate, ...] | None = None
     selected_staff_subsidy_case: str | None = None
+    verified_subsidy_case_no: str | None = None
 
     def __post_init__(self) -> None:
         _validate_row_identity(self)

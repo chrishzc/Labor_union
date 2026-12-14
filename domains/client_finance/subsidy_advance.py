@@ -88,7 +88,8 @@ def subsidy_payout_is_advance(facts: SubsidyPayoutFundingFacts, payout_amount: i
         return False
     if facts.allocated_at_payment_ntd != 0:
         raise ValueError('subsidy_advance_settlement_ambiguous')
-    if facts.paid_on < facts.due_on:
+    # Reconciliation starts in the official refund month, without moving the scheduled due date.
+    if facts.paid_on < facts.due_on.replace(day=1):
         raise ValueError('subsidy_advance_not_due')
     return True
 

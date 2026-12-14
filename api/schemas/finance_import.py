@@ -589,6 +589,12 @@ class FinanceBankReconciliationRecordView(_StrictModel):
     recorded_at: str
 
 
+class StaffSubsidyCaseCandidateView(_StrictModel):
+    case_no: str
+    payable_due_date: _DateString
+    payable_amount_ntd: ExactNtd
+
+
 class FinanceBankTransactionView(_StrictModel):
     row_id: int = Field(json_schema_extra={"minimum": 1})
     bank_memo: str | None = None
@@ -596,6 +602,7 @@ class FinanceBankTransactionView(_StrictModel):
     service_end_receipt_new_refund_ntd: int | None = None
     reconciliation_records: list[FinanceBankReconciliationRecordView] = Field(default_factory=list)
     staff_subsidy_manual_review_allowed: bool = False
+    staff_subsidy_cross_month_candidates: list[StaffSubsidyCaseCandidateView] = Field(default_factory=list)
     staff_subsidy_batch_identity: str | None = None
     client_subsidy_batch_identity: str | None = None
     pairing_candidates: list[FinanceBankPairingCandidateView] = Field(default_factory=list)
@@ -802,12 +809,6 @@ class SubsidyConfirmationPreflightView(_StrictModel):
     blocker: str | None
 
 
-class StaffSubsidyCaseCandidateView(_StrictModel):
-    case_no: str
-    payable_due_date: str
-    payable_amount_ntd: ExactNtd
-
-
 class FinanceImportRowView(_StrictModel):
     row_identity: str
     canonical_fact_version: int = Field(ge=0)
@@ -823,6 +824,7 @@ class FinanceImportRowView(_StrictModel):
     client_receipt_review: FinanceBankClientReceiptReviewView | None = None
     pending_reason: str | None = None
     subsidy_preflight: SubsidyConfirmationPreflightView | None = None
+    verified_subsidy_case_no: str | None = None
     staff_subsidy_cases: list[StaffSubsidyCaseCandidateView] | None = None
     selected_staff_subsidy_case: str | None = None
 

@@ -174,7 +174,10 @@ def sinopac_purpose_candidates(cursor, row, classification_type, evidence, targe
 
     if row["format_id"] not in {"sinopac", "taishin"} or row["direction"] != "outgoing":
         return ()
-    if classification_type not in {"staff_payout", "staff_salary", "client_refund", "non_business_review"}:
+    is_subsidy_return = classification_type == "client_subsidy_return"
+    if is_subsidy_return and row["format_id"] != "taishin":
+        return ()
+    if not is_subsidy_return and classification_type not in {"staff_payout", "staff_salary", "client_refund", "non_business_review"}:
         return ()
     committed_case = next((item.removeprefix("bank-paired-case:") for item in evidence
                           if item.startswith("bank-paired-case:")), None)
@@ -195,8 +198,10 @@ def sinopac_purpose_candidates(cursor, row, classification_type, evidence, targe
                 target = target_identities[0]
                 if classification_type in {"staff_payout", "staff_salary"} and target.startswith("staff:"):
                     recipient_evidence = (("staff_salary", (int(target[6:]),)),)
-                elif classification_type == "client_refund" and target.startswith("client:"):
-                    recipient_evidence = (("client_refund", (int(target[7:]),)),)
+                elif classification_type in {"client_refund", "client_subsidy_return"} and target.startswith("client:"):
+                    recipient_evidence = ((classification_type, (int(target[7:]),)),)
+            if is_subsidy_return and recipient_evidence is None:
+                return ()
             identity_maps = {}
             if recipient_evidence is None:
                 from subsystems.finance_import.identity_maps import load_finance_identity_maps
@@ -211,6 +216,8 @@ def sinopac_purpose_candidates(cursor, row, classification_type, evidence, targe
     cursor.execute(f"SELECT client_id,staff_id,{marker} AS has_root_marker FROM orders WHERE case_no=%s", (case_no,))
     order = cursor.fetchone()
     if order is None or (order.get("has_root_marker") and root_accounting_is_closed(cursor.connection, case_no)):
+        return ()
+    if is_subsidy_return and f"client:{order.get('client_id')}" not in target_identities:
         return ()
     candidates = []
     if classification_type != "client_refund" and order.get("client_id") is not None:
@@ -238,6 +245,11 @@ def sinopac_purpose_candidates(cursor, row, classification_type, evidence, targe
                     staff_ids,
                 )
                 staff_rows = cursor.fetchall()
+        if is_subsidy_return and staff_rows:
+            names = tuple(dict.fromkeys(item["name"] for item in staff_rows if item["name"]))
+            name = extract_name_from_row_text({"memo": row.get("memo")}, names)
+            verified = [item for item in staff_rows if item["name"] == name]
+            staff_rows = verified if len(verified) == 1 else ()
         candidates.extend({"case_no": case_no, "purpose": "staff_salary", "person_id": int(item["staff_id"]),
                            "person_name": item["name"]}
                           for item in staff_rows)
