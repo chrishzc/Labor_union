@@ -63,6 +63,8 @@ DB 變更須 additive、可追溯，並區分 fresh bootstrap、preserve-data up
 
 - 從最低受影響邊界驗證：Static → Module → Subsystem → Domain → Global。只有實際 failure signal 或整合風險才擴大到 full suite、DB、Browser、stress、security 或 performance。
 - 業務規則與跨模組流程優先用替身 port／repository 驗證，不因更動業務邏輯就跑 MySQL。只有受影響的持久化契約無法由替身證明，才在隔離 MySQL 跑對應案例；不預設跑整套。分層、擴大條件及回報見 [07 §5](.arch-map/requirements/07_跨Domain交易與pytest驗收架構.md#5-pytest-分層)。
+- 新增業務不變量、跨層對照或高風險回歸時，引用 current 需求條文，用可觀察的正反結果驗收。無 DB 測試放 `tests/ci_gates/invariants/<domain>/test_*.py`；只有真 DB 才能證明的契約放 `tests/ci_gates/mysql_contracts/<domain>/test_*.py`。兩處均由 CI 自動遞迴收集，禁止靜默 skip。交付前核對相同測試舊版紅、修正版綠及同一候選的 CI 執行證據；涉及多入口時，核對受影響的下游入口，而不是只跑新增測試。
+- Drop-in 與歷史帳務 MySQL 使用同一 DB 變更分類（`scripts/ci_database_changes.py`）。SQL、schema、資料存取 adapter、DB 測資或基礎設定改動時才啟動，無法辨識 revision 時保守啟動；保留手動驗證入口。新增 DB 擁有路徑時，同步更新分類及反例。舊 CI 仍混用 DB 與介面測試的部分須另外拆分，不得直接略過其非 DB 覆蓋。
 - snapshot／golden／validation dataset 不得為了過測試任意重寫；canonical change 造成 deterministic drift 時，只同步直接受影響的 current asset。
 - `.arch-map/requirements/` 是 current 正式規格的維護位置，遵守 `document/架構重整/00_規格書撰寫與生命週期規範.md` 之 Living Current Truth 原則並以 `scripts/validate_spec_hygiene.py` 檢核，但不是所有 current Markdown 的唯一位置。治理、導覽、仍有效決策、current register 與必要驗證來源依既有索引保留，不因位於基線目錄外就判定過時、搬移或刪除。新語意優先原地改寫既有 owner spec並移除失效條文；只有既有 owner 無法承接且 current acceptance 明確需要時才新增正式規格。
 - 非 Markdown 附件只作 input、範例或 evidence；不得因存在而升格為 SSOT。
