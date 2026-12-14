@@ -11,10 +11,10 @@ from domains.payroll.installment_reconciliation import (
 )
 from domains.payroll.installments import PayrollInstallment
 from domains.payroll.tiered_rates import funding_due_date
-from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount,
-    selectable_staff_obligation,
-    staff_obligation_funding_not_held,
+from infrastructure.mysql.staff_payable_refresh_writer import (
+    lock_staff_payable_refresh_roots,
+    staff_payable_refresh_is_protected,
+    write_staff_payable_refresh,
 )
 
 
@@ -32,22 +32,7 @@ def refresh_open_staff_payables(
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
 
     case_no = order["case_no"]
-    cursor.execute(
-        "SELECT o.obligation_identity,o.due_date,o.payout_history_exists,"
-        f"{effective_staff_obligation_amount('o')} AS effective_total,"
-        f"{staff_obligation_funding_not_held('o')} AS funding_not_held,"
-        "c.settlement_base_ntd,p.obligation_amount_ntd,p.net_paid_ntd,p.balance_ntd,p.status AS projected_status,"
-        "EXISTS(SELECT 1 FROM staff_payout_obligation_links l WHERE l.obligation_identity=o.obligation_identity) AS linked,"
-        "EXISTS(SELECT 1 FROM historical_staff_payout_projections h "
-        "WHERE h.obligation_identity=o.obligation_identity) AS historical "
-        "FROM staff_obligations o "
-        "LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity "
-        "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
-        f"WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status='open' AND {selectable_staff_obligation('o')} "
-        "ORDER BY o.obligation_identity FOR UPDATE",
-        (case_no,),
-    )
-    roots = tuple(cursor.fetchall())
+    roots = lock_staff_payable_refresh_roots(cursor, case_no)
     any_evidence = case_has_staff_payout(cursor, case_no, for_update=True)
     orders = int(not any_evidence and _needs_due_date(order["staff_payment_due_date"], root_due, only_missing=False))
     if orders and not dry_run:
@@ -56,7 +41,7 @@ def refresh_open_staff_payables(
     for row in roots:
         if not row["funding_not_held"]:
             raise SettlementReviewRequired("staff_funding_review_required")
-        if row["settlement_base_ntd"] is not None or row["historical"] or row["projected_status"] == "completed":
+        if staff_payable_refresh_is_protected(row):
             continue
         if row["projected_status"] in {"recovery_required", "anomaly"}:
             raise SettlementReviewRequired("staff_settlement_review_required")
@@ -83,10 +68,11 @@ def refresh_open_staff_payables(
             raise SettlementReviewRequired(decision.reason_code)
         if isinstance(decision, NoChange):
             continue
+        due_date = None
         if not history and not net and _needs_due_date(row["due_date"], root_due, only_missing=False):
             staff += 1
-            if not dry_run:
-                cursor.execute("UPDATE staff_obligations SET due_date=%s WHERE obligation_identity=%s", (root_due, key))
+            due_date = root_due
+        changed_installments = []
         for old, new in zip(portions, decision.portions, strict=True):
             new_date = old.due_date
             target = funding_due_date(end, directly_subsidized=new.funding_kind == "subsidy")
@@ -98,20 +84,17 @@ def refresh_open_staff_payables(
             changed_date, changed_amount = new_date != old.due_date, new.amount != old.amount
             dates += int(changed_date)
             amounts += int(changed_amount)
-            if (changed_date or changed_amount) and not dry_run:
-                cursor.execute(
-                    "UPDATE staff_obligation_installments SET amount_ntd=%s,due_date=%s "
-                    "WHERE obligation_identity=%s AND funding_kind=%s",
-                    (new.amount, new_date, key, new.funding_kind),
-                )
-        projected = (total, decision.balance, decision.status)
+            if changed_date or changed_amount:
+                changed_installments.append((new.amount, new_date, new.funding_kind))
+        projected: tuple[int, int, str] | None = (total, decision.balance, decision.status)
         if row["projected_status"] is not None and projected != (
             row["obligation_amount_ntd"], row["balance_ntd"], row["projected_status"],
         ):
             projections += 1
-            if not dry_run:
-                cursor.execute(
-                    "UPDATE staff_payable_projections SET obligation_amount_ntd=%s,balance_ntd=%s,status=%s "
-                    "WHERE obligation_identity=%s", (*projected, key),
-                )
+        else:
+            projected = None
+        if not dry_run and (due_date is not None or changed_installments or projected is not None):
+            write_staff_payable_refresh(
+                cursor, row, due_date=due_date, installments=changed_installments, projection=projected,
+            )
     return orders, staff, dates, amounts, projections
