@@ -69,6 +69,8 @@ def _call(action):
     try:
         return BaseResponse(data=action())
     except ValueError as error:
+        if str(error) == 'subsidy_return_already_has_payment_or_disposition':
+            raise typed_http_error(409, 'conflict', str(error), '此筆補助退款已有出款、人工改額或關聯帳務紀錄，不能在此結清。請先核對原始紀錄。', 'accounting-difference') from error
         raise typed_http_error(409,'conflict',str(error),'款項或計算資料已變動，或處理方式不適用。請重新查詢並核對金額與說明。','accounting-difference') from error
     except (IntegrityError,OperationalError) as error:
         if error.args and error.args[0] in (1062,1205,1213):

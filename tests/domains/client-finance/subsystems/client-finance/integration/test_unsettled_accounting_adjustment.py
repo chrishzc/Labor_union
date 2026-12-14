@@ -1,0 +1,423 @@
+from dataclasses import replace
+from datetime import date, timedelta
+from types import SimpleNamespace
+import json
+
+import pytest
+
+from domains.client_finance.obligation_planning import (
+    ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms, ExistingClientStageObligation,
+)
+from domains.client_finance.reconciliation import PaymentStage
+from domains.payroll.calculation import OfficialAssignmentServiceFacts, PayrollPolicyKind, PayrollTerms, rate_snapshot
+from infrastructure.mysql import unsettled_accounting_adjustment as adjustment
+from shared_kernel.money import MoneyNTD
+from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientAccountingTransaction
+from subsystems.client_finance.pricing_configuration import PricingConflict
+from subsystems.payroll.rebuild_workflow import ExistingStaffObligation, PayrollRebuildFacts
+
+
+CASE = "synthetic-current-two-caregivers"
+START = date(2026, 11, 25)
+DUE = date(2027, 1, 15)
+DAYS = tuple(START + timedelta(days=i) for i in (0, 1, 2, 3, 5, 6, 7, 9))
+
+
+class _Connection:
+    """Transactional harness. Calculation and orchestration use the production services."""
+    def __init__(self):
+        self.receipts = {}
+        self.log = []
+        self.row = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def cursor(self, *args):
+        return self
+
+    def execute(self, sql, params):
+        if "SELECT scheme,version" in sql:
+            self.row = self.scheme
+        elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
+            self.row = {"marker": 1} if self.accounting_closed else None
+        elif "SELECT c.amount_mode" in sql:
+            self.row = self.controls.get(params[0])
+        elif "SELECT actor,request_fingerprint,result_snapshot" in sql:
+            self.row = self.receipts.get(params[0])
+        elif "INSERT INTO admin_command_receipts" in sql:
+            key, digest, _, actor, _, payload = params
+            self.receipts[key] = dict(actor=actor, request_fingerprint=digest, result_snapshot=payload)
+        else:
+            raise AssertionError(sql)
+        self.log.append(("query", sql))
+
+    def fetchone(self):
+        return self.row
+
+    def begin(self):
+        self.log.append(("begin",))
+
+    def rollback(self):
+        self.log.append(("rollback",))
+
+    def commit(self):
+        self.log.append(("commit",))
+
+
+@pytest.fixture
+def situation(monkeypatch):
+    conn = _Connection()
+    conn.controls = {}
+    conn.accounting_closed = False
+    conn.prior_roots = ()
+    conn.scheme = {"scheme": "advance", "version": 4}
+    conn.order = {"case_no": CASE, "status": "訂單完成", "lifecycle_version": 27}
+    conn.shortening = SimpleNamespace(receipt_id=41, scheduling_version=10)
+    conn.holiday = None
+    conn.holiday_default = 1
+    conn.payroll_paid = 0
+    conn.funding = ()
+    conn.changed = []
+    dates = tuple(ClientChargeDay(day, False) for day in DAYS)
+    deposit = ExistingClientStageObligation("deposit", PaymentStage.DEPOSIT, MoneyNTD(12000), MoneyNTD(12000),
+                                            START, True, MoneyNTD(12000))
+    first = ExistingClientStageObligation("first", PaymentStage.FIRST, MoneyNTD(24000), MoneyNTD(2000),
+                                          START, True, MoneyNTD(2000))
+    conn.finance = ClientFinanceTermsFacts(CASE, 55, 8, MoneyNTD(0), dates,
+                                          ClientPaymentTerms(5, MoneyNTD(300), START, START, None), (deposit, first))
+    staff = tuple(OfficialAssignmentServiceFacts(f"assignment:{i}", i, DAYS[index:index+4])
+                  for i, index in ((1, 0), (2, 4)))
+    roots = tuple(ExistingStaffObligation(f"assignment:{i}", f"staff:{i}", MoneyNTD(value), False, DUE)
+                  for i, value in ((1, 16800), (2, 19200)))
+    conn.payroll = PayrollRebuildFacts(
+        CASE, 9, staff,
+        tuple(rate_snapshot(assignment.assignment_identity, "fixture", PayrollPolicyKind.CITIZEN)
+              for assignment in staff), PayrollTerms(8, 8, MoneyNTD(0)), (), roots, DUE,
+    )
+    conn.items_extra = {}
+
+    def items(*args, **kw):
+        result = tuple(ClientAccountingItem(
+            root.obligation_identity, "receivable", root.payment_stage.value, "fixture",
+            root.contracted_amount.amount, root.net_receipt_amount.amount, root.formal_history_exists, "1", None,
+            settled=(root.net_receipt_amount == root.contracted_amount), **conn.items_extra.get(root.obligation_identity, {}),
+        ) for root in conn.finance.existing_obligations)
+        ledger = tuple(ClientAccountingTransaction(
+            "posted:" + item.identity, item.identity, START.isoformat(), "receipt", item.actual_ntd, "fixture",
+        ) for item in result if item.actual_ntd)
+        return result, ledger
+
+    monkeypatch.setattr(adjustment, "select_order", lambda *_args, **_kw: conn.order)
+    monkeypatch.setattr(adjustment, "select_scheduling_aggregate", lambda *_args, **_kw: {"aggregate_version": 10})
+    monkeypatch.setattr(adjustment, "preflight_staff_ids", lambda *_args: (1, 2))
+    monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
+    monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
+    monkeypatch.setattr(adjustment, "find_service_shortening_pricing_basis", lambda *_args, **_kw: conn.shortening)
+    monkeypatch.setattr(adjustment, "load_frozen_holiday_case_total", lambda *_args, **_kw: conn.holiday)
+    monkeypatch.setattr(adjustment, "load_calculable_client_finance_facts", lambda *_args, **_kw: (conn.finance, None))
+    monkeypatch.setattr(adjustment, "query_case_accounting", items)
+    monkeypatch.setattr(adjustment, "lock_service_pay_owners", lambda *_args, **_kw: conn.prior_roots, raising=False)
+    monkeypatch.setattr(adjustment, "_staff_payment_evidence", lambda *_args: {
+        "staff:1": {"staff_id": 1, "status": "open", "paid": conn.payroll_paid},
+        "staff:2": {"staff_id": 2, "status": "open", "paid": 0},
+    })
+    monkeypatch.setattr(adjustment, "_has_separate_correction", lambda *_args: False)
+    monkeypatch.setattr(adjustment, "_holiday_default_facts",
+                        lambda *_args, **_kw: ((DAYS[-1].isoformat(), conn.holiday_default),))
+    monkeypatch.setattr(adjustment, "validate_unpaid_installments_for_amount", lambda *_args, **_kw: conn.funding)
+    monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository",
+                        lambda *_args: SimpleNamespace(load=lambda *_args, **_kw: conn.payroll))
+    monkeypatch.setattr(adjustment, "persist_client_finance_terms_impact",
+                        lambda _cursor, command, **options: conn.changed.append(("client", command, options)))
+    monkeypatch.setattr(adjustment, "PayrollRebuildWorkflow", lambda *_args: SimpleNamespace(
+        persist_source_preview=lambda _case, preview, **options: conn.changed.append(("payroll", preview, options)),
+    ))
+    return conn, adjustment.MySqlUnsettledAccountingAdjustment(conn)
+
+
+@pytest.mark.parametrize("scheme", ["advance", "direct"])
+def test_approved_shortening_adjusts_remaining_current_principal_without_reposting_cash(situation, scheme):
+    conn, service = situation
+    conn.scheme["scheme"] = scheme
+    result = service.query(CASE)
+    assert result.status == "ready"
+    assert result.reason_code == "protected_accounting_difference"
+    assert (result.client_before_ntd, result.client_after_ntd) == (36000, 19200)
+    assert (result.payroll_before_ntd, result.payroll_after_ntd) == (36000, 19200)
+    assert (result.client_paid_ntd, result.payroll_paid_ntd) == (14000, 0)
+    assert [(row.payment_stage, row.paid_ntd, row.remaining_before_ntd, row.remaining_after_ntd)
+            for row in result.client_rows] == [("deposit", 12000, 0, 0), ("first", 2000, 22000, 5200)]
+    assert [(row.staff_id, row.before_ntd, row.after_ntd, row.paid_ntd) for row in result.payroll_rows] == [
+        (1, 16800, 9600, 0), (2, 19200, 9600, 0),
+    ]
+    assert conn.changed == []
+    assert not conn.receipts
+    assert ("commit",) not in conn.log
+
+    receipt = service.apply(CASE, result.preview_fingerprint, "approved adjustment", "clerk", "confirmation-key")
+    assert receipt.status == "not_needed"
+    assert receipt.client_before_ntd == receipt.client_after_ntd == 19200
+    assert receipt.client_paid_ntd == 14000
+    assert ("commit",) in conn.log
+    (client, cmd, client_options), (payroll, preview, payroll_options) = conn.changed
+    assert client == "client" and payroll == "payroll"
+    action, = cmd.candidate.actions
+    assert (action.obligation_identity, action.action.value, action.after_amount.amount) == ("first", "replace_open", 7200)
+    assert action.after_due_date == START
+    assert cmd.candidate.subsidy_return_plan is None
+    assert client_options == {"synchronize_government": False, "synchronize_payment_terms": False}
+    assert [(a.obligation_identity, a.action.value, a.after_amount.amount, a.due_date) for a in preview.actions] == [
+        ("staff:1", "replace_unpaid", 9600, DUE), ("staff:2", "replace_unpaid", 9600, DUE),
+    ]
+    assert payroll_options["reason"] == "approved adjustment"
+    assert payroll_options["synchronize_funding"] is False
+    assert payroll_options["synchronize_due_date"] is False
+    assert service.apply(CASE, result.preview_fingerprint, "approved adjustment", "clerk", "confirmation-key") == receipt
+    assert len(conn.changed) == 2
+    with pytest.raises(PricingConflict, match="pricing_idempotency_conflict"):
+        service.apply(CASE, result.preview_fingerprint, "different reason", "clerk", "confirmation-key")
+    assert len(conn.changed) == 2
+
+
+@pytest.mark.parametrize("boundary", ["subsidy_coverage", "partial_cash_exceeds_new", "paid_payroll", "manual_payroll"])
+def test_protection_blocks_an_affected_principal_and_both_writers(situation, boundary):
+    conn, service = situation
+    if boundary == "subsidy_coverage":
+        conn.items_extra["first"] = {"subsidy_covered_ntd": 7500}
+    elif boundary == "partial_cash_exceeds_new":
+        deposit, first = conn.finance.existing_obligations
+        conn.finance = replace(conn.finance, existing_obligations=(
+            deposit, replace(first, net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000)),
+        ))
+    elif boundary == "paid_payroll":
+        first, second = conn.payroll.existing_obligations
+        conn.payroll_paid = 1
+        conn.payroll = replace(conn.payroll, existing_obligations=(replace(first, payout_history_exists=True), second))
+    else:
+        conn.controls["staff:1"] = {"amount_mode": "manual", "settlement_base_ntd": None}
+    result = service.query(CASE)
+    assert result.status == "blocked"
+    assert result.reason_code == "protected_principal_requires_review"
+    assert result.preview_fingerprint is None
+    assert not conn.changed and not conn.receipts
+
+
+def test_stale_preview_cannot_apply_after_another_source_changes(situation):
+    conn, service = situation
+    result = service.query(CASE)
+    conn.order["lifecycle_version"] += 1
+    with pytest.raises(PricingConflict, match="unsettled_adjustment_stale"):
+        service.apply(CASE, result.preview_fingerprint, "stale fixture", "clerk", "stale-key")
+    assert not conn.changed and not conn.receipts
+    assert ("commit",) not in conn.log
+
+
+def test_only_deposit_holiday_shows_pending_delta_without_posting_or_unfreezing(situation):
+    conn, service = situation
+    conn.shortening = None
+    conn.holiday = 19200
+    conn.scheme = None
+    deposit, first = conn.finance.existing_obligations
+    first = replace(first, contracted_amount=MoneyNTD(7200), net_settled_amount=MoneyNTD(0),
+                    net_receipt_amount=MoneyNTD(0), formal_history_exists=False)
+    conn.finance = replace(conn.finance, existing_obligations=(deposit, first), charge_days=tuple(
+        replace(day, is_double_pay=True) if day.service_date == DAYS[-1] else day for day in conn.finance.charge_days
+    ))
+    first_assignment, last_assignment = conn.payroll.service_facts
+    conn.payroll = replace(conn.payroll,
+                           service_facts=(first_assignment, replace(last_assignment, double_pay_dates=(DAYS[-1],))),
+                           existing_obligations=tuple(replace(root, amount_due=MoneyNTD(9600))
+                                                      for root in conn.payroll.existing_obligations))
+    result = service.query(CASE)
+    assert result.status == "ready"
+    assert result.reason_code == "holiday_difference_pending"
+    assert (result.client_before_ntd, result.client_after_ntd, result.client_paid_ntd) == (19200, 21600, 12000)
+    assert (result.payroll_before_ntd, result.payroll_after_ntd, result.payroll_paid_ntd) == (19200, 21600, 0)
+    assert not conn.changed and not conn.receipts
+    assert ("commit",) not in conn.log
+    conn.finance = replace(conn.finance, existing_obligations=(
+        deposit, replace(first, net_settled_amount=MoneyNTD(5), net_receipt_amount=MoneyNTD(5), formal_history_exists=True),
+    ))
+    blocked = service.query(CASE)
+    assert (blocked.status, blocked.reason_code) == ("blocked", "protected_principal_requires_review")
+    conn.finance = replace(conn.finance, existing_obligations=(deposit, first))
+    conn.holiday_default = 0
+    with pytest.raises(PricingConflict, match="unsettled_adjustment_stale"):
+        service.apply(CASE, result.preview_fingerprint, "approved holiday adjustment", "clerk", "holiday-key")
+    assert not conn.receipts
+    conn.holiday_default = 1
+    applied = service.apply(CASE, result.preview_fingerprint, "approved holiday adjustment", "clerk", "holiday-key")
+    assert applied.client_after_ntd == 21600
+    row, = conn.receipts.values()
+    snapshot = json.loads(row["result_snapshot"])
+    assert snapshot["frozen_schedule_version"] == 10
+    assert snapshot["holiday_default_facts"] == [[DAYS[-1].isoformat(), 1]]
+    assert snapshot["case_results"] == [{"case_no": CASE, "case_total_amount": 21600}]
+
+
+def test_split_is_out_of_scope_and_missing_specific_input_stays_typed(situation):
+    conn, service = situation
+    conn.scheme["scheme"] = "split"
+    blocked = service.query(CASE)
+    assert (blocked.status, blocked.reason_code) == ("blocked", "payroll_funding_requires_review")
+    assert not conn.changed
+    conn.scheme["scheme"] = "advance"
+    conn.finance = None
+    result = service.query(CASE)
+    assert (result.status, result.reason_code) == ("blocked", "case_pricing_service_facts_required")
+
+
+
+def test_authenticated_http_preview_apply_returns_rows_and_rejects_missing_key(situation):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.dependencies.accounting_pricing import get_pricing_application
+    from api.dependencies.admin_auth import require_system_admin
+    from api.routes.accounting_pricing import router
+    from subsystems.access.authentication_session import AdminPrincipal
+
+    conn, _ = situation
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(1, "clerk", "Fixture", "system_admin")
+    app.dependency_overrides[get_pricing_application] = lambda: SimpleNamespace(
+        repository=SimpleNamespace(connection=conn),
+    )
+    url = f"/api/v1/accounting-pricing/cases/{CASE}/unsettled-adjustment"
+    with TestClient(app) as caller:
+        response = caller.get(url)
+        assert response.status_code == 200
+        review = response.json()["data"]
+        assert [row["staff_id"] for row in review["payroll_rows"]] == [1, 2]
+        assert review["client_rows"][1]["remaining_after_ntd"] == 5200
+        body = {"preview_fingerprint": review["preview_fingerprint"], "reason": "approved at review"}
+        assert caller.post(f"{url}/apply", json=body).status_code == 422
+        applied = caller.post(f"{url}/apply", json=body, headers={"Idempotency-Key": "new-http-request"})
+        assert applied.status_code == 200
+        assert applied.json()["data"]["status"] == "not_needed"
+        assert len(conn.changed) == 2
+
+
+
+def _staff_handover_fixture(conn):
+    conn.shortening = None
+    conn.scheme = None
+    all_days = tuple(START + timedelta(days=i) for i in range(30))
+    owners = tuple(OfficialAssignmentServiceFacts(f"assignment:{i}", i, days)
+                   for i, days in ((1, all_days[:28]), (2, all_days[28:29]), (3, all_days[29:])))
+    conn.payroll = replace(
+        conn.payroll, service_facts=owners,
+        rate_snapshots=tuple(rate_snapshot(item.assignment_identity, "fixture", PayrollPolicyKind.CITIZEN)
+                             for item in owners),
+        terms=PayrollTerms(30, 8, MoneyNTD(0)),
+        existing_obligations=(ExistingStaffObligation("assignment:1", "staff:1", MoneyNTD(72000), False, DUE),),
+    )
+
+
+def test_same_total_handover_shows_original_reduction_and_two_new_payables_in_one_write(situation):
+    conn, service = situation
+    _staff_handover_fixture(conn)
+    preview = service.query(CASE)
+    assert (preview.status, preview.reason_code) == ("ready", "payroll_entitlement_mismatch")
+    assert (preview.payroll_before_ntd, preview.payroll_after_ntd) == (72000, 72000)
+    assert [(row.staff_id, row.service_days, row.service_hours, row.before_ntd, row.after_ntd, row.delta_ntd, row.action)
+            for row in preview.payroll_rows] == [
+        (1, 28, 224, 72000, 67200, -4800, "adjust_unpaid"),
+        (2, 1, 8, 0, 2400, 2400, "create_missing"),
+        (3, 1, 8, 0, 2400, 2400, "create_missing"),
+    ]
+    assert not conn.changed
+    service.apply(CASE, preview.preview_fingerprint, "confirm three linked amounts", "clerk", "three-person-key")
+    (owner, persisted, _), = conn.changed
+    assert owner == "payroll"
+    assert [(action.action.value, action.after_amount.amount) for action in persisted.actions] == [
+        ("replace_unpaid", 67200), ("create", 2400), ("create", 2400),
+    ]
+    assert ("commit",) in conn.log
+
+
+@pytest.mark.parametrize("reason", ["paid", "cancelled_original", "split", "no_due_date", "case_closed"])
+def test_handover_does_not_create_only_missing_rows_if_original_cannot_be_aligned(situation, reason):
+    conn, service = situation
+    _staff_handover_fixture(conn)
+    if reason == "paid":
+        conn.payroll_paid = 12340
+        original, = conn.payroll.existing_obligations
+        conn.payroll = replace(conn.payroll, existing_obligations=(replace(original, payout_history_exists=True),))
+        expected = "protected_principal_requires_review"
+    elif reason == "cancelled_original":
+        conn.prior_roots = (SimpleNamespace(assignment_id=2, staff_id=2, cancelled=True),)
+        expected = "payroll_backfill_original_obligation_conflict"
+    elif reason == "split":
+        conn.scheme = {"scheme": "split", "version": 1}
+        expected = "payroll_funding_requires_review"
+    elif reason == "case_closed":
+        conn.accounting_closed = True
+        expected = "protected_principal_requires_review"
+    else:
+        conn.payroll = replace(conn.payroll, staff_payment_due_date=None)
+        expected = "payroll_completion_due_date_basis_missing"
+    preview = service.query(CASE)
+    assert (preview.status, preview.reason_code) == ("blocked", expected)
+    assert preview.payroll_rows[1].after_ntd == 2400
+    if reason == "paid":
+        row = preview.payroll_rows[0]
+        assert row.paid_ntd == 12340 and row.delta_ntd == -4800 and row.action == "protected"
+        assert row.remaining_after_ntd is None
+    assert not conn.changed and not conn.receipts
+
+
+@pytest.mark.parametrize("scenario", ["all_missing", "mixed", "missing_due"])
+def test_historical_controlled_path_requires_all_original_adopted_assignments_and_valid_funding(
+    scenario, situation, monkeypatch,
+):
+    conn, service = situation
+    conn.order["status"] = "歷史訂單－服務完成"
+    conn.scheme = None
+    conn.prior_roots = ()
+    rows = [
+        dict(action="created", assignment_id=1, staff_id=1, obligation_identity="staff-obligation:assignment:1",
+             service_days=8, service_hours=64, proposed_ntd=19200, due_date=DUE.isoformat()),
+        dict(action="created", assignment_id=2, staff_id=2, obligation_identity="staff-obligation:assignment:2",
+             service_days=12, service_hours=96, proposed_ntd=28800, due_date=DUE.isoformat()),
+    ]
+    evidence = {}
+    if scenario == "mixed":
+        conn.prior_roots = (SimpleNamespace(assignment_id=1, staff_id=1, cancelled=False),)
+        evidence = {"staff:1": {"assignment_id": 1, "staff_id": 1, "obligation_identity": "staff:1",
+                                "amount_due_ntd": 30000, "paid": 12000, "status": "open"}}
+        rows[0].update(action="skipped", reason="already_synced", obligation_identity="staff:1")
+    if scenario == "missing_due":
+        rows[0].update(due_date=None, pending_reason="historical_payroll_funding_source_missing")
+    calls = []
+
+    def historical(_conn, case_no, *, dry_run=False, actor=None, _include_review_sources=False):
+        assert case_no == CASE and _include_review_sources
+        calls.append((dry_run, actor))
+        return {"action": "created", "items": rows}
+
+    monkeypatch.setattr(adjustment, "synchronize_historical_payroll", historical)
+    monkeypatch.setattr(adjustment, "_staff_payment_evidence", lambda *_args: evidence)
+    preview = service.query(CASE)
+    assert calls == [(True, None)]
+    assert not conn.changed and not conn.receipts
+    if scenario != "all_missing":
+        assert (preview.status, preview.reason_code) == ("blocked", "historical_payroll_source_requires_review")
+        if scenario == "mixed":
+            original, missing = preview.payroll_rows
+            assert (original.before_ntd, original.after_ntd, original.paid_ntd) == (30000, None, 12000)
+            assert missing.after_ntd == 28800
+        return
+    assert preview.status == "ready"
+    assert (preview.payroll_before_ntd, preview.payroll_after_ntd) == (0, 48000)
+    assert [(row.staff_id, row.service_days, row.service_hours, row.action) for row in preview.payroll_rows] == [
+        (1, 8, 64, "create_missing"), (2, 12, 96, "create_missing"),
+    ]
+    service.apply(CASE, preview.preview_fingerprint, "approve historical statements", "clerk", "historical-key")
+    assert [dry_run for dry_run, _actor in calls] == [True, True, False]
+    assert calls[-1][1].actor_id == "clerk"
+    assert ("commit",) in conn.log

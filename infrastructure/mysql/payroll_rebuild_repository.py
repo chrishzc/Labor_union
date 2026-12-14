@@ -183,7 +183,8 @@ class MySqlPayrollRebuildRepository:
                     continue
                 _persist_action(cursor, persistence, action, ordinal)
             _advance_version(cursor, persistence)
-            _sync_projected_order_due_date(cursor, persistence)
+            if persistence.synchronize_due_date:
+                _sync_projected_order_due_date(cursor, persistence)
             _append_outbox(cursor, persistence)
             _insert_receipt(cursor, persistence)
             from infrastructure.mysql.payroll_installments import persist_payroll_installments
@@ -409,14 +410,15 @@ def _complete_unpaid_service_dates(
     return True
 
 
-def lock_service_pay_owners(connection, case_no: str) -> tuple[ExistingServicePayOwner, ...]:
+def lock_service_pay_owners(connection, case_no: str, *, for_update: bool = True) -> tuple[ExistingServicePayOwner, ...]:
+    lock = " FOR UPDATE" if for_update else ""
     with _cursor(connection) as cursor:
         cursor.execute(
             "SELECT STRAIGHT_JOIN o.assignment_id,o.staff_id,o.status "
             "FROM case_staff_assignments a JOIN staff_obligations o "
             "ON o.assignment_id=a.id AND o.case_no=a.case_no "
             "WHERE a.case_no=%s AND o.obligation_kind='service_pay' AND o.direction='payable_to_staff' "
-            "ORDER BY o.assignment_id,o.obligation_identity FOR UPDATE",
+            "ORDER BY o.assignment_id,o.obligation_identity" + lock,
             (case_no,),
         )
         owners = tuple(
@@ -430,7 +432,7 @@ def lock_service_pay_owners(connection, case_no: str) -> tuple[ExistingServicePa
             "LEFT JOIN staff_obligations o ON o.case_no=e.case_no AND o.obligation_identity=e.obligation_identity "
             "WHERE a.case_no=%s AND e.event_type='established' AND e.obligation_kind='service_pay' "
             "AND e.direction='payable_to_staff' AND o.obligation_identity IS NULL "
-            "ORDER BY e.assignment_id,e.id FOR UPDATE",
+            "ORDER BY e.assignment_id,e.id" + lock,
             (case_no,),
         )
         return owners + tuple(

@@ -3,7 +3,7 @@ import { notifyCaseAccountingChanged } from '../shared/case_accounting_changes';
 import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
 import { transport } from '../shared/transport';
-import type { ApiHttpError } from '../shared/typed_errors';
+import { ApiHttpError } from '../shared/typed_errors';
 import { FullSubsidyCashSettlementSchema } from './full_subsidy_cash_settlement';
 
 const money = z.number().int().positive();
@@ -124,6 +124,14 @@ export function pricingRequestError(error: ApiHttpError, fallback: string): stri
   }
 }
 
+export function casePricingReadError(error: unknown): string {
+  const fallback = '目前無法取得本案計價資料，請重新查詢。';
+  if (!(error instanceof ApiHttpError)) return fallback;
+  if (error.status === 401) return '登入已失效，請重新登入後查詢計價資料。';
+  if (error.status === 403) return '目前帳號無權查閱本案計價資料。';
+  return pricingRequestError(error, fallback);
+}
+
 export function historicalPendingLabel(code: string): string {
   const labels: Readonly<Record<string, string>> = {
     historical_pricing_original_installments_required: '缺少可唯一辨識的原客戶期款，客戶端差額待核對。',
@@ -162,10 +170,56 @@ function decode<T>(schema: z.ZodType<T>, value: unknown): T {
   return decodePayload(z.strictObject({ success: z.literal(true), message: z.string(), data: schema, error: z.string().nullable().optional() }), value).data;
 }
 const root = '/api/v1/accounting-pricing';
+const adjustmentFingerprint = z.string().regex(/^[0-9a-f]{64}$/);
+const adjustmentRow = {
+  obligation_identity: z.string().min(1),
+  before_ntd: amount,
+  after_ntd: amount,
+  paid_ntd: amount,
+  remaining_before_ntd: amount.nullable(),
+  remaining_after_ntd: amount.nullable(),
+};
+const adjustmentAmounts = {
+  client_rows: z.array(z.strictObject({ ...adjustmentRow, payment_stage: z.string().min(1) })),
+  payroll_rows: z.array(z.strictObject({
+    ...adjustmentRow,
+    staff_id: z.number().int().positive(),
+    after_ntd: amount.nullable(),
+    assignment_id: z.number().int().positive().nullable().optional(),
+    service_days: z.number().nonnegative().nullable().optional(),
+    service_hours: z.number().nonnegative().nullable().optional(),
+    delta_ntd: z.number().int().nullable().optional(),
+    action: z.enum(['unchanged', 'adjust_unpaid', 'create_missing', 'protected']).optional(),
+  })),
+
+  reason_code: z.string().nullable(),
+  client_before_ntd: amount.nullable(),
+  client_after_ntd: amount.nullable(),
+  payroll_before_ntd: amount.nullable(),
+  payroll_after_ntd: amount.nullable(),
+  client_paid_ntd: amount.nullable(),
+  payroll_paid_ntd: amount.nullable(),
+};
+const unsettledAdjustment = z.discriminatedUnion('status', [
+  z.strictObject({ ...adjustmentAmounts, status: z.literal('ready'), preview_fingerprint: adjustmentFingerprint }),
+  z.strictObject({ ...adjustmentAmounts, status: z.enum(['blocked', 'not_needed']), preview_fingerprint: z.null() }),
+]);
+export type UnsettledAdjustment = z.infer<typeof unsettledAdjustment>;
+const adjustmentPath = (caseNo: string) => `${root}/cases/${encodeURIComponent(caseNo)}/unsettled-adjustment`;
 export const accountingPricingClient = {
   async catalog() { return decode(catalog, await transport.get(root, options())); },
   async savePolicy(policy: PricingPolicy, expectedRevision: number, reason: string, key: string) {
     return decode(receipt, await transport.post(`${root}/policies`, { policy: PricingPolicySchema.parse(policy), expected_revision: expectedRevision, reason }, options(key)));
+  },
+  async unsettledAdjustment(caseNo: string, signal?: AbortSignal) {
+    return decode(unsettledAdjustment, await transport.get(adjustmentPath(caseNo), { ...options(), signal }));
+  },
+  async applyUnsettledAdjustment(caseNo: string, previewFingerprint: string, reason: string, key: string) {
+    const result = decode(unsettledAdjustment, await transport.post(`${adjustmentPath(caseNo)}/apply`, {
+      preview_fingerprint: adjustmentFingerprint.parse(previewFingerprint), reason,
+    }, options(key)));
+    notifyCaseAccountingChanged(caseNo);
+    return result;
   },
   async queryCase(caseNo: string) { return decode(caseView, await transport.get(`${root}/cases/${encodeURIComponent(caseNo)}`, options())); },
   async previewCase(caseNo: string, terms: PricingTerms, expectedRevision: number) {

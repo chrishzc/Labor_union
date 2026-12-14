@@ -54,7 +54,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         partial(query_case_payment_terms, connection), plan=state.subsidy_plan,
         cancellation=partial(query_cancellation_accounting, connection),
         bank_memos=partial(query_case_bank_memos, connection),
-        subsidy_plan_preview=partial(preview_manual_subsidy_plan, connection),
+        subsidy_plan_preview=partial(preview_manual_subsidy_plan, connection, allow_unpaid_refund_adjustment=True),
         subsidy_plan_apply=partial(apply_manual_subsidy_plan, connection),
         case_total=partial(query_case_pricing_total, connection),
         subsidy_evidence=partial(query_reconciled_subsidy_evidence, connection),

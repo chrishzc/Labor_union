@@ -45,6 +45,79 @@ def _noncash(cursor, identity):
     return int(cursor.fetchone()['amount'])
 
 
+def _subsidy_return_rows(cursor, case_no, *, for_update=False):
+    """Read the original payable and any history, not merely net bank cash."""
+    cursor.execute(
+        "SELECT o.obligation_identity,o.case_no,o.status,o.amount_due_ntd,o.due_date,o.current_event_id,"
+        "e.after_amount_ntd nominal,c.amount_mode,"
+        " (EXISTS(SELECT 1 FROM client_ledger_obligation_allocations a "
+        "WHERE a.obligation_identity=o.obligation_identity OR a.obligation_identity=CONCAT(o.obligation_identity,':difference')) "
+        "OR EXISTS(SELECT 1 FROM client_finance_noncash_events n WHERE n.target_identity=o.obligation_identity) "
+        "OR EXISTS(SELECT 1 FROM client_refund_underpayment_source_obligations u WHERE u.refund_obligation_identity=o.obligation_identity) "
+        "OR EXISTS(SELECT 1 FROM client_over_refund_recoveries r WHERE r.refund_obligation_identity=o.obligation_identity) "
+        "OR EXISTS(SELECT 1 FROM historical_client_payment_obligation_links h WHERE h.obligation_identity=o.obligation_identity) "
+        "OR EXISTS(SELECT 1 FROM client_obligations d WHERE d.source_obligation_identity=o.obligation_identity) "
+        "OR o.source_obligation_identity IS NOT NULL) AS has_history "
+        "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
+        "LEFT JOIN client_finance_amount_controls c ON c.obligation_identity=o.obligation_identity "
+        "WHERE o.case_no=%s AND o.obligation_type='subsidy_return' AND o.direction='payable_to_client' "
+        "ORDER BY o.obligation_identity" + (" FOR UPDATE" if for_update else ""), (case_no,),
+    )
+    return tuple(cursor.fetchall())
+
+
+def subsidy_return_is_wholly_unpaid(row):
+    return (
+        row["status"] == "open"
+        and int(row["amount_due_ntd"]) == int(row["nominal"]) > 0
+        and not row["has_history"]
+        and row["amount_mode"] != "manual"
+    )
+
+
+def query_unpaid_subsidy_return_adjustment(cursor, case_no, latest_ntd, *, for_update=False):
+    if latest_ntd < 0:
+        return None
+    rows = _subsidy_return_rows(cursor, case_no, for_update=for_update)
+    if len(rows) != 1:
+        return None
+    row, = rows
+    if (not subsidy_return_is_wholly_unpaid(row) or row["amount_mode"] is not None
+            or row["due_date"] is None or int(row["nominal"]) == latest_ntd):
+        return None
+    return row
+
+
+def correct_unpaid_subsidy_return(cursor, case_no, identity, latest_ntd, expected_event_id, key, actor):
+    """Persist only the reviewed refund, within the caller's existing transaction."""
+    cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
+    account = cursor.fetchone()
+    row = query_unpaid_subsidy_return_adjustment(cursor, case_no, latest_ntd, for_update=True)
+    if (not account or not row or row["obligation_identity"] != identity
+            or int(row["current_event_id"]) != expected_event_id):
+        raise ClientDifferenceConflict("subsidy_return_adjustment_stale")
+    version = int(account["aggregate_version"]) + 1
+    event = _obligation_event(
+        cursor, row, identity, "subsidy_return", "payable_to_client", int(row["nominal"]), latest_ntd,
+        "confirmed-advance-refund:" + key, actor, "依現行服務資料確認更新未出款補助退款",
+        version, None,
+    )
+    cursor.execute(
+        "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s "
+        "WHERE case_no=%s AND obligation_identity=%s AND current_event_id=%s",
+        (latest_ntd, "open" if latest_ntd else "cancelled", event, version, case_no, identity, expected_event_id),
+    )
+    if cursor.rowcount != 1:
+        raise ClientDifferenceConflict("subsidy_return_adjustment_stale")
+    cursor.execute("UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s", (version, case_no))
+    cursor.execute(
+        "INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) "
+        "VALUES(%s,'projection_refresh',%s,%s)",
+        (case_no, "confirmed-advance-refund:" + sha256(key.encode()).hexdigest(),
+         json.dumps({"case_no": case_no, "account_version": version})),
+    )
+
+
 class MySqlClientDifferenceRepository:
     def __init__(self, connection):
         self.connection = connection
@@ -129,6 +202,11 @@ class MySqlClientDifferenceRepository:
                 return view
             if int(account['aggregate_version'])!=command.expected_version:
                 raise ClientDifferenceConflict('client_difference_stale')
+            if command.action == 'close_refund' and item.kind == 'subsidy_return':
+                refund = next((r for r in _subsidy_return_rows(cursor, command.case_no, for_update=True)
+                               if r["obligation_identity"] == item.identity), None)
+                if refund is None or not subsidy_return_is_wholly_unpaid(refund):
+                    raise ClientDifferenceConflict('subsidy_return_already_has_payment_or_disposition')
             target=ClientDifferenceTarget(item.identity,item.kind,item.direction,item.expected_ntd,item.actual_ntd,item.remaining_ntd,item.noncash_ntd)
             if command.action in ('manual_amount','adopt_calculation'):
                 effective=item.computed_ntd if command.action=='adopt_calculation' else command.amount_ntd

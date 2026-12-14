@@ -64,6 +64,15 @@ class SubsidyPlanPreview:
     refund_plan: ClientSubsidyReturnPlan | None = None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     manual_adjustment_reminder: str | None = None
+    refund_adjustment_event_id: int | None = None
+    original_unpaid_refund_ntd: int | None = None
+
+
+def has_pending_subsidy_return(case: CaseAccounting) -> bool:
+    return any(
+        item.obligation_type == "subsidy_return" and item.remaining_ntd > 0
+        for item in case.client_items
+    )
 
 
 class AccountingConflict(ValueError):
@@ -334,7 +343,7 @@ class AccountingWorkspace:
                     if preview.blocker in {
                         "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
                         "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
-                        "direct_arrangement_subsidy_cash_conflict",
+                        "direct_arrangement_subsidy_cash_conflict", "direct_arrangement_pending_subsidy_return",
                     }:
                         raise ArrangementNotReady(preview.blocker)
                     if ((preview.payables or preview.blocker or preview_fingerprint is not None)
@@ -381,6 +390,8 @@ class AccountingWorkspace:
                 raise AccountingConflict("arrangement_version_changed")
             if action == "confirm_direct":
                 fresh = self.query(case_no, for_update=True)
+                if has_pending_subsidy_return(fresh):
+                    raise ArrangementNotReady("direct_arrangement_pending_subsidy_return")
                 if fresh.full_subsidy_eligibility is True or not fresh.can_confirm_direct:
                     raise ArrangementNotReady("direct_arrangement_not_ready")
             elif not current.direct_confirmed:

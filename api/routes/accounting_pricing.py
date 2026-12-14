@@ -20,8 +20,10 @@ from api.schemas.accounting_pricing import (
     CasePricingApplyBody, CasePricingPreviewBody, CasePricingPreviewView, CasePricingView,
     PricingCatalogView, PricingImpactView, PricingReceiptView, CasePricingTermsBody, SavePricingPolicyBody,
     FullSubsidyCashSettlementView, HistoricalPersonPricingView, HistoricalRepricingPlanView,
+    UnsettledAdjustmentApplyBody, UnsettledAdjustmentResponse,
 )
 from api.schemas.base import BaseResponse
+from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.client_finance.pricing_configuration import CasePricingFacts, PricingConfigurationApplication, PricingConflict
 
@@ -115,5 +117,28 @@ def apply_case(case_no: str, body: CasePricingApplyBody, principal: Principal, a
         pending = list(application.repository.accounting_pending)
         return BaseResponse(data=PricingReceiptView(revision=revision, accounting_pending=pending),
             message="本案計價已儲存，部分帳務待核對" if pending else "本案人工計價已儲存")
+    except (ValueError, IntegrityError, OperationalError) as error:
+        raise _error(error) from error
+
+
+@router.get("/cases/{case_no}/unsettled-adjustment", response_model=BaseResponse[UnsettledAdjustmentResponse])
+def preview_unsettled_adjustment(case_no: str, principal: Principal, application: Application):
+    del principal
+    try:
+        result = MySqlUnsettledAccountingAdjustment(application.repository.connection).query(case_no)
+        return BaseResponse(data=UnsettledAdjustmentResponse.model_validate(result), message="未結清本金調整預覽")
+    except (ValueError, OperationalError) as error:
+        raise _error(error) from error
+
+
+@router.post("/cases/{case_no}/unsettled-adjustment/apply", response_model=BaseResponse[UnsettledAdjustmentResponse])
+def apply_unsettled_adjustment(
+    case_no: str, body: UnsettledAdjustmentApplyBody, principal: Principal, application: Application, key: CommandKey,
+):
+    try:
+        result = MySqlUnsettledAccountingAdjustment(application.repository.connection).apply(
+            case_no, body.preview_fingerprint, body.reason, principal.username, key,
+        )
+        return BaseResponse(data=UnsettledAdjustmentResponse.model_validate(result), message="本案未結清本金已調整")
     except (ValueError, IntegrityError, OperationalError) as error:
         raise _error(error) from error

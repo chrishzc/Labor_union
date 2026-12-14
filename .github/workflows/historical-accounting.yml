@@ -61,6 +61,7 @@ jobs:
           python -m pytest -vv
           tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_difference_action_contract.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_unsettled_accounting_adjustment.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_open_accounting_refresh.py
           tests/domains/payroll/subsystems/payroll/integration/test_installment_reconciliation.py
           tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_query.py
