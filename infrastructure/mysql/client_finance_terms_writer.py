@@ -11,6 +11,7 @@ from domains.client_finance.obligation_planning import (
     refund_due_date,
 )
 from domains.client_finance.reconciliation import PaymentStage
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.client_ledger_allocation_sql import (
     ALLOCATION_REVERSAL_TYPES_SQL,
     SUBSIDY_PAYOUT_TYPES_SQL,
@@ -19,8 +20,6 @@ from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.orders.terms_workflow import (
     ClientFinanceImpactPersistenceCommand,
 )
-
-
 def persist_client_finance_terms_impact(
     cursor, command, *, synchronize_government: bool = True, synchronize_payment_terms: bool = True,
 ) -> None:
@@ -266,13 +265,12 @@ def persist_subsidy_return_plan(cursor, command):
     )
     event_id = int(cursor.lastrowid)
     if current:
-        cursor.execute(_PROJECTION_UPDATE_SQL, (remaining,plan.due_date,'open' if remaining else 'cancelled' if plan.amount.amount==0 and paid==0 else 'settled',
+        ClientObligationWriter(cursor).replace_terms_detail((remaining,plan.due_date,'open' if remaining else 'cancelled' if plan.amount.amount==0 and paid==0 else 'settled',
             event_id,command.candidate.resulting_account_version,identity,command.candidate.case_no))
         # Preserve actual cash; an over-refund is a receivable difference, never a rewritten payment.
         _persist_subsidy_overrefund(cursor,command,identity,max(0,paid-plan.amount.amount),plan.due_date,ordinal+1)
         return True
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
+    ClientObligationWriter(cursor).establish_terms_detail(
         (
             plan.obligation_identity,
             command.candidate.case_no,
@@ -310,10 +308,10 @@ def _persist_subsidy_overrefund(cursor,command,source,amount,due,ordinal):
     event_id = int(cursor.lastrowid)
     if current:
         remaining = max(0,amount-already_paid)
-        cursor.execute(_PROJECTION_UPDATE_SQL,(remaining,due,'open' if remaining else 'settled',event_id,
+        ClientObligationWriter(cursor).replace_terms_detail((remaining,due,'open' if remaining else 'settled',event_id,
             command.candidate.resulting_account_version,identity,command.candidate.case_no))
     else:
-        cursor.execute(_PROJECTION_INSERT_SQL,(identity,command.candidate.case_no,'adjustment','receivable_from_client',
+        ClientObligationWriter(cursor).establish_terms_detail((identity,command.candidate.case_no,'adjustment','receivable_from_client',
             source,amount,due,'open',event_id,command.candidate.resulting_account_version))
 
 
@@ -391,8 +389,7 @@ def _persist_projection(cursor, command, action, event_id):
 
 
 def _insert_projection(cursor, command, action, event_id):
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
+    ClientObligationWriter(cursor).establish_terms_detail(
         (
             action.obligation_identity,
             command.candidate.case_no,
@@ -419,8 +416,7 @@ def _update_projection(cursor, command, action, event_id):
         from infrastructure.mysql.client_difference_repository import _cash, _noncash
         remaining = max(0, action.after_amount.amount - _cash(cursor, action.obligation_identity) - _noncash(cursor, action.obligation_identity))
     status = "cancelled" if action.after_amount.is_zero else "open" if remaining else "settled"
-    cursor.execute(
-        _PROJECTION_UPDATE_SQL,
+    ClientObligationWriter(cursor).replace_terms_detail(
         (
             remaining,
             action.after_due_date,
@@ -494,18 +490,4 @@ _EVENT_INSERT_SQL = (
     "source_event_identity,source_obligation_identity,"
     "expected_account_version,idempotency_key,actor,reason) "
     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-)
-
-_PROJECTION_INSERT_SQL = (
-    "INSERT INTO client_obligations "
-    "(obligation_identity,case_no,obligation_type,direction,"
-    "source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,projection_version) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-)
-
-_PROJECTION_UPDATE_SQL = (
-    "UPDATE client_obligations SET amount_due_ntd=%s,due_date=%s,status=%s,"
-    "current_event_id=%s,projection_version=%s "
-    "WHERE obligation_identity=%s AND case_no=%s"
 )

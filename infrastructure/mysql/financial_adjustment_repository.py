@@ -16,6 +16,7 @@ from domains.client_finance.financial_adjustment import (
     FinancialAdjustmentReversalTarget,
     FinancialAdjustmentScope,
 )
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.money import MoneyNTD
@@ -282,8 +283,7 @@ def _insert_client_obligation(cursor, request, preview) -> None:
         ),
     )
     event_id = int(cursor.lastrowid)
-    cursor.execute(
-        _CLIENT_OBLIGATION_INSERT_SQL,
+    ClientObligationWriter(cursor).establish_financial_adjustment(
         (
             candidate.client_obligation_identity,
             candidate.case_no,
@@ -659,13 +659,6 @@ _CLIENT_OBLIGATION_EVENT_INSERT_SQL = (
     "source_event_identity,source_obligation_identity,"
     "expected_account_version,idempotency_key,actor,reason) "
     "VALUES (%s,%s,'adjustment',%s,'adjusted',0,%s,NULL,NULL,%s,NULL,%s,%s,%s,%s)"
-)
-_CLIENT_OBLIGATION_INSERT_SQL = (
-    "INSERT INTO client_obligations "
-    "(obligation_identity,case_no,obligation_type,direction,"
-    "source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,projection_version) "
-    "VALUES (%s,%s,'adjustment',%s,NULL,%s,NULL,'open',%s,%s)"
 )
 
 

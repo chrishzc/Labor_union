@@ -12,6 +12,7 @@ from typing import Iterator, Mapping
 from pymysql.err import IntegrityError, OperationalError
 
 from domains.client_finance.deposit_lifecycle import DepositLifecycleEvent
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
 from subsystems.client_finance.deposit_reversal_workflow import (
@@ -20,8 +21,6 @@ from subsystems.client_finance.deposit_reversal_workflow import (
     DepositReversalReceipt,
     StoredDepositReversalReceipt,
 )
-
-
 _RETRYABLE_MYSQL_CODES = frozenset({1205, 1213})
 
 
@@ -120,8 +119,7 @@ class MySqlClientDepositReversalRepository:
             event_id = int(cursor.lastrowid or 0)
             if event_id < 1:
                 raise RuntimeError("deposit reversal obligation event was not generated")
-            cursor.execute(
-                _OBLIGATION_REOPEN_SQL,
+            ClientObligationWriter(cursor).reopen_deposit_after_reversal(
                 (
                     candidate.reversal_amount_ntd,
                     candidate.resulting_account_version,
@@ -351,10 +349,6 @@ _REVERSAL_LEDGER_INSERT_SQL = (
     "(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,"
     "reconciliation_reference,reversal_of_entry_id,idempotency_key,actor,reason) "
     "VALUES (%s,NULL,'reversal',%s,%s,%s,%s,%s,%s,%s)"
-)
-_OBLIGATION_REOPEN_SQL = (
-    "UPDATE client_obligations SET amount_due_ntd=%s,status='open',projection_version=%s,current_event_id=%s "
-    "WHERE obligation_identity=%s AND case_no=%s AND status='settled' AND amount_due_ntd=0"
 )
 _OBLIGATION_EVENT_INSERT_SQL = (
     "INSERT INTO client_obligation_events "
