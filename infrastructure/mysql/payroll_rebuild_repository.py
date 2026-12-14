@@ -788,56 +788,22 @@ def _replace_unpaid_obligation(cursor, persistence, action, ordinal, *, checked_
         before_amount=action.before_amount.amount,
         after_amount=action.after_amount.amount,
     )
-    status = "open" if action.after_amount.amount > 0 else "cancelled"
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=%s,due_date=%s,status=%s,"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        + ("" if checked_detail_correction else "AND payout_history_exists=0"),
-        (
-            action.after_amount.amount,
-            action.due_date,
-            status,
-            event_id,
-            persistence.receipt.payroll_version,
-            action.obligation_identity,
-            persistence.request.case_no,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import replace_staff_service_projection
+
+    replace_staff_service_projection(
+        cursor, action.obligation_identity, persistence.request.case_no, action.after_amount.amount,
+        action.due_date, event_id, persistence.receipt.payroll_version,
+        verified_detail=checked_detail_correction,
     )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
 
 
 def _set_historical_missing_due_date(cursor, persistence, action):
     owner = _obligation_owner(cursor, action.obligation_identity)
     if owner["due_date"] is not None:
         raise ValueError("staff_obligation_due_date_already_established")
-    _fill_open_payable_due_date(cursor, persistence.request.case_no, action.obligation_identity, action.due_date)
+    from infrastructure.mysql.staff_payable_refresh_writer import fill_unpaid_staff_projection_due_date
 
-
-def _update_unpaid_completion_payable_due_date(cursor, case_no, obligation_identity, due_date):
-    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
-
-    cursor.execute(
-        "UPDATE staff_obligations SET due_date=%s "
-        "WHERE obligation_identity=%s AND case_no=%s AND status='open' "
-        "AND (due_date IS NULL OR DAY(due_date)=15) "
-        f"AND NOT ({staff_payout_evidence_sql('staff_obligations')})",
-        (due_date, obligation_identity, case_no),
-    )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
-
-
-def _fill_open_payable_due_date(cursor, case_no, obligation_identity, due_date):
-    cursor.execute(
-        "UPDATE staff_obligations SET due_date=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND due_date IS NULL AND payout_history_exists=0 AND status='open'",
-        (due_date, obligation_identity, case_no),
-    )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
+    fill_unpaid_staff_projection_due_date(cursor, action.obligation_identity, persistence.request.case_no, action.due_date)
 
 
 def _replace_missing_due_date(cursor, persistence, action, ordinal, *, installments=()):
@@ -859,20 +825,12 @@ def _replace_missing_due_date(cursor, persistence, action, ordinal, *, installme
         after_amount=0,
         idempotency_purpose="due-date-close-event",
     )
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND due_date IS NULL AND payout_history_exists=0 AND status='open'",
-        (
-            closed_event_id,
-            persistence.receipt.payroll_version,
-            action.obligation_identity,
-            persistence.request.case_no,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import close_unpaid_staff_projection
+
+    close_unpaid_staff_projection(
+        cursor, action.obligation_identity, persistence.request.case_no, closed_event_id,
+        persistence.receipt.payroll_version, missing_due_date=True,
     )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
 
     successor_identity = _due_date_successor_identity(persistence, action)
     successor_owner = _assignment_owner(cursor, action.assignment_identity)

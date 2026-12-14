@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any
 
-from domains.payroll.installments import PayrollInstallment
+from domains.payroll.installments import ObsoleteSubsidyPortion, PayrollInstallment
 from infrastructure.mysql.accounting_freeze import (
     StaffDetailMutability, StaffObligationMutability, classify_staff_obligation_mutability,
 )
@@ -179,3 +179,125 @@ def insert_open_staff_obligation(
         identity, assignment_id, case_no, staff_id, kind, direction, source_identity,
         amount, due_date, event_id, payroll_version,
     ))
+
+
+def replace_staff_service_projection(
+    cursor: Any, identity: str, case_no: str, amount: int, due_date: date | None,
+    event_id: int, payroll_version: int, *, verified_detail: bool,
+) -> None:
+    cursor.execute(
+        "UPDATE staff_obligations SET amount_due_ntd=%s,due_date=%s,status=%s,"
+        "current_event_id=%s,payroll_version=%s "
+        "WHERE obligation_identity=%s AND case_no=%s "
+        + ("" if verified_detail else "AND payout_history_exists=0"),
+        (amount, due_date, "open" if amount > 0 else "cancelled", event_id, payroll_version, identity, case_no),
+    )
+    if cursor.rowcount != 1:
+        raise SettlementReviewRequired("staff_obligation_frozen")
+
+
+def close_unpaid_staff_projection(
+    cursor: Any, identity: str, case_no: str, event_id: int, payroll_version: int,
+    *, missing_due_date: bool = False,
+) -> None:
+    cursor.execute(
+        "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',"
+        "current_event_id=%s,payroll_version=%s WHERE obligation_identity=%s AND case_no=%s "
+        + ("AND due_date IS NULL AND payout_history_exists=0 AND status='open'"
+           if missing_due_date else "AND payout_history_exists=0"),
+        (event_id, payroll_version, identity, case_no),
+    )
+    if cursor.rowcount != 1:
+        raise SettlementReviewRequired("staff_obligation_frozen")
+
+
+def fill_unpaid_staff_projection_due_date(cursor: Any, identity: str, case_no: str, due_date: date) -> None:
+    cursor.execute(
+        "UPDATE staff_obligations SET due_date=%s "
+        "WHERE obligation_identity=%s AND case_no=%s "
+        "AND due_date IS NULL AND payout_history_exists=0 AND status='open'",
+        (due_date, identity, case_no),
+    )
+    if cursor.rowcount != 1:
+        raise SettlementReviewRequired("staff_obligation_frozen")
+
+
+def set_unpaid_staff_projection_amount(cursor: Any, identity: str, amount: int) -> None:
+    cursor.execute("UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s", (amount, identity))
+
+
+def _check_funding_conservation(portions: Sequence[PayrollInstallment], total: int) -> None:
+    if (len({part.funding_kind for part in portions}) != len(portions)
+            or sum(part.amount for part in portions) != total):
+        raise SettlementReviewRequired("staff_installment_total_mismatch")
+
+
+def _funding_root_total(cursor: Any, identity: str) -> int:
+    cursor.execute(
+        f"SELECT {effective_staff_obligation_amount('o')} AS effective_total "
+        "FROM staff_obligations o WHERE o.obligation_identity=%s AND o.status='open' FOR UPDATE", (identity,),
+    )
+    root = cursor.fetchone()
+    if root is None:
+        raise SettlementReviewRequired("staff_obligation_frozen")
+    return int(root["effective_total"])
+
+
+def write_complete_staff_funding_projection(
+    cursor: Any, identity: str, portions: Sequence[PayrollInstallment], *,
+    replace: bool = False, preserve_off_cycle: bool = False,
+) -> None:
+    if not portions:
+        return
+    _check_funding_conservation(portions, _funding_root_total(cursor, identity))
+    sql = ("INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+           "VALUES(%s,%s,%s,%s)")
+    if replace:
+        due = "CASE WHEN due_date IS NULL OR DAYOFMONTH(due_date)=15 THEN VALUES(due_date) ELSE due_date END"
+        sql += " ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=" + (
+            due if preserve_off_cycle else "VALUES(due_date)"
+        )
+    cursor.executemany(sql, tuple((identity, part.funding_kind, part.amount, part.due_date) for part in portions))
+
+
+def write_rebalanced_staff_funding_projection(
+    cursor: Any, identity: str, portions: Sequence[PayrollInstallment], *, replacement_total: int,
+) -> None:
+    _check_funding_conservation(portions, replacement_total)
+    client = next(part for part in portions if part.funding_kind == "client")
+    cursor.execute(
+        "UPDATE staff_obligation_installments SET amount_ntd=%s "
+        "WHERE obligation_identity=%s AND funding_kind='client'", (client.amount, identity),
+    )
+
+
+def update_established_staff_funding_dates(
+    cursor: Any, identity: str, portions: Sequence[PayrollInstallment],
+) -> None:
+    _check_funding_conservation(portions, _funding_root_total(cursor, identity))
+    for part in portions:
+        cursor.execute(
+            "UPDATE staff_obligation_installments SET due_date=%s "
+            "WHERE obligation_identity=%s AND funding_kind=%s "
+            "AND (due_date IS NULL OR DAYOFMONTH(due_date)=15)",
+            (part.due_date, identity, part.funding_kind),
+        )
+
+
+def retire_verified_obsolete_staff_subsidy(cursor: Any, portion: ObsoleteSubsidyPortion) -> None:
+    from subsystems.finance_import.accounting_workspace import AccountingConflict
+
+    total = _funding_root_total(cursor, portion.identity)
+    cursor.execute(
+        "SELECT COALESCE(SUM(amount_ntd),0) AS retained FROM staff_obligation_installments "
+        "WHERE obligation_identity=%s AND funding_kind<>'subsidy' FOR UPDATE", (portion.identity,),
+    )
+    if int(cursor.fetchone()["retained"]) != total:
+        raise AccountingConflict("subsidy_plan_preview_changed")
+    cursor.execute(
+        "DELETE FROM staff_obligation_installments WHERE obligation_identity=%s "
+        "AND funding_kind='subsidy' AND amount_ntd=%s AND due_date <=> %s",
+        (portion.identity, portion.amount_ntd, portion.due_date),
+    )
+    if cursor.rowcount != 1:
+        raise AccountingConflict("subsidy_plan_preview_changed")

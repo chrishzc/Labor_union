@@ -81,3 +81,34 @@ def test_partial_payout_locks_its_linked_leg_not_the_other_unpaid_leg(monkeypatc
     cursor = RecordingCursor()
     assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == (0, 0, 1, 0, 0)
     assert cursor.writes == [(4000, funding_due_date(_END, directly_subsidized=True), "partial", "subsidy")]
+
+
+@pytest.mark.parametrize("principal", [11999, 12000])
+def test_complete_funding_writer_uses_the_locked_principal(principal):
+    """Payroll §2.1: reject a proposed split that doesn't conserve the stored principal."""
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql.staff_payable_refresh_writer import write_complete_staff_funding_projection
+
+    class FundingCursor:
+        writes = []
+
+        def execute(self, sql, params):
+            assert "FROM staff_obligations" in sql and "FOR UPDATE" in sql
+            assert params == ("unpaid-root",)
+
+        def fetchone(self):
+            return {"effective_total": principal}
+
+        def executemany(self, sql, params):
+            assert sql.startswith("INSERT INTO staff_obligation_installments")
+            self.writes = list(params)
+
+    cursor = FundingCursor()
+    desired = [PayrollInstallment("client", 8000, _OLD), PayrollInstallment("subsidy", 4000, _TARGET)]
+    if principal == 11999:
+        with pytest.raises(SettlementReviewRequired, match="^staff_installment_total_mismatch$"):
+            write_complete_staff_funding_projection(cursor, "unpaid-root", desired, replace=True)
+        assert cursor.writes == []
+    else:
+        write_complete_staff_funding_projection(cursor, "unpaid-root", desired, replace=True)
+        assert cursor.writes == [("unpaid-root", "client", 8000, _OLD), ("unpaid-root", "subsidy", 4000, _TARGET)]

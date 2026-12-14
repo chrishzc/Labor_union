@@ -15,10 +15,9 @@ def _sync_unpaid_source_amount(cursor, identity, old_total, new_total):
     from infrastructure.mysql.payroll_installments import sync_unpaid_installments_for_amount
 
     if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total):
-        cursor.execute(
-            "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
-            (new_total, identity),
-        )
+        from infrastructure.mysql.staff_payable_refresh_writer import set_unpaid_staff_projection_amount
+
+        set_unpaid_staff_projection_amount(cursor, identity, new_total)
 
 
 def persist_historical_source_amounts(connection, plan, actor, reason, key):
@@ -69,7 +68,9 @@ class MySqlPayrollAmountRepository:
     def record_historical_unpaid(self, command):
         from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
         from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL
-        from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+        from infrastructure.mysql.staff_payable_refresh_writer import (
+            close_unpaid_staff_projection, insert_open_staff_obligation,
+        )
 
         if command.amount_ntd <= 0 or not command.evidence.strip():
             raise PayrollAmountConflict("historical_payable_evidence_required")
@@ -151,10 +152,8 @@ class MySqlPayrollAmountRepository:
                     old["amount_due_ntd"], 0, old["due_date"], digest, version, version + 1,
                     event_key + ":close", command.actor, command.evidence,
                 ))
-                cursor.execute(
-                    "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',current_event_id=%s,payroll_version=%s "
-                    "WHERE obligation_identity=%s",
-                    (cursor.lastrowid, version + 1, command.obligation_identity),
+                close_unpaid_staff_projection(
+                    cursor, command.obligation_identity, command.case_no, cursor.lastrowid, version + 1,
                 )
             cursor.execute(_EVENT_INSERT_SQL, (
                 event_key, *owner, command.obligation_identity, "established", 0, command.amount_ntd,

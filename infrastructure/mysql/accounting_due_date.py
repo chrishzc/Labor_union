@@ -37,6 +37,8 @@ def staff_payout_evidence_sql(obligation_alias: str) -> str:
         f"({row}.status='settled' OR {row}.payout_history_exists=1 "
         "OR EXISTS (SELECT 1 FROM staff_payout_obligation_links due_link "
         f"WHERE due_link.obligation_identity={row}.obligation_identity) "
+        "OR EXISTS (SELECT 1 FROM historical_staff_payout_obligation_links due_historical_link "
+        f"WHERE due_historical_link.obligation_identity={row}.obligation_identity) "
         "OR EXISTS (SELECT 1 FROM historical_staff_payout_projections due_historical "
         f"WHERE due_historical.obligation_identity={row}.obligation_identity) "
         "OR EXISTS (SELECT 1 FROM payroll_amount_controls due_control "
