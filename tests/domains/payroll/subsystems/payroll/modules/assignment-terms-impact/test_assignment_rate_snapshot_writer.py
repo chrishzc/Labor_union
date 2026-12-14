@@ -14,7 +14,11 @@ class _Cursor:
         self.inserted = ()
 
     def execute(self, statement, _parameters):
-        self.current = self.source_policy if "WHERE assignment_id=" in statement else {
+        if "WHERE source.id=" in statement:
+            assert _parameters == (91, "CASE-1")
+            self.current = {"staff_id": 7, "policy_version": None, **(self.source_policy or {})}
+            return
+        self.current = {
             "policy_version": "case-v1",
             "policy_kind": "citizen",
             "hourly_rate_ntd": 300,
@@ -32,6 +36,7 @@ def _command():
     assignment = SimpleNamespace(
         candidate_key="CASE-1:g2:a1",
         source_assignment_id=91,
+        staff_id=7,
     )
     return SimpleNamespace(
         candidate=SimpleNamespace(case_no="CASE-1", assignments=(assignment,))
@@ -67,3 +72,17 @@ def test_assignment_rate_carries_the_source_assignment_snapshot():
     assert cursor.inserted == (
         (101, "frozen-v2", "private", 450, "carried-from:91"),
     )
+
+
+
+def test_handover_to_a_different_person_uses_the_bound_case_policy_not_the_original_person_rate():
+    cursor = _Cursor({
+        "staff_id": 17,
+        "policy_version": "original-person",
+        "policy_kind": "twins",
+        "hourly_rate_ntd": 450,
+    })
+
+    persist_scheduling_assignment_rate_snapshots(cursor, _command(), _result())
+
+    assert cursor.inserted == ((101, "case-v1", "citizen", 300, "case-policy"),)

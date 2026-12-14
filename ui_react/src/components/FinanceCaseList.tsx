@@ -4,13 +4,13 @@ import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_oper
 import './FinanceCaseAccounting.css';
 import { financeAccountingClient, type FinanceCaseListOrderStatus, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
 import { caseListAccountingReview, formatAccountingReasonForUser } from './case_accounting_presentation';
-import { financeMoney } from './FinanceReceiptsWorkspace';
+import { collectionStageLabels, financeMoney as money } from '../shared/finance_presentation';
 
 type Row = FinanceCaseListPage['items'][number] & {
   freshness: 'current' | 'stale';
 };
 const casePageSize = 20;
-const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
+const stageLabels = { ...collectionStageLabels, scheme: '設定補助退款方案' } as const;
 type StatusFilter = FinanceCaseListOrderStatus | 'all';
 const quickStatuses = [
   ['all', '全部狀態'],
@@ -37,7 +37,6 @@ function ServiceDate({ actual, planned, edge }: { actual: string | null; planned
   );
 }
 
-const money = (value: number | bigint | null | undefined) => financeMoney(value ?? 0);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }
@@ -325,7 +324,7 @@ export function FinanceCaseList({
                       </div>
                     </td>
                     <td>{order.staff_display_label ?? order.staff_name ?? order.scheduled_staff_display_label ?? order.recommended_staff_display_label ?? '待確認'}</td>
-                    <td className="finance-num">{caseTotal == null ? '—' : money(caseTotal)}</td>
+                    <td className="finance-num">{money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
                         {needsReview ? (

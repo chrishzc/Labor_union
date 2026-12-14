@@ -310,14 +310,24 @@ class MySqlAccountingWorkspaceState:
         try:
             with self.connection.cursor() as cursor:
                 cursor.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) VALUES (%s,%s,%s,%s,%s)", (case_no,version,scheme,actor,key))
-            if preview is not None and preview.manual_adjustment_reminder is not None:
+            if preview is not None and (
+                preview.manual_adjustment_reminder is not None or preview.obsolete_staff_subsidy_portions
+            ):
+                result_snapshot: dict[str, Any] = {"manual_adjustment_reminder": preview.manual_adjustment_reminder}
+                if preview.obsolete_staff_subsidy_portions:
+                    result_snapshot["retired_staff_subsidy_portions"] = [
+                        {"obligation_identity": portion.identity, "amount_ntd": portion.amount_ntd,
+                         "due_date": portion.due_date.isoformat() if portion.due_date is not None else None,
+                         "reason": "superseded_unpaid_split_portion"}
+                        for portion in preview.obsolete_staff_subsidy_portions
+                    ]
                 request_fingerprint = fingerprint_payload({
                     "case_no": case_no, "expected_version": version - 1, "scheme": scheme, "actor": actor,
                 })
                 AdminCommandRepository(self.connection).save_receipt(
                     _SUBSIDY_PLAN_RECEIPT_FAMILY, sha256(key.encode()).hexdigest(),
                     request_fingerprint.value, preview.fingerprint.value, actor, "Confirm subsidy plan",
-                    {"manual_adjustment_reminder": preview.manual_adjustment_reminder},
+                    result_snapshot,
                 )
         except IntegrityError as error:
             if error.args[0] == 1062:

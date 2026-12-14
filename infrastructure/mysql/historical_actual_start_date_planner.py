@@ -466,12 +466,9 @@ def _persist_rate_snapshots(cursor, candidate, result, policy) -> None:
                 policy["source_identity_status"],
             )
         )
-    cursor.executemany(
-        "INSERT INTO assignment_payroll_rate_snapshots "
-        "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,"
-        "source_identity_status) VALUES (%s,%s,%s,%s,%s)",
-        tuple(rows),
-    )
+    from infrastructure.mysql.payroll_terms_writer import insert_assignment_rate_snapshots
+
+    insert_assignment_rate_snapshots(cursor, rows)
 
 
 def _canonical_service_mode(value: str) -> str:

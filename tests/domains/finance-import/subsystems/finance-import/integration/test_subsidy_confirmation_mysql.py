@@ -1352,7 +1352,8 @@ def test_terminal_split_sync_requires_current_scheme_and_unclosed_case(connectio
 
 
 @pytest.mark.parametrize('historical',[False,True])
-def test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation(connection,tmp_path,historical):
+@pytest.mark.parametrize('restore_from', ['plan', 'single_bank_row'])
+def test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation(connection,tmp_path,historical,restore_from):
     from dataclasses import replace
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.subsidy_confirmation_repository import persist_confirmed_refund
@@ -1375,27 +1376,46 @@ def test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation(con
     before_refund = app.preview_batch(batch, CorrelationId('missing-refund'))
     assert not before_refund.dispatchable_rows
     before = snapshot(connection, case)
-    preview = workspace.preview_subsidy_plan(case, 'advance', 1)
-    assert preview.blocker is None and snapshot(connection, case) == before
-    payment, = preview.payables
-    assert (payment.identity, payment.amount_ntd, payment.due_date) == (
-        initial.refund_plan.obligation_identity, 12000, '2026-10-15',
-    )
-    workspace.save_subsidy_plan(case, 'advance', 1, 'reconfirm:'+uuid4().hex, 'synthetic', preview.fingerprint.value)
-    refund, = [item for item in workspace.query(case).client_items if item.obligation_type == 'subsidy_return']
-    assert refund.identity == payment.identity and refund.remaining_ntd == 12000
-    assert snapshot(connection, case)['client_ledger_entries'] == before['client_ledger_entries']
+    identity = initial.refund_plan.obligation_identity
+    correlation = CorrelationId('restored-refund')
+    row_id = None
+    if restore_from == 'plan':
+        preview = workspace.preview_subsidy_plan(case, 'advance', 1)
+        assert preview.blocker is None and snapshot(connection, case) == before
+        payment, = preview.payables
+        assert (payment.identity, payment.amount_ntd, payment.due_date) == (identity, 12000, '2026-10-15')
+        workspace.save_subsidy_plan(case, 'advance', 1, 'reconfirm:'+uuid4().hex, 'synthetic', preview.fingerprint.value)
+        refund, = [item for item in workspace.query(case).client_items if item.obligation_type == 'subsidy_return']
+        assert refund.identity == identity and refund.remaining_ntd == 12000
+        assert snapshot(connection, case)['client_ledger_entries'] == before['client_ledger_entries']
+    else:
+        row, = before_refund.rows
+        assert row.pending_reason == 'subsidy_requires_manual_confirmation'
+        row_id = row.row_identity
 
-    plan = app.preview_batch(batch, CorrelationId('restored-refund'))
+    plan = app.preview_batch(batch, correlation, review_row_identity=row_id)
     candidate, = plan.dispatchable_rows
-    assert candidate.target_identities == (refund.identity,)
-    receipt = app.apply_batch(FinanceImportApplyRequest(
+    assert candidate.target_identities == (identity,)
+    if row_id:
+        assert candidate.subsidy_preflight.proposed_refund.obligation_identity == identity
+        assert snapshot(connection, case) == before
+    request = FinanceImportApplyRequest(
         batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
-        IdempotencyKey('restored:'+uuid4().hex), ActorContext('synthetic'), '', CorrelationId('restored-refund'),
-    ))
+        IdempotencyKey('restored:'+uuid4().hex), ActorContext('synthetic'), '', correlation,
+        review_row_identity=row_id,
+    )
+    receipt = app.apply_batch(request)
     assert receipt.reconciled_count == 1
+    assert app.apply_batch(request) == receipt
     final, = [item for item in workspace.query(case).client_items if item.obligation_type == 'subsidy_return']
-    assert final.identity == refund.identity and final.remaining_ntd == 0
+    assert final.identity == identity and final.remaining_ntd == 0
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT obligation_identity,status FROM client_obligations "
+                       "WHERE case_no=%s AND obligation_type='subsidy_return'", (case,))
+        assert tuple(cursor.fetchall()) == ({'obligation_identity': identity, 'status': 'settled'},)
+        cursor.execute("SELECT after_amount_ntd FROM client_obligation_events "
+                       "WHERE obligation_identity=%s ORDER BY id", (identity,))
+        assert [event['after_amount_ntd'] for event in cursor.fetchall()] == [12000, 0, 12000]
 
 
 @pytest.mark.parametrize('historical',[False,True])
@@ -2711,9 +2731,13 @@ def test_sinopac_underpayment_preserves_unsplit_payable(connection, selected_sch
         assert [row["scheme"] for row in q.fetchall()] == ([selected_scheme] if selected_scheme else [])
 
 
-@pytest.mark.parametrize('full_subsidy', [False, True], ids=['ordinary-citizen', 'full-subsidy-exempt'])
+@pytest.mark.parametrize(
+    'full_subsidy, refund_entry',
+    [(False, 'case'), (False, 'bank'), (True, None)],
+    ids=['ordinary-case-confirmation', 'ordinary-single-bank-confirmation', 'full-subsidy-exempt'],
+)
 def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_selection_and_switch_freeze(
-    connection, full_subsidy,
+    connection, full_subsidy, refund_entry, tmp_path,
 ):
     from decimal import Decimal
     import hashlib
@@ -2830,7 +2854,7 @@ def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_select
     before_manual = snapshot(connection, case)
     assert workspace.query(case).subsidy_plan.selected_scheme is None
 
-    # 事後補設方案與切換方案：只存方案與提醒，不重算或重拆原交易／分期
+    # 已付永豐原交易保留；方案一不補建，符合資格的方案二可獨立結算。
     if not full_subsidy:
         p_split = workspace.preview_subsidy_plan(case, 'split', 0)
         assert p_split.confirmation_only is True
@@ -2839,12 +2863,59 @@ def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_select
         r_split = workspace.save_subsidy_plan(case, 'split', 0, case + ':post-split', 'synthetic', p_split.fingerprint.value)
         assert r_split.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
 
-        p_adv = workspace.preview_subsidy_plan(case, 'advance', 1)
-        assert p_adv.confirmation_only is True
-        assert p_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
-        assert not p_adv.payables
-        r_adv = workspace.save_subsidy_plan(case, 'advance', 1, case + ':post-switch', 'synthetic', p_adv.fingerprint.value)
-        assert r_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        if refund_entry == 'case':
+            p_adv = workspace.preview_subsidy_plan(case, 'advance', 1)
+            assert not p_adv.confirmation_only
+            assert p_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+            assert len(p_adv.payables) == 1 and p_adv.payables[0].amount_ntd == 12000
+            r_adv = workspace.save_subsidy_plan(case, 'advance', 1, case + ':post-switch', 'synthetic', p_adv.fingerprint.value)
+            assert r_adv.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+        else:
+            # Imported state left by the old confirmation-only behavior.
+            workspace.state.append_subsidy_plan(case, 2, 'advance', 'synthetic', case + ':old-post-switch')
+            connection.commit()
+        from subsystems.finance_import.import_workflow import FinanceImportApplyRequest, PendingReconciliationRequest
+
+        refund_batch = bank_source(connection, tmp_path, case, staff_name, 'advance', cash=12000,
+                                   transaction_date=date(2026, 11, 1))
+        app = application(connection)
+        batch_plan = app.preview_batch(refund_batch, correlation, automatic=True)
+        row, = batch_plan.rows
+        before_review = snapshot(connection, case)
+        if refund_entry == 'bank':
+            assert not batch_plan.dispatchable_rows
+            assert row.pending_reason == 'subsidy_requires_manual_confirmation'
+            assert not app.preview_batch(refund_batch, correlation).dispatchable_rows
+            app.reconcile_pending(PendingReconciliationRequest(
+                IdempotencyKey(case + ':pending-try'), actor, correlation,
+            ))
+            assert snapshot(connection, case) == before_review
+            plan = app.preview_batch(refund_batch, correlation, review_row_identity=row.row_identity)
+            assert plan.dispatchable_rows
+        else:
+            assert batch_plan.dispatchable_rows
+            plan = batch_plan
+        request = FinanceImportApplyRequest(
+            refund_batch, ExpectedVersion(plan.batch_version), plan.fingerprint,
+            IdempotencyKey(case + ':refund-apply'), actor, '', correlation,
+            automatic=refund_entry == 'case',
+            review_row_identity=row.row_identity if refund_entry == 'bank' else None,
+        )
+        assert snapshot(connection, case) == before_review
+        result = app.apply_batch(request)
+        assert result.reconciled_count == 1
+        after_apply = snapshot(connection, case)
+        assert app.apply_batch(request) == result
+        assert snapshot(connection, case) == after_apply
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.status,o.amount_due_ntd,e.after_amount_ntd FROM client_obligations o "
+                "JOIN client_obligation_events e ON e.id=o.current_event_id "
+                "WHERE o.case_no=%s AND o.obligation_type='subsidy_return'", (case,),
+            )
+            assert tuple(cursor.fetchall()) == (
+                {'status': 'settled', 'amount_due_ntd': 0, 'after_amount_ntd': 12000},
+            )
         expected_events = 2
     else:
         p_split = workspace.preview_subsidy_plan(case, 'split', 0)
@@ -2857,10 +2928,12 @@ def test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_select
 
     after_manual = snapshot(connection, case)
     for unchanged_key in (
-        'client_obligation_events', 'client_ledger_entries',
         'staff_obligation_events', 'installments',
     ):
         assert after_manual[unchanged_key] == before_manual[unchanged_key]
+    assert after_manual['client_ledger_entries'] == before_manual['client_ledger_entries'] + int(not full_subsidy)
+    if full_subsidy:
+        assert after_manual['client_obligation_events'] == before_manual['client_obligation_events']
     assert after_manual['finance_case_subsidy_plan_events'] == before_manual['finance_case_subsidy_plan_events'] + expected_events
 
 

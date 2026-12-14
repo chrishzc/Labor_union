@@ -758,6 +758,22 @@ def query_completed_refund_payable(
     return CompletedRefundPayable(self_pay, uses_split_self_pay=True)
 
 
+def query_subsidy_return_obligations(cursor, case_no, *, include_cancelled=False, lock=False):
+    """Read formal R台 roots; callers explicitly opt into cancelled lineage."""
+    from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
+
+    cursor.execute(
+        "SELECT o.obligation_identity,o.status,o.amount_due_ntd,o.due_date,o.current_event_id,"
+        + root_obligation_is_open_sql("o.case_no", "o.obligation_identity", include_legacy=True)
+        + " AS open_by_root FROM client_obligations o "
+        "WHERE o.case_no=%s AND o.direction='payable_to_client' AND o.obligation_type='subsidy_return'"
+        + ("" if include_cancelled else " AND o.status<>'cancelled'")
+        + " ORDER BY o.obligation_identity" + (" FOR UPDATE" if lock else ""),
+        (case_no,),
+    )
+    return tuple(cursor.fetchall())
+
+
 def reconcile_refund_at_service_completion(
     cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
     verified_split_self_pay_ntd: int | None = None,

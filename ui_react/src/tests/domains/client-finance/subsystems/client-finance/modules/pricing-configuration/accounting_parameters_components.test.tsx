@@ -111,6 +111,24 @@ beforeEach(() => {
 });
 
 describe('AccountingParametersCard component', () => {
+  it('shows the payroll rate source problem instead of a generic pricing failure', async () => {
+    vi.mocked(accountingPricingClient.queryCase).mockRejectedValue(
+      new ApiHttpError(422, 'payroll_rate_policy_not_found', 'raw internal pricing error'),
+    );
+    render(<AccountingParametersCard caseNo="115000088" customerAmountNtd={12000} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('本案指派缺少可用的月嫂薪資費率快照或對應費率政策，請核對指派費率與計價政策。');
+    expect(screen.queryByText(/raw internal pricing error/)).not.toBeInTheDocument();
+    expect(screen.getByText(/客戶應繳 NT\$ 12,000/)).toBeVisible();
+  });
+
+  it('distinguishes temporary storage unavailability from missing case configuration', async () => {
+    vi.mocked(accountingPricingClient.queryCase).mockRejectedValue(
+      new ApiHttpError(503, 'pricing_storage_unavailable', 'raw internal pricing error'),
+    );
+    render(<AccountingParametersCard caseNo="115000088" />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('計價資料暫時無法讀取，請稍後重試。');
+  });
+
   it('keeps missing pricing unknown and uses only the supplied formal amounts', async () => {
     vi.mocked(accountingPricingClient.queryCase).mockRejectedValue(new ApiHttpError(422, 'case_pricing_service_facts_required', 'missing service facts'));
     render(<AccountingParametersCard caseNo="115000088" customerAmountNtd={12000}

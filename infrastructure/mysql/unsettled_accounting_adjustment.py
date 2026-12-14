@@ -11,6 +11,7 @@ from domains.client_finance.obligation_planning import (
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import build_case_payroll_candidate
 from domains.payroll.installments import payroll_installments
+from infrastructure.mysql.accounting_freeze import has_staff_principal_control, staff_principal_control_predicate
 from infrastructure.mysql.client_difference_repository import _has_separate_correction
 from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
 from infrastructure.mysql.client_payments_query_repository import (
@@ -319,12 +320,7 @@ class MySqlUnsettledAccountingAdjustment:
                     or (member is not None and member.staff_id != int(source["staff_id"]))
                     or not source.get("funding_not_held", True) or int(source["paid"]) != 0):
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
-            cursor.execute(
-                "SELECT c.amount_mode,c.settlement_base_ntd FROM payroll_amount_controls c "
-                "WHERE c.obligation_identity=%s" + suffix, (action.obligation_identity,),
-            )
-            control = cursor.fetchone()
-            if control and (control["amount_mode"] == "manual" or control["settlement_base_ntd"] is not None):
+            if has_staff_principal_control(cursor, action.obligation_identity, lock=lock):
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             try:
                 portions = validate_unpaid_installments_for_amount(
@@ -548,7 +544,7 @@ def _staff_payment_evidence(cursor, case_no):
         f"ANY_VALUE({staff_obligation_funding_not_held('root')}) AS funding_not_held,"
         "ANY_VALUE(EXISTS(SELECT 1 FROM payroll_amount_controls control "
         "WHERE control.obligation_identity=root.obligation_identity "
-        "AND (control.amount_mode='manual' OR control.settlement_base_ntd IS NOT NULL))) AS amount_controlled,"
+        f"AND {staff_principal_control_predicate('control')})) AS amount_controlled,"
         "COALESCE(SUM(CASE WHEN p.event_type='payout' THEN l.allocated_amount_ntd "
         "WHEN p.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END),0) "
         "+ COALESCE(MAX(CASE WHEN historical.confirmation_kind='paid' THEN historical.amount_snapshot_ntd END),0) AS paid "

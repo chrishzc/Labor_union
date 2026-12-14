@@ -63,6 +63,21 @@ describe('PAYOUT-001 remediation workbench', () => {
       expect.objectContaining({differenceMode:mode}), '', expect.anything(), expect.anything()));
   });
 
+  it('分段已核銷金額缺值時不把待付金額顯示成零元', async () => {
+    const client = clientFor({});
+    client.query = vi.fn().mockResolvedValue({ ...initial, obligations: [{
+      ...initial.obligations[0], funding_portions: [
+        { funding_kind: 'subsidy', amount_ntd: 12000, due_date: '2026-08-01', settled_ntd: null, remaining_ntd: 0 },
+      ],
+    }] });
+    render(<StaffPayoutRemediationWorkbench target={{staffId:11,obligationIdentity:initial.obligations[0].obligation_identity}}
+      sourceBank="sinopac" financeImportRowId={91} client={client} pollIntervalMs={0}/>);
+    const portion = await screen.findByText(/補助款（台新）：應付/);
+    expect(portion).toHaveTextContent('已核銷 待確認 · 待付 待確認');
+    expect(portion).toHaveTextContent('分段與總額不一致・待核對');
+    expect(portion).not.toHaveTextContent('待付 NT$ 0');
+  });
+
   it('尚無方案與分期可明選方案一，必須預覽確認才保存並核銷', async () => {
     const client = clientFor({});
     const before = { ...initial, obligations: [{...initial.obligations[0],amount_due_ntd:30000,balance_ntd:30000}] };

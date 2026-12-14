@@ -909,3 +909,62 @@ def test_historical_payroll_defensively_preserves_root_accounting_close(dry_run)
     assert params == ("CASE-1",)
     assert "LEFT JOIN finance_case_accounting_markers marker ON marker.case_no=o.case_no" in sql
     assert sql.endswith(" FOR UPDATE") is (not dry_run)
+
+
+def test_staff_availability_uses_both_effective_handover_assignments_after_historical_adoption():
+    from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
+
+    current = tuple(
+        _availability_source(
+            assignment_id=assignment_id, staff_id=staff_id, service_days=days,
+            pairing_evidence_count=0, official_end_date=date(2026, 12, end),
+        )
+        for assignment_id, staff_id, days, end in ((31, 3, 3, 3), (32, 4, 5, 8))
+    )
+    original = ({
+        "assignment_id": 17, "staff_id": 3, "staff_name": "合成月嫂甲",
+        "obligation_identity": "staff-existing:17", "due_date": date(2027, 1, 15),
+        "settled": True, "has_installments": False, "missing_installment_date": False,
+        "missing_client_date": False, "missing_subsidy_date": False,
+    },)
+    class SchedulingReader(ReadOnlyConnection):
+        def __init__(self):
+            super().__init__()
+
+        def execute(self, sql, params):
+            super().execute(sql, params)
+            if "FROM orders o LEFT JOIN" in sql:
+                self.current = _availability_root(day_event_id=42, effective_generation_id=19)
+            elif "FROM scheduling_generations g" in sql:
+                self.current = current
+            elif "FROM historical_service_day_items item" in sql:
+                self.current = (_availability_source(assignment_id=17, staff_id=3),)
+            elif "FROM staff_obligations o JOIN staff" in sql:
+                self.current = original
+            elif "FROM scheduling_rebuild_lineage lineage" in sql:
+                self.current = (
+                    {"new_assignment_id": 31, "old_assignment_identity": "assignment:17", "old_staff_id": 3},
+                )
+            else:
+                raise AssertionError(sql)
+
+        def fetchone(self):
+            return self.current
+
+        def fetchall(self):
+            return self.current
+
+    connection = SchedulingReader()
+
+    result = query_case_staff_accounting_availability(connection, "CASE-1")
+
+    assert [(row.assignment_id, row.staff_id, row.service_days, row.status) for row in result] == [
+        (31, 3, 3, "formal"), (32, 4, 5, "needs_review"),
+    ]
+    assert result[0].pending_reasons == ()
+    assert result[0].obligation_identities == ("staff-existing:17",)
+    assert result[1].pending_reasons == ("historical_payroll_obligation_not_established",)
+    schedule_sql, params = connection.selects[1]
+    assert params == ("CASE-1", 19)
+    assert "day.effective_marker=1" in schedule_sql and "day.is_work_day=1" in schedule_sql
+    assert "historical_order_pairing_evidence" not in schedule_sql

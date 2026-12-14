@@ -1008,3 +1008,69 @@ def test_persist_applies_day_count_repricing_once_and_skips_when_financial_plan_
     assert calls == []
     assert attribution_receipt.resulting_client_finance_version == 2
     assert attribution_receipt.resulting_payroll_version == 4
+
+
+def test_historical_formal_handover_keeps_the_confirmed_rate_on_each_new_assignment(monkeypatch):
+    from types import SimpleNamespace as Fact
+
+    from domains.payroll.calculation import PayrollPolicyKind
+    from domains.scheduling.generation import AssignmentCandidate
+    from infrastructure.mysql import historical_service_accounting_repository as mysql
+    from shared_kernel.money import MoneyNTD
+
+    class Cursor:
+        snapshots = ()
+
+        def executemany(self, sql, values):
+            assert sql.startswith("INSERT INTO assignment_payroll_rate_snapshots ")
+            self.snapshots = tuple(values)
+
+    old_by_staff = {7: 14, 8: 15}
+    assignments = tuple(
+        AssignmentCandidate(
+            candidate_key=str(staff_id), source_assignment_id=None, staff_id=staff_id, sequence=i,
+            assigned_start_date=dates[0], assigned_end_date=dates[-1], service_dates=dates,
+            actual_hours=8 * len(dates),
+        )
+        for i, (staff_id, dates) in enumerate((
+            (7, tuple(date(2026, 9, day) for day in range(1, 4))),
+            (8, tuple(date(2026, 9, day) for day in range(4, 9))),
+        ), start=1)
+    )
+    from domains.scheduling.generation import SchedulingGenerationCandidate
+    from shared_kernel.fingerprints import fingerprint_payload
+
+    schedule = SchedulingGenerationCandidate(
+        case_no="CASE-1", expected_aggregate_version=1, resulting_aggregate_version=2, generation_number=2,
+        cancelled_assignment_ids=(), assignments=assignments, buffers=(),
+    )
+    facts = Fact(
+        case_no="CASE-1", lifecycle_version=2, completed_on=date(2026, 9, 8),
+        formal_schedule=Fact(service_time=None),
+        assignments=(
+            Fact(staff_id=7, rate_snapshot=Fact(policy_version="v1", policy_kind=PayrollPolicyKind.CITIZEN, hourly_rate=MoneyNTD(300))),
+            Fact(staff_id=8, rate_snapshot=Fact(policy_version="v2", policy_kind=PayrollPolicyKind.TWINS, hourly_rate=MoneyNTD(450))),
+        ),
+    )
+    fingerprint = fingerprint_payload({"case": "CASE-1"})
+    preview = Fact(
+        comparison=Fact(facts=facts), formal_schedule=schedule,
+        order_actual_start_date_change=Fact(before=date(2026, 9, 1), after=date(2026, 9, 1)),
+        fingerprint=fingerprint,
+    )
+
+    def replace_schedule(cursor, request):
+        assert [row.lineage_source_assignment_ids for row in request.candidate.assignments] == [(14,), (15,)]
+        return Fact(assignment_resolution=Fact(assignment_id_by_candidate_key={"7": 21, "8": 22}))
+
+    monkeypatch.setattr(mysql, "persist_scheduling_replacement", replace_schedule)
+    cursor = Cursor()
+    mysql.MySqlHistoricalServiceAccountingRepository(None)._persist_formal_schedule(
+        cursor, preview, old_by_staff, fingerprint,
+        ActorContext("synthetic"), "formal handover", IdempotencyKey("formal-handover"), CorrelationId("formal-handover"),
+    )
+
+    assert cursor.snapshots == (
+        (21, "v1", "citizen", 300, "carried-from:14"),
+        (22, "v2", "twins", 450, "carried-from:15"),
+    )

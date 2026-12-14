@@ -5,7 +5,7 @@ from typing import Callable, Protocol, cast
 from domains.client_finance.obligation_balance_projection import CustomerCollectionAmount
 from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
-from domains.payroll.installments import PayrollInstallment
+from domains.payroll.installments import ObsoleteSubsidyPortion, PayrollInstallment
 from shared_kernel.fingerprints import PreviewFingerprint
 
 from domains.finance_import.statement_archive import (
@@ -66,6 +66,8 @@ class SubsidyPlanPreview:
     manual_adjustment_reminder: str | None = None
     refund_adjustment_event_id: int | None = None
     original_unpaid_refund_ntd: int | None = None
+    isolated_refund: bool = False
+    obsolete_staff_subsidy_portions: tuple[ObsoleteSubsidyPortion, ...] = ()
 
 
 def has_pending_subsidy_return(case: CaseAccounting) -> bool:
@@ -346,7 +348,7 @@ class AccountingWorkspace:
                         "direct_arrangement_subsidy_cash_conflict", "direct_arrangement_pending_subsidy_return",
                     }:
                         raise ArrangementNotReady(preview.blocker)
-                    if ((preview.payables or preview.blocker or preview_fingerprint is not None)
+                    if ((preview.payables or preview.blocker or preview.obsolete_staff_subsidy_portions or preview_fingerprint is not None)
                             and preview_fingerprint != preview.fingerprint.value):
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 if active_direct and scheme != "direct":

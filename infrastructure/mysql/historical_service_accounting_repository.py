@@ -620,11 +620,11 @@ class MySqlHistoricalServiceAccountingRepository:
                 for item, assignment_id in zip(additions, ids, strict=True):
                     assignments[item.assignment_identity] = assignment_id
                     rate = item.rate_snapshot
-                    cursor.execute(
-                        "INSERT INTO assignment_payroll_rate_snapshots(assignment_id,policy_version,policy_kind,"
-                        "hourly_rate_ntd,source_identity_status) VALUES(%s,%s,%s,%s,'case-policy')",
-                        (assignment_id, rate.policy_version, rate.policy_kind.value, rate.hourly_rate.amount),
-                    )
+                    from infrastructure.mysql.payroll_terms_writer import insert_assignment_rate_snapshots
+
+                    insert_assignment_rate_snapshots(cursor, (
+                        (assignment_id, rate.policy_version, rate.policy_kind.value, rate.hourly_rate.amount, "case-policy"),
+                    ))
             for item in facts.assignments:
                 if item.assignment_identity not in assignments:
                     assignments[item.assignment_identity] = _assignment_id(item.assignment_identity)
@@ -708,10 +708,23 @@ class MySqlHistoricalServiceAccountingRepository:
         try:
             change = preview.order_actual_start_date_change
             assert change is not None
-            persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
+            result = persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
                 schedule, HISTORICAL_COMPLETED_SCHEDULE_FAMILY, facts.lifecycle_version, command,
                 preview.fingerprint, key, actor, reason, correlation,
                 service_time=schedule_facts.service_time, actual_start_date=change.after,
+            ))
+            # The Preview already bound a rate to each historical staff identity.
+            # Persist that same authority on the successor, never the current global rate.
+            from infrastructure.mysql.payroll_terms_writer import insert_assignment_rate_snapshots
+
+            historical_rates = {item.staff_id: item.rate_snapshot for item in facts.assignments}
+            resolved = result.assignment_resolution.assignment_id_by_candidate_key
+            insert_assignment_rate_snapshots(cursor, (
+                (resolved[item.candidate_key], historical_rates[item.staff_id].policy_version,
+                 historical_rates[item.staff_id].policy_kind.value,
+                 historical_rates[item.staff_id].hourly_rate.amount,
+                 f"carried-from:{historical_assignments_by_staff[item.staff_id]}")
+                for item in schedule.assignments
             ))
             actual_end_date = max(assignment.service_dates[-1] for assignment in schedule.assignments)
             if change.before != change.after or facts.completed_on != actual_end_date:
