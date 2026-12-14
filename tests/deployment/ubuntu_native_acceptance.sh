@@ -22,7 +22,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$vm/id"
 printf 'instance-id: union-ci\nlocal-hostname: union-ci\n' > "$vm/seed/meta-data"
 printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat "$vm/id.pub")" > "$vm/seed/user-data"
 cloud-localds "$vm/seed.img" "$vm/seed/user-data" "$vm/seed/meta-data"
-if [[ -c /dev/kvm ]]; then sudo chgrp kvm /dev/kvm; sudo chmod g+rw /dev/kvm; fi
+if [[ -c /dev/kvm ]]; then sudo chown "$(id -un)" /dev/kvm; fi
 accel=tcg
 if [[ -w /dev/kvm ]]; then accel=kvm; fi
 printf 'QEMU accelerator: %s\n' "$accel"
@@ -108,13 +108,52 @@ bash verify-runtime
 state() {
   {
     mysql_local -e "SELECT @@server_uuid; SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='union_db'; SHOW GRANTS FOR 'union_app'@'127.0.0.1';"
-    sudo sha256sum /etc/union/union.env /etc/union/secrets/*
+    sudo sh -c 'sha256sum /etc/union/union.env /etc/union/secrets/*'
     readlink /opt/union/current /opt/union/previous
   } | sha256sum
 }
+# Compare every canonical constraint tuple from the original join against the
+# exact optimized statement shipped in the current package.
+sudo /opt/union/current/runtime/bin/python3 - <<'PYMYSQL'
+import ast
+from pathlib import Path
+from time import monotonic
+import sys
+
+root = Path("/opt/union/current")
+sys.path.insert(0, str(root / "vendor"))
+import pymysql
+
+tree = ast.parse((root / "scripts/migrate_preserved_database_additive_schema.py").read_text())
+snapshot = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_schema_snapshot")
+assignment = next(
+    node for node in ast.walk(snapshot)
+    if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "constraints" for target in node.targets)
+)
+optimized = ast.literal_eval(assignment.value.args[0])
+legacy = (
+    "SELECT tc.table_name,tc.constraint_name,tc.constraint_type,tc.enforced,cc.check_clause "
+    "FROM information_schema.table_constraints tc LEFT JOIN information_schema.check_constraints cc "
+    "ON cc.constraint_schema=tc.constraint_schema AND cc.constraint_name=tc.constraint_name "
+    "WHERE tc.constraint_schema=%s ORDER BY tc.table_name,tc.constraint_name"
+)
+def rows(statement, args, timeout):
+    started = monotonic()
+    with pymysql.connect(user="root", unix_socket="/run/mysqld/mysqld.sock", read_timeout=timeout) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(statement, args)
+            result = cursor.fetchall()
+    print(f"CHECK metadata: {len(result)} rows in {monotonic() - started:.2f}s (read limit {timeout}s)", flush=True)
+    return result
+
+new = rows(optimized, ("union_db", "union_db"), 30)
+old = rows(legacy, ("union_db",), 120)
+assert old == new and new, "CHECK snapshot changed"
+assert any(row[4] for row in new), "no CHECK clauses compared"
+PYMYSQL
 state > before
 if wizard > rerun.log 2>&1; then echo 'Non-empty reinstall unexpectedly succeeded' >&2; exit 1; fi
-grep -F '不接管、不重新初始化' rerun.log
+grep -E '不接管、不重新初始化|不接管既有服務' rerun.log
 state > after
 cmp before after
 GUEST
