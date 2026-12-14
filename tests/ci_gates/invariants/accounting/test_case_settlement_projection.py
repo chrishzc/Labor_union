@@ -126,3 +126,32 @@ def test_full_subsidy_without_client_cash_still_needs_formal_staff_payout(histor
 
     assert case_after(3000).ongoing_completed
     assert case_after(0).ongoing_blocking_reasons == ("subsidy_coverage_pending", "staff_payroll_pending")
+
+
+@pytest.mark.parametrize("historical", [False, True], ids=["formal", "historical"])
+def test_noncash_adjustment_clears_balance_without_increasing_cash(historical):
+    """22A/22B: same payable balance with noncash, but cash evidence stays at actual receipts."""
+    amounts = (1000, 1000, 600)
+    client_items = tuple(
+        ClientAccountingItem(stage, "receivable", "", "", 1000, cash, True, "v1", None, payment_stage=stage)
+        for stage, cash in zip(("deposit", "first", "second"), amounts, strict=True)
+    )
+    staff = StaffSettlementFacts((StaffSettlementLine("staff", 1, 1, 3000, 3000),),
+                                 ((1, 1, ()),), roster_known=True)
+
+    def project(last):
+        return resolve_case_collection(
+            (*client_items[:-1], last), ClientCasePaymentTerms(historical_stages=historical),
+            has_client_cash=True, staff_total=3000, subsidy=0, gross_total=3000,
+            evidence=ReconciledSubsidyEvidence(receipts=(("customer", 2600),)),
+            arrangement=None, plan=None, staff_settlement=staff,
+        )
+
+    open_stage = project(client_items[-1])
+    recognized_stage = replace(client_items[-1], recognized_ntd=400)
+    closed = project(recognized_stage)
+    assert recognized_stage.actual_ntd == 600
+    assert recognized_stage.remaining_ntd == 0
+    assert open_stage.ongoing_completed is False
+    assert closed.ongoing_completed is True
+    assert closed.ongoing_blocking_reasons == ()
