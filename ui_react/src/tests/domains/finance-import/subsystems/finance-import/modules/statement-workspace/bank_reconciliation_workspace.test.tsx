@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { BankTransactionFacts, FinanceBankReconciliationWorkspace } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
+import { BankTransactionFacts, FinanceBankReconciliationWorkspace, SubsidyBankReview } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
 import { financeBankReviewPresentation, financeImportReviewReason } from '../../../../../../../adapters/finance/finance_import_query_adapter';
 import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
 import type { FinanceBankTransaction } from '../../../../../../../api/finance_import/finance_import_query_schemas';
@@ -697,6 +697,35 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       [preview, token, post, outcome].forEach(mock => mock.mockRestore());
       window.location.hash = '';
     }
+  });
+
+  it.each([
+    ['client_subsidy_return', 'advance', 'outgoing_client_refund_no_open_obligation', '本案沒有可供本次核對的未清客戶補助退款單'],
+    ['client_subsidy_return', 'advance', 'outgoing_client_refund_month_no_match', '找不到同年月的客戶補助待退款'],
+    ['staff_payout', 'split', 'subsidy_service_not_completed', '服務尚未完工'],
+    ['staff_payout', 'split', 'staff_installment_funding_unconfirmed', '分期'],
+    ['staff_payout', 'split', 'future_preflight_code', 'future_preflight_code'],
+  ] as const)('本次補助預檢顯示實際阻擋原因（%s / %s / %s）', (classification, scheme, blocker, expected) => {
+    const row: FinanceBankTransaction = { ...taishin, direction: 'outgoing', classification_type: classification };
+    render(<SubsidyBankReview row={row} preview={{ kind: 'ready', data: {
+      batch_identity: 'finance-import-batch:9', batch_version: 0, preview_fingerprint: 'a'.repeat(64),
+      source_content_digest: 'b'.repeat(64), classifier_version: 'v1', fingerprint_version: 'v1',
+      counts: { source_rows: 1, canonical_created: 1, duplicate_occurrences: 0, ready_dispatch: 0,
+        existing: 0, manual_review: 0, business_pending: 1, blocked: 0 },
+      rows: [{ row_identity: row.row_identity, canonical_fact_version: 0, amount_ntd: 12000,
+        classification_type: classification, disposition: 'business_pending', target_identities: [],
+        evidence: [], available_actions: [], integrity_violations: [], fingerprint_collision: false,
+        formal_reference_conflict: false, subsidy_preflight: {
+          case_no: '115000001', scheme, subsidy_ntd: 12000, total_ntd: 48000, confirmation_only: false,
+          payable_amount_ntd: null, payable_due_date: null, bank_cash_ntd: 12000, transfer_fee_ntd: null,
+          settlement_ntd: null, remaining_ntd: null, blocker,
+        },
+      }], dispatch_summaries: [], blocking_codes: [], apply_allowed: true,
+    } }} job={{ kind: 'idle' }} outcome={{ kind: 'idle' }} submitted={false} busy={false}
+      onPreview={vi.fn()} onApply={vi.fn()} onObserve={vi.fn()} />);
+    expect(screen.getByRole('alert')).toHaveTextContent(expected);
+    expect(screen.queryByText('未留存當次未核銷原因，請進入核對確認')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '確認核銷本筆交易' })).not.toBeInTheDocument();
   });
 
   it('預檢客戶補助退款只顯示候選，取得原操作成功回執後才讀回案件補助方案', async () => {

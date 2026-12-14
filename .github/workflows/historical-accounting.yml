@@ -19,8 +19,207 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  contracts:
+    name: Historical accounting non-DB contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_ENV: development
+      ACCESS_CONTROL_PROFILE: local_auth
+      ENABLE_ADMIN_AUTH: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install declared test dependencies
+        id: dependencies
+        run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 ruff pyright
+      - name: Verify historical funding and original payment contracts
+        run: >-
+          python -m pytest -vv
+          tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_difference_action_contract.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_unsettled_accounting_adjustment.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_open_accounting_refresh.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_legacy_self_pay_funding.py
+          tests/domains/payroll/subsystems/payroll/integration/test_installment_reconciliation.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_query.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_staging.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_repository_recovery.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_reconciliation_workflow.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_public_contract.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_query_api.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_api.py
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_query.py
+          tests/test_task97_client_payments_query.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_owning_domain_composite.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_application.py
+          tests/domains/finance-import/subsystems/finance-import/integration/test_refund_correction_preview.py
+          tests/domains/client-finance/subsystems/client-finance/modules/subsidy-advance-recovery-workbench/test_subsidy_payout_funding.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_source_projection.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_refund_allocation_readers.py
+          tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py
+          tests/domains/staff-payables/subsystems/staff-payables/modules/historical-payment-settlement/contract/test_historical_completion_read_adapter.py
+          tests/domains/orders/subsystems/orders/modules/historical-service-accounting/unit/test_historical_service_accounting_mysql_repository.py
+          tests/domains/orders/subsystems/orders/integration/test_order_terms_read_model_guards.py
+          tests/domains/orders/subsystems/orders/modules/historical-precision-restart/unit/test_historical_precision_restart_repository_contract.py
+          tests/domains/case-import/subsystems/case-import/modules/pairing-current-facts/test_beclass_correction_workflow.py
+          tests/domains/clients/subsystems/client-profile/modules/profile-change/contract/test_client_registry_query.py
+          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting.py
+          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting_workflow.py
+          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
+          tests/domains/orders/subsystems/orders/modules/historical-adoption/contract/test_historical_service_accounting_router.py
+          tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
+          tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
+          tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
+          tests/domains/orders/subsystems/orders/integration/test_order_cancellation_read_model.py
+          tests/domains/client-finance/subsystems/client-finance/modules/client-subsidy-return-query/test_subsidy_return_volume_basis.py
+          tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
+          tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
+          tests/domains/payroll/subsystems/payroll/integration/test_payroll_terms_writer.py
+          tests/domains/client-finance/subsystems/client-finance/integration/test_deposit_skip.py
+          tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
+          tests/test_private_runtime_operations.py
+          tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py
+          tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
+          tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_subsidy_funded_settlement.py
+          tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
+          tests/domains/government-subsidy/subsystems/government-subsidy/modules/reconciliation-register-query/test_subsidy_reconciliation_register.py
+      - name: Check Python types and lint at the affected boundaries
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          FINANCE_TYPE_BASE_SHA: ${{ inputs.type_base_sha || github.event.pull_request.base.sha || 'HEAD^' }}
+        run: |
+          ruff check --select E9,F63,F7,F82 domains/client_finance/subsidy_coverage.py infrastructure/mysql/client_payments_query_repository.py infrastructure/mysql/case_staff_accounting_repository.py infrastructure/mysql/staff_payout_repository.py infrastructure/mysql/subsidy_confirmation_repository.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/finance_import/accounting_workspace.py subsystems/finance_import/query.py api/schemas/finance_import.py api/dependencies/finance_import.py api/routes/finance_statement_workspace.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/finance_import_owning_domain_composite.py infrastructure/mysql/accounts_payable_export_sources.py infrastructure/mysql/payroll_rebuild_repository.py infrastructure/mysql/finance_import_repository.py infrastructure/mysql/historical_staff_payout_repository.py subsystems/orders/historical_adoption_workflow.py \
+            infrastructure/mysql/accounting_workspace_repository.py \
+            tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py \
+            tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py
+          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py
+          python - <<'PY'
+          import ast
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+
+          files = (
+              'subsystems/finance_import/query.py',
+              'infrastructure/mysql/subsidy_confirmation_repository.py',
+              'infrastructure/mysql/staff_payout_repository.py',
+              'api/dependencies/finance_import.py',
+              'api/schemas/finance_import.py',
+              'infrastructure/mysql/accounting_workspace_repository.py',
+              'tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py',
+              'tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py',
+              'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py',
+          )
+          candidate = Path.cwd().resolve()
+          temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+          base = temporary / 'finance-type-base'
+          checker = shutil.which('pyright')
+          if checker is None:
+              raise SystemExit('Installed Pyright executable is missing')
+
+          def diagnostics(root: Path, label: str) -> Counter[tuple[str, str, str, str, str]]:
+              result = subprocess.run(
+                  [checker, '--outputjson', *files], cwd=root,
+                  capture_output=True, text=True, check=False,
+              )
+              (temporary / f'finance-type-{label}.json').write_text(result.stdout, encoding='utf-8')
+              (temporary / f'finance-type-{label}.stderr').write_text(result.stderr, encoding='utf-8')
+              if result.returncode not in (0, 1) or 'fatal' in result.stderr.lower():
+                  raise RuntimeError(f'{label}: Pyright failed ({result.returncode}): {result.stderr}')
+              report = json.loads(result.stdout)
+              summary = report['summary']
+              entries = report['generalDiagnostics']
+              if (not isinstance(entries, list)
+                      or not isinstance(summary['filesAnalyzed'], int)
+                      or summary['filesAnalyzed'] < len(files)
+                      or summary['errorCount'] != sum(item['severity'] == 'error' for item in entries)
+                      or result.returncode != int(summary['errorCount'] > 0)):
+                  raise RuntimeError(f'{label}: incomplete or inconsistent Pyright output')
+              owners: dict[str, list[tuple[int, int, str]]] = {}
+              for relative in files:
+                  source = (root / relative).read_text(encoding='utf-8')
+                  spans: list[tuple[int, int, str]] = []
+
+                  def visit(node: ast.AST, names: tuple[str, ...] = ()) -> None:
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                          names = (*names, node.name)
+                          start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+                          if node.end_lineno is None:
+                              raise RuntimeError(f'{label}: missing AST range in {relative}')
+                          spans.append((start, node.end_lineno, '.'.join(names)))
+                      for child in ast.iter_child_nodes(node):
+                          visit(child, names)
+
+                  visit(ast.parse(source, filename=relative))
+                  owners[relative] = spans
+              counts: Counter[tuple[str, str, str, str, str]] = Counter()
+              for item in entries:
+                  relative = Path(item['file']).resolve().relative_to(root).as_posix()
+                  if relative not in owners:
+                      raise RuntimeError(f'{label}: unexpected diagnostic file {relative}')
+                  line = item['range']['start']['line'] + 1
+                  matches = [span for span in owners[relative] if span[0] <= line <= span[1]]
+                  owner = min(matches, key=lambda span: span[1] - span[0])[2] if matches else '<module>'
+                  severity = item['severity']
+                  message = item['message']
+                  rule = item.get('rule', '')
+                  if severity not in {'error', 'warning', 'information'} or not isinstance(message, str) or not isinstance(rule, str):
+                      raise RuntimeError(f'{label}: malformed Pyright diagnostic')
+                  counts[(relative, owner, rule, message, severity)] += 1
+              print(f'{label}: {summary["filesAnalyzed"]} files analyzed, {summary["errorCount"]} errors')
+              return counts
+
+          subprocess.run(
+              ['git', 'worktree', 'add', '--detach', str(base), os.environ['FINANCE_TYPE_BASE_SHA']],
+              cwd=candidate, check=True,
+          )
+          try:
+              baseline = diagnostics(base, 'base')
+              current = diagnostics(candidate, 'candidate')
+              added = current - baseline
+              removed = baseline - current
+              new_errors = sum(count for key, count in added.items() if key[-1] == 'error')
+              removed_errors = sum(count for key, count in removed.items() if key[-1] == 'error')
+              print(f'Additional {len(files)}-file scope: {new_errors} new errors, {removed_errors} removed errors')
+              for (relative, owner, rule, message, severity), count in sorted(added.items()):
+                  print(f'{relative}::{owner}: {severity} [{rule}] ({count} new): {message}')
+              if new_errors:
+                  raise SystemExit(f'New Pyright errors in the additional {len(files)}-file scope')
+          finally:
+              subprocess.run(['git', 'worktree', 'remove', str(base)], cwd=candidate, check=True)
+          PY
+      - name: Check completed historical correction boundaries
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
+          pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
+      - name: Check the owning specification and whitespace
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          python scripts/validate_spec_hygiene.py
+          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22B_帳務差額處置與工作台UI正式規格.md
+          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
+          git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
+
+  changes:
+    uses: ./.github/workflows/database-change-scope.yml
+
   backend:
     name: Historical accounting Python and MySQL
+    needs: changes
+    if: needs.changes.outputs.database == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -55,55 +254,7 @@ jobs:
           python-version: "3.11"
       - name: Install declared test dependencies
         id: dependencies
-        run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 ruff pyright
-      - name: Verify historical funding and original payment contracts
-        run: >-
-          python -m pytest -vv
-          tests/domains/finance-import/subsystems/finance-import/integration/test_statement_workspace.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_difference_action_contract.py
-          tests/domains/client-finance/subsystems/client-finance/integration/test_unsettled_accounting_adjustment.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_open_accounting_refresh.py
-          tests/domains/payroll/subsystems/payroll/integration/test_installment_reconciliation.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_query.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_staging.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_repository_recovery.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_reconciliation_workflow.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_payout_public_contract.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_query_api.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_api.py
-          tests/domains/staff-payables/subsystems/staff-payables/integration/test_cash_requirements_query.py
-          tests/test_task97_client_payments_query.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_finance_import_owning_domain_composite.py
-          tests/domains/finance-import/subsystems/finance-import/integration/test_refund_correction_preview.py
-          tests/domains/client-finance/subsystems/client-finance/modules/subsidy-advance-recovery-workbench/test_subsidy_payout_funding.py
-          tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_source_projection.py
-          tests/domains/client-finance/subsystems/client-finance/integration/test_refund_allocation_readers.py
-          tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py
-          tests/domains/staff-payables/subsystems/staff-payables/modules/historical-payment-settlement/contract/test_historical_completion_read_adapter.py
-          tests/domains/orders/subsystems/orders/modules/historical-service-accounting/unit/test_historical_service_accounting_mysql_repository.py
-          tests/domains/orders/subsystems/orders/integration/test_order_terms_read_model_guards.py
-          tests/domains/orders/subsystems/orders/modules/historical-precision-restart/unit/test_historical_precision_restart_repository_contract.py
-          tests/domains/case-import/subsystems/case-import/modules/pairing-current-facts/test_beclass_correction_workflow.py
-          tests/domains/clients/subsystems/client-profile/modules/profile-change/contract/test_client_registry_query.py
-          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting.py
-          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting_workflow.py
-          tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
-          tests/domains/orders/subsystems/orders/modules/historical-adoption/contract/test_historical_service_accounting_router.py
-          tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
-          tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
-          tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
-          tests/domains/orders/subsystems/orders/integration/test_order_cancellation_read_model.py
-          tests/domains/client-finance/subsystems/client-finance/modules/client-subsidy-return-query/test_subsidy_return_volume_basis.py
-          tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
-          tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
-          tests/domains/payroll/subsystems/payroll/integration/test_payroll_terms_writer.py
-          tests/domains/client-finance/subsystems/client-finance/integration/test_deposit_skip.py
-          tests/domains/payroll/subsystems/payroll/integration/test_completed_payroll_backfill_jobs.py
-          tests/test_private_runtime_operations.py
-          tests/domains/client-finance/subsystems/client-finance/modules/pricing-configuration/test_pricing_policy.py
-          tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
-          tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_subsidy_funded_settlement.py
-          tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
+        run: python -m pip install -r requirements.txt pytest httpx2==2.10.0
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
@@ -275,6 +426,7 @@ jobs:
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_unpaid_due_date_backfill_is_repeatable_and_never_changes_amounts
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_refresh_open_http_repairs_dates_but_never_writes_root_closed_paid_or_inactive_rows
+          tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_refresh_open_recalculates_stale_principal_using_current_case_price
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py::test_refresh_rebalances_existing_unpaid_funding_without_rewriting_obligation
           tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounting_due_date_sql.py
           tests/domains/payroll/subsystems/payroll/integration/test_projected_payroll_terms_due_dates.py
@@ -358,7 +510,7 @@ jobs:
           bootstrap(Namespace(host='127.0.0.1', port=3307, user='root', password='',
                               database=database, confirm_database=database))
           PY
-          python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py -k 'test_shared_client_name_refund_uses_the_unique_eligible_case or test_mixed_shared_name_statement_respects_order_and_refund_state or test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook or test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation or test_staff_subsidy_without_suffix_supports_manual_cross_month or test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices or test_shared_name_with_suffix_can_manually_reconcile_cross_month or test_taishin_subsidy_purpose_correction_is_case_scoped_versioned_and_does_not_post or test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manual or test_staff_subsidy_case_match_with_multiple_assignments or (test_bank_preview_then_apply_confirms_builds_and_settles_once and advance) or test_reconciled_partial_receipt_confirms_subsidy_scheme or test_reconciled_subsidy_payout_and_receipt_in_both_orders or test_apply_failure_rolls_back_confirmation_new_payable_and_settlement or test_confirmed_direct_preserves_normal_refund_entry_and_receipt or test_subsidy_coverage_written_by_last_original_entry or test_subsidy_coverage_lock_contention_rolls_back_last_client_entry_then_retries or test_subsidy_coverage_missing_source_does_not_block_client_entry or test_government_period_manual_reconcile_lock_contention_conflicts_then_retries or test_government_period_manual_reconcile_incomplete_evidence_still_succeeds or test_manual_last_client_receipt_establishes_one_confirmed_advance_refund or test_reconfirm_same_split_supersedes_stale_legacy_evidence or test_terminal_split_sync_preserves_frozen_client_installment or test_terminal_split_sync_requires_current_scheme_and_unclosed_case'
+          python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py -k 'test_shared_client_name_refund_uses_the_unique_eligible_case or test_mixed_shared_name_statement_respects_order_and_refund_state or test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook or test_staff_subsidy_suffix_with_wrong_month_requires_manual_reconciliation or test_staff_subsidy_without_suffix_supports_manual_cross_month or test_staff_subsidy_cross_month_qualification_preserves_manual_amount_choices or test_shared_name_with_suffix_can_manually_reconcile_cross_month or test_taishin_subsidy_purpose_correction_is_case_scoped_versioned_and_does_not_post or test_cross_month_client_refund_candidates_are_sorted_and_pairing_stays_manual or test_staff_subsidy_case_match_with_multiple_assignments or (test_bank_preview_then_apply_confirms_builds_and_settles_once and advance) or test_reconciled_partial_receipt_confirms_subsidy_scheme or test_reconciled_subsidy_payout_and_receipt_in_both_orders or test_apply_failure_rolls_back_confirmation_new_payable_and_settlement or test_confirmed_direct_preserves_normal_refund_entry_and_receipt or test_subsidy_coverage_written_by_last_original_entry or test_subsidy_coverage_lock_contention_rolls_back_last_client_entry_then_retries or test_subsidy_coverage_missing_source_does_not_block_client_entry or test_government_period_manual_reconcile_lock_contention_conflicts_then_retries or test_government_period_manual_reconcile_incomplete_evidence_still_succeeds or test_manual_last_client_receipt_establishes_one_confirmed_advance_refund or test_reconfirm_same_split_supersedes_stale_legacy_evidence or test_terminal_split_sync_preserves_frozen_client_installment or test_terminal_split_sync_requires_current_scheme_and_unclosed_case or test_sinopac_exact_reconciliation_succeeds_without_scheme_then_manual_selection_and_switch_freeze or test_reconfirm_advance_restores_cancelled_refund_for_bank_reconciliation or test_verified_legacy_staff_cash_allows_only_subsidy_refund'
       - name: Verify exact subsidy policy migration replay on disposable MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
@@ -417,130 +569,6 @@ jobs:
                               database=database, confirm_database=database))
           PYSETUP
           python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py::test_sinopac_underpayment_preserves_unsplit_payable
-      - name: Check Python types and lint at the affected boundaries
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        env:
-          FINANCE_TYPE_BASE_SHA: ${{ inputs.type_base_sha || github.event.pull_request.base.sha || 'HEAD^' }}
-        run: |
-          ruff check --select E9,F63,F7,F82 domains/client_finance/subsidy_coverage.py infrastructure/mysql/client_payments_query_repository.py infrastructure/mysql/case_staff_accounting_repository.py infrastructure/mysql/staff_payout_repository.py infrastructure/mysql/subsidy_confirmation_repository.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/finance_import/accounting_workspace.py subsystems/finance_import/query.py api/schemas/finance_import.py api/dependencies/finance_import.py api/routes/finance_statement_workspace.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/finance_import_owning_domain_composite.py infrastructure/mysql/accounts_payable_export_sources.py infrastructure/mysql/payroll_rebuild_repository.py infrastructure/mysql/finance_import_repository.py infrastructure/mysql/historical_staff_payout_repository.py subsystems/orders/historical_adoption_workflow.py \
-            infrastructure/mysql/accounting_workspace_repository.py \
-            tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py \
-            tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py
-          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py
-          python - <<'PY'
-          import ast
-          from collections import Counter
-          import json
-          import os
-          from pathlib import Path
-          import shutil
-          import subprocess
-
-          files = (
-              'subsystems/finance_import/query.py',
-              'infrastructure/mysql/subsidy_confirmation_repository.py',
-              'infrastructure/mysql/staff_payout_repository.py',
-              'api/dependencies/finance_import.py',
-              'api/schemas/finance_import.py',
-              'infrastructure/mysql/accounting_workspace_repository.py',
-              'tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py',
-              'tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py',
-              'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py',
-          )
-          candidate = Path.cwd().resolve()
-          temporary = Path(os.environ['RUNNER_TEMP']).resolve()
-          base = temporary / 'finance-type-base'
-          checker = shutil.which('pyright')
-          if checker is None:
-              raise SystemExit('Installed Pyright executable is missing')
-
-          def diagnostics(root: Path, label: str) -> Counter[tuple[str, str, str, str, str]]:
-              result = subprocess.run(
-                  [checker, '--outputjson', *files], cwd=root,
-                  capture_output=True, text=True, check=False,
-              )
-              (temporary / f'finance-type-{label}.json').write_text(result.stdout, encoding='utf-8')
-              (temporary / f'finance-type-{label}.stderr').write_text(result.stderr, encoding='utf-8')
-              if result.returncode not in (0, 1) or 'fatal' in result.stderr.lower():
-                  raise RuntimeError(f'{label}: Pyright failed ({result.returncode}): {result.stderr}')
-              report = json.loads(result.stdout)
-              summary = report['summary']
-              entries = report['generalDiagnostics']
-              if (not isinstance(entries, list)
-                      or not isinstance(summary['filesAnalyzed'], int)
-                      or summary['filesAnalyzed'] < len(files)
-                      or summary['errorCount'] != sum(item['severity'] == 'error' for item in entries)
-                      or result.returncode != int(summary['errorCount'] > 0)):
-                  raise RuntimeError(f'{label}: incomplete or inconsistent Pyright output')
-              owners: dict[str, list[tuple[int, int, str]]] = {}
-              for relative in files:
-                  source = (root / relative).read_text(encoding='utf-8')
-                  spans: list[tuple[int, int, str]] = []
-
-                  def visit(node: ast.AST, names: tuple[str, ...] = ()) -> None:
-                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                          names = (*names, node.name)
-                          start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
-                          if node.end_lineno is None:
-                              raise RuntimeError(f'{label}: missing AST range in {relative}')
-                          spans.append((start, node.end_lineno, '.'.join(names)))
-                      for child in ast.iter_child_nodes(node):
-                          visit(child, names)
-
-                  visit(ast.parse(source, filename=relative))
-                  owners[relative] = spans
-              counts: Counter[tuple[str, str, str, str, str]] = Counter()
-              for item in entries:
-                  relative = Path(item['file']).resolve().relative_to(root).as_posix()
-                  if relative not in owners:
-                      raise RuntimeError(f'{label}: unexpected diagnostic file {relative}')
-                  line = item['range']['start']['line'] + 1
-                  matches = [span for span in owners[relative] if span[0] <= line <= span[1]]
-                  owner = min(matches, key=lambda span: span[1] - span[0])[2] if matches else '<module>'
-                  severity = item['severity']
-                  message = item['message']
-                  rule = item.get('rule', '')
-                  if severity not in {'error', 'warning', 'information'} or not isinstance(message, str) or not isinstance(rule, str):
-                      raise RuntimeError(f'{label}: malformed Pyright diagnostic')
-                  counts[(relative, owner, rule, message, severity)] += 1
-              print(f'{label}: {summary["filesAnalyzed"]} files analyzed, {summary["errorCount"]} errors')
-              return counts
-
-          subprocess.run(
-              ['git', 'worktree', 'add', '--detach', str(base), os.environ['FINANCE_TYPE_BASE_SHA']],
-              cwd=candidate, check=True,
-          )
-          try:
-              baseline = diagnostics(base, 'base')
-              current = diagnostics(candidate, 'candidate')
-              added = current - baseline
-              removed = baseline - current
-              new_errors = sum(count for key, count in added.items() if key[-1] == 'error')
-              removed_errors = sum(count for key, count in removed.items() if key[-1] == 'error')
-              print(f'Additional {len(files)}-file scope: {new_errors} new errors, {removed_errors} removed errors')
-              for (relative, owner, rule, message, severity), count in sorted(added.items()):
-                  print(f'{relative}::{owner}: {severity} [{rule}] ({count} new): {message}')
-              if new_errors:
-                  raise SystemExit(f'New Pyright errors in the additional {len(files)}-file scope')
-          finally:
-              subprocess.run(['git', 'worktree', 'remove', str(base)], cwd=candidate, check=True)
-          PY
-      - name: Check completed historical correction boundaries
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-          pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-      - name: Check the owning specification and whitespace
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          python scripts/validate_spec_hygiene.py
-          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22B_帳務差額處置與工作台UI正式規格.md
-          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
-          git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
-
   frontend:
     name: Historical accounting React
     runs-on: ubuntu-latest

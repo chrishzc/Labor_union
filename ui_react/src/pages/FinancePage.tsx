@@ -226,7 +226,10 @@ export const FinancePage: React.FC = () => {
       const blocked = result.blocked_settlement_cases;
       setOpenAccountingNotice({
         message: summary + (result.rebalanced_installments ? `已整理 ${result.rebalanced_installments} 筆分期。` : '')
-          + (blocked.length ? `待核對退款、分期或追償：${blocked.join('、')}。` : '')
+          + (result.recomputed_principal_cases ? `已重算 ${result.recomputed_principal_cases} 筆案件本金。` : '')
+          + (result.created_subsidy_refunds ? `已建立 ${result.created_subsidy_refunds} 筆補助退款。` : '')
+          + (result.retired_subsidy_installments ? `已清理 ${result.retired_subsidy_installments} 筆舊補助分期。` : '')
+          + (blocked.length ? `待核對本金、退款、分期或追償：${blocked.join('、')}。` : '')
           + (result.failed_cases ? `另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : ''),
         error: result.failed_cases > 0 || blocked.length > 0,
       });
@@ -545,6 +548,17 @@ export const FinancePage: React.FC = () => {
     if (bankReview) void refreshBankReview(bankReview, bankReviewManual);
   };
   const closeCaseLabel = caseFromBankDetail ? '返回交易明細' : '關閉案件';
+  const refreshInsideCase = Boolean(caseDrawer && !payableReview && !bankReview && !cancellationPosted);
+  const refreshOpenAccountingButton = (
+    <button type="button" className="finance-btn-secondary" disabled={openAccountingBusy}
+      onClick={() => void refreshOpenAccounting()}>
+      {openAccountingBusy ? '重新整理中…' : '↻ 重新整理未結清帳務'}
+    </button>
+  );
+  const refreshOpenAccountingStatus = openAccountingNotice && (
+    <p role={openAccountingNotice.error ? 'alert' : 'status'}>{openAccountingNotice.message}</p>
+  );
+
 
   return (
     <div data-surface-id="finance.page">
@@ -559,15 +573,10 @@ export const FinancePage: React.FC = () => {
               ← 返回案件處理
             </a>
           )}
-          <button type="button" className="finance-btn-secondary" disabled={openAccountingBusy}
-            onClick={() => void refreshOpenAccounting()}>
-            {openAccountingBusy ? '重新整理中…' : '↻ 重新整理未結清帳務'}
-          </button>
+          {!refreshInsideCase && refreshOpenAccountingButton}
         </div>
       </ManagementPageHeader>
-      {openAccountingNotice && (
-        <p role={openAccountingNotice.error ? 'alert' : 'status'}>{openAccountingNotice.message}</p>
-      )}
+      {!refreshInsideCase && refreshOpenAccountingStatus}
 
       <nav className="finance-tab-bar finance-primary-tabs" aria-label="帳務工作區">
         {([
@@ -665,7 +674,8 @@ export const FinancePage: React.FC = () => {
           size="xl"
           className="finance-accounting-drawer"
           onClose={closeCase}
-          footer={
+          footer={<>
+            {refreshInsideCase && refreshOpenAccountingButton}
             <button
               type="button"
               className="finance-btn-secondary"
@@ -673,8 +683,9 @@ export const FinancePage: React.FC = () => {
             >
               {closeCaseLabel}
             </button>
-          }
+          </>}
         >
+          {refreshInsideCase && refreshOpenAccountingStatus}
           {payableReview && <HistoricalPayableEditor
             key={`${payableReview.case_no}:${payableReview.staff_id}:${payableReview.obligation_identity}`}
             item={payableReview} onSaved={() => setReload(value => value + 1)}
@@ -688,6 +699,7 @@ export const FinancePage: React.FC = () => {
             key={payableReview ? `${caseDrawer}:${reload}` : caseDrawer}
             embedded
             initialCase={caseDrawer}
+            revision={reload}
             onOpenGovernmentList={openGovernmentList}
             settlementFocus={caseDrawer === entry.caseNo &&
               (entry.settlementFocus === 'client_settlement' || entry.settlementFocus === 'staff_payout')

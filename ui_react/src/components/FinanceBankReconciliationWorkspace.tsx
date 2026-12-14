@@ -9,7 +9,7 @@ import './FinanceBankReconciliationWorkspace.css';
 import { Drawer } from './Drawer';
 import { FinanceStatementArchive } from './FinanceStatementArchive';
 import { financeMoney } from './FinanceReceiptsWorkspace';
-import { bankReconciliationUnavailableReason, financeBankReviewPresentation, financeImportBlockerMessage, financeImportReviewReason } from '../adapters/finance/finance_import_query_adapter';
+import { bankReconciliationUnavailableReason, financeBankReviewPresentation, financeImportBlockerMessage, financeImportReviewReason, financeSubsidyPreflightBlocker } from '../adapters/finance/finance_import_query_adapter';
 import type { FinanceBankTransaction, FinanceBankTransactionPage, FinanceImportHistoryPage, FinanceExcludedBankTransactionPage } from '../api/finance_import/finance_import_query_schemas';
 import { FINANCE_WORKBOOK_EXTENSIONS, financeImportMutationClient, type FinanceImportBatchOutcome, type FinanceImportBatchPreview, type FinanceImportJobAccepted, type FinanceWorkbookIngestionReceipt } from '../api/finance_import/finance_import_mutation_client';
 import { financeImportQueryClient } from '../api/finance_import/finance_import_query_client';
@@ -118,10 +118,14 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   };
 
   return <>
-    {!!purposeReview?.candidates.length && <button type="button" className="finance-btn-secondary" disabled={disabled}
-      onClick={() => { setReviewPurpose(value => !value); setSelected(null); setError(''); }}>
-      {reviewPurpose ? '返回核對交易' : '更正出款用途'}
-    </button>}
+    {(!!purposeReview?.candidates.length || reason === null) && <div className="bank-correction-actions">
+      {!!purposeReview?.candidates.length && <button type="button" className="finance-btn-secondary" disabled={disabled}
+        onClick={() => { setReviewPurpose(value => !value); setSelected(null); setError(''); }}>
+        {reviewPurpose ? '返回核對交易' : '更正出款用途'}
+      </button>}
+      {reason === null && <button type="button" className="finance-btn-secondary" disabled={disabled}
+        onClick={() => { setError(''); setReason(''); }}>移除誤匯入明細</button>}
+    </div>}
     {!!candidates.length && (() => {
       const bankAmount = row.amount_ntd;
       const exactBankAmount = BigInt(bankAmount);
@@ -241,8 +245,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
         </div>
       </fieldset>;
     })()}
-    {reason === null ? <button type="button" className="finance-btn-secondary" disabled={disabled}
-      onClick={() => { setError(''); setReason(''); }}>移除誤匯入明細</button> : (
+    {reason !== null && (
       <section className="bank-fact-card" aria-label="移除誤匯入明細">
         <label>移除原因（選填）<textarea maxLength={500} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
         <button type="button" className="finance-btn-primary" disabled={disabled} onClick={() => void run(
@@ -296,7 +299,7 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
   if (!item) return <p role="alert">本次預檢未回傳原交易，請重新查詢原流水。</p>;
   const plan = item.subsidy_preflight;
   const verifiedCase = item.verified_subsidy_case_no;
-  const canApply = !plan?.confirmation_only && checked.apply_allowed && checked.counts.ready_dispatch > 0 && item.disposition === 'create';
+  const canApply = !plan?.confirmation_only && !plan?.blocker && checked.apply_allowed && checked.counts.ready_dispatch > 0 && item.disposition === 'create';
   const completed = outcome.kind === 'ready' && outcome.data.status === 'succeeded';
   const pending = job.kind === 'loading' || outcome.kind === 'loading' || (submitted && outcome.kind !== 'ready');
   return <section className="bank-fact-card" aria-label="補助處理預檢">
@@ -321,11 +324,10 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
     {plan && <>
       <p><strong>{plan.case_no} · {plan.scheme === 'split' ? '補助轉交月嫂' : '補助款退還客戶'} · 明細候選</strong></p>
       <p>本案補助 {financeMoney(plan.subsidy_ntd)} · 銀行原實付 {financeMoney(plan.bank_cash_ntd)}</p>
-      {plan.confirmation_only ? <p>服務尚未結束，補助款仍待核對。</p> : <p>
+      {plan.confirmation_only ? !plan.blocker && <p>服務尚未結束，補助款仍待核對。</p> : <p>
         本次款項 {financeMoney(plan.payable_amount_ntd)} · 預計付款日 {plan.payable_due_date ?? '待確認'} · 手續費 {financeMoney(plan.transfer_fee_ntd)} · 預計核銷 {financeMoney(plan.settlement_ntd)} · 剩餘 {financeMoney(plan.remaining_ntd)}
       </p>}
-      {plan.blocker && !plan.confirmation_only && <p role="alert">{/[\u3400-\u9fff]/.test(plan.blocker) ? plan.blocker
-        : financeImportReviewReason({ ...row, recorded_pending_reason: null, dispatch_reason: null, review_reason: plan.blocker })}</p>}
+      {plan.blocker && <p role="alert">{financeSubsidyPreflightBlocker(row, plan.blocker)}</p>}
     </>}
     {item.pending_reason && !plan?.blocker && <p>{financeImportReviewReason(row, item)}</p>}
     {!checked.apply_allowed && !!checked.blocking_codes.length && <p role="alert">{financeImportBlockerMessage(checked.blocking_codes)}</p>}

@@ -166,3 +166,26 @@ def test_rate_inheritance_requires_receipt_for_this_generation_and_unchanged_pay
     assert "receipt.resulting_payroll_version=receipt.expected_payroll_version" in cursor.statement
     assert cursor.statement.endswith("FOR UPDATE")
     assert cursor.parameters == (3,)
+
+
+def test_payroll_source_keeps_the_assignment_snapshot_instead_of_the_case_policy():
+    from domains.payroll.calculation import PayrollPolicyKind
+    from infrastructure.mysql.order_terms_read_model import _payroll_source
+    from shared_kernel.money import MoneyNTD
+    from subsystems.payroll.terms_impact import CasePayrollPolicyTerms
+
+    case_policy = CasePayrollPolicyTerms("case-v1", PayrollPolicyKind.CITIZEN, MoneyNTD(300))
+    active = _payroll_source(
+        {"case_no": "CASE", "staff_payment_due_date": None, "client_identity_status": "一般市民",
+         "status": "歷史訂單－服務完成"},
+        {"aggregate_version": 2},
+        ({"id": 31, "staff_id": 7},),
+        ({"assignment_id": 31, "policy_version": "assignment-v2", "policy_kind": "twins",
+          "hourly_rate_ntd": 450, "generation_number": 2},),
+        {}, (), case_policy,
+    )
+
+    source, = active.source_terms
+    assert source.policy_version == "assignment-v2"
+    assert source.hourly_rate == MoneyNTD(450)
+    assert active.case_policy == case_policy

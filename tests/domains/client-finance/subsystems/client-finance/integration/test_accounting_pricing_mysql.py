@@ -3413,6 +3413,21 @@ def test_historical_accounting_multi_calendar_rebuilds_unpaid_baseline_before_fu
         for row in statuses:
             assert 'historical_payroll_assignment_source_missing' not in row.pending_reasons, row
         assert {row.staff_id for row in statuses if row.status == 'formal'} == set(dates)
+        cursor.execute(
+            "SELECT a.id,a.staff_id,r.hourly_rate_ntd,r.source_identity_status "
+            "FROM scheduling_aggregates agg JOIN case_staff_assignments a "
+            "ON a.case_no=agg.case_no AND a.generation_id=agg.effective_generation_id "
+            "LEFT JOIN assignment_payroll_rate_snapshots r ON r.assignment_id=a.id "
+            "WHERE agg.case_no=%s AND a.status IN ('planned','active','completed')",
+            (case_no,),
+        )
+        effective_assignments = {row['staff_id']: row for row in cursor.fetchall()}
+        assert set(effective_assignments) == set(dates)
+        assert all(row['hourly_rate_ntd'] == 300 for row in effective_assignments.values())
+        assert all(row['source_identity_status'].startswith('carried-from:') for row in effective_assignments.values())
+        assert {row.assignment_id: row.service_days for row in statuses if row.status == 'formal'} == {
+            row['id']: len(dates[staff_id]) for staff_id, row in effective_assignments.items()
+        }
 
 
 @pytest.mark.parametrize('scenario', ['first-save', 'recover-saved-calendar', 'manual-override', 'root-closed', 'paid'])

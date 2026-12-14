@@ -1,3 +1,4 @@
+import { fundingPortionPresentation } from './funding_portion_presentation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import {differenceResolutionClient,type StaffRecoveryView} from '../api/client_finance/difference_resolution_client';
 import {StaffOverpaymentRecoveryActions} from './StaffOverpaymentRecoveryActions';
@@ -22,7 +23,7 @@ import type {OrderDetail} from '../api/orders/order_query_schemas';
 import {clientRegistryClient} from '../api/client_registry/client_registry_client';
 import type {ClientRegistryDetail} from '../api/client_registry/client_registry_schemas';
 import {caseVirtualAccountClient,type CaseVirtualAccountView} from '../api/client_finance/case_virtual_account_client';
-import {financeMoney} from './FinanceReceiptsWorkspace';
+import { collectionStageLabels, financeMoney as money } from '../shared/finance_presentation';
 import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {FinanceSubsidyPlanForm,FinanceCaseBankMemos,subsidyPlanLabels,subsidyPlanTargets} from './FinanceSubsidyPlanForm';
@@ -112,9 +113,7 @@ export function formatBankDisplay(code: string | null | undefined): string {
 }
 
 const labels={over_received:'客戶超收',over_paid:'付款超付',under_paid:'付款差額超過 100 元'};
-const money=(value:number|bigint|null|undefined)=>financeMoney(value??0);
-type Stage='deposit'|'first'|'second';
-const stageNames:Record<Stage,string>={deposit:'訂金',first:'第一期',second:'第二期'};
+type Stage = keyof typeof collectionStageLabels;
 const stages:Stage[]=['deposit','first','second'];
 function receiptSource(bank:string|null):string {
  return bank==='manual'?'人工補登':bank==='sinopac'?'永豐':bank==='taishin'?'台新':bank==='legacy'?'歷史匯入':'原來源';
@@ -651,7 +650,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   </section>;
 }
 
-export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+export function FinanceCaseAccounting({initialCase='',embedded=false,revision:parentRevision=0,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;revision?:number;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const staffIdentity = useStaffIdentityLabels();
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
@@ -705,6 +704,12 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const reportReconciliationBusy=useCallback((busy:boolean)=>setReconciliationBusy(busy),[]);
  useEffect(()=>{bankReconciliation?.onBusyChange(accountingBusy);return()=>bankReconciliation?.onBusyChange(false);},[accountingBusy,bankReconciliation?.onBusyChange]);
  useEffect(()=>subscribeCaseAccountingChanges(caseNo=>{if(caseNo===initialCase)setPendingAccountingRefresh(true);}),[initialCase]);
+ const lastParentRevision=useRef(parentRevision);
+ useEffect(()=>{
+   if(lastParentRevision.current===parentRevision)return;
+   lastParentRevision.current=parentRevision;
+   setPendingAccountingRefresh(true);
+ },[parentRevision]);
  useEffect(()=>{if(pendingAccountingRefresh&&!accountingBusy&&!accountingDraft){setPendingAccountingRefresh(false);setRevision(v=>v+1);}},[pendingAccountingRefresh,accountingBusy,accountingDraft]);
  useEffect(()=>{
    if(!bankReconciliation)return;
@@ -869,7 +874,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   const total = openItems.reduce((sum, {remaining}) =>
    remaining !== null && remaining > 0n ? sum + remaining : sum, 0n);
   if (openItems.some(item => item.remaining === null)) {
-   return total > 0n ? `${money(total)}（部分餘額缺失）` : 'NT$ 0（餘額缺失）';
+   return total > 0n ? `${money(total)}（部分餘額缺失）` : '待確認（餘額缺失）';
   }
   return total > 0n ? money(total) : openItems.length ? '結清狀態待核對'
    : items.length ? '已結清' : empty;
@@ -936,7 +941,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                   {isSettled ? (
                     <small className="finance-paid">{rootSettled ? 'Root 已結清（非銀行核銷）' : '已結清'}</small>
                   ) : (
-                    <small>{remaining === null ? '待退 NT$ 0（餘額缺失）' : `待退 ${money(remaining)}`}</small>
+                    <small>{remaining === null ? '待退 待確認（餘額缺失）' : `待退 ${money(remaining)}`}</small>
                   )}
                 </td>
                 <td>
@@ -1234,7 +1239,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const exemptZero=expected===0&&remaining===0&&(actual??0)===0;
  const projectedZero=item?.collection_remaining_ntd===0&&item.remaining_ntd!=null&&item.remaining_ntd>0;
  const receipts=item?data.transactions.filter(row=>row.item_identity===item.identity).slice().sort((a,b)=>b.occurred_on.localeCompare(a.occurred_on)):[];
- const name=stage===null?item?.label??'期別待確認':stageNames[stage];
+ const name=stage===null?item?.label??'期別待確認':collectionStageLabels[stage];
  return <tr key={item ? `item:${item.identity}` : `stage:${stage}`} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
   <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&stage===null&&<small>期別待確認</small>}</td>
   <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
@@ -1389,7 +1394,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                 const amount = portion ? portion.amount_ntd : item.expected_ntd;
                 const paid = portion ? portion.settled_ntd : item.actual_ntd;
                 const left = portion ? portion.remaining_ntd : item.remaining_ntd;
-                const settled = left === 0 || (!portion && Boolean(item.settled));
+                const portionDisplay = portion ? fundingPortionPresentation(portion) : null;
+                const settled = left === 0 || Boolean(item.settled) || item.remaining_ntd === 0;
                 const noPaymentNeeded = amount === 0 && !transactions.length;
                 const rootSettled = (item.root_settled_ntd ?? 0) > 0;
                 const records = transactions.filter(transaction => {
@@ -1401,9 +1407,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                   'historical_payroll_end_date_missing', 'historical_payroll_installment_date_pending',
                   'historical_payroll_funding_pending', 'historical_payroll_funding_conflict',
                 ].includes(reason));
-                const state = noPaymentNeeded ? '無需出款' : settled ? (rootSettled ? 'Root 已結清（非銀行核銷）' : !portion && transactions.some(tx => (tx.transfer_fee_ntd ?? 0) > 0) ? '手續費內扣結清' : '已結清')
+                const state = portionDisplay?.reviewStatus ?? (noPaymentNeeded ? '無需出款' : settled ? (rootSettled ? 'Root 已結清（非銀行核銷）' : !portion && transactions.some(tx => (tx.transfer_fee_ntd ?? 0) > 0) ? '手續費內扣結清' : '已結清')
                   : needsArrangement ? '付款安排待確認' : due < today ? '已屆撥款日・待出款'
-                  : due === today ? '今日到期・待出款' : (paid ?? 0) > 0 ? '部分出款' : '待出款';
+                  : due === today ? '今日到期・待出款' : (paid ?? 0) > 0 ? '部分出款' : '待出款');
                 return (
                   <tr key={`${item.identity}:${portion?.funding_kind ?? 'total'}`}>
                     <td><strong>{portion ? (portion.funding_kind === 'client' ? '自備款' : '補助款') : '月嫂服務費'}</strong>
@@ -1411,7 +1417,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
                       {!portion && selected === 'split' && <small>分期來源待確認</small>}</td>
                     <td>{due ?? '日期待確認'}</td>
                     <td>{money(amount)}</td>
-                    <td><span>已核銷 {money(paid)}</span>{!settled && <small>待付 {money(left)}</small>}</td>
+                    <td><span>已核銷 {portionDisplay?.settledAmount ?? money(paid)}</span>{(!settled || portionDisplay?.reviewStatus) && <small>待付 {portionDisplay?.remainingAmount ?? money(left)}</small>}</td>
                     <td>
                       {records.length ? records.map(transaction => {
                         const sharedRecord = transaction.payout_event_identity != null

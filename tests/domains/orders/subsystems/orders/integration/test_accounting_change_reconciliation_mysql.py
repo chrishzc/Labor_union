@@ -1994,7 +1994,9 @@ def test_refresh_open_http_repairs_dates_but_never_writes_root_closed_paid_or_in
                 (_CASE_NO, json.dumps({"amounts": []})),
             )
         connection.commit()
-        assert refresh()["skipped_root_settled_cases"] == 1
+        skipped = refresh()
+        assert skipped["skipped_root_or_settled_cases"] == 1
+        assert skipped["scanned_open_cases"] == 0
         assert dates() == paid_before
         with connection.cursor() as cursor:
             cursor.execute("DELETE FROM finance_case_accounting_markers WHERE case_no=%s", (_CASE_NO,))
@@ -2048,3 +2050,90 @@ def test_refresh_rebalances_existing_unpaid_funding_without_rewriting_obligation
         assert [(row["funding_kind"], row["amount_ntd"]) for row in cursor.fetchall()] == [
             ("client", original - 500), ("subsidy", 1000),
         ]
+
+
+@pytest.mark.parametrize("connection", (8,), indirect=True)
+@pytest.mark.parametrize("partial_overpayment", (False, True), ids=("safe", "over-paid-after-correction"))
+def test_refresh_open_recalculates_stale_principal_using_current_case_price(connection, partial_overpayment):
+    """Simulate an older price correction that left the live receivable and salary stale."""
+    from decimal import Decimal
+
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication
+    from subsystems.finance_import.open_accounting_refresh import refresh_open_accounting
+
+    pricing = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    facts, _ = pricing.query_case(_CASE_NO)
+    rates = HourlyRates(300, 300)
+    pricing.apply_case(
+        _CASE_NO, CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates),
+        facts.revision, None, "synthetic-accounting", "合成測試價格", "bulk-refresh-rate",
+    )
+    change_fee(connection, 16_800, "bulk-refresh-original-fee")
+    original = receipt_facts(connection)["obligations"]
+    assert sum(item["amount_due_ntd"] for item in original) == 36_000
+    received_ntd = 0
+    if partial_overpayment:
+        # The floor fee belongs to the deposit, not the first installment.
+        deposit = next(item for item in original if item["payment_stage"] == "deposit")
+        received_ntd = deposit["amount_due_ntd"] - 1
+        assert deposit["amount_due_ntd"] - 16_800 < received_ntd < deposit["amount_due_ntd"]
+        selection = (deposit["obligation_identity"],)
+        receive(connection, bank_source(connection, received_ntd, selection), selection, "bulk-refresh-old-receipt",
+                partial=True)
+    cash = cash_snapshot(connection)
+
+    def principal():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.obligation_identity,e.after_amount_ntd AS amount_due_ntd,"
+                "o.amount_due_ntd AS outstanding_ntd FROM client_obligations o "
+                "JOIN client_obligation_events e ON e.id=o.current_event_id "
+                "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') AND o.status<>'cancelled' "
+                "ORDER BY o.obligation_identity", (_CASE_NO,),
+            )
+            client_rows = tuple(cursor.fetchall())
+            cursor.execute(
+                "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+                "WHERE case_no=%s AND obligation_kind='service_pay' AND status<>'cancelled' "
+                "ORDER BY obligation_identity", (_CASE_NO,),
+            )
+            staff_rows = tuple(cursor.fetchall())
+        return client_rows, staff_rows
+
+    original_client, original_staff = principal()
+    assert sum(item["amount_due_ntd"] for item in original_client) == 36_000
+    assert sum(item["outstanding_ntd"] for item in original_client) == 36_000 - received_ntd
+    assert sum(item["amount_due_ntd"] for item in original_staff) == 36_000
+    with connection.cursor() as cursor:
+        # Fixture boundary only: the current formal price owns the corrected floor
+        # fee; leave both original payable projections untouched to model the bug.
+        cursor.execute(
+            "UPDATE orders SET floor_fee=0,status='服務中',actual_start_date='2026-10-01',"
+            "service_start_time='09:00:00',service_end_time='17:00:00',service_end_day_offset=0 "
+            "WHERE case_no=%s", (_CASE_NO,),
+        )
+        cursor.execute("UPDATE case_staff_assignments SET floor_fee_allocated=0 WHERE case_no=%s", (_CASE_NO,))
+    connection.commit()
+
+    repo = MySqlOpenAccountingRefreshRepository(connection)
+    result = refresh_open_accounting(repo, actor="synthetic-accounting")
+    assert result.failed_cases == 0
+    assert cash_snapshot(connection) == cash
+    assert result.blocked_settlement_cases == ((_CASE_NO,) if partial_overpayment else ())
+    assert result.recomputed_principal_cases == int(not partial_overpayment)
+    current_client, current_staff = principal()
+    if partial_overpayment:
+        assert (current_client, current_staff) == (original_client, original_staff)
+    expected = 36_000 if partial_overpayment else 19_200
+    for before, after in ((original_client, current_client), (original_staff, current_staff)):
+        assert sum(item["amount_due_ntd"] for item in after) == expected
+        assert [item["obligation_identity"] for item in after] == [item["obligation_identity"] for item in before]
+    repeated = refresh_open_accounting(repo, actor="second-synthetic-actor")
+    assert repeated.updated_cases == repeated.recomputed_principal_cases == 0
+    assert repeated.blocked_settlement_cases == result.blocked_settlement_cases
+    assert cash_snapshot(connection) == cash

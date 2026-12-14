@@ -339,6 +339,22 @@ it('DS-02 分筆付款尚有未定日期時，只顯示各筆的正式付款日'
   expect(status).not.toHaveTextContent('2026-10-30');
 });
 
+it('DS-02 歷史應付分段金額無法核對時保留正式應付，並顯示分段待確認', async () => {
+  const accounting: CaseAccounting = {
+    ...sameNameAccounting,
+    staff_items: sameNameAccounting.staff_items.map(item => ({
+      ...item,
+      funding_portions: [{ funding_kind: 'subsidy', amount_ntd: 18000, due_date: '2026-10-15',
+        settled_ntd: 0, remaining_ntd: null }],
+    })),
+  };
+  await recheckAfterSyncTimeout(pending, accounting);
+  const status = screen.getByRole('status');
+  expect(status).toHaveTextContent(/正式應付[^\d]*48,000/);
+  expect(status).toHaveTextContent('已核銷 待確認 · 待付 待確認 · 分段與總額不一致・待核對');
+  expect(status).not.toHaveTextContent('已核銷 NT$ 0');
+});
+
 it('DS-02 同名乙尚無正式應付時，顯示保存時薪待查核，而非旁人的金額或估算', async () => {
   const result = await recheckAfterSyncTimeout({ ...pending, staff_id: 43 }, sameNameAccounting);
 

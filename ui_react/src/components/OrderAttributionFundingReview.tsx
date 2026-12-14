@@ -1,3 +1,4 @@
+import { financeMoney as money } from '../shared/finance_presentation';
 import { useEffect, useState } from 'react';
 import {
   officialServiceDateCorrectionClient as client,
@@ -7,7 +8,6 @@ import {
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 
 const fundingLabels = { client: '自備款', subsidy: '補助款', unsplit: '未分來源' };
-const money = (amount: number) => `NT$ ${amount.toLocaleString('zh-TW')}`;
 
 export function OrderAttributionFundingReview({ caseNo, revision, onSaved }: {
   caseNo: string;

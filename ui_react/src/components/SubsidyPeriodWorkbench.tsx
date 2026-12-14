@@ -1,10 +1,10 @@
+import { financeMoney as money } from '../shared/finance_presentation';
 import { taipeiDate } from '../shared/taipeiTime';
 /** Whole-period source, balance and next action are independent. */
 import {useEffect,useRef,useState} from 'react';
 import {subsidyPeriodClient,type SubsidyPeriod,type SubsidyPeriodView,type SubsidyBankRow,type GovernmentDifferenceCommand} from '../api/government_subsidy/period_reconciliation_client';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
-const money=(n:number|null)=>n===null?'待確認':`NT$ ${n.toLocaleString('zh-TW')}`;
 const statusLabels:Record<string,string>={open:'待處理',pending:'待處理',unsettled:'待核銷',settled:'已核銷',partial:'待補撥',refund_due:'待退回',completed:'已完成'};
 const statusText=(s:string)=>statusLabels[s]??s;
 export function SubsidyPeriodWorkbench({revision=0,onOpenCase,bankSource,onPosted,onBusyChange}:{

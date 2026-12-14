@@ -580,7 +580,7 @@ it.each([
 it.each([
  ['尚有待退',false,11000,'待退 NT$ 11,000','NT$ 11,000'],
  ['已結清',true,0,'已結清','已結清'],
- ['餘額未知',false,null,'待退 NT$ 0（餘額缺失）','NT$ 0（餘額缺失）'],
+ ['餘額未知',false,null,'待退 待確認（餘額缺失）','待確認（餘額缺失）'],
  ['零餘額但未結清',false,0,'待退 NT$ 0','結清狀態待核對'],
 ] as const)('政府直退確認後依正式退款餘額顯示（%s）',async(_scenario,settled,remaining,refundState,summary)=>{
  const data=facts();
@@ -1654,7 +1654,7 @@ it('逐期正式零額證據只免除指定一期，歷史缺漏不補零',async
  const deposit=within(table.getByRole('row',{name:/訂金/}));
  expect(deposit.getAllByText('免繳')).toHaveLength(2);
  expect(deposit.getByText('NT$ 0',{exact:true})).toBeVisible();
- for(const name of [/第一期/,/第二期/]){const row=within(table.getByRole('row',{name}));expect(row.queryByText('免繳')).not.toBeInTheDocument();expect(row.getAllByText('NT$ 0',{exact:true}).length).toBeGreaterThanOrEqual(1);}
+ for(const name of [/第一期/,/第二期/]){const row=within(table.getByRole('row',{name}));expect(row.queryByText('免繳')).not.toBeInTheDocument();expect(row.getAllByText('待確認',{exact:true}).length).toBeGreaterThanOrEqual(1);expect(row.queryByText('NT$ 0',{exact:true})).not.toBeInTheDocument();}
  expect(screen.queryByRole('button',{name:'發送通知'})).not.toBeInTheDocument();
 });
 it('有效全額補助且尚無應付不以主檔空指派誤判，保留人工確認階段',async()=>{
@@ -1713,6 +1713,23 @@ it('同期多筆沿款項ID分列，保留到期日餘額與沖正',async()=>{
  expect(within(rows[0]).getByText('2026-10-10')).toBeVisible();expect(within(rows[1]).getByText('2026-11-10')).toBeVisible();
  expect(within(rows[0]).getByText('待收 NT$ 1,000')).toBeVisible();expect(within(rows[1]).getByText('待收 NT$ 2,000')).toBeVisible();
  expect(within(rows[0]).getByText(/沖正.*1,000/)).toBeInTheDocument();expect(within(rows[1]).queryByText(/沖正.*1,000/)).not.toBeInTheDocument();
+});
+it.each([false, true])('分段金額缺值時待核對且不誤報逾期（整筆已結清：%s）', async (settled) => {
+ const base=facts();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,staff_items:[{
+  ...base.staff_items[0],settled,remaining_ntd:settled ? 0 : 18000,funding_portions:[
+   {funding_kind:'client',amount_ntd:18000,settled_ntd:0,remaining_ntd:18000,due_date:'2000-01-01'},
+   {funding_kind:'subsidy',amount_ntd:12000,settled_ntd:null,remaining_ntd:null,due_date:'2000-01-01'},
+  ],
+ }]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const table=within(await screen.findByRole('region',{name:'月嫂薪資與核銷明細'}));
+ const subsidy=table.getByRole('row',{name:/補助款 台新/});
+ expect(subsidy).toHaveTextContent('已核銷 待確認');
+ expect(subsidy).toHaveTextContent('待付 待確認');
+ expect(subsidy).toHaveTextContent('分段與總額不一致・待核對');
+ expect(subsidy).not.toHaveTextContent(/NT\$ 0|已屆撥款日・待出款/);
+ expect(table.getByRole('row',{name:/自備款 永豐/})).toHaveTextContent(settled ? '已結清' : '已屆撥款日・待出款');
 });
 it('正式撥款日期缺值不推次月15日，分段保留各自日期',async()=>{
  const base=facts();vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,staff_items:[{...base.staff_items[0],funding_portions:[{funding_kind:'client',amount_ntd:18000,settled_ntd:0,remaining_ntd:18000,due_date:'2026-11-01'},{funding_kind:'subsidy',amount_ntd:12000,settled_ntd:0,remaining_ntd:12000,due_date:null}]}]});

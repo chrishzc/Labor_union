@@ -5,7 +5,8 @@ import { financeAccountingClient, type CaseAccounting } from '../api/finance_imp
 import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
 import { accountingReason, hasAccountingReason } from './case_accounting_presentation';
 import { useUnsavedChanges } from './UnsavedChanges';
-import { financeMoney } from './FinanceReceiptsWorkspace';
+import { financeMoney } from '../shared/finance_presentation';
+import { fundingPortionPresentation } from './funding_portion_presentation';
 
 const missingData = (item: HistoricalPayableAuditItem) =>
   ['date_not_formed', 'missing_calculation_basis', 'blocked'].includes(item.disposition);
@@ -216,10 +217,15 @@ function historicalRecheckMessage(item: HistoricalPayableAuditItem, accounting: 
   const amount = `正式應付 ${financeMoney(payable.expected_ntd)}`;
   const portions = payable.funding_portions;
   if (!portions?.length) return `${amount} · 付款日 ${payable.due_date ?? '待確認'}`;
-  const dates = portions.map(({ funding_kind, due_date }) =>
-    `${funding_kind === 'client' ? '自備款' : '補助款'}付款日${due_date ? ` ${due_date}` : '待確認'}`,
-  );
-  return [amount, ...dates].join(' · ');
+  return [amount, ...portions.map(historicalFundingPortion)].join(' · ');
+}
+
+function historicalFundingPortion(portion: NonNullable<CaseAccounting['staff_items'][number]['funding_portions']>[number]): string {
+  const { funding_kind, due_date } = portion;
+  const date = `${funding_kind === 'client' ? '自備款' : '補助款'}付款日${due_date ? ` ${due_date}` : '待確認'}`;
+  const display = fundingPortionPresentation(portion);
+  return display.reviewStatus
+    ? `${date} · 已核銷 ${display.settledAmount} · 待付 ${display.remainingAmount} · ${display.reviewStatus}` : date;
 }
 
 const historicalRecheckSourceMessages: Record<string, string> = {
@@ -267,7 +273,9 @@ function historicalReadback(outcome: HistoricalPayrollSyncItem, accounting: Case
   const settled = payable.settled === true || payable.remaining_ntd === 0;
   const arrangementPending = !settled && (outcome.payment_arrangement_pending === true ||
     (payable.funding_portions?.length ? payable.funding_portions.some(portion => portion.due_date === null) : payable.due_date === null));
-  const status = arrangementPending ? '付款安排待確認' : settled ? '已結清' : '付款日已讀回';
+  const inconsistentPortions = payable.funding_portions?.filter(portion => fundingPortionPresentation(portion).reviewStatus);
+  const status = inconsistentPortions?.length ? inconsistentPortions.map(historicalFundingPortion).join(' · ')
+    : arrangementPending ? '付款安排待確認' : settled ? '已結清' : '付款日已讀回';
   const detail = outcome.action === 'skipped' && outcome.reason !== 'already_synced'
     ? ` · ${historicalSyncMessage(outcome)}` : '';
   return `${name} · 正式應付 ${financeMoney(payable.expected_ntd)} · ${status}${detail}`;

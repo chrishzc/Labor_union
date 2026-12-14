@@ -1,10 +1,20 @@
-"""Keyset candidates and case-scoped transactions for unpaid due dates."""
+"""Case-scoped refresh for eligible unpaid amounts and funding projections."""
 
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pymysql import MySQLError
+from pymysql.cursors import DictCursor
 
+from domains.client_finance.difference_resolution import ClientDifferenceConflict
 from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+from infrastructure.mysql.accounting_freeze import has_only_verified_self_pay_funding
+from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
+from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
+from shared_kernel.errors import ErrorCategory
+from shared_kernel.fingerprints import fingerprint_payload
+from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+from subsystems.client_finance.pricing_configuration import PricingConflict
 from infrastructure.mysql.open_staff_payable_refresh import SettlementReviewRequired
 from infrastructure.mysql.root_obligation_settlement import root_accounting_is_closed
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork, TransactionConnection
@@ -12,11 +22,58 @@ from subsystems.finance_import.open_accounting_refresh import (
     CaseRefreshFailed,
     CaseRefreshResult,
 )
+from subsystems.finance_import.accounting_workspace import AccountingConflict
+from subsystems.payroll.rebuild_workflow import PayrollRebuildError
 
-_CANDIDATE = """
+_COMPLETED = "('訂單完成','歷史訂單－服務完成','歷史訂單－帳務完成')"
+_LAST_SCHEME = "(SELECT p.scheme FROM finance_case_subsidy_plan_events p WHERE p.case_no=o.case_no ORDER BY p.version DESC LIMIT 1)"
+_MISSING_ADVANCE = f"""
+    (o.status IN {_COMPLETED} AND {_LAST_SCHEME} = 'advance'
+     AND NOT EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no
+                     AND c.obligation_type='subsidy_return' AND c.status<>'cancelled'))
+"""
+def _stale_installment_predicate(*, subsidy_only: bool = False) -> str:
+    subsidy_filter = " AND i.funding_kind='subsidy' AND i.amount_ntd>0" if subsidy_only else ""
+    return f"""
+    EXISTS (
+        SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status<>'cancelled'
+        AND s.obligation_kind='service_pay' AND s.direction='payable_to_staff'
+        AND {selectable_staff_obligation("s")}
+        AND EXISTS (SELECT 1 FROM staff_obligation_installments i
+                    WHERE i.obligation_identity=s.obligation_identity{subsidy_filter})
+        AND (SELECT SUM(i.amount_ntd) FROM staff_obligation_installments i WHERE i.obligation_identity=s.obligation_identity)
+            <> {effective_staff_obligation_amount("s")}
+    )
+"""
+
+
+_STALE_FUNDING = _stale_installment_predicate()
+_STALE_SUBSIDY = _stale_installment_predicate(subsidy_only=True)
+_OPEN_CLIENT_PRINCIPAL = """
+    EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open'
+            AND c.obligation_type IN ('deposit','first','second') AND c.amount_due_ntd>0)
+"""
+_OPEN_STAFF_PRINCIPAL = f"""
+    EXISTS (
+        SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open'
+        AND s.obligation_kind='service_pay' AND s.direction='payable_to_staff'
+        AND {selectable_staff_obligation("s")} AND {effective_staff_obligation_amount("s")}>0
+        AND ((o.status NOT IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
+              AND NOT (o.status='訂單完成' AND COALESCE({_LAST_SCHEME} IN ('advance','direct'),FALSE))) OR
+             {effective_staff_obligation_amount("s")} <> COALESCE((
+                 SELECT SUM(CASE WHEN e.event_type='payout' THEN l.allocated_amount_ntd
+                                 WHEN e.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END)
+                 FROM staff_payout_obligation_links l JOIN staff_payout_events e ON e.id=l.payout_event_id
+                 WHERE l.obligation_identity=s.obligation_identity
+             ),0))
+    )
+"""
+_CANDIDATE = f"""
 (
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
     OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
+    OR {_MISSING_ADVANCE}
+    OR {_STALE_FUNDING}
     OR (
         o.staff_payment_due_date IS NULL
         AND o.status IN ('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中','訂單完成','歷史訂單－服務完成')
@@ -33,7 +90,7 @@ class _CursorContext(Protocol):
 
 
 class _Connection(TransactionConnection, Protocol):
-    def cursor(self) -> _CursorContext: ...
+    def cursor(self, *args: type[DictCursor]) -> _CursorContext: ...
 
 
 class MySqlOpenAccountingRefreshRepository:
@@ -44,14 +101,13 @@ class MySqlOpenAccountingRefreshRepository:
         # Aggregate only for the receipt; excluded cases are not loaded or locked for refresh.
         with MySqlUnitOfWork(self.connection), self.connection.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS skipped FROM orders o
                 WHERE EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
                    OR (
                        (EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='settled')
                         OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='settled'))
-                       AND NOT EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
-                       AND NOT EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
+                       AND NOT {_CANDIDATE}
                    )
                 """
             )
@@ -60,7 +116,9 @@ class MySqlOpenAccountingRefreshRepository:
     def candidates(self, after: str, limit: int) -> tuple[str, ...]:
         with MySqlUnitOfWork(self.connection), self.connection.cursor() as cursor:
             cursor.execute(
-                f"SELECT o.case_no FROM orders o WHERE o.case_no>%s AND {_CANDIDATE} ORDER BY o.case_no LIMIT %s",
+                f"SELECT o.case_no FROM orders o WHERE o.case_no>%s AND {_CANDIDATE} "
+                "AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no) "
+                "ORDER BY o.case_no LIMIT %s",
                 (after, limit),
             )
             return tuple(row["case_no"] for row in cursor.fetchall())
@@ -78,30 +136,127 @@ class MySqlOpenAccountingRefreshRepository:
                 if cursor.fetchone() is not None:
                     # Even an incomplete marker retains the due-date writer's existing freeze.
                     return CaseRefreshResult(root_settled=root_accounting_is_closed(self.connection, case_no))
-                cursor.execute(f"SELECT 1 FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,))
-                if cursor.fetchone() is None:
+                cursor.execute(
+                    f"SELECT {_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
+                    f"{_STALE_FUNDING} AS stale_at_start "
+                    f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
+                )
+                facts = cursor.fetchone()
+                if facts is None:
                     return CaseRefreshResult()
                 _require_early_end_refund_covered(self.connection, cursor, case_no)
-                added = _establish_missing_confirmed_split(self.connection, cursor, case_no)
+                recomputed = False
+                if facts["client_open"] or facts["staff_open"]:
+                    recomputed = MySqlUnsettledAccountingAdjustment(self.connection).refresh_in_transaction(
+                        cursor, case_no, actor=actor, refresh_client=bool(facts["client_open"]),
+                    )
+                funding = _sync_confirmed_subsidy_plan(self.connection, cursor, case_no, actor=actor)
                 change = sync_unpaid_case_due_dates(
                     cursor, case_no, completed=True, include_cancelled_refunds=True, include_subsidy_refunds=True,
                     refresh_payable_projections=True, actor=actor,
                 )
+                if facts["stale_at_start"]:
+                    cursor.execute(
+                        f"SELECT 1 FROM orders o WHERE o.case_no=%s AND {_STALE_FUNDING}", (case_no,),
+                    )
+                    if cursor.fetchone() is not None:
+                        raise SettlementReviewRequired("staff_subsidy_split_schedule_changed")
                 result = CaseRefreshResult(
                     orders=change.orders, staff_obligations=change.staff_obligations,
                     installments=change.installments, refunds=change.refunds,
-                    rebalanced_installments=added + change.rebalanced_installments, synced_projections=change.synced_projections,
+                    rebalanced_installments=funding.added_installments + change.rebalanced_installments,
+                    synced_projections=change.synced_projections, recomputed_principal=int(recomputed),
+                    created_subsidy_refunds=funding.created_refunds,
+                    retired_subsidy_installments=funding.retired_installments,
                 )
                 if result.changed:
                     uow.commit()
                 return result
-        except SettlementReviewRequired:
+        except (SettlementReviewRequired, PricingConflict, AccountingConflict, ClientDifferenceConflict):
             return CaseRefreshResult(settlement_blocked=True)
-        except (ValueError, LookupError, MySQLError) as error:
+        except PayrollRebuildError as error:
+            if error.error.category in {
+                ErrorCategory.CONFLICT, ErrorCategory.DOMAIN_BLOCKED, ErrorCategory.IDEMPOTENCY_MISMATCH,
+            }:
+                return CaseRefreshResult(settlement_blocked=True)
+            raise CaseRefreshFailed(case_no) from error
+        except ValueError as error:
+            if str(error) in {
+                "staff_obligation_frozen", "payroll_candidate_stale", "official_service_ownership_conflict",
+                "staff_obligation_due_date_stale", "client_finance_payment_terms_conflict",
+            }:
+                return CaseRefreshResult(settlement_blocked=True)
+            raise CaseRefreshFailed(case_no) from error
+        except RuntimeError as error:
+            if str(error) in {"client_finance_candidate_stale", "client_obligation_not_found"}:
+                return CaseRefreshResult(settlement_blocked=True)
+            raise CaseRefreshFailed(case_no) from error
+        except (LookupError, MySQLError) as error:
             raise CaseRefreshFailed(case_no) from error
 
 
-def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: str) -> int:
+@dataclass(frozen=True, slots=True)
+class _FundingRefresh:
+    added_installments: int = 0
+    created_refunds: int = 0
+    retired_installments: int = 0
+
+
+def _sync_confirmed_subsidy_plan(connection: Any, cursor: Any, case_no: str, *, actor: str) -> _FundingRefresh:
+    from infrastructure.mysql.payroll_installments import retire_obsolete_subsidy_portions
+    from infrastructure.mysql.subsidy_confirmation_repository import (
+        persist_confirmed_refund,
+        preview_manual_subsidy_plan,
+    )
+
+    cursor.execute(
+        "SELECT scheme,version FROM finance_case_subsidy_plan_events WHERE case_no=%s "
+        "ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    plan = cursor.fetchone()
+    if plan is None:
+        return _FundingRefresh()
+    scheme, version = plan["scheme"], int(plan["version"])
+    if scheme == "split":
+        return _FundingRefresh(added_installments=_establish_missing_confirmed_split(
+            connection, cursor, case_no, version,
+        ))
+    if scheme not in {"advance", "direct"}:
+        return _FundingRefresh()
+    cursor.execute(
+        f"SELECT {_MISSING_ADVANCE} AS missing_refund,{_STALE_SUBSIDY} AS stale_funding "
+        "FROM orders o WHERE o.case_no=%s AND o.status IN " + _COMPLETED, (case_no,),
+    )
+    opportunities = cursor.fetchone()
+    if not opportunities or not (opportunities["missing_refund"] or opportunities["stale_funding"]):
+        return _FundingRefresh()
+    if not has_only_verified_self_pay_funding(cursor, case_no, lock=True, require_paid=False):
+        raise SettlementReviewRequired("protected_subsidy_plan_requires_review")
+    preview = preview_manual_subsidy_plan(connection, case_no, scheme, version, for_update=True)
+    if preview.blocker:
+        raise SettlementReviewRequired(preview.blocker)
+    if opportunities["stale_funding"] and not preview.obsolete_staff_subsidy_portions:
+        raise SettlementReviewRequired("staff_subsidy_split_schedule_changed")
+    if opportunities["missing_refund"] and (
+        preview.confirmation_only or (preview.refund_plan is None and preview.subsidy_ntd != 0)
+    ):
+        raise SettlementReviewRequired("subsidy_advance_settlement_ambiguous")
+    portions = preview.obsolete_staff_subsidy_portions
+    if portions:
+        retire_obsolete_subsidy_portions(cursor, portions)
+    refund = preview.refund_plan if opportunities["missing_refund"] else None
+    if refund is not None:
+        # The manual preview is shared, but refresh does not change the scheme
+        # or execute the unrelated manual general-refund side effects.
+        key = fingerprint_payload({"case": case_no, "preview": preview.fingerprint.value}).value
+        persist_confirmed_refund(
+            connection, case_no, refund, ActorContext(actor), IdempotencyKey("refresh:" + key),
+            CorrelationId("subsidy-refresh:" + case_no), f"{case_no}:confirmed-plan:{version}",
+        )
+    return _FundingRefresh(created_refunds=int(refund is not None), retired_installments=len(portions))
+
+
+def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: str, version: int) -> int:
     from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
     from infrastructure.mysql.payroll_installments import (
         establish_confirmed_subsidy_installments,
@@ -115,13 +270,6 @@ def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: st
     )
 
     cursor.execute(
-        "SELECT scheme,version FROM finance_case_subsidy_plan_events WHERE case_no=%s "
-        "ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
-    )
-    plan = cursor.fetchone()
-    if plan is None or plan["scheme"] != "split":
-        return 0
-    cursor.execute(
         "SELECT o.obligation_identity FROM staff_obligations o "
         "WHERE o.case_no=%s AND o.status='open' AND o.direction='payable_to_staff' "
         f"AND {selectable_staff_obligation('o')} AND {staff_obligation_funding_not_held('o')} "
@@ -133,7 +281,7 @@ def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: st
     if not missing:
         return 0
     preview = preview_manual_subsidy_plan(
-        connection, case_no, "split", int(plan["version"]), for_update=True, require_effective_scheme=True,
+        connection, case_no, "split", version, for_update=True, require_effective_scheme=True,
     )
     if preview.blocker is not None or preview.confirmation_only:
         return 0

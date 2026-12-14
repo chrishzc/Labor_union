@@ -1,4 +1,4 @@
-"""Admin command for updating existing unpaid accounting date projections."""
+"""Admin command for updating eligible unpaid accounting amounts and projections."""
 
 from collections.abc import Iterator
 from dataclasses import asdict
@@ -41,6 +41,9 @@ class OpenAccountingRefreshView(BaseModel):
     rebalanced_installments: NonNegativeInt
     synced_projections: NonNegativeInt
     blocked_settlement_cases: tuple[str, ...]
+    recomputed_principal_cases: NonNegativeInt = 0
+    created_subsidy_refunds: NonNegativeInt = 0
+    retired_subsidy_installments: NonNegativeInt = 0
 
 
 def get_open_accounting_refresh_repository() -> Iterator[OpenAccountingRefreshPort]:

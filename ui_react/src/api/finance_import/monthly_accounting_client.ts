@@ -34,6 +34,9 @@ export const OpenAccountingRefreshSchema = z.strictObject({
   failed_cases: amount.nonnegative(),
   rebalanced_installments: amount.nonnegative(),
   synced_projections: amount.nonnegative(),
+  recomputed_principal_cases: amount.nonnegative().optional(),
+  created_subsidy_refunds: amount.nonnegative().optional(),
+  retired_subsidy_installments: amount.nonnegative().optional(),
   blocked_settlement_cases: z.array(z.string()),
 });
 export const monthlyAccountingClient = {
