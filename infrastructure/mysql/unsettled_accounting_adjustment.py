@@ -332,10 +332,18 @@ class MySqlUnsettledAccountingAdjustment:
             if str(error) not in ("payroll_effective_generation_missing", "payroll_scheduling_aggregate_missing"):
                 raise
             return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
-        if historical:
-            payroll_facts = payroll_repository.resolve_handover_obligations(
-                payroll_facts, for_update=lock, keep_unmatched=True,
-            )
+        if payroll_facts.existing_obligations:
+            try:
+                payroll_facts = payroll_repository.resolve_handover_obligations(
+                    payroll_facts, for_update=lock, keep_unmatched=True,
+                )
+            except ValueError as error:
+                if str(error) not in ("payroll_handover_settlement_required", "payroll_assignment_lineage_invalid"):
+                    raise
+                return _Plan(UnsettledAdjustmentView("blocked", "payroll_backfill_original_obligation_conflict"))
+            existing_assignments = {item.assignment_identity for item in payroll_facts.existing_obligations}
+            if len(existing_assignments) != len(payroll_facts.existing_obligations):
+                return _Plan(UnsettledAdjustmentView("blocked", "payroll_backfill_original_obligation_conflict"))
         if not any(row.effective for row in payroll_facts.service_facts):
             return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
         calculated = build_case_payroll_candidate(

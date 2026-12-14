@@ -16,6 +16,7 @@ from infrastructure.mysql import mysql_adapter
 from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
 from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
 from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
 from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
 from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
@@ -86,12 +87,11 @@ def _seed_case(connection, seed_historical_case, mode):
         cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
         cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (_DUE, case_no))
         rates = {"covered": 300, "excess": 300}
-        payroll_rates = {"covered": 250, "excess": 250} if mode == "unfunded_first" else rates
         cursor.execute(
             "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
             "VALUES(%s,1,%s,%s,'synthetic hourly policy',UTC_TIMESTAMP(6))",
             (case_no, json.dumps({"identity_name": "一般市民", "rule": "citizen", "subsidy_hours": 40,
-                                  "daily_subsidy_hours": 4, "client": rates, "payroll": payroll_rates}), _ACTOR),
+                                  "daily_subsidy_hours": 4, "client": rates, "payroll": rates}), _ACTOR),
         )
         cursor.execute(
             "UPDATE orders SET pricing_override_event_id=%s,pricing_revision=1 WHERE case_no=%s",
@@ -103,6 +103,11 @@ def _seed_case(connection, seed_historical_case, mode):
         )
         identity = f"staff-obligation:assignment:{a['assignment_id']}"
         if mode == "unfunded_first":
+            cursor.execute(
+                "INSERT INTO government_subsidy_amount_controls"
+                "(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'manual',%s,6000)",
+                (case_no, _CASE_SUBSIDY),
+            )
             connection.commit()
             return case_no, identity, a, b
         cursor.execute(
@@ -339,14 +344,15 @@ def test_formal_first_payroll_can_be_saved_without_guessing_split_source(
     case_no, identity, a, b = _seed_case(case_connection, historical_seed, "unfunded_first")
     before = _readback(disposable_database, case_no, identity)
     assert before == ({}, (), (), ())
+    assert query_case_subsidy_amount(case_connection, case_no).amount_ntd == 6000
     adjustment = MySqlUnsettledAccountingAdjustment(case_connection)
     preview = adjustment.query(case_no)
     assert preview.status == "ready", preview
     assert preview.reason_code == "payroll_funding_requires_review"
     assert preview.preview_fingerprint is not None
     assert {row.staff_id: (row.action, row.after_ntd) for row in preview.payroll_rows} == {
-        a["staff_id"]: ("create_missing", 4000),
-        b["staff_id"]: ("create_missing", 4000),
+        a["staff_id"]: ("create_missing", _PER_STAFF),
+        b["staff_id"]: ("create_missing", _PER_STAFF),
     }
     assert _readback(disposable_database, case_no, identity) == before
 
@@ -354,7 +360,7 @@ def test_formal_first_payroll_can_be_saved_without_guessing_split_source(
 
     obligations, installments, cash, _ = _readback(disposable_database, case_no, identity)
     assert {key: value["amount_due_ntd"] for key, value in obligations.items()} == {
-        a["assignment_id"]: 4000, b["assignment_id"]: 4000,
+        a["assignment_id"]: _PER_STAFF, b["assignment_id"]: _PER_STAFF,
     }
     assert not installments and not cash
     with closing(pymysql.connect(**disposable_database)) as independent:
