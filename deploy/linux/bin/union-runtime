@@ -8,7 +8,8 @@ case "${1:-}" in
     exec "$python" -m scripts.check_runtime_database --windows-production ;;
   app)
     export REGISTRATION_REDIS_ADMIN_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-admin-redis-pass"
-    exec "$python" -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --no-access-log ;;
+    # This loopback service is the management entry, not the public LINE app.
+    exec "$python" -m uvicorn api.nas_apps:management_app --factory --host 127.0.0.1 --port 8000 --no-access-log ;;
   intake)
     export REGISTRATION_REDIS_INTAKE_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-intake-redis-pass"
     exec "$python" -m uvicorn api.registration_intake:app --host 127.0.0.1 --port 8080 --no-access-log ;;

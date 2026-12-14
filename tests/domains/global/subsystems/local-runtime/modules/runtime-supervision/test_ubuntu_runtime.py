@@ -72,6 +72,26 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
 
 
 
+def test_native_app_uses_local_management_entrypoint_without_public_line(tmp_path):
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\nprintf '%s\n' \"$@\"\n")
+    python.chmod(0o700)
+    launcher = tmp_path / "union-runtime"
+    launcher.write_text((LINUX / "bin/union-runtime").read_text().replace(
+        "python=/opt/union/current/runtime/bin/python3", f'python="{python}"',
+    ))
+    result = subprocess.run(
+        ["bash", str(launcher), "app"],
+        env={"PATH": os.environ["PATH"], "CREDENTIALS_DIRECTORY": str(tmp_path), "APP_ENV": "production"},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "-m", "uvicorn", "api.nas_apps:management_app", "--factory",
+        "--host", "127.0.0.1", "--port", "8000", "--no-access-log",
+    ]
+
+
 def test_native_worker_launches_only_private_api_workers(tmp_path):
     credentials = tmp_path / "credentials"
     credentials.mkdir()
