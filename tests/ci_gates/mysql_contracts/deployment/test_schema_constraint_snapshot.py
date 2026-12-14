@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 from uuid import uuid4
 
-from scripts.migrate_preserved_database_additive_schema import DatabaseConfig, _schema_snapshot
+from scripts.migrate_preserved_database_additive_schema import (
+    DatabaseConfig,
+    _schema_snapshot,
+)
 
 
 def test_schema_snapshot_keeps_constraint_evidence() -> None:
