@@ -37,7 +37,7 @@ import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaish
 import { AccountingParametersCard } from './AccountingParametersCard';
 import { UnsettledAccountingAdjustment, type AdjustmentStatus } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
-import { accountingPricingClient, casePricingReadError, type CasePricing, type UnsettledAdjustment } from '../api/client_finance/accounting_pricing_client';
+import { accountingPricingClient, casePricingReadError, type CasePricing } from '../api/client_finance/accounting_pricing_client';
 import {formatAccountingReasonForUser,isStaffSettlementReason,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
