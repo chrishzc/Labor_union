@@ -2,6 +2,7 @@
 import json
 from collections import defaultdict
 
+from infrastructure.mysql.formal_payroll_schedule import formal_payroll_evidence_sql
 from infrastructure.mysql.order_terms_read_model import (
     resolve_payroll_assignment_ancestry,
 )
@@ -17,12 +18,7 @@ from subsystems.finance_import.staff_case_settlement import (
 
 _ROSTERS = (
     "SELECT o.case_no,o.status,o.actual_start_date,agg.effective_generation_id,"
-    "g.status='effective' AS generation_valid,("
-    "EXISTS(SELECT 1 FROM case_staff_assignments a WHERE a.case_no=o.case_no "
-    "AND a.generation_id=agg.effective_generation_id AND a.status IN ('planned','active','completed')) OR "
-    "EXISTS(SELECT 1 FROM scheduling_command_receipts r WHERE r.case_no=o.case_no "
-    "AND r.resulting_generation_id=agg.effective_generation_id)"
-    ") AS formal "
+    f"g.status='effective' AS generation_valid,{formal_payroll_evidence_sql()} AS formal "
     "FROM orders o LEFT JOIN scheduling_aggregates agg ON agg.case_no=o.case_no "
     "LEFT JOIN scheduling_generations g ON g.case_no=o.case_no AND g.id=agg.effective_generation_id "
     "WHERE o.case_no IN ({cases})"
