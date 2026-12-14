@@ -38,7 +38,7 @@ import { AccountingParametersCard } from './AccountingParametersCard';
 import { UnsettledAccountingAdjustment } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, casePricingReadError, type CasePricing, type UnsettledAdjustment } from '../api/client_finance/accounting_pricing_client';
-import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
@@ -780,6 +780,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  if(!initialCase)return <p>請從案件清單選擇案件。</p>;
  const planEvent = data?.subsidy_plan?.events.at(-1);
  const fullSubsidy = data?.full_subsidy === true || data?.full_subsidy_eligibility === true;
+ const noSubsidy = data?.subsidy_ntd === 0 && !fullSubsidy
+  && !data.scheme_conflict && !data.scheme_pending_reason && !data.subsidy_pending_reason
+  && noSubsidyRequired(data.collection_progress);
  const confirmationEvidenceChanged = Boolean(planEvent && (
   data?.scheme_conflict || data?.scheme_pending_reason
  ));
@@ -788,8 +791,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const projection = data?.scheme;
  const hasFormalSelection = projection === 'direct' ? directArrangement
    : planEvent?.scheme === projection;
- const selected = hasFormalSelection && !data?.scheme_conflict
+ const selected = !noSubsidy && hasFormalSelection && !data?.scheme_conflict
    && (projection === 'split' || projection === 'advance' || projection === 'direct') ? projection : undefined;
+ const schemeLabel = selected
+  ? (data?.full_subsidy && selected !== 'advance' ? fullSubsidyPlanLabels[selected] : subsidyPlanLabels[selected])
+  : '補助方案待確認';
+ const noSubsidyLabel = state.order?.identity_status === '非市民'
+  ? '非市民・無政府補助（不需設定補助方案）'
+  : '無政府補助（不需設定補助方案）';
  const schemeSource = selected === 'direct' ? '人工確認'
    : !selected || planEvent?.scheme !== selected ? null
    : planEvent.source === 'receipt' ? '依正式客戶實收確認方案'
@@ -883,7 +892,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const subsidyPlanVersion = data?.subsidy_plan?.version ?? 0;
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
+ const subsidyRefundPending = !noSubsidy && (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
  const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
   || orderStatus === '歷史訂單－帳務完成';
  const allocatedSubsidy = staffSubsidyPortions.reduce((sum, {portion}) => sum + portion.amount_ntd, 0);
@@ -1265,21 +1274,21 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
     <div className="finance-compact-plan">
       <div className="finance-plan-summary-line">
         <small>本案補助 {data.subsidy_ntd == null ? '金額待確認' : money(data.subsidy_ntd)}</small>
-        <strong>{selected ? (data.full_subsidy && selected !== 'advance' ? fullSubsidyPlanLabels[selected] : subsidyPlanLabels[selected]) : '補助方案待確認'}</strong>
+        <strong>{noSubsidy ? noSubsidyLabel : schemeLabel}</strong>
         {selected && <p className="finance-plan-target">{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
         {data.scheme_pending_reason && <p role="status">{formatAccountingReasonForUser(data.scheme_pending_reason)}</p>}
         {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
         {data.subsidy_pending_reason && <p>{formatAccountingReasonForUser(data.subsidy_pending_reason)}</p>}
         {unpaidRefundAmount != null && <p role="status">未出款補助退款 {money(unpaidRefundAmount)} 與最新補助 {money(data.subsidy_ntd)} 不同，請開啟補助方案預檢並確認是否更新。</p>}
       </div>
-      <div className="finance-plan-summary-actions">
+      {!noSubsidy && <div className="finance-plan-summary-actions">
       {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
         onClick={onOpenGovernmentList}>前往政府補助清單 →</button>}
       <button type="button" className="finance-btn-primary" disabled={!data.subsidy_plan || !!state.loading}
         onClick={() => open('plan')}>
         {planConfirmed ? '修改補助方案' : '設定補助方案'}
       </button>
-      </div>
+      </div>}
     </div>
     {showUnassignedSubsidyEstimate && <div aria-label="政府補助款預估">
       <strong>政府補助款預估 {money(data.subsidy_ntd)}</strong><small>補助歸屬待確認</small>
@@ -1444,7 +1453,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  </div></details>
 
 
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} unpaidRefundChanged={unpaidRefundAmount != null} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&!noSubsidy&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} unpaidRefundChanged={unpaidRefundAmount != null} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }

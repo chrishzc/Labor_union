@@ -79,6 +79,7 @@ class _Recovery(BaseModel):
 class _StaffTotal(BaseModel):
     total_ntd: int | None
     missing_projection: int
+    has_subsidy_installments: bool = False
 
 
 class _Party(BaseModel):
@@ -188,7 +189,9 @@ _UNALLOCATED_CASH_SQL = (
 _STAFF_TOTAL_SQL = (
     "SELECT {group_case}SUM({amount}) AS total_ntd,COALESCE(SUM(p.net_paid_ntd IS NULL AND EXISTS("
     "SELECT 1 FROM staff_payout_obligation_links link JOIN staff_payout_events event ON event.id=link.payout_event_id "
-    "WHERE link.obligation_identity=o.obligation_identity)),0) AS missing_projection "
+    "WHERE link.obligation_identity=o.obligation_identity)),0) AS missing_projection,"
+    "COALESCE(MAX(EXISTS(SELECT 1 FROM staff_obligation_installments i "
+    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy' AND i.amount_ntd>0)),0) AS has_subsidy_installments "
     "FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
     "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
     "WHERE o.case_no{case_filter} AND o.direction='payable_to_staff' AND o.status<>'cancelled' AND {selectable}{group_by}"
@@ -357,7 +360,7 @@ def _has_client_cash(connection: _CursorConnection, case_no: str) -> bool:
         return cursor.fetchone() is not None
 
 
-def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int | None, str | None]:
+def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int | None, str | None, bool]:
     amount = effective_staff_obligation_amount("o")
     selectable = selectable_staff_obligation("o")
     with connection.cursor() as cursor:
@@ -380,13 +383,13 @@ def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int
 
 def _assemble_staff_total(
     aggregate: _StaffTotal, overages: tuple[_Amount, ...], parties: tuple[str, ...],
-) -> tuple[int | None, str | None]:
+) -> tuple[int | None, str | None, bool]:
     if aggregate.missing_projection:
         raise ValueError("staff_payment_projection_missing")
     total = aggregate.total_ntd
     if overages:
         total = (total or 0) + sum(item.amount_ntd for item in overages)
-    return total, "、".join(dict.fromkeys(parties)) or None
+    return total, "、".join(dict.fromkeys(parties)) or None, aggregate.has_subsidy_installments
 
 
 def _query_evidence(connection: _CursorConnection, case_no: str) -> ReconciledSubsidyEvidence:
@@ -496,7 +499,7 @@ def _has_cancellation_settlement(connection: _CursorConnection, case_no: str) ->
 def query_case_list_accounting(connection: _CursorConnection, case_no: str, order_status: str) -> CaseListSource:
     """Read the list facts within the caller's read-only snapshot."""
     client_items = _query_client_items(connection, case_no)
-    staff_total, parties = _query_staff_total(connection, case_no)
+    staff_total, parties, has_staff_subsidy_installments = _query_staff_total(connection, case_no)
     state = MySqlAccountingWorkspaceState(connection)
     terms = query_case_payment_terms(connection, case_no)
     plan = state.subsidy_plan(case_no)
@@ -509,6 +512,7 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         gross_total=gross_total,
         evidence=_query_evidence(connection, case_no),
         arrangement=state.arrangement(case_no), plan=plan,
+        has_staff_subsidy_installments=has_staff_subsidy_installments,
     )
     projection = _CaseListProjection(client_items, staff_total, parties, terms, gross_total, collection)
     mismatch = projection.historical_mismatch() and not _has_cancellation_settlement(connection, case_no)
@@ -767,7 +771,7 @@ def _query_case_list_chunk(
                 project_case_obligation_balances(case_no, _balance_facts(case_no, obligation_rows), receipts[case_no]),
             )
             step = "case_list_staff_payables_unavailable"
-            staff_total, staff_names = _assemble_staff_total(
+            staff_total, staff_names, has_staff_subsidy_installments = _assemble_staff_total(
                 _StaffTotal.model_validate(totals[case_no][0]) if totals[case_no] else _StaffTotal(
                     total_ntd=None, missing_projection=0,
                 ),
@@ -793,6 +797,7 @@ def _query_case_list_chunk(
                 items, case_terms, has_client_cash=case_no in cash, staff_total=staff_total,
                 subsidy=subsidy, gross_total=gross_total, evidence=evidence, arrangement=arrangement, plan=plan,
                 subsidy_amount_manual=subsidy_detail.manually_controlled,
+                has_staff_subsidy_installments=has_staff_subsidy_installments,
             )
             projection = _CaseListProjection(items, staff_total, staff_names, case_terms, gross_total, collection)
             if projection.historical_mismatch():

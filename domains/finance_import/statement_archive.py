@@ -142,6 +142,7 @@ class CollectionProgress:
     remaining_ntd: int | None = None
     due_date: str | None = None
     customer_subsidy_cleared: bool = False
+    no_subsidy_required: bool = False
 
 
 def current_collection_progress(sources: tuple[CollectionStageSource, ...], *, historical: bool = False) -> CollectionProgress:

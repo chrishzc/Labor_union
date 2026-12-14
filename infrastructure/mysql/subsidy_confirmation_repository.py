@@ -708,6 +708,15 @@ def preview_manual_subsidy_plan(
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
+    progress = getattr(case, "collection_progress", None)
+    if progress is not None and progress.no_subsidy_required:
+        blocker = "subsidy_plan_not_required"
+        return SubsidyPlanPreview(
+            case_no, scheme, version, case.subsidy_ntd, case.staff_receivable_ntd, True,
+            (), blocker, fingerprint_payload({
+                "case": case_no, "scheme": scheme, "version": version, "subsidy": case.subsidy_ntd, "blocker": blocker,
+            }),
+        )
     from domains.finance_import.statement_archive import proves_historical_full_customer_advance
 
     evidence = getattr(case, 'reconciled_subsidy_evidence', None)
@@ -787,11 +796,20 @@ def preview_manual_subsidy_plan(
             if scheme == 'split'
             else None
         )
+        zero_subsidy_review = getattr(case, "scheme_pending_reason", None) == "zero_subsidy_funding_conflict"
+        # A wholly unpaid, already-established advance refund may be reduced to
+        # zero by its existing owner. Do not turn other zero-subsidy anomalies
+        # into new scheme events or make previously issued cash look unpaid.
+        can_reduce_to_zero = (
+            zero_subsidy_review and case.subsidy_ntd == 0
+            and not (evidence and evidence.government_received)
+            and not any(item.subsidy_covered_ntd > 0 for item in case.client_items)
+        )
         if (allow_unpaid_refund_adjustment and scheme == previous_scheme == 'advance'
                 and not blocker and not only and not getattr(case, 'historical_stages', False)
                 and getattr(case, 'historical_marker', None) is None
                 and not getattr(getattr(case, 'arrangement', None), 'direct_confirmed', False)
-                and case.scheme == 'advance' and not case.scheme_conflict
+                and ((case.scheme == 'advance' and not case.scheme_conflict) or can_reduce_to_zero)
                 and case.subsidy_pending_reason is None
                 and not has_staff_subsidy_portions
                 and not any((getattr(case, 'cash_by_flow', None) or {}).get(flow, 0) > 0 for flow in ('PT', 'RT'))
@@ -816,6 +834,8 @@ def preview_manual_subsidy_plan(
                                               existing['due_date'].isoformat()),)
                 refund_adjustment_event_id = int(existing['current_event_id'])
                 original_unpaid_refund_ntd = int(existing['nominal'])
+        if zero_subsidy_review and refund_adjustment_event_id is None:
+            blocker = blocker or "zero_subsidy_funding_conflict"
         if refund_adjustment_event_id is None and not blocker and not bank_candidate and _subsidy_plan_freeze_state(
             cast(DictCursor, cursor), case_no, handoff_reason, lock=for_update,
             previous_scheme=previous_scheme, scheme=scheme,
@@ -933,6 +953,10 @@ def persist_previewed_staff_installments(cursor: Cursor, preview: SubsidyPlanPre
 
 def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, actor: str, key: str) -> None:
     from shared_kernel.identities import ActorContext
+    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+
+    if preview.blocker in {"subsidy_plan_not_required", "zero_subsidy_funding_conflict"}:
+        raise ArrangementNotReady(preview.blocker)
     if preview.refund_adjustment_event_id is not None:
         from infrastructure.mysql.client_difference_repository import correct_unpaid_subsidy_return
 

@@ -89,6 +89,39 @@ describe('original finance case list with the backend page', () => {
     expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
   });
 
+  it('顯示零補助案件結清與未繳期別，但仍呈現異常補助核對', async () => {
+    const data = result(['ZERO-PAID', 'ZERO-UNPAID', 'ZERO-REVIEW'], 3, null);
+    const [paid, unpaid, conflict] = data.items;
+    for (const item of data.items) {
+      item.order.identity_status = '非市民';
+      item.accounting!.case_total_ntd = 500;
+    }
+    paid.accounting = {...paid.accounting!, ongoing_completed: true, collection_progress: {
+      stage: 'settled', no_subsidy_required: true, sources_complete: true,
+      expected_ntd: null, received_ntd: null, remaining_ntd: 0, due_date: null,
+    }};
+    unpaid.accounting!.collection_progress = {...unpaid.accounting!.collection_progress!, no_subsidy_required: true};
+    conflict.accounting = {...conflict.accounting!, scheme_pending_reason: 'zero_subsidy_funding_conflict',
+      collection_progress: {...paid.accounting.collection_progress!, stage: 'scheme', no_subsidy_required: false},
+    };
+    // Like a real API response, the payload must pass the strict schema before rendering.
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+
+    const row = async (name: string) => within((await screen.findByRole('button', {name})).closest('tr')!);
+    const paidRow = await row('ZERO-PAID');
+    expect(paidRow.getByText('已結清')).toBeVisible();
+    expect(paidRow.getByText('客戶自備款已結清 · 無補助')).toBeVisible();
+    expect(paidRow.queryByText(/待設定補助方案|方案已設定/)).not.toBeInTheDocument();
+    const unpaidRow = await row('ZERO-UNPAID');
+    expect(unpaidRow.getByText(/第一期 ·/)).toBeVisible();
+    expect(unpaidRow.getByText('待收 NT$ 400')).toBeVisible();
+    const conflictRow = await row('ZERO-REVIEW');
+    expect(conflictRow.getByText('補助紀錄待核對')).toBeVisible();
+    expect(conflictRow.getByText(/仍有補助紀錄/)).toBeVisible();
+    expect(conflictRow.queryByText('已結清')).not.toBeInTheDocument();
+  });
+
   it('shares one server-side status filter between the quick buttons and select, resetting pagination', async () => {
     const keys = Array.from({ length: 21 }, (_, index) => `CASE-${String(index + 1).padStart(3, '0')}`);
     const read = vi.spyOn(financeAccountingClient, 'queryCaseList').mockImplementation(async request => {

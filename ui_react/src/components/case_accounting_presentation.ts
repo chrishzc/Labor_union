@@ -3,7 +3,13 @@ import type {CaseAccounting} from '../api/finance_import/finance_accounting_clie
 export const fullSubsidyPlanLabels = { split: '方案 1（補助款給月嫂）', direct: '方案 3（政府直撥給月嫂）' };
 export const fullSubsidyDirectTarget = '政府將補助直接撥給月嫂';
 
+export function noSubsidyRequired(progress: CaseAccounting['collection_progress']): boolean {
+ return progress?.no_subsidy_required === true;
+}
+
 const accountingReasons: Record<string,string> = {
+ zero_subsidy_funding_conflict: '本案補助金額為零，但仍有補助紀錄，請核對原付款、退款或分期。',
+ subsidy_plan_not_required: '本案無政府補助，不需設定補助方案。',
  subsidy_coverage_stage_ambiguous: '本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。',
  subsidy_case_total_unknown: '缺少本案正式總額，補助方案待確認。',
  subsidy_amount_unknown: '缺少本案正式補助金額，補助方案待確認。',

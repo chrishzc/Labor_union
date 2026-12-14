@@ -301,13 +301,14 @@ class SubsidyPlanApplyView(_StrictModel):
 class CollectionProgressView(_StrictModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
-    stage: Literal["deposit", "first", "second", "scheme"]
+    stage: Literal["deposit", "first", "second", "scheme", "settled"]
     sources_complete: bool
     expected_ntd: int | None = None
     received_ntd: int | None = None
     remaining_ntd: int | None = None
     due_date: str | None = None
     customer_subsidy_cleared: bool = False
+    no_subsidy_required: bool = False
 
 
 class CaseCancellationSettlementView(_StrictModel):
