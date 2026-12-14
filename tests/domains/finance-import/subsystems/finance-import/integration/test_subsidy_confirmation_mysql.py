@@ -1925,6 +1925,9 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
 ])
 def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, monkeypatch, last_source, multi_stage, ambiguous, historical):
     """22A split: original self-pay plus verified subsidy payout can settle without government cash."""
+    import hashlib
+    import json
+
     from domains.government_subsidy.period_reconciliation import SubsidyPeriod, SubsidyPeriodLine
     from infrastructure.mysql.client_receipt_reconciliation_repository import (
         ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
