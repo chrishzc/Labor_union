@@ -29,3 +29,36 @@ def valid_allocation_entry_sql(entry: str, original: str) -> str:
         f"({original}.case_no={entry}.case_no "
         f"AND ({entry}.entry_type,{original}.entry_type) IN ({pairs})))"
     )
+
+
+def current_stage_receipt_total(cursor, case_no, obligation_identity, settlement_identity, *, suffix):
+    """Return notification evidence only while the exact stage receipt remains current."""
+    cursor.execute(
+        "SELECT l.id,l.entry_type,l.reconciliation_reference,l.reversal_of_entry_id,x.amount_ntd "
+        "FROM client_ledger_obligation_allocations x JOIN client_ledger_entries l ON l.id=x.ledger_entry_id "
+        "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
+        "WHERE x.obligation_identity=%s AND l.case_no=%s AND l.entry_type IN ('receipt','refund','reversal','refund_reversal') "
+        f"AND {valid_allocation_entry_sql('l', 'base')} ORDER BY l.id" + suffix,
+        (obligation_identity, case_no),
+    )
+    ledger = cursor.fetchall()
+    receipts = [row for row in ledger if row["entry_type"] == "receipt"
+                and row["reconciliation_reference"] == settlement_identity]
+    if not receipts:
+        return None
+    ids = tuple(row["id"] for row in receipts)
+    # Historic reversals may refer to the receipt without a second allocation.
+    # That invalidates its notification, but is not authority to invent a split.
+    cursor.execute(
+        "SELECT id FROM client_ledger_entries WHERE reversal_of_entry_id IN ("
+        + ",".join("%s" for _ in ids) + ") AND case_no=%s AND entry_type='reversal' LIMIT 1" + suffix,
+        (*ids, case_no),
+    )
+    if cursor.fetchone() is not None:
+        return None
+    received = sum(int(row["amount_ntd"]) for row in receipts)
+    net = sum(
+        int(row["amount_ntd"]) * (-1 if row["entry_type"] in ("refund", "reversal") else 1)
+        for row in ledger
+    )
+    return received, net
