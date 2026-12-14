@@ -94,6 +94,28 @@ if ! wizard; then
   sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
     mysql.service redis-server@main.service redis-server@registration.service \
     union-app.service union-worker.service union-reg-verifier.service union-reg-intake.service
+  sudo python3 - <<'DIAGNOSTICS'
+from pathlib import Path
+import re
+import subprocess
+
+units = [
+    "union-app.service", "union-worker.service", "union-reg-intake.service",
+    "union-reg-verifier.service", "redis-server@main.service", "redis-server@registration.service",
+]
+secrets = Path("/etc/union/secrets")
+values = [path.read_text().strip() for path in secrets.glob("*") if path.is_file()]
+for unit in units:
+    output = subprocess.run(
+        ["journalctl", "--no-pager", "-b", "-u", unit, "-n", "45", "-o", "cat"],
+        check=False, capture_output=True, text=True, timeout=5,
+    ).stdout
+    for value in values:
+        if value:
+            output = output.replace(value, "<redacted>")
+    output = re.sub(r"(?i)(password|secret|token|authorization)\s*[=:]\s*\S+", r"\1=<redacted>", output)
+    print(f"Service diagnostics: {unit}\n{output}", flush=True)
+DIAGNOSTICS
   exit 1
 fi
 /opt/union/current/runtime/bin/python3 -V
@@ -106,6 +128,7 @@ for unit in mysql.service redis-server@main.service redis-server@registration.se
   sudo systemctl is-enabled --quiet "$unit"
   sudo systemctl is-active --quiet "$unit"
 done
+test "$(sudo systemctl show union-worker.service -p NRestarts --value)" = 0
 sudo python3 - <<'PY'
 import sys
 sys.path.insert(0, '/opt/union/current/deploy/linux')

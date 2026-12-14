@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+from time import monotonic, sleep
 
 import pytest
 
@@ -69,6 +70,50 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "DB_" not in worker_env and "TOTP" not in worker_env and "HMAC" not in worker_env
     assert all(value.decode() not in worker_env for value in secret_values.values())
 
+
+
+def test_native_worker_launches_only_private_api_workers(tmp_path):
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "internal-shared-key").write_text("x" * 43)
+    launch_log = tmp_path / "launches"
+    launch_log.mkdir()
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/bash\n"
+        'touch "$LAUNCH_LOG/$2"\n'
+        'while true; do sleep 0.1; done\n'
+    )
+    python.chmod(0o700)
+    launcher = tmp_path / "union-runtime"
+    launcher.write_text((LINUX / "bin/union-runtime").read_text().replace(
+        "python=/opt/union/current/runtime/bin/python3", f'python="{python}"',
+    ))
+    environment = {
+        "PATH": os.environ["PATH"],
+        "CREDENTIALS_DIRECTORY": str(credentials),
+        "LAUNCH_LOG": str(launch_log),
+    }
+    trace = tmp_path / "trace"
+    with trace.open("w") as diagnostics:
+        process = subprocess.Popen(
+            ["bash", "-x", str(launcher), "worker"], env=environment, stderr=diagnostics,
+        )
+        try:
+            expected = {"scripts.run_durable_job_worker", "scripts.run_service_monitor", "scripts.run_incident_worker"}
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                names = {path.name for path in launch_log.iterdir()}
+                waits = re.findall(r"^\+ wait -n(.*)$", trace.read_text(), re.MULTILINE)
+                if names.issuperset(expected) and waits:
+                    break
+                sleep(0.02)
+            assert names == expected
+            assert waits and len(waits[0].split()) == len(expected)
+            assert process.poll() is None
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 @pytest.mark.parametrize("inject", [

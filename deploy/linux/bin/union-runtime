@@ -24,7 +24,9 @@ case "${1:-}" in
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT
-    for module in run_durable_job_worker run_service_monitor run_incident_worker run_order_auto_completion_scheduler; do
+    # The durable private API cycle already dispatches due order completion.
+    # The standalone development scheduler opens MySQL directly.
+    for module in run_durable_job_worker run_service_monitor run_incident_worker; do
       "$python" -m "scripts.$module" &
       owned+=("$!")
     done
