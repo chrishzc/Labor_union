@@ -288,6 +288,7 @@ class SubsidyPlanPreviewView(_StrictModel):
     blocker: str | None
     preview_fingerprint: str = Field(json_schema_extra={"pattern": r"^[0-9a-f]{64}$"})
     manual_adjustment_reminder: str | None = None
+    original_unpaid_refund_ntd: ExactNtd | None = None
 
 
 class SubsidyPlanApplyView(_StrictModel):

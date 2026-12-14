@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
+import { accountingPricingClient, casePricingReadError, type CasePricing } from '../api/client_finance/accounting_pricing_client';
 import './AccountingParameters.css';
 
 interface AccountingParametersCardProps {
@@ -15,7 +15,8 @@ interface AccountingParametersCardProps {
   customerAmountNtd?: number | bigint | null;
   staffAmountNtd?: number | bigint | null;
   caseTotalNtd?: number | bigint | null;
-  disabled?: boolean;
+  pricingError?: string;
+  onRetryPricing?: () => void;
 }
 
 export const AccountingParametersCard: React.FC<AccountingParametersCardProps> = ({
@@ -26,27 +27,31 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   customerAmountNtd,
   staffAmountNtd,
   caseTotalNtd,
+  pricingError,
+  onRetryPricing,
 }) => {
-  const [pricing, setPricing] = useState<CasePricing | null>(propPricing ?? null);
+  const [lookup, setLookup] = useState<{ caseNo: string; pricing?: CasePricing; error?: string }>();
+  const [retryVersion, setRetryVersion] = useState(0);
+  const managed = propPricing !== undefined || pricingError !== undefined || onRetryPricing !== undefined;
+  const currentLookup = lookup?.caseNo === caseNo ? lookup : undefined;
+  const pricing = managed ? propPricing : currentLookup?.pricing;
+  const error = managed ? pricingError : currentLookup?.error;
 
   useEffect(() => {
-    if (propPricing) {
-      setPricing(propPricing);
-      return;
-    }
-    if (!caseNo) return;
-    setPricing(null);
+    if (managed || !caseNo) return;
     let active = true;
     void accountingPricingClient
       .queryCase(caseNo)
       .then((res) => {
-        if (active) setPricing(res);
+        if (active) setLookup({ caseNo, pricing: res });
       })
-      .catch(() => {});
+      .catch((cause: unknown) => {
+        if (active) setLookup({ caseNo, error: casePricingReadError(cause) });
+      });
     return () => {
       active = false;
     };
-  }, [caseNo, propPricing]);
+  }, [caseNo, managed, retryVersion]);
   const isTwins = multiBirthCount === '雙胞胎';
   const identityName = pricing?.terms.identity_name ?? '待確認';
   const subsidyHours = pricing?.terms.subsidy_hours;
@@ -64,7 +69,7 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
   const displayIncome = pricing?.impact.union_income_amount ?? null;
   const displayStaffAmount = staffAmountNtd ?? pricing?.impact.staff_total_amount ?? null;
   const formatAmount = (amount: number | bigint | null, isEstimate = false): string =>
-    amount == null ? 'NT$ 0（來源缺失）' : isEstimate ? `NT$ ${amount.toLocaleString('zh-TW')}（估計）` : `NT$ ${amount.toLocaleString('zh-TW')}`;
+    amount == null ? '未取得' : isEstimate ? `NT$ ${amount.toLocaleString('zh-TW')}（估計）` : `NT$ ${amount.toLocaleString('zh-TW')}`;
 
   return (
     <div className="accounting-params-card" aria-label="帳務計價依據與核心參數">
@@ -75,7 +80,15 @@ export const AccountingParametersCard: React.FC<AccountingParametersCardProps> =
         </div>
       </div>
 
-      {!pricing && <p role="status">計價依據待確認，既有應繳／應付金額仍依正式帳務來源顯示。</p>}
+      {error
+        ? <div role="alert">
+            <p>{error} 既有應繳／應付金額仍依正式帳務來源顯示。</p>
+            <button type="button" className="finance-btn-secondary" onClick={onRetryPricing ?? (() => {
+              setLookup(undefined);
+              setRetryVersion((value) => value + 1);
+            })}>重新查詢計價資料</button>
+          </div>
+        : !pricing && <p role="status">計價依據待確認，既有應繳／應付金額仍依正式帳務來源顯示。</p>}
 
       <div className="accounting-params-grid">
         {/* 胎數類別 */}

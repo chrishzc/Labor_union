@@ -47,11 +47,24 @@ def load_frozen_holiday_amounts(cursor: DictCursor, case_no: str, *, lock: bool 
 
 
 
+_EXPLICIT_BASELINE_MATCH_SQL = (
+    "(receipt.command_family='unsettled-accounting-adjustment/v1' AND EXISTS("
+    "SELECT 1 FROM scheduling_aggregates explicit_schedule "
+    "WHERE BINARY explicit_schedule.case_no=BINARY result.case_no "
+    "AND explicit_schedule.aggregate_version=JSON_EXTRACT(receipt.result_snapshot,'$.frozen_schedule_version')) "
+    "AND JSON_LENGTH(receipt.result_snapshot,'$.holiday_default_facts') > 0 "
+    "AND NOT EXISTS(SELECT 1 FROM JSON_TABLE(receipt.result_snapshot,'$.holiday_default_facts[*]' "
+    "COLUMNS(service_day DATE PATH '$[0]', double_pay INT PATH '$[1]')) confirmed_day "
+    "LEFT JOIN holidays h ON h.holiday_date=confirmed_day.service_day "
+    "WHERE confirmed_day.double_pay<>COALESCE(h.is_double_pay_default,0)))"
+)
+
+
 def load_frozen_holiday_case_total(
     cursor: DictCursor, case_no: str, *, shortening: ServiceShorteningPricingBasis | None = None,
 ) -> int | None:
     predicates = [
-        "receipt.command_family=%s",
+        "(receipt.command_family=%s OR " + _EXPLICIT_BASELINE_MATCH_SQL + ")",
         "BINARY result.case_no=BINARY %s",
         "JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_no')))='STRING'",
         "JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_total_amount')))<>'NULL'",
@@ -113,7 +126,7 @@ def load_frozen_holiday_case_totals_batch(
             "FROM admin_command_receipts receipt "
             "STRAIGHT_JOIN JSON_TABLE(receipt.result_snapshot,'$.case_results[*]' "
             "COLUMNS(ordinal FOR ORDINALITY,case_no VARCHAR(50) PATH '$.case_no')) result ON TRUE "
-            "WHERE receipt.command_family='scheduling_holiday_maintenance/v2' "
+            "WHERE (receipt.command_family='scheduling_holiday_maintenance/v2' OR " + _EXPLICIT_BASELINE_MATCH_SQL + ") "
             f"AND BINARY result.case_no IN ({marks}) "
             "AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,'].case_no')))='STRING' "
             "AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,CONCAT('$.case_results[',result.ordinal-1,"

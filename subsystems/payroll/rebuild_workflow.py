@@ -147,6 +147,7 @@ class PayrollRebuildPersistence:
     receipt: PayrollRebuildReceipt
     created_assignments_only: bool = False
     synchronize_funding: bool = True
+    synchronize_due_date: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,15 +389,18 @@ class PayrollRebuildWorkflow:
         created_assignments_only: bool = False,
         backfill_result: CompletedPayrollBackfillResult | None = None,
         synchronize_funding: bool = True,
+        synchronize_due_date: bool = True,
+        reason: str = _SOURCE_SYNC_REASON,
     ) -> None:
         request = PayrollRebuildRequest(case_no, ExpectedVersion(preview.payroll_version), preview.fingerprint,
-            key, actor, _SOURCE_SYNC_REASON, correlation_id)
+            key, actor, reason, correlation_id)
         command = _command_fingerprint(request)
         replay = self._find_replay(request, command)
         if replay is None:
             self._persist(
                 request, preview, command, replace(_receipt(request, preview), backfill_result=backfill_result),
                 created_assignments_only=created_assignments_only, synchronize_funding=synchronize_funding,
+                synchronize_due_date=synchronize_due_date,
             )
 
     def _find_replay(self, request, command_fingerprint):
@@ -422,11 +426,12 @@ class PayrollRebuildWorkflow:
         return preview
 
     def _persist(self, request, preview, command_fingerprint, receipt, *,
-                 created_assignments_only=False, synchronize_funding=True) -> None:
+                 created_assignments_only=False, synchronize_funding=True, synchronize_due_date=True) -> None:
         if created_assignments_only and any(action.action is not StaffObligationActionKind.CREATE for action in preview.actions):
             raise ValueError("payroll_backfill_may_only_create")
         self._repository.persist_rebuild(PayrollRebuildPersistence(
             request, preview, command_fingerprint, receipt, created_assignments_only, synchronize_funding,
+            synchronize_due_date,
         ))
 
 

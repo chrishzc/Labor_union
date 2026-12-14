@@ -172,6 +172,7 @@ def synchronize_historical_payroll(
     connection, case_no, *, dry_run=False, actor=None,
     _backfill_scope: tuple[int | None, int | None] | None = None,
     _durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    _include_review_sources: bool = False,
 ) -> dict[str, Any]:
     """Borrow the caller's transaction. The order lock serializes first establishment."""
     with connection.cursor() as cursor:
@@ -263,11 +264,13 @@ def synchronize_historical_payroll(
                 missing_only=only_create is not None,
                 correction=correction[0] if correction is not None else None,
                 durable_backfill_identity=_durable_backfill_identity,
+                include_review_sources=_include_review_sources,
             )
         return _synchronize_multiple_assignments(
             connection, cursor, case_no, order, assignments, existing, dry_run=dry_run, actor=actor,
             only_create=only_create, backfill_issue=backfill_issue,
             durable_backfill_identity=_durable_backfill_identity,
+            include_review_sources=_include_review_sources,
         )
 
 
@@ -275,6 +278,7 @@ def _synchronize_single_assignment(
     connection, cursor, case_no, order, assignment, existing, *, dry_run, actor, missing_only=False,
     correction: HistoricalAssignmentServiceFact | None = None,
     durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    include_review_sources: bool = False,
 ):
     assignment_id = assignment.get("id")
     staff_id = assignment.get("staff_id")
@@ -365,6 +369,9 @@ def _synchronize_single_assignment(
         amount_ntd=effective_amount.amount,
         funding=funding,
     )
+    if include_review_sources:
+        result.update(service_days=days, service_hours=float(payroll.assignments[0].actual_hours),
+                      proposed_ntd=payroll.total_payable.amount)
     if dry_run:
         return result
 
@@ -419,6 +426,7 @@ def _synchronize_multiple_assignments(
     only_create: frozenset[int] | None = None,
     backfill_issue: str | None = None,
     durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    include_review_sources: bool = False,
 ):
     existing_by_assignment: dict[int, list[dict[str, Any]]] = {}
     orphans: list[dict[str, Any]] = []
@@ -658,14 +666,20 @@ def _synchronize_multiple_assignments(
             items.append(_original_sync_outcome(original, _already_synced_pending(funding)))
             continue
         planned.append(replace(outcome, action=replace(outcome.action, due_date=funding.due_date)))
-        items.append(_single_sync_outcome(
+        item = _single_sync_outcome(
             action_name="updated" if original else "created",
             assignment_id=outcome.assignment_id,
             staff_id=outcome.staff_id,
             obligation_identity=outcome.action.obligation_identity,
             amount_ntd=outcome.effective_amount.amount,
             funding=funding,
-        ))
+        )
+        if include_review_sources:
+            fact = outcome.service_fact
+            item.update(service_days=fact.actual_service_days,
+                        service_hours=float(fact.actual_service_hours or fact.actual_service_days * service_hours),
+                        proposed_ntd=outcome.action.after_amount.amount if original is None else None)
+        items.append(item)
 
     for row in orphans:
         items.append({

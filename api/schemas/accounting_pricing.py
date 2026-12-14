@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from domains.client_finance.pricing_policy import (
     CasePricingTerms,
@@ -122,6 +122,55 @@ class CasePricingPreviewBody(PricingModel):
 class CasePricingApplyBody(CasePricingPreviewBody):
     preview_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     reason: str = Field(default="", max_length=500)
+
+
+class UnsettledAdjustmentApplyBody(PricingModel):
+    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("unsettled_adjustment_reason_required")
+        return value.strip()
+
+
+class UnsettledAdjustmentAmountRow(PricingModel):
+    obligation_identity: str
+    before_ntd: int
+    after_ntd: int | None
+    paid_ntd: int
+    remaining_before_ntd: int | None
+    remaining_after_ntd: int | None
+
+
+class UnsettledClientAdjustmentRow(UnsettledAdjustmentAmountRow):
+    after_ntd: int
+    payment_stage: str
+
+
+class UnsettledPayrollAdjustmentRow(UnsettledAdjustmentAmountRow):
+    staff_id: int
+    assignment_id: int | None = None
+    service_days: int | None = None
+    service_hours: float | None = None
+    delta_ntd: int | None = 0
+    action: Literal["unchanged", "adjust_unpaid", "create_missing", "protected"] = "unchanged"
+
+
+class UnsettledAdjustmentResponse(PricingModel):
+    status: Literal["ready", "blocked", "not_needed"]
+    reason_code: str | None
+    preview_fingerprint: str | None
+    client_before_ntd: int | None
+    client_after_ntd: int | None
+    payroll_before_ntd: int | None
+    payroll_after_ntd: int | None
+    client_paid_ntd: int | None
+    payroll_paid_ntd: int | None
+    client_rows: list[UnsettledClientAdjustmentRow] = Field(default_factory=list)
+    payroll_rows: list[UnsettledPayrollAdjustmentRow] = Field(default_factory=list)
 
 
 class HistoricalAmountUpdateView(PricingModel):

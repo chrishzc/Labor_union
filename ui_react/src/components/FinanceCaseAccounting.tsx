@@ -34,8 +34,9 @@ import { FinanceImportCorrectionForm } from './FinanceImportCorrectionForm';
 import { BankTransactionFacts } from './FinanceBankReconciliationWorkspace';
 import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { AccountingParametersCard } from './AccountingParametersCard';
+import { UnsettledAccountingAdjustment } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
-import { accountingPricingClient, type CasePricing } from '../api/client_finance/accounting_pricing_client';
+import { accountingPricingClient, casePricingReadError, type CasePricing, type UnsettledAdjustment } from '../api/client_finance/accounting_pricing_client';
 import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
@@ -654,7 +655,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const staffIdentity = useStaffIdentityLabels();
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
- const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
+ const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;pricingError?:string;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
  const[recoveryRevision,setRecoveryRevision]=useState(0);
  const[recoveries,setRecoveries]=useState<StaffRecoveryView|null>(null);
  const[recoveryError,setRecoveryError]=useState(false);
@@ -683,7 +684,19 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  useEffect(()=>{if(!initialCase||confirmedMarker?.caseNo===initialCase)return;const controller=new AbortController();void monthlyAccountingClient.marker(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted)setHistoricalMarker(value);}).catch(()=>{});return()=>controller.abort();},[initialCase,revision,confirmedMarker]);
  const[termsEditState,setTermsEditState]=useState({dirty:false,busy:false});
  const[pricingEditState,setPricingEditState]=useState({dirty:false,busy:false});
- const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy;
+ const[adjustmentBusy,setAdjustmentBusy]=useState(false);
+ const[payrollMismatchSource,setPayrollMismatchSource]=useState<{caseNo:string;revision:number}|null>(null);
+ const[payrollPreviewRequest,setPayrollPreviewRequest]=useState<{caseNo:string;sequence:number}|null>(null);
+ const[adjustmentReadySource,setAdjustmentReadySource]=useState<{caseNo:string;revision:number}|null>(null);
+ const reportAdjustmentStatus=useCallback((status:UnsettledAdjustment['status']|undefined)=>setAdjustmentReadySource(
+   old=>status==='ready'?(old?.caseNo===initialCase&&old.revision===revision?old:{caseNo:initialCase,revision})
+     :old?.caseNo===initialCase&&old.revision===revision?null:old,
+ ),[initialCase,revision]);
+ const reportPayrollMismatch=useCallback((mismatch:boolean)=>setPayrollMismatchSource(
+   old=>mismatch?(old?.caseNo===initialCase&&old.revision===revision?old:{caseNo:initialCase,revision})
+     :old?.caseNo===initialCase&&old.revision===revision?null:old,
+ ),[initialCase,revision]);
+ const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy||adjustmentBusy;
  const accountingDraft=termsEditState.dirty||pricingEditState.dirty;
  const[pendingAccountingRefresh,setPendingAccountingRefresh]=useState(false);
  const[freshBankRow,setFreshBankRow]=useState<FinanceBankTransaction|null>(null);
@@ -731,6 +744,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
     registry: registry.status === 'fulfilled' ? registry.value : undefined,
     accountView: accountView.status === 'fulfilled' ? accountView.value : undefined,
     pricing: pricing.status === 'fulfilled' ? pricing.value : undefined,
+    pricingError: pricing.status === 'rejected' ? casePricingReadError(pricing.reason) : undefined,
     loading: false,
    });
   });
@@ -825,7 +839,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const caseTotal = isEstablishedUnserved ? staffPayableTotal
   : (reportedCaseTotal ?? pricingTotal ?? 0);
  const quotedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
- const staffEstimate = data?.historical_stages ? null : isEstablishedUnserved ? staffPayableTotal : (quotedStaffAmount ?? 0);
+ const staffEstimate = isEstablishedUnserved ? staffPayableTotal : data?.historical_stages ? null : quotedStaffAmount;
+ const staffAvailability = data?.staff_accounting_availability ?? [];
+ const payrollMembersPending = staffAvailability.some(item => item.status === 'not_established');
+ const payrollSourcePending = staffAvailability.some(item => item.status === 'needs_review');
+ const payrollMismatch = payrollMismatchSource?.caseNo===initialCase && payrollMismatchSource.revision===revision;
+ const payrollNeedsReview = !isEstablishedUnserved && (payrollMembersPending || payrollSourcePending || payrollMismatch);
+ const payrollCaseHistorical = data?.historical_stages === true;
+ const payrollHistoricalUnconfirmed = payrollCaseHistorical && (adjustmentReadySource?.caseNo !== initialCase || adjustmentReadySource.revision !== revision);
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -863,7 +884,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const allocatedSubsidy = staffSubsidyPortions.reduce((sum, {portion}) => sum + portion.amount_ntd, 0);
  const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
   && hasPositiveSubsidy && allocatedSubsidy < (data?.subsidy_ntd ?? 0);
- const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending;
+ const unpaidSubsidyRefund = subsidyRefundItems.length === 1 ? subsidyRefundItems[0] : undefined;
+ const unpaidRefundAmount = planEvent?.scheme === 'advance' && serviceCompleted && !data?.historical_stages
+  && data?.subsidy_ntd != null && unpaidSubsidyRefund && !unpaidSubsidyRefund.isSettled
+  && BigInt(unpaidSubsidyRefund.row.actual_ntd) === 0n && unpaidSubsidyRefund.remaining != null
+  && unpaidSubsidyRefund.remaining === BigInt(unpaidSubsidyRefund.row.expected_ntd)
+  && BigInt(unpaidSubsidyRefund.row.expected_ntd) !== BigInt(data.subsidy_ntd) ? unpaidSubsidyRefund.row.expected_ntd : undefined;
+ const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending
+  || unpaidRefundAmount != null;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1083,11 +1111,18 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  <AccountingParametersCard
    caseNo={initialCase}
    pricing={state.pricing}
+   pricingError={state.pricingError}
+   onRetryPricing={()=>setPendingAccountingRefresh(true)}
    multiBirthCount={multiBirthCount}
    customerAmountNtd={data.customer_amount_ntd ?? data.receivable_ntd}
    staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
  />
+ <UnsettledAccountingAdjustment key={`unsettled:${initialCase}`} caseNo={initialCase}
+   revision={revision} disabled={accountingBusy||accountingDraft||state.loading===true||pendingAccountingRefresh}
+   onBusyChange={setAdjustmentBusy} onApplied={refreshAfterPricingEdit}
+   onPayrollMismatch={reportPayrollMismatch} onAdjustmentStatus={reportAdjustmentStatus}
+   previewRequest={payrollPreviewRequest?.caseNo===initialCase?payrollPreviewRequest.sequence:0} />
  <dl className="finance-compact-facts" aria-label="案件精簡摘要">
    <div><dt>客戶姓名</dt><dd>{data.client_name||'待確認'}</dd></div>
    <div><dt>相關月嫂</dt><dd>{staff||'待確認'}</dd></div>
@@ -1230,6 +1265,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
         {data.scheme_pending_reason && <p role="status">{formatAccountingReasonForUser(data.scheme_pending_reason)}</p>}
         {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
         {data.subsidy_pending_reason && <p>{formatAccountingReasonForUser(data.subsidy_pending_reason)}</p>}
+        {unpaidRefundAmount != null && <p role="status">未出款補助退款 {money(unpaidRefundAmount)} 與最新補助 {money(data.subsidy_ntd)} 不同，請開啟補助方案預檢並確認是否更新。</p>}
       </div>
       <div className="finance-plan-summary-actions">
       {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
@@ -1264,10 +1300,25 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  </details>
  {data.unallocated_service_difference_ntd != null && <p className="finance-unallocated-service-difference">待人工對帳服務費差額 {money(data.unallocated_service_difference_ntd)}，負擔歸屬待確認。</p>}
  <details className="finance-case-block" aria-label="月嫂薪資" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
-  {data.staff_accounting_availability&&data.staff_accounting_availability.length>0&&<section aria-label="歷史月嫂應付依據">
-    {data.staff_accounting_availability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
+  {payrollNeedsReview && <section aria-label="月嫂薪資待核對">
+    <p>{payrollMembersPending ? (staffItems.length
+      ? '部分月嫂尚未建立正式應付，請核對排班與薪資來源。'
+      : '月嫂尚未建立正式應付，請核對排班與薪資來源。')
+      : payrollMismatch ? '正式排班與目前月嫂應付有差額，請先預覽最新計算。'
+      : '月嫂應付來源待核對，請先確認個別月嫂的服務量、計薪費率或付款來源。'}</p>
+    {payrollHistoricalUnconfirmed && <p>請先核對正式歷史服務歸屬與原應付來源；來源未確認，不可在此更正。</p>}
+    <button type="button" className="finance-btn-secondary"
+      disabled={payrollHistoricalUnconfirmed||accountingBusy||accountingDraft||state.loading===true||pendingAccountingRefresh}
+      onClick={()=>setPayrollPreviewRequest(old=>({caseNo:initialCase,sequence:(old?.sequence??0)+1}))}>
+      前往帳務更正預覽
+    </button>
+  </section>}
+  {staffAvailability.length>0&&<section aria-label={payrollCaseHistorical?'歷史月嫂應付依據':'月嫂應付依據'}>
+    {staffAvailability.map((item,index)=><div key={`${item.assignment_id??'unknown'}:${item.staff_id??'unknown'}:${index}`}>
       <strong>{staffLabel(item) || '月嫂歸屬待確認'}</strong>
+      {item.status!=='formal' && <span className="finance-tag-warn">{item.status==='not_established'?'尚未建帳':'應付來源待核對'}</span>}
       {item.status==='not_established'&&item.estimated_amount_ntd!=null&&<p>薪資試算 {money(item.estimated_amount_ntd)}，尚未建帳。</p>}
+      {item.status!=='formal' && [...new Set(item.pending_reasons.map(reason=>formatAccountingReasonForUser(reason)))].map(reason=><p key={reason}>{reason}</p>)}
       {item.estimated_self_pay_date&&<p>自備款預計付款日 {item.estimated_self_pay_date}</p>}
       {item.estimated_subsidy_date&&<p>補助款預計付款日 {item.estimated_subsidy_date}</p>}
       {item.recorded_due_date&&<p>原已保存付款日 {item.recorded_due_date}</p>}
@@ -1277,19 +1328,19 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
   <div className="finance-staff-summary-cards" aria-label="月嫂薪資匯總">
     <div className="finance-staff-summary-card">
       <small>{staffItems.length
-        ? data.staff_accounting_availability?.some(item=>item.status!=='formal') ? '已建立應付合計' : '應付月嫂總額'
+        ? payrollNeedsReview ? '已建立應付合計' : '應付月嫂總額'
         : '月嫂薪資金額'}</small>
-      <strong>{money(staffItems.length ? staffPayableTotal : staffEstimate)}</strong>
-      {!staffItems.length && staffEstimate != null && !isEstablishedUnserved && <small>薪資試算，尚未建帳</small>}
+      <strong>{staffItems.length ? money(staffPayableTotal) : staffEstimate != null ? money(staffEstimate) : '待確認'}</strong>
+      {!staffItems.length && !isEstablishedUnserved && <small>{staffEstimate != null ? '薪資試算，尚未建帳' : '尚未建帳'}</small>}
     </div>
     <div className="finance-staff-summary-card">
       <small>已核銷金額（含內扣手續費）</small>
-      <strong>{money(staffItems.length ? staffPaidTotal : null)}</strong>
+      <strong>{staffItems.length || isEstablishedUnserved ? money(staffPaidTotal) : '—'}</strong>
     </div>
     <div className="finance-staff-summary-card">
       <small>尚待出款</small>
       <strong className={staffItems.length > 0 && staffRemainingTotal === 0 ? 'finance-paid' : ''}>
-        {staffItems.length === 0 ? money(staffEstimate) : staffRemainingTotal === 0 ? (staffItems.some(item => (item.root_settled_ntd ?? 0) > 0) ? 'Root 已結清' : staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
+        {staffItems.length === 0 ? (isEstablishedUnserved ? money(0) : '—') : staffRemainingTotal === 0 ? (staffItems.some(item => (item.root_settled_ntd ?? 0) > 0) ? 'Root 已結清' : staffPaidTotal > 0 ? '已付齊' : '已結清') : money(staffRemainingTotal)}
       </strong>
     </div>
   </div>
@@ -1387,7 +1438,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  </div></details>
 
 
- </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
+ </div>{view==='plan'&&data.subsidy_plan&&<FinanceSubsidyPlanForm key={initialCase} caseNo={initialCase} source={data.subsidy_plan} subsidyAmount={data.subsidy_ntd} bankMemos={data.bank_memos??[]} arrangement={data.arrangement} reconfirmationRequired={reconfirmationRequired} unpaidRefundChanged={unpaidRefundAmount != null} confirmationEvidenceChanged={confirmationEvidenceChanged} fullSubsidy={fullSubsidy} onBack={back} onSaved={()=>{setView(null);refreshAfterAccountingChange();}}/>}
  </>}
  </section>;
 }

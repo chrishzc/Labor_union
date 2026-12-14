@@ -21,8 +21,10 @@ from subsystems.orders.terms_workflow import (
 )
 
 
-def persist_client_finance_terms_impact(cursor, command, *, synchronize_government: bool = True) -> None:
-    terms_changed=bool(_persist_payment_terms(cursor, command))
+def persist_client_finance_terms_impact(
+    cursor, command, *, synchronize_government: bool = True, synchronize_payment_terms: bool = True,
+) -> None:
+    terms_changed = synchronize_payment_terms and bool(_persist_payment_terms(cursor, command))
     from infrastructure.mysql.client_difference_repository import (
         _stage_snapshot, persist_controlled_client_amount, reconcile_completed_case_refund,
     )

@@ -649,10 +649,11 @@ def _subsidy_plan_freeze_state(
 def preview_manual_subsidy_plan(
     connection: Any, case_no: str, scheme: str, version: int, *,
     for_update: bool = False, bank_candidate: bool = False, require_effective_scheme: bool = False,
+    allow_unpaid_refund_adjustment: bool = False,
 ) -> SubsidyPlanPreview:
     from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
-    from subsystems.finance_import.accounting_workspace import SubsidyPlanPayable
+    from subsystems.finance_import.accounting_workspace import SubsidyPlanPayable, has_pending_subsidy_return
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
@@ -667,13 +668,14 @@ def preview_manual_subsidy_plan(
         )
     )
     full_subsidy = getattr(case, 'full_subsidy_eligibility', None) is True and not historical_paid_advance
-    has_subsidy_cash_conflict = bool(
-        evidence is not None
-        and (evidence.government_received or evidence.staff_payouts or evidence.customer_refunds)
-    ) or any(
+    has_staff_subsidy_portions = any(
         portion.funding_kind == 'subsidy' and portion.amount_ntd > 0
         for item in case.staff_items
         for portion in item.funding_portions
+    )
+    has_subsidy_cash_conflict = has_staff_subsidy_portions or bool(
+        evidence is not None
+        and (evidence.government_received or evidence.staff_payouts or evidence.customer_refunds)
     )
     if require_effective_scheme and case.historical_marker is not None:
         blocker = 'historical_accounting_already_marked'
@@ -694,6 +696,8 @@ def preview_manual_subsidy_plan(
             blocker = 'full_subsidy_direct_not_ready'
         elif has_subsidy_cash_conflict:
             blocker = 'direct_arrangement_subsidy_cash_conflict'
+        elif has_pending_subsidy_return(case):
+            blocker = 'direct_arrangement_pending_subsidy_return'
         else:
             blocker = None
     else:
@@ -703,6 +707,8 @@ def preview_manual_subsidy_plan(
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     only = not handoff.service_completed
     manual_reminder: str | None = None
+    refund_adjustment_event_id: int | None = None
+    original_unpaid_refund_ntd: int | None = None
     with connection.cursor() as cursor:
         completed_on = query_subsidy_completion_date(cursor, case_no, for_update=for_update)
         handoff_reason = (
@@ -713,13 +719,43 @@ def preview_manual_subsidy_plan(
             else None
         )
         previous_scheme = getattr(getattr(case, 'subsidy_plan', None), 'selected_scheme', None)
-        if not blocker and not bank_candidate and _subsidy_plan_freeze_state(
+        if (allow_unpaid_refund_adjustment and scheme == previous_scheme == 'advance'
+                and not blocker and not only and not getattr(case, 'historical_stages', False)
+                and getattr(case, 'historical_marker', None) is None
+                and not getattr(getattr(case, 'arrangement', None), 'direct_confirmed', False)
+                and case.scheme == 'advance' and not case.scheme_conflict
+                and case.subsidy_pending_reason is None
+                and not has_staff_subsidy_portions
+                and not any((getattr(case, 'cash_by_flow', None) or {}).get(flow, 0) > 0 for flow in ('PT', 'RT'))
+                and not (evidence and (evidence.staff_payouts or evidence.customer_refunds or evidence.ambiguous))
+                and case.subsidy_ntd is not None and case.scheme_case_total_ntd is not None
+                and 0 <= case.subsidy_ntd <= case.scheme_case_total_ntd
+                and (case.funding is None or case.staff_receivable_ntd is None
+                     or case.funding.total_ntd == case.staff_receivable_ntd)
+                # The only permitted exception to new-refund handoff is a known
+                # advance still backed by at least the corrected gross receipts.
+                # This covers a genuine post-shortening historical cash excess,
+                # without using a stale plan to authorize a new subsidy payout.
+                and (not handoff_reason or (evidence and evidence.customer_received >= case.scheme_case_total_ntd))
+                and not bank_candidate and not require_effective_scheme):
+            from infrastructure.mysql.client_difference_repository import query_unpaid_subsidy_return_adjustment
+
+            existing = query_unpaid_subsidy_return_adjustment(
+                cursor, case_no, case.subsidy_ntd, for_update=for_update,
+            )
+            if existing is not None:
+                payables = (SubsidyPlanPayable(existing['obligation_identity'], 'client', case.subsidy_ntd,
+                                              existing['due_date'].isoformat()),)
+                refund_adjustment_event_id = int(existing['current_event_id'])
+                original_unpaid_refund_ntd = int(existing['nominal'])
+        if refund_adjustment_event_id is None and not blocker and not bank_candidate and _subsidy_plan_freeze_state(
             cast(DictCursor, cursor), case_no, handoff_reason, lock=for_update,
             previous_scheme=previous_scheme, scheme=scheme,
         ):
             only = True
             manual_reminder = ACCOUNTING_FREEZE_REMINDER
-        if not blocker and not only and scheme != 'direct' and case.subsidy_ntd != 0:
+        if (refund_adjustment_event_id is None and not blocker and not only
+                and scheme != 'direct' and case.subsidy_ntd != 0):
             blocker = handoff.client_subsidy_reason if scheme == 'advance' else handoff.staff_subsidy_reason
             if not blocker and completed_on is None:
                 blocker = 'subsidy_service_end_missing'
@@ -778,12 +814,16 @@ def preview_manual_subsidy_plan(
         'sources':[(p.identity,p.version,p.expected_ntd,p.actual_ntd,p.due_date) for p in (*case.client_items,*case.staff_items)],
         'blocker':blocker,
         'replace_unpaid_client_only':[plan.identity for plan in installments if plan.replace_unpaid_client_only]}
+    if refund_adjustment_event_id is not None:
+        fingerprint_source['refund_adjustment_event_id'] = refund_adjustment_event_id
+        fingerprint_source['original_unpaid_refund_ntd'] = original_unpaid_refund_ntd
     if manual_reminder is not None:
         fingerprint_source['manual_adjustment_reminder'] = manual_reminder
     fingerprint = fingerprint_payload(fingerprint_source)
     return SubsidyPlanPreview(case_no,scheme,version,case.subsidy_ntd,case.staff_receivable_ntd,only,
         payables,blocker,fingerprint,refund,installments,
-        manual_adjustment_reminder=manual_reminder)
+        manual_adjustment_reminder=manual_reminder, refund_adjustment_event_id=refund_adjustment_event_id,
+        original_unpaid_refund_ntd=original_unpaid_refund_ntd)
 
 
 def persist_previewed_staff_installments(cursor: Cursor, preview: SubsidyPlanPreview) -> None:
@@ -797,6 +837,16 @@ def persist_previewed_staff_installments(cursor: Cursor, preview: SubsidyPlanPre
 
 def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, actor: str, key: str) -> None:
     from shared_kernel.identities import ActorContext
+    if preview.refund_adjustment_event_id is not None:
+        from infrastructure.mysql.client_difference_repository import correct_unpaid_subsidy_return
+
+        payable, = preview.payables
+        with connection.cursor() as cursor:
+            correct_unpaid_subsidy_return(
+                cursor, preview.case_no, payable.identity, payable.amount_ntd,
+                preview.refund_adjustment_event_id, key, actor,
+            )
+        return
     if not preview.blocker and not preview.confirmation_only:
         if preview.refund_plan is not None:
             source = f'{preview.case_no}:manual-plan:{preview.plan_version + 1}'
