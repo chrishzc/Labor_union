@@ -25,7 +25,7 @@
 2. **加入好友歡迎訊息退役（改由 LINE 官方帳號設定）**：
    - 系統不對 LINE `follow` 事件開啟身分流程、排程或發送歡迎訊息，加入好友歡迎訊息改於 LINE Official Account Manager 官方後台直接設定（避免重複發送或消耗推送額度）。
    - 原系統即時歡迎詞（`customer_onboarding_welcome`）、`D+1`～`D+3` 多日延遲引導排程與歡迎詞管理 API（`/api/v1/line/onboarding`）均已退役（API 回傳 `410 Gone`，資料庫設定歷史不刪除，管理端通知清單與公版目錄不再列入）。
-   - 客戶綁定從訪客圖文選單「預約與登記」進入，月嫂綁定從「月嫂認證」進入。工會人員在一對一聊天室輸入工會帳號綁定指令時，依 `line_webhook_reply` 回覆工會身分入口連結。
+   - 客戶綁定從訪客圖文選單「預約與登記」進入，月嫂可由訪客選單「月嫂認證」進入新／舊月嫂分流頁，選「舊月嫂身分綁定」才進既有綁定表單。既有已發佈訪客選單的普通 `target=staff_verification` 與新訪客選單的 `target=staff_entry` 皆能進分流，無須重發原選單。從分流頁帶 `direct=1` 前往綁定，或原連結帶 `flow_id`／`purpose=staff_verification` 時，直接留在既有綁定表單，不再導回分流。這些參數只決定入口，不能代替既有身分驗證。工會人員在一對一聊天室輸入工會帳號綁定指令時，依 `line_webhook_reply` 回覆工會身分入口連結。
 
 ## 3. 服務說明與聊天室常見問答
 
@@ -86,7 +86,7 @@
 
 | 選單 ID | 適用身分（Role Context） | 按鈕固定標籤（≤ 6 字） | 動作／導向契約 |
 |---|---|---|---|
-| `default_menu` | `visitor`（未綁定訪客／待審新客） | `預約與登記`、`月嫂認證`、`常見問題` | 預約與登記 → Gateway LIFF；月嫂認證 → `staff_binding` LIFF；常見問題 → 訊息 `常見問題`（觸發聊天室即時常見問題導覽卡片與 Quick Reply 懸浮分類） |
+| `default_menu` | `visitor`（未綁定訪客／待審新客） | `預約與登記`、`月嫂認證`、`常見問題` | 預約與登記 → Gateway LIFF；月嫂認證 → Gateway LIFF 的新／舊月嫂分流（保留舊 `staff_verification` 入口，新設定可選訪客專用 `staff_entry`）；常見問題 → 訊息 `常見問題`（觸發聊天室即時常見問題導覽卡片與 Quick Reply 懸浮分類） |
 | `customer_menu` | `customer`（已綁定正式產婦／客戶） | `案件資訊`、`常見問題`（半高 `2500 x 843` 雙格） | 案件資訊 → postback `customer:case-information`（即時查詢自己的案件）；常見問題 → 訊息 `常見問題`（觸發聊天室即時常見問題導覽卡片與 Quick Reply 懸浮分類）；客戶端不提供線上自填改個資或改訂單表單，若需異動請直接在聊天室留言由工會人員於後台編輯 |
 | `staff_menu` | `staff`（已綁定在職月嫂） | `我的訂單`、`我的排班`、`我的資料`、`我的薪資` | 我的訂單 → `staff_order_search` LIFF；我的排班 → `staff_schedule` LIFF；我的資料 → [月嫂更新個人資料](20_LINE客服與月嫂自助服務正式規格.md#月嫂更新個人資料)；我的薪資 → `staff_payout` LIFF |
 | `union_staff_menu` | `union_staff`（已綁定工會後台人員） | `待辦工作台`、`狀態追蹤`、`營運摘要` | 分別開啟 `line-mobile-admin` 對應視圖：`staff_review`、`order_tracking`、`dashboard` |
