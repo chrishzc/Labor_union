@@ -1239,3 +1239,39 @@ def test_staff_application_todo_exposes_only_opaque_review_identity(monkeypatch)
     assert not item.can_dismiss and item.person == "" and item.recipient is None
     assert "TEST PRIVATE" not in item.model_dump_json()
     assert "DO NOT EXPOSE" not in item.model_dump_json()
+
+
+def test_staff_application_todo_keeps_healthy_pending_item_when_one_content_key_is_missing(monkeypatch):
+    import json
+
+    from infrastructure.redis.staff_application_staging_repository import StaffApplicationStagingRepository
+
+    missing_id, healthy_id = "a" * 32, "b" * 32
+
+    def read(_script, _numkeys, _prefix, _retention, _operation, application_id, _subject, _projection):
+        if application_id == missing_id:
+            return [b"content_missing"]
+        return [b"ok", json.dumps({
+            "id": healthy_id, "status": "pending", "version": 1, "submitted_ms": 90_000,
+        })]
+
+    redis = SimpleNamespace(
+        time=lambda: (100, 0),
+        zrange=lambda *_: [],
+        zrangebyscore=lambda *_, **__: [missing_id.encode(), healthy_id.encode()],
+        eval=read,
+    )
+    monkeypatch.setattr(query, "staff_application_review", lambda: SimpleNamespace(
+        staging=StaffApplicationStagingRepository(redis),
+    ))
+    monkeypatch.setattr(query, "has_required_capability", lambda _, cap: cap == "data_browser.write")
+    app = FastAPI()
+    app.include_router(query.router)
+    app.dependency_overrides[require_admin] = lambda: PRINCIPAL
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/line/notification-tasks/staff_application")
+    assert response.status_code == 200
+    page = response.json()["data"]
+    assert page["total"] == 1
+    assert [item["id"] for item in page["items"]] == [f"staff_application:{healthy_id}"]

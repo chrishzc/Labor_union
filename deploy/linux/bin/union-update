@@ -20,6 +20,11 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import registration_redis  # noqa: E402
+
+NATIVE_ROOT = Path("/opt/union")
+
 MANIFEST_LIMIT = 64 * 1024
 ARCHIVE_LIMIT = 2 * 1024**3
 EXTRACT_LIMIT = 4 * 1024**3
@@ -402,6 +407,16 @@ def execute(args, config):
                 payload.mkdir()
                 extract_archive(archive, payload)
                 validate_payload(payload, data["version"])
+                if root == NATIVE_ROOT:
+                    try:
+                        registration_redis.require_candidate_acl(
+                            payload, registration_redis.ACL_FILE, registration_redis.SECRET_DIR
+                        )
+                    except registration_redis.RedisReadinessError as exc:
+                        raise UpdateError(
+                            f"{exc}; no release switched. See the signed release's "
+                            "deploy/linux/RELEASE_CLIENT.md (registration Redis ACL preflight)"
+                        ) from None
                 require(run_hook(commands["snapshot"], root / current, payload, 600),
                         "snapshot failed; no release switched")
                 # An explicit, read-only schema gate is required; updates never

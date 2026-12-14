@@ -65,7 +65,17 @@ services:
       - registration_intake_password
       - registration_admin_password
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -h 127.0.0.1 --user registration-intake --pass \"$(cat /run/secrets/registration_intake_password)\" ping | grep -q PONG"]
+      test:
+        - CMD-SHELL
+        - >-
+          REDISCLI_AUTH="$(cat /run/secrets/registration_intake_password)"
+          redis-cli -e --raw -h 127.0.0.1 --user registration-intake PING >/dev/null 2>&1
+          || { echo 'registration-redis: intake PING failed'; exit 1; };
+          export REDISCLI_AUTH="$(cat /run/secrets/registration_admin_password)";
+          redis-cli -e --raw -h 127.0.0.1 --user registration-admin TIME >/dev/null 2>&1
+          || { echo 'registration-redis: admin TIME failed'; exit 1; };
+          redis-cli -e --raw -h 127.0.0.1 --user registration-admin ZRANGE staff_application:processing 0 0 >/dev/null 2>&1
+          || { echo 'registration-redis: admin staff_application read failed'; exit 1; }
       interval: 10s
       timeout: 3s
       retries: 5

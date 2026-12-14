@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,8 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import registration_redis  # noqa: E402
 CORE_UNITS = (
     "mysql.service", "redis-server@main.service", "redis-server@registration.service",
     "union-app.service", "union-worker.service", "union-reg-verifier.service", "union-reg-intake.service",
@@ -200,11 +201,11 @@ def prepare(root: Path, external: dict[str, str]) -> None:
         ("registration-hosts", "etc/union/registration-hosts"),
     ):
         create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
-    acl = hashlib.sha256
     acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
-    acl_text = acl_source.read_text().replace("@INTAKE@", acl(private["reg-intake-redis-pass"].encode()).hexdigest()
-        ).replace("@ADMIN@", acl(private["reg-admin-redis-pass"].encode()).hexdigest())
-    create_file(root, "etc/redis/union-registration-users.acl", acl_text.encode(), 0o640)
+    acl_text = registration_redis.render_acl(
+        acl_source.read_bytes(), private["reg-intake-redis-pass"].encode(), private["reg-admin-redis-pass"].encode()
+    )
+    create_file(root, "etc/redis/union-registration-users.acl", acl_text, 0o640)
     config = (HERE / "configs/redis-registration.conf").read_bytes()
     create_file(root, "etc/redis/redis-registration.conf", config + b"aclfile /etc/redis/union-registration-users.acl\n", 0o644)
     for source in sorted((HERE / "systemd").iterdir()):
@@ -351,28 +352,16 @@ def install_database(release: Path, values: dict[str, str]) -> None:
         cwd=release, env=env, capture=True)
 
 
-def probe_redis(port: int, *commands: tuple[bytes, ...]) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
-        with connection.makefile("rb") as reply:
-            for command in commands:
-                wire = b"*%d\r\n" % len(command)
-                wire += b"".join(b"$%d\r\n" % len(item) + item + b"\r\n" for item in command)
-                connection.sendall(wire)
-                expected = b"+OK\r\n" if command[0] == b"AUTH" else b"+PONG\r\n"
-                if reply.readline(256) != expected:
-                    raise InstallBlocked("readiness：本機 Redis 驗證或回應異常。")
-
-
 def probe_core() -> None:
     for unit in CORE_UNITS:
         run("systemd local units", ["systemctl", "is-active", "--quiet", unit])
-    probe_redis(6379, (b"PING",))
-    for user, filename in (
-        (b"registration-intake", "reg-intake-redis-pass"),
-        (b"registration-admin", "reg-admin-redis-pass"),
-    ):
-        password = (Path("/etc/union/secrets") / filename).read_bytes()
-        probe_redis(6380, (b"AUTH", user, password), (b"PING",))
+    try:
+        intake, admin = registration_redis.credentials(registration_redis.SECRET_DIR)
+        registration_redis.probe(6379)
+        registration_redis.probe(6380, registration_redis.INTAKE, intake)
+        registration_redis.probe(6380, registration_redis.ADMIN, admin)
+    except registration_redis.RedisReadinessError as exc:
+        raise InstallBlocked(f"readiness：{exc}。") from None
     with socket.create_connection(("127.0.0.1", 8081), timeout=2):
         pass
     with HTTP.open("http://127.0.0.1:8000/health", timeout=2) as response:

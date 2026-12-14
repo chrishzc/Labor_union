@@ -76,6 +76,7 @@ jobs:
             "$line_tests/integration/test_staff_application_liff.py" \
             tests/domains/staff/subsystems/staff/integration/test_staff_application_routes.py \
             tests/domains/staff/subsystems/staff/integration/test_staff_application_staging_redis.py \
+            tests/domains/staff/subsystems/staff/integration/test_staff_application_staging_failures.py \
             tests/domains/staff/subsystems/staff/modules/case-preference-manual/unit/test_case_preference_manual.py \
             tests/domains/staff/subsystems/staff/modules/case-preference-manual/integration/test_case_preference_manual_api.py \
             tests/domains/staff/subsystems/staff/modules/staff-roster-profile/test_staff_onboarding_application.py \
@@ -97,7 +98,10 @@ jobs:
                            "test_binding_known_conflict_stays_definitive_without_masking_unknown",
                            "test_binding_result_readback_requires_exact_verified_original_operation",
                            "test_customer_bind_page_reads_lost_apply_receipt_after_reopen",
-                           "test_postponement_receipt_uses_original_actor_and_group_event"):
+                           "test_postponement_receipt_uses_original_actor_and_group_event",
+                           "test_registration_acl_matches_between_docker_and_ubuntu",
+                           "test_admin_acl_allows_full_staff_application_review_lifecycle",
+                           "test_pending_list_keeps_healthy_application_when_one_content_key_disappears"):
               assert any(case.get("name", "").startswith(required) for case in cases), required
           assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error"))
           print(f"{len(cases)} LIFF cases passed with no skips")

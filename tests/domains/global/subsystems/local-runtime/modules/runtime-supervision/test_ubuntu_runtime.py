@@ -1,5 +1,6 @@
 """Pure-Linux operator contract tests: no host systemd or SQL writes."""
 
+from io import BytesIO
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import os
@@ -200,3 +201,69 @@ def test_wizard_records_domains_but_does_not_enable_public_ingress(tmp_path):
     assert "hostname: line.example.test" in (config / "cloudflared.yml.review").read_text()
     assert not (config / "cloudflared.yml").exists()
     assert not (root / "etc/systemd/system/multi-user.target.wants").exists()
+
+class RedisProbeConnection:
+    def __init__(self, replies):
+        self.reply = BytesIO(replies)
+        self.commands = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.reply.close()
+
+    def makefile(self, mode):
+        assert mode == "rb"
+        return self.reply
+
+    def sendall(self, wire):
+        self.commands.append(wire)
+
+
+@pytest.mark.parametrize("rows", [b"*0\r\n", b"*1\r\n$4\r\nitem\r\n"])
+def test_native_registration_admin_probe_accepts_empty_or_present_processing_index(monkeypatch, rows):
+    redis = installer.registration_redis
+    connection = RedisProbeConnection(b"+OK\r\n+PONG\r\n*2\r\n$1\r\n1\r\n$1\r\n2\r\n" + rows)
+    monkeypatch.setattr(redis.socket, "create_connection", lambda address, timeout: connection)
+    redis.probe(6380, redis.ADMIN, b"fake-password")
+    assert len(connection.commands) == 4
+    assert b"TIME" in connection.commands[2]
+    assert b"ZRANGE" in connection.commands[3] and b"staff_application:processing" in connection.commands[3]
+
+
+@pytest.mark.parametrize(("replies", "message"), [
+    (b"-NOPERM private-value-in-reply\r\n", "TIME failed"),
+    (b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n-NOPERM private-value-in-reply\r\n", "staff_application read failed"),
+])
+def test_native_registration_admin_probe_rejects_ping_only_acl_without_leaking_response(monkeypatch, replies, message):
+    redis = installer.registration_redis
+    connection = RedisProbeConnection(b"+OK\r\n+PONG\r\n" + replies)
+    monkeypatch.setattr(redis.socket, "create_connection", lambda address, timeout: connection)
+    with pytest.raises(redis.RedisReadinessError, match=message) as error:
+        redis.probe(6380, redis.ADMIN, b"fake-password")
+    assert "private-value-in-reply" not in str(error.value)
+    assert "fake-password" not in str(error.value)
+
+
+def test_signed_candidate_acl_rejects_old_disk_rules_before_contacting_redis(tmp_path, monkeypatch):
+    redis = installer.registration_redis
+    template = tmp_path / "deploy/linux/configs/redis-registration-users.acl.tmpl"
+    template.parent.mkdir(parents=True)
+    template.write_bytes((LINUX / "configs/redis-registration-users.acl.tmpl").read_bytes())
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "reg-intake-redis-pass").write_bytes(b"fake-intake")
+    (secrets / "reg-admin-redis-pass").write_bytes(b"fake-admin")
+    expected = redis.render_acl(template.read_bytes(), b"fake-intake", b"fake-admin")
+    acl = tmp_path / "users.acl"
+    acl.write_bytes(expected.replace(b" +time ~staff_application:*", b" ~registration:legacy:*"))
+    checks = []
+    monkeypatch.setattr(redis, "probe", lambda port, user, password: checks.append((port, user)))
+    with pytest.raises(redis.RedisReadinessError, match="differs from the signed template"):
+        redis.require_candidate_acl(tmp_path, acl, secrets)
+    assert not checks
+    assert acl.read_bytes() != expected
+    acl.write_bytes(expected)
+    redis.require_candidate_acl(tmp_path, acl, secrets)
+    assert checks == [(6380, redis.INTAKE), (6380, redis.ADMIN)]
