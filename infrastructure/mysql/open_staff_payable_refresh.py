@@ -15,6 +15,7 @@ from infrastructure.mysql.staff_payable_refresh_writer import (
     SettlementReviewRequired as SettlementReviewRequired,
     StaffObligationWriter,
     lock_staff_payable_refresh_roots,
+    permits_unpaid_controlled_funding_repair,
 )
 
 
@@ -37,7 +38,10 @@ def refresh_open_staff_payables(
         key = row["obligation_identity"]
         principal = mutability.decision(key)
         funding = mutability.installments.get(key, ())
-        if not principal.mutable and not any(part.decision.mutable for part in funding):
+        if not principal.mutable and not any(
+            part.decision.mutable or permits_unpaid_controlled_funding_repair(principal, part.decision)
+            for part in funding
+        ):
             continue
         if not row["funding_not_held"]:
             raise SettlementReviewRequired("staff_funding_review_required")
@@ -64,7 +68,8 @@ def refresh_open_staff_payables(
         for old, new, part in zip(portions, decision.portions, funding, strict=True):
             new_date = old.due_date
             target = funding_due_date(end, directly_subsidized=new.funding_kind == "subsidy")
-            if not part.decision.mutable and new.amount != old.amount:
+            if (not part.decision.mutable and new.amount != old.amount
+                    and not permits_unpaid_controlled_funding_repair(principal, part.decision)):
                 raise SettlementReviewRequired("staff_subsidy_split_schedule_changed")
             if (part.decision.mutable and new.amount > 0
                     and _needs_due_date(old.due_date, target, only_missing=False)):

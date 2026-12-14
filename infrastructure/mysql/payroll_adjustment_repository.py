@@ -211,21 +211,21 @@ def _insert_obligation_event(cursor, request, preview, allocation, ordinal):
 
 def _insert_obligation_projection(cursor, preview, allocation, event_id):
     candidate = preview.candidate
-    cursor.execute(
-        _OBLIGATION_INSERT_SQL,
-        (
-            allocation.obligation_identity,
-            allocation.assignment_id,
-            candidate.case_no,
-            allocation.staff_id,
-            allocation.obligation_kind.value,
-            allocation.direction.value,
-            allocation.source_obligation_identity,
-            allocation.amount_due.amount,
-            candidate.due_date,
-            event_id,
-            preview.payroll_version + 1,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        allocation.obligation_identity,
+        allocation.assignment_id,
+        candidate.case_no,
+        allocation.staff_id,
+        allocation.obligation_kind.value,
+        allocation.direction.value,
+        allocation.source_obligation_identity,
+        allocation.amount_due.amount,
+        candidate.due_date,
+        event_id,
+        preview.payroll_version + 1,
     )
 
 
@@ -424,13 +424,6 @@ _OBLIGATION_EVENT_INSERT_SQL = (
     "expected_payroll_version,resulting_payroll_version,idempotency_key,"
     "actor,reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,"
     "%s,%s,%s)"
-)
-_OBLIGATION_INSERT_SQL = (
-    "INSERT INTO staff_obligations("
-    "obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s,0)"
 )
 _ADVANCE_VERSION_SQL = (
     "UPDATE payroll_case_accounts SET aggregate_version=%s "

@@ -40,17 +40,19 @@ def _facts(*rows):
 
 
 @pytest.mark.parametrize("manual_amount", [12000, 12500])
-def test_refresh_preserves_unpaid_manual_due_dates_and_amounts_without_freezing_peer(monkeypatch, manual_amount):
-    """03_Payroll_Domain.md §3.2 PAYROLL-DETAIL-FREEZE-01 protects manual roots and legs."""
+def test_refresh_reconciles_unpaid_manual_funding_to_effective_amount_and_keeps_explicit_dates(monkeypatch, manual_amount):
+    """Use the effective amount without replacing the manual decision or booked history."""
     facts = _facts(("manual", _MANUAL, (_funding("client", 12000, _MANUAL),)),
                    ("automatic", _MUTABLE, (_funding("client", 12000),)))
     monkeypatch.setattr(refresh, "lock_staff_payable_refresh_roots",
                         lambda *_: ((_root("manual", manual_amount), _root("automatic")), facts))
     cursor = RecordingCursor()
-    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=True) == (0, 1, 1, 0, 0)
+    expected = (0, 1, 1, int(manual_amount != 12000), 0)
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=True) == expected
     assert cursor.writes == []
-    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == (0, 1, 1, 0, 0)
-    assert cursor.writes == [(_TARGET, "automatic"), (12000, _TARGET, "automatic", "client")]
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == expected
+    manual_writes = [] if manual_amount == 12000 else [(manual_amount, _OLD, "manual", "client")]
+    assert cursor.writes == [*manual_writes, (_TARGET, "automatic"), (12000, _TARGET, "automatic", "client")]
 
 
 def test_writer_cannot_apply_a_controlled_plan():

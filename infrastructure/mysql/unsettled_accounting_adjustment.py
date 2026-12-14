@@ -231,6 +231,11 @@ class MySqlUnsettledAccountingAdjustment:
             )
             if observed != plan.historical_preview:
                 raise PricingConflict("unsettled_adjustment_stale")
+        closing = {
+            action.obligation_identity for action in plan.payroll.actions
+            if action.action is StaffObligationActionKind.REPLACE_UNPAID and action.after_amount.is_zero
+        } & {identity for identity, _ in plan.installment_updates} if plan.payroll is not None else set()
+        before_close = classify_staff_obligation_mutability(cursor, case_no, lock=True) if closing else None
         if plan.payroll is not None:
             workflow = PayrollRebuildWorkflow(
                 MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True),
@@ -241,18 +246,19 @@ class MySqlUnsettledAccountingAdjustment:
                 correlation_id=correlation, synchronize_funding=False, synchronize_due_date=False, reason=reason,
             )
         if plan.installment_updates:
-            current = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+            from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired, StaffObligationWriter
+
+            writer = StaffObligationWriter(cursor, classify_staff_obligation_mutability(cursor, case_no, lock=True))
             for identity, portions in plan.installment_updates:
-                existing = {item.funding_kind: item for item in current.installments.get(identity, ())}
-                for portion in portions:
-                    prior = existing.get(portion.funding_kind)
-                    if not (prior.decision if prior is not None else current.decision(identity)).mutable:
-                        raise PricingConflict("unsettled_adjustment_stale")
-                    cursor.execute(
-                        "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                        "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
-                        (identity, portion.funding_kind, portion.amount, portion.due_date),
-                    )
+                try:
+                    if before_close is not None and identity in closing:
+                        StaffObligationWriter(cursor, before_close).apply_funding(
+                            identity, portions, closed_in_transaction=True,
+                        )
+                    else:
+                        writer.apply_funding(identity, portions)
+                except SettlementReviewRequired as error:
+                    raise PricingConflict("unsettled_adjustment_stale") from error
         result = replace(
             plan.view, status="not_needed",
             reason_code=plan.staff_review_reasons[0] if plan.staff_review_reasons else None, preview_fingerprint=None,

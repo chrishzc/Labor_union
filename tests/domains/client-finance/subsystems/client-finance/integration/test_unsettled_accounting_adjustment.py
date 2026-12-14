@@ -47,6 +47,9 @@ class _Connection:
             self.row = self.scheme
         elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
             self.row = {"marker": 1} if self.accounting_closed else None
+        elif "AS effective_total FROM staff_obligations o" in sql:
+            current = self.persisted_staff.get(params[0])
+            self.row = {"effective_total": current} if current is not None else None
         elif "INSERT INTO staff_obligation_installments" in sql:
             identity, kind, value, due = params
             self.funding_writes[(identity, kind)] = (value, due)
@@ -60,6 +63,10 @@ class _Connection:
         else:
             raise AssertionError(sql)
         self.log.append(("query", sql))
+
+    def executemany(self, sql, rows):
+        for row in rows:
+            self.execute(sql, row)
 
     def fetchone(self):
         return self.row
@@ -92,6 +99,7 @@ def situation(monkeypatch):
     conn.split_subsidy_ntd = 12000
     conn.legacy_evidence = None
     conn.changed = []
+    conn.persisted_staff = {}
     dates = tuple(ClientChargeDay(day, False) for day in DAYS)
     deposit = ExistingClientStageObligation("deposit", PaymentStage.DEPOSIT, MoneyNTD(12000), MoneyNTD(12000),
                                             START, True, MoneyNTD(12000))
@@ -141,6 +149,10 @@ def situation(monkeypatch):
                 "staff:1": {"staff_id": 1, "status": "open", "paid": conn.payroll_paid},
                 "staff:2": {"staff_id": 2, "status": "open", "paid": 0},
             }
+        evidence = {**evidence, **{
+            identity: {"status": "open", "paid": 0}
+            for identity in conn.persisted_staff if identity not in evidence
+        }}
         decisions = {identity: staff_detail_mutability(
             root_closed=conn.accounting_closed, controlled=identity in conn.controls, paid_ntd=int(row["paid"]),
         ) for identity, row in evidence.items()}
@@ -162,8 +174,14 @@ def situation(monkeypatch):
     ))
     monkeypatch.setattr(adjustment, "persist_client_finance_terms_impact",
                         lambda _cursor, command, **options: conn.changed.append(("client", command, options)))
+    def persist_payroll(_case, preview, **options):
+        conn.changed.append(("payroll", preview, options))
+        conn.persisted_staff.update(
+            (row.obligation_identity, row.after_amount.amount) for row in preview.actions
+        )
+
     monkeypatch.setattr(adjustment, "PayrollRebuildWorkflow", lambda *_args: SimpleNamespace(
-        persist_source_preview=lambda _case, preview, **options: conn.changed.append(("payroll", preview, options)),
+        persist_source_preview=persist_payroll,
     ))
     return conn, adjustment.MySqlUnsettledAccountingAdjustment(conn)
 

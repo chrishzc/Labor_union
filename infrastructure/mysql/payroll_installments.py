@@ -25,13 +25,14 @@ _HAS_INSTALLMENT_PAYOUT = (
 def _unpaid_installment_source(cursor, identity, *, for_update):
     suffix = " FOR UPDATE" if for_update else ""
     cursor.execute(
-        "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,"
+        "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,c.amount_mode,"
         f"{_HAS_INSTALLMENT_PAYOUT} AS has_payout "
         "FROM staff_obligations o LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity "
         "WHERE o.obligation_identity=%s AND o.obligation_kind='service_pay'" + suffix, (identity,))
     root = cursor.fetchone()
     if (not root or root["status"] != "open" or root["payout_history_exists"]
-            or root["has_payout"] or root["settlement_base_ntd"] is not None):
+            or root["has_payout"] or root.get("amount_mode") == "manual"
+            or root["settlement_base_ntd"] is not None):
         return ()
     cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
                    "WHERE obligation_identity=%s ORDER BY funding_kind" + suffix, (identity,))

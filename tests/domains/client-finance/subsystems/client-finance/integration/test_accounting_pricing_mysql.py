@@ -2313,7 +2313,8 @@ def seed_historical_completed_pricing_people(case_no, *, mixed_legacy_rates=Fals
     """Two evidenced five-day assignments, original payables and immutable snapshots."""
     from domains.orders.historical_service_accounting import HistoricalActualServiceDaysInput
     from infrastructure.mysql.historical_service_accounting_repository import MySqlHistoricalServiceAccountingRepository
-    from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL, _PROJECTION_INSERT_SQL
+    from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL
+    from infrastructure.mysql.staff_payable_refresh_writer import _OPEN_STAFF_OBLIGATION_INSERT_SQL as _PROJECTION_INSERT_SQL
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.orders.historical_service_accounting_workflow import (
@@ -2715,7 +2716,8 @@ def test_historical_accounting_standard_twins_payroll_readback(client, already_t
     from infrastructure.mysql.beclass_correction_repository import MySqlBeClassCorrectionRepository
     from infrastructure.mysql.beclass_financial_sync import MySqlBeClassFinancialSync
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting
-    from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL, _PROJECTION_INSERT_SQL
+    from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL
+    from infrastructure.mysql.staff_payable_refresh_writer import _OPEN_STAFF_OBLIGATION_INSERT_SQL as _PROJECTION_INSERT_SQL
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
     from subsystems.case_import.beclass_correction_workflow import BeClassCorrectionWorkflow

@@ -418,23 +418,21 @@ def _close_projection(cursor, command, action, event_id):
 
 
 def _insert_projection(cursor, command, action, event_id):
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
-        (
-            action.obligation_identity,
-            _event_assignment_id(command, action),
-            command.candidate.case_no,
-            action.staff_id,
-            action.obligation_kind.value,
-            action.direction.value,
-            action.source_obligation_identity,
-            action.amount.amount,
-            action.due_date,
-            "open",
-            event_id,
-            command.candidate.resulting_payroll_version,
-            0,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        action.obligation_identity,
+        _event_assignment_id(command, action),
+        command.candidate.case_no,
+        action.staff_id,
+        action.obligation_kind.value,
+        action.direction.value,
+        action.source_obligation_identity,
+        action.amount.amount,
+        action.due_date,
+        event_id,
+        command.candidate.resulting_payroll_version,
     )
 
 
@@ -525,12 +523,4 @@ _EVENT_INSERT_SQL = (
     "expected_payroll_version,resulting_payroll_version,idempotency_key,"
     "actor,reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
     "%s,%s,%s,%s)"
-)
-
-_PROJECTION_INSERT_SQL = (
-    "INSERT INTO staff_obligations "
-    "(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
 )

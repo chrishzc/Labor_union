@@ -199,20 +199,24 @@ def _sync_staff_dates(
     writer = StaffObligationWriter(cursor, mutability)
     client_due = funding_due_date(end, directly_subsidized=False)
     subsidy_due = funding_due_date(end, directly_subsidized=True)
-    due = (projected_root_due if projected_root_due is not None and projected_root_due in (client_due, subsidy_due)
-           else _formal_staff_date(cursor, order, end))
     can_move_case_projection = not mutability.root_closed and (
-        not mutability.obligations or any(mutability.decision(row["obligation_identity"]).mutable for row in roots)
+        not mutability.obligations or any(
+            row["funding_not_held"] and mutability.decision(row["obligation_identity"]).mutable for row in roots
+        )
     )
-    orders = int(can_move_case_projection and _needs_due_date(order["staff_payment_due_date"], due,
-                                                               only_missing=only_missing))
+    due = None
+    if can_move_case_projection:
+        due = (projected_root_due if projected_root_due in (client_due, subsidy_due)
+               else _formal_staff_date(cursor, order, end))
+    orders = int(due is not None and _needs_due_date(order["staff_payment_due_date"], due,
+                                                     only_missing=only_missing))
     staff = installments = 0
     for root in roots:
         key = root["obligation_identity"]
         if not root["funding_not_held"]:
             continue
         principal = mutability.decision(key)
-        root_due = due if principal.mutable and _needs_due_date(
+        root_due = due if principal.mutable and due is not None and _needs_due_date(
             root["due_date"], due, only_missing=only_missing,
         ) else None
         parts = []
