@@ -33,6 +33,7 @@ _LIFF_TARGETS = frozenset(
         "?target=order_tracking",
         "?target=profile_update",
         "?target=scheduling_review",
+        "?target=staff_entry",
         "?target=staff_leave_apply",
         "?target=staff_order_search",
         "?target=staff_payout",
@@ -50,6 +51,7 @@ _LIFF_TARGETS_BY_AUDIENCE = {
             "?target=ai_assistant",
             "?target=faq",
             "?target=gateway",
+            "?target=staff_entry",
             "?target=staff_verification",
         }
     ),

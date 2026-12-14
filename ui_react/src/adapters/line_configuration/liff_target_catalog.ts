@@ -267,6 +267,7 @@ export interface LiffTargetOption {
   value: string;
   label: string;
   audienceRoles: LiffAudienceRole[];
+  audienceRestricted?: boolean;
 }
 
 /**
@@ -274,7 +275,11 @@ export interface LiffTargetOption {
  */
 // Only menu-approved targets: the visitor menu keeps its existing staff verification
 // entry, and the deposit/profile pages require context from a notification.
-const ASSET_TO_TARGET_MAP: Record<string, { value: string; overrideLabel?: string }> = {
+const ASSET_TO_TARGET_MAP: Record<string, {
+  value: string;
+  overrideLabel?: string;
+  allowedMenuAudiences?: LiffAudienceRole[];
+}> = {
   gateway: { value: '?entry=gateway' },
   bind: { value: '?entry=registration' },
   staff_order_search: { value: '?target=staff_order_search' },
@@ -282,6 +287,11 @@ const ASSET_TO_TARGET_MAP: Record<string, { value: string; overrideLabel?: strin
   staff_payout: { value: '?target=staff_payout' },
   staff_profile_update: { value: '?target=staff_profile_update' },
   identity: { value: '?target=staff_verification', overrideLabel: '月嫂身分綁定' },
+  staff_gateway: {
+    value: '?target=staff_entry',
+    overrideLabel: '月嫂服務入口（新／舊月嫂分流）',
+    allowedMenuAudiences: ['visitor'],
+  },
   mobile_admin_staff_review: { value: '?target=staff_review' },
   mobile_admin_order_tracking: { value: '?target=order_tracking' },
   mobile_admin_dashboard: { value: '?target=dashboard' },
@@ -315,7 +325,8 @@ export function buildLiffTargetsFromAssets(): LiffTargetOption[] {
     targets.push({
       value,
       label: `${title}（${value}）`,
-      audienceRoles: item.audienceRoles,
+      audienceRoles: mapping.allowedMenuAudiences ?? item.audienceRoles,
+      ...(mapping.allowedMenuAudiences ? { audienceRestricted: true } : {}),
     });
   }
 
@@ -340,7 +351,7 @@ export function getLiffTargetsForRole(role?: string | null): LiffTargetOption[] 
   if (!role || role === 'all') return all;
 
   const matched = all.filter((item) => item.audienceRoles.includes(role as LiffAudienceRole));
-  const others = all.filter((item) => !item.audienceRoles.includes(role as LiffAudienceRole));
+  const others = all.filter((item) => !item.audienceRestricted && !item.audienceRoles.includes(role as LiffAudienceRole));
 
   return [...matched, ...others];
 }

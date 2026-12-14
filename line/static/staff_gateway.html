@@ -232,7 +232,7 @@ async function loadIdentity(configKey) {
 const status = document.getElementById('identity-status');
 const routes = {
   'go-new-staff': '/line-staff-application',
-  'go-existing-bind': '/line-identity?target=staff_verification',
+  'go-existing-bind': '/line-identity?target=staff_verification&direct=1',
 };
 let ready = false;
 for (const [id, path] of Object.entries(routes)) {

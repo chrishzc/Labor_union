@@ -188,7 +188,8 @@ const CANONICAL_RICH_MENU_ROUTES: Readonly<Record<string, string>> = {
   'target:gateway': '/line-gateway',
   'target:staff_order_search': '/line-staff-orders',
   'target:staff_schedule': '/line-staff-schedule',
-  'target:staff_verification': '/line-identity?target=staff_verification',
+  'target:staff_entry': '/line-staff-gateway',
+  'target:staff_verification': '/line-staff-gateway',
   'target:staff_payout': '/line-staff-payout',
   'target:staff_profile_update': '/line-staff-profile-update',
   'target:customer_service': '/line-mobile-admin?target=customer_service',
@@ -205,6 +206,11 @@ export function resolveRichMenuUri(uri: string | null): string | null {
     const parsed = new URL(uri, 'https://line.invalid/line-identity');
     const entry = parsed.searchParams.get('entry');
     const target = parsed.searchParams.get('target');
+    if (target === 'staff_verification' && (
+      parsed.searchParams.get('direct') === '1'
+      || parsed.searchParams.has('flow_id')
+      || parsed.searchParams.get('purpose') === 'staff_verification'
+    )) return `/line-identity${parsed.search}${parsed.hash}`;
     if (entry && CANONICAL_RICH_MENU_ROUTES[`entry:${entry}`]) return CANONICAL_RICH_MENU_ROUTES[`entry:${entry}`];
     if (target && CANONICAL_RICH_MENU_ROUTES[`target:${target}`]) return CANONICAL_RICH_MENU_ROUTES[`target:${target}`];
     return parsed.origin === 'https://line.invalid' ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();

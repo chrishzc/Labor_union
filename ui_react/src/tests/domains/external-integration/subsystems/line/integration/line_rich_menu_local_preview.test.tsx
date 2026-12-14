@@ -28,6 +28,13 @@ describe('Rich Menu 本機互動預覽', () => {
     expect(resolveRichMenuUri('?target=staff_profile_update')).toBe('/line-staff-profile-update');
     expect(resolveRichMenuUri('?target=scheduling_review')).toBe('/line-mobile-admin?target=scheduling_review');
   });
+  it.each(['staff_entry', 'staff_verification'])('將訪客選單 %s 解析至新／舊月嫂分流入口', target => {
+    expect(resolveRichMenuUri(`?target=${target}`)).toBe('/line-staff-gateway');
+  });
+  it.each(['direct=1', 'flow_id=example', 'purpose=staff_verification'])('保留指定的身分綁定入口 %s', context => {
+    const query = `?target=staff_verification&${context}`;
+    expect(resolveRichMenuUri(query)).toBe(`/line-identity${query}`);
+  });
   it('即時投影外觀與 typed message，取消還原，且維持零 mutation', async () => {
     const fetchSpy = vi.fn().mockRejectedValue(new Error('unexpected network'));
     vi.stubGlobal('fetch', fetchSpy);
