@@ -912,6 +912,10 @@ def test_historical_payroll_defensively_preserves_root_accounting_close(dry_run)
 
 
 def test_staff_availability_uses_both_effective_handover_assignments_after_historical_adoption():
+    from typing import cast
+
+    from pymysql.connections import Connection
+
     from infrastructure.mysql.case_staff_accounting_repository import query_case_staff_accounting_availability
 
     current = tuple(
@@ -956,7 +960,7 @@ def test_staff_availability_uses_both_effective_handover_assignments_after_histo
 
     connection = SchedulingReader()
 
-    result = query_case_staff_accounting_availability(connection, "CASE-1")
+    result = query_case_staff_accounting_availability(cast(Connection, connection), "CASE-1")
 
     assert [(row.assignment_id, row.staff_id, row.service_days, row.status) for row in result] == [
         (31, 3, 3, "formal"), (32, 4, 5, "needs_review"),
