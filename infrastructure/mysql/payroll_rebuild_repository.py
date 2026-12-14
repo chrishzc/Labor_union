@@ -277,7 +277,7 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         except ValueError as error:
             return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
         owners = lock_service_pay_owners(connection, case_no)
-        # Completion may replace an estimate, but does not confirm a funding source.
+        # The intervened completion path fills gaps without replacing a stored date.
         scheme = MySqlAccountingWorkspaceState(connection).subsidy_plan(case_no, for_update=True).selected_scheme
         identity = normalize_subsidy_policy_identity(order["identity_status"] or "")
         projected_due = order["staff_payment_due_date"]
@@ -291,7 +291,7 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
             return CompletedPayrollBackfillResult("skipped", "payroll_completion_funding_conflict")
         due_date = projected_due
         actual_end = order["actual_end_date"]
-        if actual_end is not None and _is_projectable_due_date(due_date):
+        if actual_end is not None and due_date is None:
             due_date = funding_due_date(actual_end, directly_subsidized=full_subsidy is True)
         workflow = PayrollRebuildWorkflow(repository, lambda: MySqlUnitOfWork(connection))
         result = workflow.backfill_completed_in_unit_of_work(
@@ -304,7 +304,16 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
                 cursor, facts, due_date, scheme, order["actual_end_date"],
                 advance_version=result.action != "created",
             ):
-                sync_unpaid_completed_order_due_date(cursor, case_no, due_date)
+                effective_assignments = {
+                    row.assignment_identity for row in facts.service_facts if row.effective
+                }
+                has_unprotected_payable = result.action == "created" or any(
+                    row.assignment_identity in effective_assignments
+                    and mutability.decision(row.obligation_identity).mutable
+                    for row in facts.existing_obligations
+                )
+                if projected_due is None and has_unprotected_payable:
+                    sync_unpaid_completed_order_due_date(cursor, case_no, due_date)
             else:
                 return replace(result, reason="payroll_completion_due_date_conflict")
         elif result.reason is None:
