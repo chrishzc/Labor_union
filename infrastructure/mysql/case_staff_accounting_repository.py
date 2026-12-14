@@ -8,6 +8,7 @@ from pymysql.connections import Connection
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.tiered_rates import funding_due_date
+from infrastructure.mysql.formal_payroll_schedule import formal_payroll_generation_sql
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from subsystems.orders.historical_service_accounting_workflow import HISTORICAL_COMPLETED_SCHEDULE_FAMILY
 from subsystems.staff_payables.case_accounting_query import (
@@ -23,14 +24,7 @@ def query_case_staff_accounting_availability(
         cursor.execute(
             "SELECT o.status,"
             "o.staff_payment_due_date,p.current_event_id AS day_event_id,"
-            # Imported history may have a generation pointer for work-day evidence only.
-            "CASE WHEN EXISTS(SELECT 1 FROM case_staff_assignments linked "
-            "WHERE linked.case_no=o.case_no AND linked.generation_id=agg.effective_generation_id "
-            "AND linked.status IN ('planned','active','completed')) OR EXISTS("
-            "SELECT 1 FROM scheduling_command_receipts schedule_receipt "
-            "WHERE schedule_receipt.case_no=o.case_no "
-            "AND schedule_receipt.resulting_generation_id=agg.effective_generation_id) "
-            "THEN agg.effective_generation_id END AS effective_generation_id,"
+            f"{formal_payroll_generation_sql()},"
             "JSON_EXTRACT(day_event.result_snapshot,'$.accounting_pending') AS attribution_accounting_pending,"
             "(SELECT receipt.id FROM historical_order_adoption_receipts receipt "
             "WHERE receipt.case_no=o.case_no AND receipt.outcome='adopted' "

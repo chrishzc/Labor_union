@@ -11,6 +11,7 @@ from domains.payroll.installment_reconciliation import (
 )
 from domains.payroll.installments import PayrollInstallment
 from domains.payroll.tiered_rates import funding_due_date
+from infrastructure.mysql.accounting_freeze import staff_principal_control_predicate
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount,
     selectable_staff_obligation,
@@ -36,7 +37,8 @@ def refresh_open_staff_payables(
         "SELECT o.obligation_identity,o.due_date,o.payout_history_exists,"
         f"{effective_staff_obligation_amount('o')} AS effective_total,"
         f"{staff_obligation_funding_not_held('o')} AS funding_not_held,"
-        "c.settlement_base_ntd,p.obligation_amount_ntd,p.net_paid_ntd,p.balance_ntd,p.status AS projected_status,"
+        f"{staff_principal_control_predicate('c')} AS principal_controlled,"
+        "p.obligation_amount_ntd,p.net_paid_ntd,p.balance_ntd,p.status AS projected_status,"
         "EXISTS(SELECT 1 FROM staff_payout_obligation_links l WHERE l.obligation_identity=o.obligation_identity) AS linked,"
         "EXISTS(SELECT 1 FROM historical_staff_payout_projections h "
         "WHERE h.obligation_identity=o.obligation_identity) AS historical "
@@ -56,7 +58,7 @@ def refresh_open_staff_payables(
     for row in roots:
         if not row["funding_not_held"]:
             raise SettlementReviewRequired("staff_funding_review_required")
-        if row["settlement_base_ntd"] is not None or row["historical"] or row["projected_status"] == "completed":
+        if row["principal_controlled"] or row["historical"] or row["projected_status"] == "completed":
             continue
         if row["projected_status"] in {"recovery_required", "anomaly"}:
             raise SettlementReviewRequired("staff_settlement_review_required")

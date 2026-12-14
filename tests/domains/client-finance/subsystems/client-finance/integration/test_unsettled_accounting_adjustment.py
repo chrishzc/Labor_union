@@ -125,6 +125,7 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "select_scheduling_aggregate", lambda *_args, **_kw: {
         "aggregate_version": 10, "effective_generation_id": conn.scheduling_generation,
     })
+    monkeypatch.setattr(adjustment, "find_formal_payroll_generation", lambda *_args, **_kw: conn.scheduling_generation)
     monkeypatch.setattr(adjustment, "preflight_staff_ids", lambda *_args: (1, 2))
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)

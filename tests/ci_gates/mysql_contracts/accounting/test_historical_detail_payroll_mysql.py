@@ -18,6 +18,7 @@ from infrastructure.mysql.accounting_workspace_repository import query_subsidy_p
 from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
 from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
 from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+from infrastructure.mysql.open_staff_payable_refresh import refresh_open_staff_payables
 from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from subsystems.client_finance.pricing_configuration import PricingConflict
@@ -65,8 +66,11 @@ def case_connection(disposable_database):
 
 
 def _seed_case(connection, seed_historical_case, mode):
-    ordinal = ("open", "refresh", "paid", "paid_refresh", "manual", "root", "payout_race", "reversed", "unfunded_first").index(mode)
-    case_no = f"{_CASE_PREFIX}{ordinal}"
+    modes = (
+        "open", "refresh", "paid", "paid_refresh", "manual", "root", "payout_race", "reversed",
+        "unfunded_first", "completed_backfill", "completed_backfill_paid", "legacy_work_date_pointer",
+    )
+    case_no = str(int(_CASE_PREFIX) * 10 + modes.index(mode))
     start = date(2026, 8, 3)
     with connection.cursor() as cursor:
         _, staff = seed_historical_case(
@@ -80,10 +84,11 @@ def _seed_case(connection, seed_historical_case, mode):
             ),
         )
         a, b = staff
-        cursor.execute(
-            "UPDATE case_staff_assignments a JOIN scheduling_aggregates s ON s.case_no=a.case_no "
-            "SET a.generation_id=s.effective_generation_id WHERE a.case_no=%s", (case_no,),
-        )
+        if mode != "legacy_work_date_pointer":
+            cursor.execute(
+                "UPDATE case_staff_assignments a JOIN scheduling_aggregates s ON s.case_no=a.case_no "
+                "SET a.generation_id=s.effective_generation_id WHERE a.case_no=%s", (case_no,),
+            )
         cursor.execute("INSERT INTO payroll_case_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
         cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (_DUE, case_no))
         rates = {"covered": 300, "excess": 300}
@@ -102,6 +107,9 @@ def _seed_case(connection, seed_historical_case, mode):
             "VALUES(%s,1,'split',%s,%s)", (case_no, _ACTOR, f"{case_no}:split"),
         )
         identity = f"staff-obligation:assignment:{a['assignment_id']}"
+        if mode in {"completed_backfill", "legacy_work_date_pointer"}:
+            connection.commit()
+            return case_no, identity, a, b
         if mode == "unfunded_first":
             cursor.execute(
                 "INSERT INTO government_subsidy_amount_controls"
@@ -131,7 +139,7 @@ def _seed_case(connection, seed_historical_case, mode):
             "VALUES(%s,%s,%s,%s)",
             ((identity, "client", 3600, _DUE), (identity, "subsidy", 3600, _DUE)),
         )
-        if mode in {"paid", "paid_refresh"}:
+        if mode in {"paid", "paid_refresh", "completed_backfill_paid"}:
             _post_original_payout(cursor, identity, a["staff_id"], case_no)
         elif mode == "manual":
             cursor.execute(
@@ -200,6 +208,61 @@ def _readback(config, case_no, original_identity):
         )
         events = tuple(cursor.fetchall())
     return obligations, installments, cash, events
+
+
+
+def test_refresh_does_not_modify_manual_payable_or_its_installments(
+    case_connection, disposable_database, historical_seed, monkeypatch,
+):
+    """Payroll §3.2: protected dates survive while the unprotected peer moves."""
+    with monkeypatch.context() as scoped:
+        scoped.setitem(globals(), "_CASE_PREFIX", "11599049")
+        case_no, manual, a, b = _seed_case(case_connection, historical_seed, "manual")
+    automatic = f"staff-obligation:assignment:{b['assignment_id']}"
+    end = date(2026, 9, 30)
+    target = date(2026, 10, 15)
+    with case_connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO staff_obligation_events("
+            "obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,event_type,"
+            "before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,"
+            "resulting_payroll_version,idempotency_key,actor,reason) "
+            "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',"
+            "0,%s,%s,%s,0,1,%s,%s,'synthetic automatic payable')",
+            (automatic, b["assignment_id"], case_no, b["staff_id"], _BEFORE, _DUE,
+             sha256(automatic.encode()).hexdigest(), f"{case_no}:establish-peer", _ACTOR),
+        )
+        cursor.execute(
+            "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
+            "direction,amount_due_ntd,due_date,status,current_event_id,payroll_version) "
+            "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',%s,%s,'open',%s,1)",
+            (automatic, b["assignment_id"], case_no, b["staff_id"], _BEFORE, _DUE, cursor.lastrowid),
+        )
+        cursor.execute(
+            "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+            "VALUES(%s,'client',%s,%s)", (automatic, _BEFORE, _DUE),
+        )
+        cursor.execute(
+            "SELECT amount_mode,settlement_base_ntd FROM payroll_amount_controls WHERE obligation_identity=%s",
+            (manual,),
+        )
+        assert cursor.fetchone() == {"amount_mode": "manual", "settlement_base_ntd": None}
+    case_connection.commit()
+    before_roots, before_legs, before_cash, before_events = _readback(disposable_database, case_no, manual)
+
+    with case_connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+        result = refresh_open_staff_payables(cursor, cursor.fetchone(), end, target, dry_run=False)
+    case_connection.commit()
+
+    roots, legs, cash, events = _readback(disposable_database, case_no, manual)
+    assert roots[a["assignment_id"]] == before_roots[a["assignment_id"]]
+    assert roots[b["assignment_id"]] == {**before_roots[b["assignment_id"]], "due_date": target}
+    assert legs == tuple(
+        leg if leg["obligation_identity"] == manual else {**leg, "due_date": target} for leg in before_legs
+    )
+    assert (cash, events) == (before_cash, before_events)
+    assert result == (1, 1, 1, 0, 0)
 
 
 @pytest.mark.parametrize("mode", ("open", "refresh", "paid", "paid_refresh", "manual"))
@@ -372,3 +435,81 @@ def test_formal_first_payroll_can_be_saved_without_guessing_split_source(
         )
         assert export["payout_status"] == "anomaly"
         assert export["funding_reason"]
+
+
+@pytest.mark.parametrize("mode", ("completed_backfill", "completed_backfill_paid"))
+def test_historical_completed_backfill_reads_formal_service_without_rewriting_existing_pay(
+    case_connection, disposable_database, historical_seed, mode,
+):
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.payroll.historical_baseline_obligation_sync import (
+        synchronize_missing_completed_payroll,
+    )
+
+    case_no, identity, a, b = _seed_case(case_connection, historical_seed, mode)
+    before = _readback(disposable_database, case_no, identity)
+    command = {
+        "actor": ActorContext(_ACTOR), "key": IdempotencyKey(f"{case_no}:completed-backfill"),
+        "correlation_id": CorrelationId(f"{case_no}:completed-backfill"), "record_durable_result": True,
+    }
+    result = synchronize_missing_completed_payroll(case_connection, case_no, **command)
+    case_connection.commit()
+    after = _readback(disposable_database, case_no, identity)
+    if mode == "completed_backfill_paid":
+        assert result.action == "skipped"
+        assert result.reason == "payroll_backfill_original_obligation_conflict"
+        assert after == before
+    else:
+        assert result.action == "created"
+        assert result.created_assignment_ids == (a["assignment_id"], b["assignment_id"])
+        assert [row["amount_due_ntd"] for row in after[0].values()] == [_PER_STAFF, _PER_STAFF]
+        assert not after[1]
+        assert synchronize_missing_completed_payroll(case_connection, case_no, **command) == result
+        assert _readback(disposable_database, case_no, identity) == after
+
+
+def test_historical_dates_only_pointer_uses_the_same_legacy_source_for_read_and_backfill(
+    case_connection, disposable_database, historical_seed, monkeypatch,
+):
+    from infrastructure.mysql.case_staff_accounting_repository import (
+        query_case_staff_accounting_availability,
+    )
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.payroll import historical_baseline_obligation_sync as sync
+
+    case_no, identity, a, b = _seed_case(case_connection, historical_seed, "legacy_work_date_pointer")
+    before = _readback(disposable_database, case_no, identity)
+    with case_connection.cursor() as cursor:
+        cursor.execute("SELECT effective_generation_id FROM scheduling_aggregates WHERE case_no=%s", (case_no,))
+        assert cursor.fetchone()["effective_generation_id"] is not None
+
+    sources = query_case_staff_accounting_availability(case_connection, case_no)
+    assert {row.assignment_id for row in sources} == {a["assignment_id"], b["assignment_id"]}
+    assert all(row.service_days is None for row in sources)
+
+    legacy = []
+
+    def observe_legacy(_connection, number, **kwargs):
+        legacy.append(number)
+        return {"action": "skipped", "reason": "historical_payroll_service_basis_missing"}
+
+    def observe_legacy_preview(_repository, _cursor, order, *, lock):
+        legacy.append(order["case_no"])
+        return legacy_preview
+
+    legacy_preview = object()
+    monkeypatch.setattr(sync, "synchronize_historical_payroll", observe_legacy)
+    monkeypatch.setattr(MySqlUnsettledAccountingAdjustment, "_historical_plan", observe_legacy_preview)
+    with case_connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM orders WHERE case_no=%s", (case_no,))
+        order = cursor.fetchone()
+        assert MySqlUnsettledAccountingAdjustment(case_connection)._plan_for_order(
+            cursor, order, lock=False,
+        ) is legacy_preview
+    result = sync.synchronize_missing_completed_payroll(
+        case_connection, case_no, actor=ActorContext(_ACTOR),
+        key=IdempotencyKey(f"{case_no}:dates-only"), correlation_id=CorrelationId(f"{case_no}:dates-only"),
+    )
+    assert legacy == [case_no, case_no]
+    assert result.action == "skipped"
+    assert _readback(disposable_database, case_no, identity) == before

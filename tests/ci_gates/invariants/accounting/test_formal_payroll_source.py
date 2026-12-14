@@ -16,8 +16,7 @@ class _CaseCursor:
 
 def test_invalid_effective_schedule_requires_review_instead_of_legacy_payroll(monkeypatch):
     order = {"case_no": "synthetic", "status": adjustment.OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED}
-    monkeypatch.setattr(adjustment, "select_scheduling_aggregate",
-                        lambda *_args, **_kwargs: {"effective_generation_id": 1})
+    monkeypatch.setattr(adjustment, "find_formal_payroll_generation", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(adjustment, "classify_staff_obligation_mutability",
                         lambda *_args, **_kwargs: SimpleNamespace(root_closed=False))
 
@@ -47,8 +46,7 @@ def test_invalid_effective_schedule_requires_review_instead_of_legacy_payroll(mo
 
 def test_absent_formal_generation_keeps_historical_source(monkeypatch):
     order = {"case_no": "synthetic", "status": adjustment.OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED}
-    monkeypatch.setattr(adjustment, "select_scheduling_aggregate",
-                        lambda *_args, **_kwargs: {"effective_generation_id": None})
+    monkeypatch.setattr(adjustment, "find_formal_payroll_generation", lambda *_args, **_kwargs: None)
     historical_result = object()
     monkeypatch.setattr(adjustment.MySqlUnsettledAccountingAdjustment, "_historical_plan",
                         lambda _, cursor, actual, *, lock: historical_result)
@@ -144,8 +142,7 @@ def test_formal_first_establishment_can_defer_split_without_creating_funding(
     def ambiguous_funding(*_args, **_kwargs):
         raise ValueError("staff_subsidy_split_amount_conflict")
 
-    monkeypatch.setattr(adjustment, "select_scheduling_aggregate",
-                        lambda *_args, **_kwargs: {"effective_generation_id": 1})
+    monkeypatch.setattr(adjustment, "find_formal_payroll_generation", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(adjustment, "classify_staff_obligation_mutability",
                         lambda *_args, **_kwargs: StaffObligationMutability(False, {}, {}, {}))
     monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository", FormalSource)

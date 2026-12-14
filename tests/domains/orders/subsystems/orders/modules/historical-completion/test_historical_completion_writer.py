@@ -133,19 +133,41 @@ def test_apply_locks_historical_staff_payout_roots() -> None:
     assert all(parameters == ("CASE-1",) for _, parameters in connection.cursor_value.calls)
 
 
-@pytest.mark.parametrize("payroll_result", (
-    {"action": "created"},
-    {"action": "skipped", "reason": "payroll_rate_policy_not_found", "detail": "請查核月嫂時薪。"},
+@pytest.mark.parametrize(("payroll_result", "formal_schedule"), (
+    ({"action": "created"}, False),
+    ({"action": "skipped", "reason": "payroll_rate_policy_not_found", "detail": "請查核月嫂時薪。"}, False),
+    ({"action": "created"}, True),
+    ({"action": "skipped", "reason": "payroll_effective_generation_missing"}, True),
 ))
-def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypatch, payroll_result) -> None:
+def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(
+    monkeypatch, payroll_result, formal_schedule,
+) -> None:
+    from subsystems.payroll.rebuild_workflow import CompletedPayrollBackfillResult
+
     connection = _Connection()
     cursor = connection.cursor_value
     accounting_calls = []
 
-    def synchronize_payroll(connection, case_no, **kwargs):
+    def check_completed_projection():
         assert [sql.split(maxsplit=2)[:2] for sql, _ in cursor.calls] == [["UPDATE", "orders"]]
         assert cursor.calls[0][1][0] == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED.value
+
+    def synchronize_payroll(connection, case_no, **kwargs):
+        assert not formal_schedule
+        check_completed_projection()
         return payroll_result
+
+    def backfill_formal_payroll(active_connection, case_no, *, actor, key, correlation_id):
+        check_completed_projection()
+        assert active_connection is connection
+        assert (case_no, actor, key, correlation_id) == (
+            request.case_no, request.actor, request.idempotency_key, request.correlation_id,
+        )
+        if not formal_schedule:
+            return None
+        if payroll_result["action"] == "created":
+            return CompletedPayrollBackfillResult("created", created_assignment_ids=(41, 42))
+        return CompletedPayrollBackfillResult("skipped", payroll_result["reason"])
 
     def synchronize_subsidy(active_cursor, case_no, *, source_id, **kwargs):
         assert active_cursor is cursor
@@ -198,6 +220,10 @@ def test_service_completion_keeps_payroll_outcome_in_event_and_receipt(monkeypat
     monkeypatch.setattr(
         "subsystems.payroll.historical_baseline_obligation_sync.synchronize_historical_payroll",
         synchronize_payroll,
+    )
+    monkeypatch.setattr(
+        "subsystems.payroll.historical_baseline_obligation_sync.backfill_formal_historical_payroll",
+        backfill_formal_payroll,
     )
     writer = MySqlHistoricalServiceCompletionWriter(connection)
     receipt = writer.persist_service_completion(request, candidate)

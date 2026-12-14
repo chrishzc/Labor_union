@@ -335,13 +335,25 @@ class MySqlHistoricalServiceCompletionWriter:
             synchronize_client_refund_at_completion,
             synchronize_terminal_subsidy_outcomes,
         )
-        from subsystems.payroll.historical_baseline_obligation_sync import synchronize_historical_payroll
+        from subsystems.payroll.historical_baseline_obligation_sync import (
+            backfill_formal_historical_payroll, synchronize_historical_payroll,
+        )
 
         # Payroll reads the completed projection in the same transaction.
         with self._connection.cursor() as cursor:
             persist_order_lifecycle_projection(cursor, command)
-        result = synchronize_historical_payroll(self._connection, request.case_no, actor=request.actor)
-        payroll_sync = HistoricalPayrollSyncResult(result["action"], result.get("reason"), result.get("detail"))
+        formal = backfill_formal_historical_payroll(
+            self._connection, request.case_no, actor=request.actor,
+            key=request.idempotency_key, correlation_id=request.correlation_id,
+        )
+        if formal is None:
+            result = synchronize_historical_payroll(self._connection, request.case_no, actor=request.actor)
+            payroll_sync = HistoricalPayrollSyncResult(result["action"], result.get("reason"), result.get("detail"))
+        else:
+            payroll_sync = HistoricalPayrollSyncResult(
+                "skipped" if formal.action == "unchanged" else formal.action,
+                "already_synced" if formal.action == "unchanged" else formal.reason,
+            )
         payroll_snapshot = {key: value for key, value in asdict(payroll_sync).items() if value is not None}
         with self._connection.cursor() as cursor:
             event_id = persist_order_lifecycle_impact(

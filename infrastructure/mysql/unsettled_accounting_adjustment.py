@@ -23,6 +23,7 @@ from infrastructure.mysql.client_finance_terms_writer import persist_client_fina
 from infrastructure.mysql.client_payments_query_repository import (
     ClientCoverageReconciliationRequired, query_case_accounting,
 )
+from infrastructure.mysql.formal_payroll_schedule import find_formal_payroll_generation
 from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
 from infrastructure.mysql.order_terms_read_model import (
     is_holiday_pricing_excluded, load_calculable_client_finance_facts, lock_staff_mutexes,
@@ -303,8 +304,7 @@ class MySqlUnsettledAccountingAdjustment:
             OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
         )
         if historical:
-            schedule = select_scheduling_aggregate(cursor, case_no, lock=lock)
-            if not schedule or schedule["effective_generation_id"] is None:
+            if find_formal_payroll_generation(cursor, case_no, lock=lock) is None:
                 return self._historical_plan(cursor, order, lock=lock)
         elif order["status"] not in (
             OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED,
