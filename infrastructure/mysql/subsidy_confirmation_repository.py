@@ -754,14 +754,18 @@ def preview_manual_subsidy_plan(
         ):
             only = True
             manual_reminder = ACCOUNTING_FREEZE_REMINDER
+        subsidy_ntd = case.subsidy_ntd
+        staff_total_ntd = case.staff_receivable_ntd
         if (refund_adjustment_event_id is None and not blocker and not only
-                and scheme != 'direct' and case.subsidy_ntd != 0):
+                and scheme != 'direct' and subsidy_ntd != 0):
             blocker = handoff.client_subsidy_reason if scheme == 'advance' else handoff.staff_subsidy_reason
             if not blocker and completed_on is None:
                 blocker = 'subsidy_service_end_missing'
             if not blocker and scheme == 'advance' and getattr(case, 'historical_marker', None) is not None:
                 blocker = 'historical_accounting_already_marked'
-            if not blocker and completed_on is not None and scheme == 'advance':
+            if subsidy_ntd is None:
+                blocker = blocker or '案件總額或正式補助金額來源待確認。'
+            elif not blocker and completed_on is not None and scheme == 'advance':
                 cursor.execute(
                     "SELECT obligation_identity,status FROM client_obligations WHERE case_no=%s "
                     "AND obligation_type='subsidy_return'",
@@ -771,13 +775,13 @@ def preview_manual_subsidy_plan(
                 if len(refunds) > 1:
                     blocker = 'subsidy_return_lineage_ambiguous'
                 elif not refunds or refunds[0]['status'] == 'cancelled':
-                    refund = confirmed_subsidy_return_plan(case_no, MoneyNTD(case.subsidy_ntd), completed_on)
+                    refund = confirmed_subsidy_return_plan(case_no, MoneyNTD(subsidy_ntd), completed_on)
                     if refunds:
                         refund = replace(refund, obligation_identity=refunds[0]['obligation_identity'])
                     payables = (SubsidyPlanPayable(refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat()),)
-            elif not blocker and scheme == 'split' and case.staff_receivable_ntd is None:
+            elif not blocker and scheme == 'split' and staff_total_ntd is None:
                 blocker = 'staff_subsidy_split_selection_invalid'
-            elif not blocker and completed_on is not None and scheme == 'split':
+            elif not blocker and completed_on is not None and scheme == 'split' and staff_total_ntd is not None:
                 cursor.execute("SELECT o.obligation_identity,o.due_date,EXISTS(SELECT 1 FROM staff_obligation_installments i WHERE i.obligation_identity=o.obligation_identity) has_installments "
                     "FROM staff_obligations o WHERE o.case_no=%s AND o.direction='payable_to_staff' AND o.status<>'cancelled' "
                     "ORDER BY o.obligation_identity" + (" FOR UPDATE" if for_update else ""), (case_no,))
@@ -785,11 +789,11 @@ def preview_manual_subsidy_plan(
                 replace_unpaid_client_only = bool(
                     not bank_candidate and len(roots) == 1 and roots[0]['has_installments']
                     and is_unpaid_client_only_installment(
-                        cursor, roots[0]['obligation_identity'], case.staff_receivable_ntd,
+                        cursor, roots[0]['obligation_identity'], staff_total_ntd,
                         for_update=for_update))
                 if len(roots) == 1 and (not roots[0]['has_installments'] or replace_unpaid_client_only):
                     staff_identity = roots[0]['obligation_identity']
-                    portions = confirmed_subsidy_installments(case.staff_receivable_ntd, case.subsidy_ntd,
+                    portions = confirmed_subsidy_installments(staff_total_ntd, subsidy_ntd,
                         roots[0]['due_date'], completed_on)
                     paid, unconfirmed = _funding_settlements(cursor, staff_identity)
                     actual = sum(item.actual_ntd for item in case.staff_items if item.identity == staff_identity)
