@@ -42,6 +42,7 @@ class CaseCollectionAccounting:
     client_net_payable_ntd: int | None = None
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
     ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
 
 
 def resolve_case_collection(
@@ -283,6 +284,7 @@ def resolve_case_collection(
         scheme_total, scheme, scheme_reason, scheme_sources, conflict, direct_ready,
         tuple(pending_reasons), progress, not blockers,
         cash, net_payable, projection, blockers,
+        customer_collection_and_plan_complete=ongoing_customer_clear and scheme_resolved,
     )
 
 

@@ -89,13 +89,14 @@ describe('original finance case list with the backend page', () => {
     expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
   });
 
-  it('不以已收齊客戶款覆蓋後端尚未結清的退款狀態', async () => {
+  it.each(['settled', 'scheme'] as const)('不以已收齊客戶款覆蓋後端尚未結清的退款狀態（%s）', async stage => {
     const data = result(['OPEN-REFUND'], 1, null);
     const accounting = data.items[0].accounting!;
     accounting.ongoing_blocking_reasons = ['client_refund_pending'];
     accounting.case_total_ntd = 36000;
+    accounting.customer_collection_and_plan_complete = true;
     accounting.collection_progress = {
-      stage: 'settled', sources_complete: true, expected_ntd: null,
+      stage, sources_complete: true, expected_ntd: null,
       received_ntd: null, remaining_ntd: 0, due_date: null,
     };
     vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
@@ -104,6 +105,7 @@ describe('original finance case list with the backend page', () => {
     expect(row.getByText('待完成帳務')).toBeVisible();
     expect(row.getByText('仍有客戶退款待出款。')).toBeVisible();
     expect(row.queryByText('已結清')).not.toBeInTheDocument();
+    expect(row.queryByText('待設定補助方案')).not.toBeInTheDocument();
   });
 
   it('客戶收齊後仍呈現個別月嫂多付與未出款，不合併成結清', async () => {

@@ -107,6 +107,7 @@ class CaseListAccounting:
     historical_marked: bool = False
     historical_marker_reason: str | None = None
     ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
 
 
 @dataclass(frozen=True, slots=True)

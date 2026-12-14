@@ -620,6 +620,7 @@ class _CaseListProjection:
                 historical_marked=root_balances_cleared,
                 historical_marker_reason=marker.reason if marker is not None else None,
                 ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
+                customer_collection_and_plan_complete=collection.customer_collection_and_plan_complete,
             ),
             self.parties, accounting_read_failed=bool(read_errors),
             customer_collection=collection.customer_collection,

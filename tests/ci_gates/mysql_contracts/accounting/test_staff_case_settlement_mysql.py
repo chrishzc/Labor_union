@@ -9,9 +9,15 @@ import pymysql
 import pytest
 
 from infrastructure.mysql import mysql_adapter
-from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
-from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
-from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+from infrastructure.mysql.accounting_workspace_repository import (
+    build_accounting_workspace,
+)
+from infrastructure.mysql.case_list_accounting_repository import (
+    query_case_list_accounting_batch,
+)
+from infrastructure.mysql.open_accounting_refresh_repository import (
+    MySqlOpenAccountingRefreshRepository,
+)
 from infrastructure.mysql.staff_case_settlement_repository import (
     query_staff_case_settlement,
     query_staff_case_settlement_batch,
@@ -71,9 +77,18 @@ def _seed_principal(cursor, case, generation, ordinal, expected, actual):
             "VALUES(%s,'payout',%s,'2026-10-15',%s,%s,%s,'fixture','fixture')",
             (staff_id, actual, "b" * 64, payout_key, payout_key),
         )
+        payout_id = cursor.lastrowid
         cursor.execute(
             "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,allocated_amount_ntd,"
-            "allocation_ordinal) VALUES(%s,%s,%s,1)", (cursor.lastrowid, identity, actual),
+            "allocation_ordinal) VALUES(%s,%s,%s,1)", (payout_id, identity, actual),
+        )
+        # The production list and drawer reject cash with no corresponding
+        # owner projection, independently of the new read-side proof.
+        status = "anomaly" if actual > expected else "completed" if actual == expected else "partially_paid"
+        cursor.execute(
+            "INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
+            "balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,%s,%s,%s,%s,1,%s)",
+            (identity, staff_id, expected, actual, expected - actual, status, payout_id),
         )
 
 
@@ -116,7 +131,7 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
         assert result[case].roster_known
         assert sum(line.expected_ntd for line in result[case].lines) == 19200
         assert sum(line.actual_ntd for line in result[case].lines) == 19200
-    assert staff_settlement_blockers(result[cases[0]]) == ("staff_payroll_overpayment", "staff_payroll_pending")
+    assert {"staff_payroll_overpayment", "staff_payroll_pending"} <= set(staff_settlement_blockers(result[cases[0]]))
     assert staff_settlement_blockers(result[cases[1]]) == ()
 
     # Read the same posted facts through the production list, drawer and

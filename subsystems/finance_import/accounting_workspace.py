@@ -217,6 +217,7 @@ class CaseAccounting:
     scheme_case_total_ntd: int | None = None
     accounting_pending_reasons: tuple[str, ...] = ()
     ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
@@ -596,6 +597,7 @@ class AccountingWorkspace:
             arrangement, conflict, collection.direct_ready and (full_subsidy or saved_scheme in (None, "direct")),
             collection.collection_progress, plan, collection.ongoing_completed,
             ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
+            customer_collection_and_plan_complete=collection.customer_collection_and_plan_complete,
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=collection.scheme_total,

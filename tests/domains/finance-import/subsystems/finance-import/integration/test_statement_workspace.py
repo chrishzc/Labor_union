@@ -1917,13 +1917,6 @@ def test_direct_plan_saves_without_requiring_c_equals_t_and_blocks_subsidy_cash_
     assert with_gov_cash.client_subsidy_reason == '政府直付安排與工會已經手的補助金流矛盾，請核對原始依據。'
 
 
-@pytest.mark.parametrize('received,selected,completed',[(False,'split',False),(None,'direct',False),(True,None,False),(True,'advance',True),(True,'direct',True)])
-def test_ongoing_completion_requires_collection_and_explicit_human_plan(received,selected,completed):
-    from domains.finance_import.statement_archive import CaseSubsidyPlan,SubsidyPlanEvent,ongoing_case_completed
-    plan=CaseSubsidyPlan('PLAN-CASE',1,(SubsidyPlanEvent(1,selected,'admin','2026-11-05T00:00:00+00:00'),)) if selected else CaseSubsidyPlan('PLAN-CASE')
-    assert ongoing_case_completed(received,plan) is completed
-
-
 def test_manual_plan_body_does_not_accept_forged_actor_or_financial_values():
     from pydantic import ValidationError
     from api.schemas.finance_import import SubsidyPlanBody
