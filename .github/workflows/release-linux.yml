@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - deploy/linux/**
+      - docker-compose.yml
+      - tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_docker_compose_local_security.py
       - .github/workflows/release-linux.yml
       - infrastructure/knowledge/chroma_gateway.py
       - tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_*linux*.py
@@ -83,6 +85,7 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/union-vendor:$RUNNER_TEMP/union-test-deps"
           bash -n deploy/linux/install.sh
           "$PYTHON_BIN" -m pytest -vv \
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_docker_compose_local_security.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_package.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_release.py \

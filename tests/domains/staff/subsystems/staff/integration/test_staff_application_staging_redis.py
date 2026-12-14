@@ -2,12 +2,14 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from redis import Redis
-from redis.exceptions import ResponseError
+from redis.connection import ConnectionPool
+from redis.exceptions import NoPermissionError
 
 from infrastructure.redis.staff_application_staging_repository import (
     MAX_PAYLOAD_BYTES,
@@ -17,16 +19,55 @@ from infrastructure.redis.staff_application_staging_repository import (
     StaffApplicationStagingRepository,
 )
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("STAFF_APPLICATION_REDIS_TEST_SOCKET")
-    and not os.environ.get("STAFF_APPLICATION_REDIS_TEST_PORT"),
-    reason="requires dedicated disposable staff application Redis",
+_REPO_ROOT = next(parent for parent in Path(__file__).resolve().parents if (parent / "deploy").is_dir())
+_ACL_SOURCES = (
+    ("deploy/registration/redis-entrypoint.sh", "#${%s_hash}"),
+    ("deploy/linux/configs/redis-registration-users.acl.tmpl", "#@%s@"),
 )
+
+
+def _deployment_acl_rules(source, role):
+    relative_path, placeholder_format = source
+    placeholder = placeholder_format % (role if source == _ACL_SOURCES[0] else role.upper())
+    prefix = f"user registration-{role} "
+    rule_line, = (
+        line.removeprefix(prefix)
+        for line in (_REPO_ROOT / relative_path).read_text(encoding="utf-8").splitlines()
+        if line.startswith(prefix)
+    )
+    rules = re.findall(r"\([^)]*\)|\S+", rule_line)
+    assert rules.count(placeholder) == 1
+    return tuple("#TEST_CREDENTIAL" if rule == placeholder else rule for rule in rules)
+
+
+@pytest.mark.parametrize("role", ("intake", "admin"))
+def test_registration_acl_matches_between_docker_and_ubuntu(role):
+    assert _deployment_acl_rules(_ACL_SOURCES[0], role) == _deployment_acl_rules(_ACL_SOURCES[1], role)
+
+
+@contextmanager
+def _registration_role(staging, role):
+    username, secret = f"test-staff-{role}-{uuid4().hex}", uuid4().hex
+    rules = _deployment_acl_rules(_ACL_SOURCES[0], role)
+    staging.redis.execute_command(
+        "ACL", "SETUSER", username, *(f">{secret}" if rule == "#TEST_CREDENTIAL" else rule for rule in rules)
+    )
+    try:
+        root_pool = staging.redis.connection_pool
+        with Redis.from_pool(ConnectionPool(
+            connection_class=root_pool.connection_class,
+            **(root_pool.connection_kwargs | {"username": username, "password": secret}),
+        )) as connection:
+            yield StaffApplicationStagingRepository(connection)
+    finally:
+        staging.redis.execute_command("ACL", "DELUSER", username)
 
 
 @pytest.fixture
 def staging():
     socket = os.environ.get("STAFF_APPLICATION_REDIS_TEST_SOCKET")
+    if not socket and not os.environ.get("STAFF_APPLICATION_REDIS_TEST_PORT"):
+        pytest.skip("requires dedicated disposable staff application Redis")
     if socket:
         connection = Redis(unix_socket_path=socket, decode_responses=True, socket_connect_timeout=1, socket_timeout=1)
     else:
@@ -194,23 +235,8 @@ def test_payload_limit_uses_utf8_bytes(staging, payload):
     assert staging.list() == ()
 
 
-
 def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging, payload):
-    from redis.connection import ConnectionPool
-
-    config = Path("deploy/registration/redis-entrypoint.sh").read_text(encoding="utf-8")
-    line = next(line for line in config.splitlines() if line.startswith("user registration-intake "))
-    rules = re.findall(r"\([^)]*\)|\S+", line.removeprefix("user registration-intake "))
-    username, secret = "test-staff-intake-" + uuid4().hex, uuid4().hex
-    rules = [f">{secret}" if rule == "#${intake_hash}" else rule for rule in rules]
-    staging.redis.execute_command("ACL", "SETUSER", username, *rules)
-    root_pool = staging.redis.connection_pool
-    intake_connection = Redis.from_pool(ConnectionPool(
-        connection_class=root_pool.connection_class,
-        **(root_pool.connection_kwargs | {"username": username, "password": secret}),
-    ))
-    try:
-        public = StaffApplicationStagingRepository(intake_connection)
+    with _registration_role(staging, "intake") as public:
         subject, key = "U-test-acl-staff", str(uuid4())
         saved = public.submit(subject, key, payload)
         assert saved.status == "pending"
@@ -222,8 +248,57 @@ def test_intake_acl_can_replay_elapsed_receipt_without_delete_permission(staging
         assert replay.status == "expired" and replay.version == saved.version + 1
         assert json.loads(staging.redis.get(meta_key))["status"] == "pending"
         for key_to_check in (f"{PREFIX}content:{saved.id}", f"registration:passbook:data:test-{uuid4().hex}"):
-            with pytest.raises(ResponseError, match="permission"):
-                intake_connection.delete(key_to_check)
-    finally:
-        intake_connection.close()
-        staging.redis.execute_command("ACL", "DELUSER", username)
+            with pytest.raises(NoPermissionError):
+                public.redis.delete(key_to_check)
+
+
+def test_admin_acl_allows_full_staff_application_review_lifecycle(staging, payload):
+    with _registration_role(staging, "intake") as intake, _registration_role(staging, "admin") as review:
+        assert review.count_pending() == 0
+        assert review.list("pending") == review.list("processed") == ()
+        approved = intake.submit("U-test-acl-approved", str(uuid4()), payload)
+        rejected = intake.submit("U-test-acl-rejected", str(uuid4()), payload)
+        expired = intake.submit("U-test-acl-expired", str(uuid4()), payload)
+        assert review.count_pending() == 3
+        assert {(item.id, item.status) for item in review.list("pending")} == {
+            (approved.id, "pending"), (rejected.id, "pending"), (expired.id, "pending"),
+        }
+
+        summary = review.get(approved.id, include_payload=False)
+        detail = review.get(approved.id, include_payload=True)
+        assert summary is not None and summary.name == payload["profile"]["name"]
+        assert summary.payload is None and summary.line_user_id is None
+        assert detail is not None and detail.payload == payload and detail.line_user_id == "U-test-acl-approved"
+
+        claim = review.claim(approved.id, approved.version, "approval-first")
+        assert claim.status == "approving" and claim.payload == payload
+        assert review.processing_ids() == (approved.id,)
+        assert review.count_pending() == 2
+        assert (approved.id, "approving") in {(item.id, item.status) for item in review.list("pending")}
+
+        released = review.release(approved.id, "approval-first")
+        assert released.status == "pending" and released.version == claim.version + 1
+        assert review.count_pending() == 3
+        assert review.processing_ids() == ()
+        review.claim(approved.id, released.version, "approval-after-release")
+        completed = review.complete(approved.id, "approval-after-release", "UN-TEST")
+        assert completed.status == "approved" and completed.approved_union_no == "UN-TEST"
+
+        decision = review.reject(rejected.id, rejected.version, "資格不符")
+        assert decision.status == "rejected" and decision.reason == "資格不符"
+        _deadline_passed(staging, expired.id)
+        assert review.expire_due() == 1
+        assert review.count_pending() == 0 and review.list("pending") == ()
+        processed = {item.id: item for item in review.list("processed")}
+        assert {id_: item.status for id_, item in processed.items()} == {
+            approved.id: "approved", rejected.id: "rejected", expired.id: "expired",
+        }
+        assert all(item.payload is None and item.line_user_id is None for item in processed.values())
+
+        # Review may access registration and staff applications, not other keyspaces.
+        assert review.redis.get("registration:ready") == staging.redis.get("registration:ready")
+        for key in ("registration-other:acl-test", "staff_application_other:acl-test"):
+            with pytest.raises(NoPermissionError):
+                review.redis.get(key)
+            with pytest.raises(NoPermissionError):
+                review.redis.set(key, "test")

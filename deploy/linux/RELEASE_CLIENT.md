@@ -27,3 +27,28 @@ deploy/linux/bin/union-update verify \
 `update --check` 只讀已簽清單，不下載壓縮檔。指定 `--version` 只接受清單內該版本；不根據版本字串猜下載路徑。變更版本使用排他鎖；服務重啟後最多探測 30 秒，失敗恢復舊指標並再探測舊服務。失敗版本保留供檢查，不自動覆寫或清理。作業系統強制終止或斷電時仍需確認實際指標和服務；本工具未提供跨程序的停電復原。
 
 已驗範圍是合成發版檔及本機受控命令。R2、正式公鑰、真的資料庫快照與 systemd 服務狀態須各自配置及驗收。
+
+## 登記 Redis ACL 發版前檢查
+
+更新前，新版 `union-update` 比對已驗簽候選版的 ACL 樣板與本機
+`/etc/redis/union-registration-users.acl`，使用現有秘密驗證兩個身分，
+並用管理端實際呼叫 `TIME` 與 `ZRANGE staff_application:processing 0 0`。
+空清單是正常回應。若 ACL 不同或執行中的 Redis 尚未接受規則，更新會在
+備份 hooks 或切換版本前停止，不修改 ACL、Redis 內容或版本指標。
+
+從尚未含此檢查的版本升級時，不可直接呼叫舊版 `unionctl update`；
+它會執行目前版本的 updater。操作員須先使用已安裝的可信 `union-update verify`，
+以固定的離線信任公鑰驗證候選版 manifest、簽章與成品，使用
+`--prepare-dir` 解到受控私有目錄下、名稱為候選版本的新目錄（不要解到正式 releases
+目錄）。然後由同一位有權限的操作員直接執行該已驗簽候選版的
+`runtime/bin/python3 deploy/linux/bin/union-update update`（兩個路徑都指向已驗簽
+的候選目錄）。正式 updater 仍會驗證實際下載的發版內容。過渡期間先停用舊 updater
+的自動排程，確認新版本生效後再由操作員恢復。
+
+若檢查拒絕，請依已審核的運維變更程序，從已驗簽樣板以原秘密的 SHA-256
+重建 ACL（只代入 `@INTAKE@`、`@ADMIN@`；不輪換、列印或傳出秘密），備份
+既有 ACL，保留 `root:redis` 和 `0640`，並在維護窗口只重啟
+`redis-server@registration.service`。驗證登記 Redis 成功載入規則後，再跑
+上述更新；若 Redis 無法啟動，先還原備份 ACL 並重啟原服務，不切換版本。
+目前沒有可安全執行 `ACL LOAD` 的專用運維身分，不應把該指令授權給
+`registration-admin` 或 `registration-intake`。

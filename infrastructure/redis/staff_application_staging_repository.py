@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,7 +12,16 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from redis.exceptions import RedisError
+from redis.exceptions import (
+    AuthenticationError,
+    ConnectionError,
+    NoPermissionError,
+    RedisError,
+    ResponseError,
+    TimeoutError,
+)
+
+logger = logging.getLogger(__name__)
 
 PREFIX = "staff_application:"
 RETENTION_MS = 14 * 24 * 60 * 60 * 1000
@@ -252,7 +262,13 @@ class StaffApplicationStagingRepository:
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return getattr(self.redis, method)(*args, **kwargs)
-        except RedisError:
+        except RedisError as error:
+            logger.warning(
+                "Staff application Redis call failed: method=%s exception=%s reason=%s",
+                method,
+                type(error).__name__,
+                _redis_failure_reason(error),
+            )
             raise StaffApplicationStagingError("staff_application_redis_unavailable") from None
 
     def _eval(self, script: str, *args: Any, missing_ok: bool = False) -> StaffApplicationRecord | None:
@@ -325,10 +341,19 @@ class StaffApplicationStagingRepository:
                 *self._call("zrevrangebyscore", PREFIX + "deadlines", now, oldest, start=0, num=limit),
             ]
             statuses = {"approved", "rejected", "expired"}
-        return tuple(
-            record for id_ in dict.fromkeys(active_ids)
-            if (record := self.get(_text(id_), include_payload=False)) is not None and record.status in statuses
-        )[:limit]
+        records: list[StaffApplicationRecord] = []
+        for id_ in dict.fromkeys(active_ids):
+            application_id = _text(id_)
+            try:
+                record = self.get(application_id, include_payload=False)
+            except StaffApplicationStagingError as error:
+                if error.code != "staff_application_content_missing":
+                    raise
+                logger.warning("Staff application content missing: application_id=%s", application_id)
+                continue
+            if record is not None and record.status in statuses:
+                records.append(record)
+        return tuple(records[:limit])
 
     def count_pending(self) -> int:
         # Expired pending items are not counted even if a sweep has not
@@ -363,6 +388,21 @@ class StaffApplicationStagingRepository:
 
     def processing_ids(self, *, limit: int = 100) -> tuple[str, ...]:
         return tuple(_text(item) for item in self._call("zrange", PREFIX + "processing", 0, limit - 1))
+
+
+def _redis_failure_reason(error: RedisError) -> str:
+    if isinstance(error, NoPermissionError):
+        return "NOPERM"
+    # Redis wraps ACL denials from commands within Lua in a ResponseError.
+    if isinstance(error, ResponseError) and str(error).startswith("ACL failure in script:"):
+        return "NOPERM"
+    if isinstance(error, AuthenticationError):
+        return "authentication_failed"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, ConnectionError):
+        return "connection_failed"
+    return "redis_error"
 
 
 def _json(value: Any) -> str:
