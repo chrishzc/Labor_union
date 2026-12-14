@@ -13,6 +13,7 @@ import pymysql
 import pytest
 
 from infrastructure.mysql import mysql_adapter
+from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
 from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
 from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
@@ -61,7 +62,7 @@ def case_connection(disposable_database):
 
 
 def _seed_case(connection, seed_historical_case, mode):
-    ordinal = ("open", "refresh", "paid", "paid_refresh", "manual", "root", "payout_race").index(mode)
+    ordinal = ("open", "refresh", "paid", "paid_refresh", "manual", "root", "payout_race", "reversed").index(mode)
     case_no = f"{_CASE_PREFIX}{ordinal}"
     start = date(2026, 8, 3)
     with connection.cursor() as cursor:
@@ -157,6 +158,7 @@ def _post_original_payout(cursor, identity, staff_id, case_no):
         "VALUES(%s,%s,%s,%s,0,'completed',1,%s)", (identity, staff_id, _BEFORE, _BEFORE, payout),
     )
     cursor.execute("UPDATE staff_obligations SET payout_history_exists=1 WHERE obligation_identity=%s", (identity,))
+    return payout
 
 
 def _readback(config, case_no, original_identity):
@@ -284,3 +286,42 @@ def test_payout_between_preview_and_apply_invalidates_the_unpaid_plan(
     with pytest.raises(PricingConflict, match="unsettled_adjustment_stale"):
         adjustment.apply(case_no, preview.preview_fingerprint, "stale unpaid plan", _ACTOR, case_no)
     assert _readback(disposable_database, case_no, original_identity) == paid
+
+def test_fully_reversed_payout_preserves_original_obligation_and_unattributed_funding(
+    case_connection, disposable_database, historical_seed,
+):
+    """Payroll §3.2: zero net after reversal is not an unposted obligation."""
+    case_no, identity, a, b = _seed_case(case_connection, historical_seed, "reversed")
+    with case_connection.cursor() as cursor:
+        original = _post_original_payout(cursor, identity, a["staff_id"], case_no)
+        cursor.execute(
+            "INSERT INTO staff_payout_events("
+            "staff_id,event_type,amount_ntd,occurred_on,bank_account_identity_hash,reversal_of_event_id,"
+            "reconciliation_reference,idempotency_key,actor,reason) "
+            "VALUES(%s,'reversal',%s,%s,%s,%s,%s,%s,%s,'full reversal of synthetic payout')",
+            (a["staff_id"], _BEFORE, _DUE + timedelta(days=1), sha256(identity.encode()).hexdigest(),
+             original, f"{case_no}:reversal", f"{case_no}:reverse", _ACTOR),
+        )
+        reversal_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,allocated_amount_ntd,"
+            "allocation_ordinal) VALUES(%s,%s,%s,1)", (reversal_id, identity, _BEFORE),
+        )
+        cursor.execute(
+            "UPDATE staff_payable_projections SET net_paid_ntd=0,balance_ntd=%s,status='payable',"
+            "aggregate_version=2,current_event_id=%s WHERE obligation_identity=%s",
+            (_BEFORE, reversal_id, identity),
+        )
+    case_connection.commit()
+    before = _readback(disposable_database, case_no, identity)
+    assert [row["event_type"] for row in before[2]] == ["payout", "reversal"]
+
+    with closing(pymysql.connect(**disposable_database)) as independent, independent.cursor() as cursor:
+        decision = classify_staff_obligation_mutability(cursor, case_no, lock=False)
+
+    assert decision.decision(identity).paid_ntd == 0
+    assert not decision.decision(identity).mutable
+    assert len(decision.installments[identity]) == 2
+    assert all(not part.decision.mutable for part in decision.installments[identity])
+    assert decision.decision(f"staff-obligation:assignment:{b['assignment_id']}").mutable
+    assert _readback(disposable_database, case_no, identity) == before

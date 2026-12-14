@@ -479,7 +479,7 @@ def _load_assignments(cursor, root, lock):
         return ()
     cursor.execute(
         _ASSIGNMENT_SELECT_SQL + _lock_clause(lock),
-        (generation_id,),
+        (root["case_no"], generation_id),
     )
     return tuple(cursor.fetchall())
 
@@ -1311,12 +1311,12 @@ _ROOT_SELECT_SQL = (
     "LEFT JOIN payroll_case_accounts account ON account.case_no=o.case_no "
     "LEFT JOIN scheduling_aggregates aggregate ON aggregate.case_no=o.case_no "
     "LEFT JOIN scheduling_generations generation "
-    "ON generation.id=aggregate.effective_generation_id "
+    "ON generation.id=aggregate.effective_generation_id AND generation.case_no=aggregate.case_no "
     "WHERE o.case_no=%s"
 )
 _ASSIGNMENT_SELECT_SQL = (
     "SELECT id,staff_id FROM case_staff_assignments "
-    "WHERE generation_id=%s AND status NOT IN ('cancelled','replaced') ORDER BY id"
+    "WHERE case_no=%s AND generation_id=%s AND status IN ('planned','active','completed') ORDER BY id"
 )
 _RATE_SELECT_SQL = (
     "SELECT assignment_id,policy_version,policy_kind,hourly_rate_ntd "

@@ -326,7 +326,12 @@ class MySqlUnsettledAccountingAdjustment:
         if mutability.root_closed:
             return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
         payroll_repository = MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True)
-        payroll_facts = payroll_repository.load(case_no, for_update=lock)
+        try:
+            payroll_facts = payroll_repository.load(case_no, for_update=lock)
+        except ValueError as error:
+            if str(error) not in ("payroll_effective_generation_missing", "payroll_scheduling_aggregate_missing"):
+                raise
+            return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
         if historical:
             payroll_facts = payroll_repository.resolve_handover_obligations(
                 payroll_facts, for_update=lock, keep_unmatched=True,
@@ -611,11 +616,15 @@ class MySqlUnsettledAccountingAdjustment:
                 staff, assignment, item.get("service_days"), item.get("service_hours"),
                 after-before if after is not None else None, "create_missing" if after is not None else "protected",
             ))
+        pending_reasons = frozenset(
+            str(item["pending_reason"]) for item in (historical, *proposed) if item.get("pending_reason")
+        )
+        funding_pending = bool(pending_reasons)
         can_confirm = (
             order["status"] == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED and not prior_roots
             and len(items) == len(proposed) and bool(proposed)
-            and not historical.get("pending_reason")
-            and all(item.get("obligation_identity") and item.get("due_date") and not item.get("pending_reason")
+            and pending_reasons <= {"historical_payroll_funding_pending"}
+            and all(item.get("obligation_identity") and item.get("due_date")
                     and item.get("service_days") and item.get("service_hours") and item.get("proposed_ntd", 0) > 0
                     for item in proposed)
         )
@@ -633,14 +642,16 @@ class MySqlUnsettledAccountingAdjustment:
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1" + (" FOR UPDATE" if lock else ""), (case_no,),
         )
         scheme = cursor.fetchone()
-        if scheme and scheme["scheme"] == "split":
+        if funding_pending and (not scheme or scheme["scheme"] != "split"):
             return _Plan(replace(view, reason_code="payroll_funding_requires_review"))
+        review = ("payroll_funding_requires_review",) if funding_pending else ()
         fingerprint = fingerprint_payload({
             "case": case_no, "order_version": order["lifecycle_version"], "scheme": scheme,
             "historical_review": historical,
         }).value
-        return _Plan(replace(view, status="ready", reason_code="payroll_entitlement_mismatch",
-                             preview_fingerprint=fingerprint), historical_preview=historical)
+        return _Plan(replace(view, status="ready", reason_code=review[0] if review else "payroll_entitlement_mismatch",
+                             preview_fingerprint=fingerprint), historical_preview=historical,
+                     staff_review_reasons=review)
 
 
 def _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view):
