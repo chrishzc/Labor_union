@@ -28,7 +28,16 @@ from infrastructure.mysql.staff_payable_correction_sql import effective_staff_ob
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
 from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
-from subsystems.finance_import.case_list_accounting import CaseCollectionAccounting, historical_obligations_mismatch, resolve_case_collection
+from infrastructure.mysql.staff_case_settlement_repository import (
+    query_staff_case_settlement,
+    query_staff_case_settlement_batch,
+)
+from subsystems.finance_import.case_list_accounting import (
+    CaseCollectionAccounting,
+    apply_case_review_blockers,
+    historical_obligations_mismatch,
+    resolve_case_collection,
+)
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
 
 
@@ -521,6 +530,7 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         evidence=_query_evidence(connection, case_no),
         arrangement=state.arrangement(case_no), plan=plan,
         has_staff_subsidy_installments=has_staff_subsidy_installments,
+        staff_settlement=query_staff_case_settlement(connection, case_no),
     )
     projection = _CaseListProjection(client_items, staff_total, parties, terms, gross_total, collection)
     mismatch = projection.historical_mismatch() and not _has_cancellation_settlement(connection, case_no)
@@ -591,12 +601,13 @@ class _CaseListProjection:
         marker: HistoricalAccountingMarker | None, root_balances_cleared: bool,
         *, read_errors: tuple[str, ...] = (),
     ) -> CaseListSource:
-        collection = self.collection
-        pending = [*collection.pending_reasons, *read_errors]
+        review = list(read_errors)
         if historical_mismatch:
-            pending.append("historical_client_obligations_total_mismatch")
+            review.append("historical_client_obligations_total_mismatch")
         if coverage_reason is not None:
-            pending.append(coverage_reason)
+            review.append(coverage_reason)
+        collection = apply_case_review_blockers(self.collection, tuple(review), root_closed=root_balances_cleared)
+        pending = [*collection.pending_reasons, *review]
         return CaseListSource(
             CaseListAccounting(
                 total, collection.collection_progress, collection.ongoing_completed,
@@ -608,6 +619,7 @@ class _CaseListProjection:
                 estimate_stage=estimate_stage,
                 historical_marked=root_balances_cleared,
                 historical_marker_reason=marker.reason if marker is not None else None,
+                ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
             ),
             self.parties, accounting_read_failed=bool(read_errors),
             customer_collection=collection.customer_collection,
@@ -755,6 +767,7 @@ def _query_case_list_chunk(
     workspace = state.case_list_plan_arrangement_batch(case_nos)
     markers = state.case_list_markers_batch(case_nos)
     subsidies = query_case_subsidy_amount_batch(connection, case_nos)
+    staff_settlement = query_staff_case_settlement_batch(connection, case_nos)
     pricing_facts = load_case_list_pricing_facts(connection, case_nos)
     pricing = query_case_pricing_total_batch(connection, case_nos, preloaded=pricing_facts)
     terms = query_case_payment_terms_batch(connection, case_nos, preloaded=pricing_facts)
@@ -806,6 +819,7 @@ def _query_case_list_chunk(
                 subsidy=subsidy, gross_total=gross_total, evidence=evidence, arrangement=arrangement, plan=plan,
                 subsidy_amount_manual=subsidy_detail.manually_controlled,
                 has_staff_subsidy_installments=has_staff_subsidy_installments,
+                staff_settlement=staff_settlement[case_no],
             )
             projection = _CaseListProjection(items, staff_total, staff_names, case_terms, gross_total, collection)
             if projection.historical_mismatch():

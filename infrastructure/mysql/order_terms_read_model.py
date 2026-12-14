@@ -1289,8 +1289,12 @@ def _select_payroll_assignment_ancestry(cursor, case_no, assignments, lock):
         "ORDER BY lineage.new_assignment_id,lineage.lineage_ordinal" + _lock_clause(lock),
         (case_no,),
     )
+    return resolve_payroll_assignment_ancestry(assignments, cursor.fetchall())
+
+
+def resolve_payroll_assignment_ancestry(assignments, lineage_rows):
     parents = {}
-    for row in cursor.fetchall():
+    for row in lineage_rows:
         parents.setdefault(int(row["new_assignment_id"]), []).append((
             int(str(row["old_assignment_identity"]).removeprefix("assignment:")), int(row["old_staff_id"]),
         ))

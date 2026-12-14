@@ -1,0 +1,106 @@
+"""Formal staff evidence must keep the accounting projection open per caregiver."""
+import os
+from argparse import Namespace
+from contextlib import closing
+from uuid import uuid4
+
+import pymysql
+import pytest
+
+from infrastructure.mysql import mysql_adapter
+from infrastructure.mysql.staff_case_settlement_repository import (
+    query_staff_case_settlement,
+    query_staff_case_settlement_batch,
+)
+from scripts.bootstrap_disposable_mysql_schema import bootstrap
+from subsystems.finance_import.staff_case_settlement import staff_settlement_blockers
+
+
+@pytest.fixture
+def connection():
+    assert os.environ.get("APP_ENV") == "test"
+    assert os.environ.get("DB_HOST") in {"localhost", "127.0.0.1"}
+    assert os.environ.get("DB_DATABASE", "").startswith("lu_test_")
+    config = mysql_adapter._database_config_from_environment()
+    server = {key: config[key] for key in ("host", "port", "user", "password")}
+    database = f"lu_test_staff_projection_{uuid4().hex[:10]}"
+    bootstrap(Namespace(**server, database=database, confirm_database=database))
+    try:
+        with closing(pymysql.connect(**server, database=database, cursorclass=pymysql.cursors.DictCursor)) as conn:
+            yield conn
+    finally:
+        with closing(pymysql.connect(**server, autocommit=True)) as conn, conn.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+def _seed_principal(cursor, case, generation, ordinal, expected, actual):
+    cursor.execute("INSERT INTO staff(name) VALUES(%s)", (f"Case settlement caregiver {ordinal}",))
+    staff_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,generation_id,status) "
+        "VALUES(%s,%s,%s,%s,'completed')", (case, staff_id, ordinal, generation),
+    )
+    assignment = cursor.lastrowid
+    identity = f"staff-obligation:assignment:{assignment}"
+    cursor.execute(
+        "INSERT INTO staff_schedule(case_no,generation_id,assignment_id,staff_id,work_date,is_work_day,effective_marker) "
+        "VALUES(%s,%s,%s,%s,%s,1,1)", (case, generation, assignment, staff_id, f"2026-09-0{ordinal}"),
+    )
+    cursor.execute(
+        "INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
+        "direction,event_type,before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,"
+        "resulting_payroll_version,idempotency_key,actor,reason) "
+        "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff','established',0,%s,'2026-10-15',%s,0,1,%s,'fixture','fixture')",
+        (identity, assignment, case, staff_id, expected, "a" * 64, identity),
+    )
+    cursor.execute(
+        "INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,"
+        "amount_due_ntd,due_date,status,current_event_id,payroll_version) "
+        "VALUES(%s,%s,%s,%s,'service_pay','payable_to_staff',%s,'2026-10-15','open',%s,1)",
+        (identity, assignment, case, staff_id, expected, cursor.lastrowid),
+    )
+    if actual:
+        payout_key = f"{identity}:payout"
+        cursor.execute(
+            "INSERT INTO staff_payout_events(staff_id,event_type,amount_ntd,occurred_on,bank_account_identity_hash,"
+            "reconciliation_reference,idempotency_key,actor,reason) "
+            "VALUES(%s,'payout',%s,'2026-10-15',%s,%s,%s,'fixture','fixture')",
+            (staff_id, actual, "b" * 64, payout_key, payout_key),
+        )
+        cursor.execute(
+            "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,allocated_amount_ntd,"
+            "allocation_ordinal) VALUES(%s,%s,%s,1)", (cursor.lastrowid, identity, actual),
+        )
+
+
+def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(connection):
+    """Same query facts for direct and batch, using real persisted payout links."""
+    cases = ("115980590", "115980591")
+    with connection.cursor() as cursor:
+        for case, paid_a, paid_b in ((cases[0], 19200, 0), (cases[1], 14400, 4800)):
+            cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic client','非市民')", (case,))
+            cursor.execute(
+                "INSERT INTO orders(case_no,client_id,status,start_date,end_date,actual_start_date,actual_end_date) "
+                "VALUES(%s,%s,'訂單完成','2026-09-01','2026-09-02','2026-09-01','2026-09-02')",
+                (case, cursor.lastrowid),
+            )
+            cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter) VALUES(%s,1,1)",
+                           (case,))
+            cursor.execute(
+                "INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,status,"
+                "effective_marker,created_by,change_reason) VALUES(%s,1,1,'effective',1,'fixture','fixture')", (case,),
+            )
+            generation = cursor.lastrowid
+            cursor.execute("UPDATE scheduling_aggregates SET effective_generation_id=%s WHERE case_no=%s", (generation, case))
+            _seed_principal(cursor, case, generation, 1, 14400, paid_a)
+            _seed_principal(cursor, case, generation, 2, 4800, paid_b)
+    connection.commit()
+
+    result = query_staff_case_settlement_batch(connection, cases)
+    for case in cases:
+        assert query_staff_case_settlement(connection, case) == result[case]
+        assert result[case].roster_known
+        assert sum(line.expected_ntd for line in result[case].lines) == 19200
+        assert sum(line.actual_ntd for line in result[case].lines) == 19200
+    assert staff_settlement_blockers(result[cases[0]]) == ("staff_payroll_overpayment", "staff_payroll_pending")
+    assert staff_settlement_blockers(result[cases[1]]) == ()

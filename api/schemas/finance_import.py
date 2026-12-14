@@ -372,6 +372,7 @@ class StaffAccountingAvailabilityView(_StrictModel):
 class FinanceCaseListAccountingView(_StrictModel):
     case_total_ntd: ExactNtd | None
     collection_progress: CollectionProgressView | None
+    ongoing_blocking_reasons: tuple[str, ...] = ()
     ongoing_completed: bool
     accounting_pending_reasons: tuple[str, ...] = ()
     scheme_pending_reason: str | None = None
@@ -457,6 +458,7 @@ class CaseAccountingView(_StrictModel):
     accounting_pending_reasons: list[str] = Field(default_factory=list)
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: list[StaffAccountingAvailabilityView] = Field(default_factory=list)
+    ongoing_blocking_reasons: tuple[str, ...] = ()
     ongoing_completed: bool = False
     cancellation_settlement: CaseCancellationSettlementView | None = None
 

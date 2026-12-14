@@ -2913,3 +2913,36 @@ it('有待付補助退款時，方案三指引原差額入口且不能保存',as
  expect(screen.getByRole('button',{name:'儲存方案'})).toBeDisabled();
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
+
+it('依後端原因顯示案件尚有客戶退款待出款', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...facts(), ongoing_completed: false, ongoing_blocking_reasons: ['client_refund_pending'],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  expect(await screen.findByText('仍有客戶退款待出款。')).toBeVisible();
+});
+
+
+it('月嫂區同時呈現後端逐人未付與多付的結清原因', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...facts(), ongoing_completed: false,
+    ongoing_blocking_reasons: ['client_refund_pending', 'staff_payroll_pending', 'staff_payroll_overpayment'],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  const payroll = within(await screen.findByLabelText('月嫂薪資'));
+  expect(await payroll.findByText('仍有月嫂應付尚未結清。')).toBeVisible();
+  expect(payroll.getByText('月嫂已出款金額有差額，請核對原出款。')).toBeVisible();
+  expect(screen.getByText('本案尚未結清')).toBeVisible();
+  expect(screen.queryByText('整案已結清')).not.toBeInTheDocument();
+  expect(payroll.queryByText('仍有客戶退款待出款。')).not.toBeInTheDocument();
+  expect(screen.getByText('仍有客戶退款待出款。')).toBeVisible();
+});
+
+it('整案已結清標籤只依後端正式結清結果', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...facts(), ongoing_completed: true, ongoing_blocking_reasons: [],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  expect(await screen.findByText('整案已結清')).toBeVisible();
+  expect(screen.queryByText('本案尚未結清')).not.toBeInTheDocument();
+});

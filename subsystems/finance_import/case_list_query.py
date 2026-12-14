@@ -106,6 +106,7 @@ class CaseListAccounting:
     estimate_stage: Literal["rough", "detailed"] | None = None
     historical_marked: bool = False
     historical_marker_reason: str | None = None
+    ongoing_blocking_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

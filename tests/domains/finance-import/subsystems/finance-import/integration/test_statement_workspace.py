@@ -34,6 +34,8 @@ def test_case_list_total_preserves_unknown_and_formal_zero(
 
     monkeypatch.setattr(repository, "_query_client_items", lambda *_: ())
     monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (staff_total, None, False))
+    from subsystems.finance_import.staff_case_settlement import StaffSettlementFacts
+    monkeypatch.setattr(repository, "query_staff_case_settlement", lambda *_: StaffSettlementFacts((), roster_known=True))
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: False)
     monkeypatch.setattr(repository, "_has_cancellation_settlement", lambda *_: False)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms())
@@ -89,6 +91,8 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
         ),))
     monkeypatch.setattr(repository, "_query_client_items", lambda *_: (covered,))
     monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (300, "甲、乙", False))
+    from subsystems.finance_import.staff_case_settlement import StaffSettlementFacts
+    monkeypatch.setattr(repository, "query_staff_case_settlement", lambda *_: StaffSettlementFacts((), roster_known=True))
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: True)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms(
         zero_stages=frozenset({PaymentStage.FIRST, PaymentStage.SECOND}),

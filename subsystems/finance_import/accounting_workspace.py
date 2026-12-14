@@ -14,7 +14,11 @@ from domains.finance_import.statement_archive import (
     CaseSubsidyPlan,
 )
 from domains.finance_import.statement_archive import CollectionProgress
-from subsystems.finance_import.case_list_accounting import historical_obligations_mismatch, resolve_case_collection
+from subsystems.finance_import.case_list_accounting import (
+    apply_case_review_blockers,
+    historical_obligations_mismatch,
+    resolve_case_collection,
+)
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCancellationAccounting, ClientCaseFunding, ClientCasePaymentTerms,
 )
@@ -212,6 +216,7 @@ class CaseAccounting:
     reconciled_subsidy_evidence: ReconciledSubsidyEvidence | None = None
     scheme_case_total_ntd: int | None = None
     accounting_pending_reasons: tuple[str, ...] = ()
+    ongoing_blocking_reasons: tuple[str, ...] = ()
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
@@ -280,7 +285,8 @@ class AccountingWorkspace:
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
                  subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
-                 order_status_allows_accounting_close: Callable[..., bool] | None = None):
+                 order_status_allows_accounting_close: Callable[..., bool] | None = None,
+                 staff_settlement=None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -295,6 +301,7 @@ class AccountingWorkspace:
         self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
+        self.staff_settlement = staff_settlement
         self.order_status_allows_accounting_close = order_status_allows_accounting_close
 
     def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
@@ -533,6 +540,7 @@ class AccountingWorkspace:
             subsidy=subsidy, gross_total=gross_total, evidence=evidence,
             arrangement=arrangement, plan=plan, case_total_available=self.case_total is not None,
             subsidy_amount_manual=bool(subsidy_detail and getattr(subsidy_detail, "manually_controlled", False)),
+            staff_settlement=self.staff_settlement(case_no) if include_sources and self.staff_settlement else None,
             has_staff_subsidy_installments=any(
                 portion.funding_kind == "subsidy" and portion.amount_ntd > 0
                 for item in staff_items for portion in item.funding_portions
@@ -550,13 +558,19 @@ class AccountingWorkspace:
         cancellation_settlement = (
             self.cancellation(case_no) if include_sources and self.cancellation else None
         )
+        settlement_review = []
         if (terms.historical_stages and cancellation_settlement is None
                 and historical_obligations_mismatch(client_items, collection, gross_total)):
-            pending_reasons.append("historical_client_obligations_total_mismatch")
+            settlement_review.append("historical_client_obligations_total_mismatch")
         if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
             coverage_reason = self.subsidy_coverage_pending_reason(case_no)
             if coverage_reason is not None:
-                pending_reasons.append(coverage_reason)
+                settlement_review.append(coverage_reason)
+        root_closed = marker is not None and (
+            not marker.line_settlement_recorded or not any(item.remaining_ntd for item in items)
+        )
+        collection = apply_case_review_blockers(collection, tuple(settlement_review), root_closed=root_closed)
+        pending_reasons.extend(settlement_review)
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()
@@ -581,6 +595,7 @@ class AccountingWorkspace:
                 collection.staff_total - collection.subsidy if collection.staff_total is not None and collection.subsidy is not None else None),
             arrangement, conflict, collection.direct_ready and (full_subsidy or saved_scheme in (None, "direct")),
             collection.collection_progress, plan, collection.ongoing_completed,
+            ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=collection.scheme_total,

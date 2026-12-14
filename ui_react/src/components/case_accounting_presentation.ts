@@ -7,7 +7,20 @@ export function noSubsidyRequired(progress: CaseAccounting['collection_progress'
  return progress?.no_subsidy_required === true;
 }
 
+export function isStaffSettlementReason(reason: string): boolean {
+ return reason.startsWith('staff_payroll_');
+}
+
 const accountingReasons: Record<string,string> = {
+ staff_payroll_pending: '仍有月嫂應付尚未結清。',
+ staff_payroll_missing: '仍有月嫂尚未建立正式應付。',
+ staff_payroll_unverified: '月嫂應付或出款來源待核對。',
+ staff_payroll_overpayment: '月嫂已出款金額有差額，請核對原出款。',
+ client_refund_pending: '仍有客戶退款待出款。',
+ client_collection_pending: '客戶款項尚未收齊。',
+ subsidy_coverage_pending: '客戶補助抵充尚未完成。',
+ subsidy_scheme_pending: '本案尚未確認補助方案。',
+ subsidy_refund_not_established: '尚未建立應退還客戶的補助款。',
  zero_subsidy_funding_conflict: '本案補助金額為零，但仍有補助紀錄，請核對原付款、退款或分期。',
  subsidy_plan_not_required: '本案無政府補助，不需設定補助方案。',
  subsidy_coverage_stage_ambiguous: '本案已有多筆補助出款，原紀錄無法確認各筆抵充哪些款項。',

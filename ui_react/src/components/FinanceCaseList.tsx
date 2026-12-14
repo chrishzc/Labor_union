@@ -44,7 +44,7 @@ function dateStatus(row: Row, today: string) {
   if (row.accounting?.ongoing_completed) return '已結清';
   const progress = row.accounting?.collection_progress;
   if (!progress || !progress.sources_complete) return '來源待確認';
-  if (progress.stage === 'settled') return '已結清';
+  if (progress.stage === 'settled') return '待完成帳務';
   if (progress.stage === 'scheme') return '待確認';
   if (!progress.due_date) return '日期待確認';
   return progress.due_date > today ? '未到期' : progress.due_date === today ? '今日到期' : '逾期';
@@ -273,14 +273,15 @@ export function FinanceCaseList({
                 const caseTotal = a?.case_total_ntd;
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
-                const isCompleted = a?.ongoing_completed === true || current === 'settled';
+                const isCompleted = a?.ongoing_completed === true;
                 const noSubsidy = noSubsidyRequired(progress);
                 const customerNetCleared = progress?.customer_subsidy_cleared === true;
                 const state = dateStatus(row, today);
                 const needsReview = row.accounting_read_failed;
                 const canWriteOff = !needsReview && !isCompleted && progress?.sources_complete === true
-                  && current !== undefined && current !== 'scheme' && (progress.remaining_ntd ?? 0) > 0;
+                  && current !== undefined && current !== 'scheme' && current !== 'settled' && (progress.remaining_ntd ?? 0) > 0;
                 const pendingReasons = a?.accounting_pending_reasons ?? [];
+                const ongoingReasons = a?.ongoing_blocking_reasons ?? [];
                 const schemeReason = a?.scheme_pending_reason ?? null;
                 const subsidyRecordsNeedReview = schemeReason === 'zero_subsidy_funding_conflict';
                 const estimateLabel = a?.estimate_stage === 'rough' ? '粗估階段'
@@ -288,15 +289,16 @@ export function FinanceCaseList({
                 const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
                   : subsidyRecordsNeedReview ? '補助紀錄待核對'
                   : isCompleted ? '已結清'
+                  : current === 'settled' ? '待完成帳務'
                   : current === 'scheme' ? (customerNetCleared ? '客戶自備款已結清' : '待設定補助方案')
                   : pendingReasons.length > 0 ? '資料待核對'
                   : estimateLabel ?? '資料待核對';
                 const badgeLabel = canWriteOff ? `${stageLabels[current]} · ${state}`
-                  : isCompleted || subsidyRecordsNeedReview ? null
+                  : isCompleted || subsidyRecordsNeedReview || current === 'settled' ? null
                   : current === 'scheme' ? (customerNetCleared ? '待補助款核銷' : a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
                   : current ? stageLabels[current] : null;
                 const badgeTone = canWriteOff ? (state === '逾期' ? 'overdue' : state === '今日到期' ? 'today' : 'future') : 'completed';
-                const reasonTexts = pendingReasons.map(reason => formatAccountingReasonForUser(reason));
+                const reasonTexts = [...new Set([...pendingReasons, ...ongoingReasons])].map(reason => formatAccountingReasonForUser(reason));
                 const schemeReasonText = schemeReason ? formatAccountingReasonForUser(schemeReason) : null;
                 const review = needsReview ? caseListAccountingReview(pendingReasons) : null;
                 const staleId = row.freshness === 'stale' ? `${staleDescriptionId}-${order.case_no}` : undefined;
@@ -358,6 +360,8 @@ export function FinanceCaseList({
                             )}
                             {subsidyRecordsNeedReview && <small>{schemeReasonText}</small>}
                           </>
+                        ) : current === 'settled' && ongoingReasons.length > 0 ? (
+                          <small>{[...new Set(ongoingReasons)].map(reason => formatAccountingReasonForUser(reason)).join(' ')}</small>
                         ) : reasonTexts.length > 0 ? (
                           <small title={reasonTexts.join('；')}>
                             {reasonTexts[0]}

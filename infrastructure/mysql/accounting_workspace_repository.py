@@ -37,6 +37,7 @@ def _historical_marker_from_row(row: dict[str, Any]) -> HistoricalAccountingMark
 def build_accounting_workspace(connection, *, include_staff_availability: bool = True):
     """One composition for the case page, payable export and original owner writers."""
     from functools import partial
+    from infrastructure.mysql.staff_case_settlement_repository import query_staff_case_settlement
     from infrastructure.mysql.case_staff_accounting_repository import (
         query_case_staff_accounting, query_case_staff_accounting_availability,
     )
@@ -61,6 +62,7 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         subsidy_coverage_pending_reason=partial(query_subsidy_coverage_pending_reason, connection),
         subsidy_detail=partial(query_case_subsidy_amount, connection),
         order_status_allows_accounting_close=state.order_status_allows_accounting_close,
+        staff_settlement=partial(query_staff_case_settlement, connection),
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
                             if include_staff_availability else None))
 
