@@ -82,6 +82,54 @@ export const ASSET_ITEMS: LiffAssetItem[] = [
     apiMapping: '既有 registration Preview／Apply 及工會核准', audienceRoles: ['visitor', 'customer'],
   },
   {
+    id: 'deposit_payment',
+    displayTitle: '訂金繳費',
+    purpose: '查看訂金虛擬帳號與入帳狀態。',
+    group: '身分與服務入口', type: 'liff', title: 'deposit_payment.html',
+    subtitle: '訂金虛擬帳號與繳費狀態', badge: '限定案件',
+    endpointUrl: '/line-deposit-payment',
+    launchNote: '請從 LINE 繳費提醒開啟，提醒會帶入案件編號（case_no）。不帶案件編號只會顯示引導，不會載入繳費資料。',
+    authLevel: '後端驗證 LINE 登入憑證與案件歸屬',
+    description: '未入帳時顯示虛擬帳號及繳費期限；工會確認入帳後顯示入帳日期。回報匯款請使用 LINE 提醒卡片的「已經匯款」。',
+    apiMapping: '訂金繳費資料唯讀查詢', audienceRoles: ['customer'],
+  },
+  {
+    id: 'staff_web_profile',
+    displayTitle: '月嫂個人網頁',
+    purpose: '從推薦通知查看月嫂簡介與履歷照片。',
+    group: '身分與服務入口', type: 'liff', title: 'staff_web_profile.html',
+    subtitle: '推薦月嫂簡介與照片', badge: '限定推薦通知',
+    endpointUrl: '/line-staff-web-profile',
+    launchNote: '請從 LINE 推薦訊息開啟，訊息會帶入授權參數；此處僅提供流程示意。',
+    authLevel: '後端驗證 LINE 登入憑證與推薦授權',
+    description: '只顯示該則推薦授權可見的月嫂簡介與照片。',
+    apiMapping: '推薦月嫂資料與照片唯讀查詢', audienceRoles: ['customer'],
+  },
+  {
+    id: 'staff_gateway',
+    displayTitle: '月嫂服務入口',
+    purpose: '選擇連結既有月嫂身分或提交新月嫂申請。',
+    group: '月嫂服務', type: 'liff', title: 'staff_gateway.html',
+    subtitle: '已有工會資料或首次加入', badge: '月嫂身分分流',
+    endpointUrl: '/line-staff-gateway',
+    launchPath: '/line-staff-gateway',
+    authLevel: '後端驗證 LINE 登入憑證；綁定仍需核對既有月嫂資料',
+    description: '已登記月嫂前往身分核對綁定；首次加入前往新月嫂申請。',
+    apiMapping: '月嫂綁定與新月嫂申請分流', audienceRoles: ['visitor', 'staff'],
+  },
+  {
+    id: 'staff_application',
+    displayTitle: '新月嫂申請',
+    purpose: '填寫首次加入工會的月嫂申請表。',
+    group: '月嫂服務', type: 'liff', title: 'staff_application.html',
+    subtitle: '基本身分、收款與接案資料', badge: '待工會審核',
+    endpointUrl: '/line-staff-application',
+    launchPath: '/line-staff-application',
+    authLevel: '後端驗證 LINE 登入憑證；提交後待工會審核',
+    description: '填寫個人資料、收款帳戶與接案偏好，確認後送交工會審核。',
+    apiMapping: '新月嫂申請與工會審核', audienceRoles: ['visitor'],
+  },
+  {
     id: 'staff_order_search',
     displayTitle: "我的案件",
     purpose: "查詢已指派的案件與服務摘要。",
@@ -224,6 +272,8 @@ export interface LiffTargetOption {
 /**
  * 依據既有 LIFF 資產 ID 映射為對應的 Rich Menu target 參數。
  */
+// Only menu-approved targets: the visitor menu keeps its existing staff verification
+// entry, and the deposit/profile pages require context from a notification.
 const ASSET_TO_TARGET_MAP: Record<string, { value: string; overrideLabel?: string }> = {
   gateway: { value: '?entry=gateway' },
   bind: { value: '?entry=registration' },

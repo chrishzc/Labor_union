@@ -87,6 +87,26 @@ def test_alias_or_shell_config_cannot_reach_filesystem(tmp_path, inject):
     assert list(target.iterdir()) == []
 
 
+def test_prepare_preserves_optional_staff_liff_ids_only_if_configured(tmp_path):
+    config = tmp_path / "external"
+    keys = ("LINE_STAFF_SCHEDULE_LIFF_ID", "LINE_STAFF_ENTRY_LIFF_ID", "LINE_STAFF_APPLICATION_LIFF_ID")
+    configured = "".join(f"{key}=test-liff-{index}\n" for index, key in enumerate(keys))
+    put_config(config, configured)
+    target = tmp_path / "with-ids"
+    target.mkdir()
+    result = run_installer("--prepare-only", "--root", target, "--config", config)
+    assert result.returncode == 0, result.stderr
+    env = (target / "etc/union/union.env").read_text()
+    assert all(line in env.splitlines() for line in configured.splitlines())
+
+    target = tmp_path / "without-ids"
+    target.mkdir()
+    result = run_installer("--prepare-only", "--root", target)
+    assert result.returncode == 0, result.stderr
+    env = (target / "etc/union/union.env").read_text()
+    assert all(f"{key}=" not in env for key in keys)
+
+
 def test_prepare_refuses_symlink_and_existing_config_conflict(tmp_path):
     area = tmp_path / "prefix"
     stock = tmp_path / "stock"

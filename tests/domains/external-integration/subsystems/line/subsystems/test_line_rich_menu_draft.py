@@ -224,6 +224,22 @@ def test_customer_menu_rejects_staff_liff_target() -> None:
         normalize_rich_menu_draft(definition)
 
 
+@pytest.mark.parametrize("role", ["union_staff", "union_staff_page"])
+def test_rich_menu_accepts_scheduling_review_for_union_staff(role) -> None:
+    action = {"type": "uri", "uri_source": "liff", "uri": "?target=scheduling_review"}
+    definition = _definition(action)
+    definition["menus"][0].update(audience_role=role, set_as_default=False)
+    assert normalize_rich_menu_draft(definition)["menus"][0]["buttons"][0]["action"] == action
+
+
+@pytest.mark.parametrize("role", ["visitor", "customer", "staff"])
+def test_rich_menu_rejects_scheduling_review_for_other_audiences(role) -> None:
+    definition = _definition({"type": "uri", "uri_source": "liff", "uri": "?target=scheduling_review"})
+    definition["menus"][0].update(audience_role=role, set_as_default=False)
+    with pytest.raises(RichMenuDraftValidationError, match=f"not allowed for {role} audience"):
+        normalize_rich_menu_draft(definition)
+
+
 def test_staff_menu_rejects_retired_baby_log_liff_target() -> None:
     definition = _definition(
         {"type": "uri", "uri_source": "liff", "uri": "?target=staff_baby_log"}
