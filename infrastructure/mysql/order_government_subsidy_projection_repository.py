@@ -11,7 +11,10 @@ from domains.government_subsidy.ledger import GovernmentSubsidyBatchStatus
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 from domains.government_subsidy.overpayment import GovernmentSubsidyOverpaymentStatus
 from shared_kernel.validation import require_canonical_text
-from subsystems.government_subsidy.reconciliation_register_query import project_receivable_estimate
+from subsystems.government_subsidy.reconciliation_register_query import (
+    OFFICIAL_DAILY_SERVICE_HOURS_SQL,
+    project_receivable_estimate,
+)
 from subsystems.orders.government_subsidy_projection_query import (
     GovernmentSubsidyClaimItemProjectionFact,
     GovernmentSubsidyOrderProjectionFacts,
@@ -42,7 +45,11 @@ class MySqlOrderGovernmentSubsidyProjectionRepository:
         placeholders = ",".join("%s" for _ in case_nos)
         with self._connection.cursor() as cursor:
             cursor.execute(
-                _ORDER_SUBSIDY_FACTS_SELECT_SQL.format(placeholders=placeholders, pricing_facts=CASE_PRICING_FACTS_SQL),
+                _ORDER_SUBSIDY_FACTS_SELECT_SQL.format(
+                    placeholders=placeholders,
+                    pricing_facts=CASE_PRICING_FACTS_SQL,
+                    daily_service_hours=OFFICIAL_DAILY_SERVICE_HOURS_SQL,
+                ),
                 case_nos,
             )
             rows = cursor.fetchall()
@@ -243,8 +250,9 @@ SELECT
     c.identity_status AS identity_status,
     o.actual_end_date AS actual_end_date,
     o.status AS order_status, o.service_days, o.service_hours_per_day,
+    {daily_service_hours} AS official_daily_service_hours,
     payroll_policy.hourly_rate_ntd AS payroll_hourly_rate_ntd,
-    pricing.pricing_active,pricing.pricing_override_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
+    pricing.pricing_active,pricing.pricing_override_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,pricing.pricing_daily_subsidy_hours,
     pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
     br.survey_details, correction.effective_values_json AS beclass_effective_values,
     i.id AS claim_item_id,

@@ -387,3 +387,17 @@ def test_historical_unserved_still_rejects_payroll_facts_without_owner(table):
         read_model._validate_cancellation_owner_presence(
             PresenceCursor((table,)), "CASE-1", True, allow_missing_payroll_rates=True,
         )
+
+
+@pytest.mark.parametrize("status,issued,expected", [
+    ("open", False, False),
+    ("open", True, True),
+    ("settled", False, True),
+])
+def test_historical_cancellation_preserves_issued_or_settled_subsidy_return(status, issued, expected):
+    cursor = StaffLockCursor([[{"status": status, "payout_issued": issued}]])
+    assert read_model._historical_subsidy_return_needs_preservation(cursor, "CASE-1", lock=True) is expected
+    statement, parameters = cursor.calls[0]
+    assert statement.endswith("FOR UPDATE")
+    assert "allocation.obligation_identity=o.obligation_identity" in statement
+    assert parameters == ("CASE-1",)

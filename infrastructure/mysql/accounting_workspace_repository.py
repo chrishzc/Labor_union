@@ -460,6 +460,17 @@ def query_subsidy_payable_handoff(
     total = case.scheme_case_total_ntd if case.scheme_case_total_ntd is not None else staff_total
     cash = case.cash_by_flow
     funding_conflict = funding is not None and staff_total is not None and funding.total_ntd != staff_total
+    # Client funding excludes any holiday premium, but the difference alone
+    # does not prove its cause. Only classify a reconciled full-subsidy case
+    # whose approved Orders and formal payroll totals match as unallocated.
+    unallocated_service_funding = bool(
+        funding is not None and staff_total is not None and staff_total > funding.total_ntd > 0
+        and case.full_subsidy and not case.historical_stages and not case.scheme_conflict
+        and case.customer_amount_ntd == 0 and not row["has_customer_subsidy_payable"]
+        and case.subsidy_ntd == funding.total_ntd
+        and case.scheme_case_total_ntd == case.staff_receivable_ntd == staff_total
+        and case.unallocated_service_difference_ntd == staff_total - funding.total_ntd
+    )
     evidence = case.reconciled_subsidy_evidence
     customer_paid = evidence.customer_received if evidence is not None else None
     staff = tuple(item for item in case.staff_items if item.direction == 'payable' and item.summary_included)
@@ -506,11 +517,12 @@ def query_subsidy_payable_handoff(
         None if cash is None else cash['PT'], None if cash is None else cash['RT'],
         None if cash is None else cash['G'], bool(row['has_customer_subsidy_payable']),
         full_subsidy_eligibility,
-        funding_conflict,
+        funding_conflict and not unallocated_service_funding,
         'bank' if proposed_scheme is not None else case.subsidy_plan.confirmation_source if case.subsidy_plan else None,
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),
         saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
-        corrected_split_self_pay, case.full_subsidy_client_cash))
+        corrected_split_self_pay, case.full_subsidy_client_cash,
+        unallocated_service_funding=unallocated_service_funding))
 
 
 def _has_current_shortened_service_receipt(connection, case_no):

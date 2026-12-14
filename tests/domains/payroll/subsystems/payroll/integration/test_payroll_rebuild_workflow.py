@@ -1013,3 +1013,80 @@ def test_completion_rebases_unpaid_root_and_split_portions_together():
     assert subsidy[1] == (date(2027, 1, 15), "root", "subsidy")
     assert version[1] == ("completion-rebase", 4)
     assert all("historical_staff_payout_projections" in sql for sql, _ in (root, client, subsidy))
+
+
+@pytest.mark.parametrize(
+    "days,overrides,daily_cap,excess_rate,holiday,expected",
+    [
+        (11, (), 4, 400, (), (88, 0, 12000, 19200, 0, 31200)),
+        (10, (), 4, 300, (), (80, 0, 12000, 12000, 0, 24000)),
+        (10, ((6, 4),), 4, 400, (), (76, 0, 12000, 14400, 0, 26400)),
+        (10, (), 4, 400, ((6, 0, 8),), (80, 8, 13200, 17600, 1200, 30800)),
+        (10, (), 4, 400, ((6, 2, 4),), (80, 4, 12600, 16800, 600, 29400)),
+        (10, (), 4, 400, ((2, 4, 4),), (80, 4, 12000, 17600, 0, 29600)),
+        (10, (), 8, 400, (), (80, 0, 12000, 16000, 0, 28000)),
+        (10, (), None, 400, (), (80, 0, 12000, 16000, 0, 28000)),
+        (10, (), 0, 400, (), (80, 0, 0, 32000, 0, 32000)),
+    ],
+    ids=[
+        "cap-reached-on-tenth-day", "equal-rates-still-split", "four-hour-override",
+        "whole-day-holiday", "partial-holiday-crosses-daily-cap", "partial-holiday-after-cap",
+        "full-day-cap-control", "uncapped-control", "zero-daily-cap-control",
+    ],
+)
+def test_tiered_payroll_consumes_only_daily_covered_hours(days, overrides, daily_cap, excess_rate, holiday, expected):
+    from decimal import Decimal
+
+    from domains.payroll.calculation import AssignmentRateSnapshot, build_case_payroll_candidate
+    from domains.payroll.tiered_rates import TieredPayrollRate
+
+    service = OfficialAssignmentServiceFacts(
+        "assignment:8", 17, tuple(date(2026, 8, day) for day in range(1, days + 1)),
+        holiday_hour_segments=tuple((date(2026, 8, d), Decimal(o), Decimal(h)) for d, o, h in holiday),
+        service_hours_overrides=tuple((date(2026, 8, d), h) for d, h in overrides),
+    )
+    tier = TieredPayrollRate(300, excess_rate, Decimal(40), False, None if daily_cap is None else Decimal(daily_cap))
+    snapshot = AssignmentRateSnapshot(service.assignment_identity, "policy-capped", PayrollPolicyKind.CITIZEN,
+                                      MoneyNTD(300), tier)
+    payroll = build_case_payroll_candidate((service,), (snapshot,), PayrollTerms(days, 8, MoneyNTD(0)))
+    candidate, = payroll.assignments
+    assert (candidate.actual_hours, candidate.double_pay_hours, candidate.covered_salary,
+            candidate.excess_salary, candidate.covered_holiday_salary, candidate.total_payable.amount) == expected
+    assert candidate.covered_salary + candidate.excess_salary == candidate.service_salary.amount
+    assert payroll.total_payable == candidate.total_payable
+
+
+def test_tiered_payroll_uses_case_chronology_and_conserves_funding_across_caregivers():
+    from decimal import Decimal
+
+    from domains.payroll.calculation import AssignmentRateSnapshot, build_case_payroll_candidate
+    from domains.payroll.installments import PayrollInstallment, payroll_installments
+    from domains.payroll.tiered_rates import TieredPayrollRate
+
+    # The later caregiver sorts first by assignment identity, but not by service date.
+    later = OfficialAssignmentServiceFacts(
+        "assignment:1", 17, tuple(date(2026, 8, day) for day in range(8, 12)),
+    )
+    earlier = OfficialAssignmentServiceFacts(
+        "assignment:9", 18, tuple(date(2026, 8, day) for day in range(1, 8)),
+    )
+    tier = TieredPayrollRate(350, 350, Decimal(40), True, Decimal(4))
+    rates = tuple(
+        AssignmentRateSnapshot(item.assignment_identity, "policy-capped", PayrollPolicyKind.SUBSIDIZED_CITIZEN,
+                               MoneyNTD(350), tier)
+        for item in (later, earlier)
+    )
+    payroll = build_case_payroll_candidate((later, earlier), rates, PayrollTerms(11, 8, MoneyNTD(0)))
+    later_payroll, earlier_payroll = payroll.assignments
+    assert (later_payroll.staff_id, later_payroll.actual_hours, later_payroll.service_salary.amount) == (17, 32, 11200)
+    assert (earlier_payroll.staff_id, earlier_payroll.actual_hours, earlier_payroll.service_salary.amount) == (18, 56, 19600)
+    assert payroll.total_payable == MoneyNTD(30800)
+    completed_on = date(2026, 8, 11)
+    assert payroll_installments(later_payroll, completed_on) == (
+        PayrollInstallment("client", 7000, date(2026, 9, 15)),
+        PayrollInstallment("subsidy", 4200, date(2026, 10, 15)),
+    )
+    assert payroll_installments(earlier_payroll, completed_on) == (
+        PayrollInstallment("client", 9800, date(2026, 9, 15)),
+        PayrollInstallment("subsidy", 9800, date(2026, 10, 15)),
+    )

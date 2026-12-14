@@ -313,7 +313,13 @@ def test_liff_targets_route_to_existing_pages() -> None:
     )[0]
 
     assert "staff_leave_apply: '/line-identity?target=staff_leave_apply'" not in gateway
-    assert "non_citizen_registration: '/line-non-citizen-registration'" in gateway
+    for target, path in (
+        ("non_citizen_registration", "/line-non-citizen-registration"),
+        ("staff_entry", "/line-staff-gateway"),
+        ("staff_application", "/line-staff-application"),
+    ):
+        assert f"{target}: '{path}'" in gateway
+        assert f'{target}: "{path}"' in standalone_route
     assert 'id="register-non-citizen"' in identity
     assert 'location.assign("/line-non-citizen-registration")' in identity
     assert "profile_update: '/line-profile-guard'" not in gateway

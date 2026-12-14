@@ -618,9 +618,10 @@ def test_government_candidate_end_dates_keep_status_filter_and_follow_formal_cal
 class _SqliteReportConnection:
     def __init__(self):
         self.connection = sqlite3.connect(":memory:")
-        self.connection.row_factory = lambda cursor, row: dict(zip(
-            (column[0] for column in cursor.description), row, strict=True,
-        ))
+        self.connection.row_factory = lambda cursor, row: {
+            column[0]: date.fromisoformat(value) if value and column[0] == "actual_end_date" else value
+            for column, value in zip(cursor.description, row, strict=True)
+        }
 
     def cursor(self):
         return self
@@ -633,8 +634,11 @@ class _SqliteReportConnection:
 
     def execute(self, sql, params):
         self.result = self.connection.execute(
-            sql.replace("%s", "?"), tuple(value.isoformat() if isinstance(value, date) else value for value in params),
+            sql.replace("%s", "?").replace("JSON_ARRAYAGG", "json_group_array"), tuple(value.isoformat() if isinstance(value, date) else value for value in params),
         )
+
+    def fetchone(self):
+        return self.result.fetchone()
 
     def fetchall(self):
         return self.result.fetchall()
@@ -655,7 +659,8 @@ def report_source(monkeypatch):
         CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INT);
         CREATE TABLE scheduling_generations (id INT, case_no TEXT, status TEXT, effective_marker INT);
         CREATE TABLE staff_schedule (case_no TEXT, assignment_id INT, generation_id INT, effective_marker INT,
-            is_work_day INT, work_date TEXT);
+            is_work_day INT, work_date TEXT,
+            service_hours_override INT CHECK (service_hours_override IN (4, 8)));
         CREATE TABLE case_staff_assignments (id INT, case_no TEXT, staff_id INT, status TEXT,
             assignment_sequence INT, generation_id INT);
         CREATE TABLE beclass_records (id INT, bound_case_no TEXT, query_no TEXT, survey_details TEXT);
@@ -700,3 +705,101 @@ def test_subsidy_registers_keep_number_and_name_from_same_caregiver(report_sourc
         assert [(row["服務人員"], row["公會編號"]) for row in rows] == [
             ("指派月嫂", "E012"), ("缺編號月嫂", None),
         ]
+
+
+@pytest.mark.parametrize("status", ["訂單完成", "訂單取消"])
+def test_reconciliation_applies_daily_cap_to_actual_nonuniform_hours(status):
+    source = _order_row(order_status=status, service_days=2, service_hours_per_day=8,
+                        official_service_days=2,
+                        official_daily_service_hours='[["2026-03-01",3],["2026-03-02",5]]')
+    # Formula-only fixture: 3 + min(5,4) = 7. An aggregate cap alone would pay for 8 hours.
+    assert register.project_receivable_estimate(source).amount_ntd == 2100
+    row = register._to_register_row(source)
+    assert (row["服務天數"], row["補助時數"], row["補助款金額"]) == (2, Decimal(7), Decimal(2100))
+
+
+def test_case_and_period_estimates_accept_formal_twins_without_snapshot_only():
+    from infrastructure.mysql.government_subsidy_period_repository import _project_case_subsidy
+
+    twin = _order_row(order_status="歷史訂單－服務完成", service_days=2, service_hours_per_day=4,
+                      beclass_effective_values='{"multi_birth_count":"雙胞胎"}',
+                      payroll_hourly_rate_ntd=None)
+    assert _project_case_subsidy([twin]).amount_ntd == 3600
+    assert register.project_receivable_estimate(twin).amount_ntd == 3600
+    assert register._to_register_row(twin)["補助款金額"] == Decimal(3600)
+    singleton = {**twin, "beclass_effective_values": '{"multi_birth_count":"單胞胎"}',
+                 "survey_details": {"特殊計費:胎數": "雙胞胎"}}
+    assert _project_case_subsidy([singleton]).unavailable_reason == "rate_snapshot_missing"
+    assert register.project_receivable_estimate(singleton).unavailable_reason == "rate_snapshot_missing"
+    assert _project_case_subsidy([{**twin, "payroll_hourly_rate_ntd": 450}]).amount_ntd == 3600
+
+
+@pytest.mark.parametrize(
+    ("identity", "agreed_hours", "first_override", "expected_ntd"),
+    [("一般市民", 3, None, 2100), ("補助市民", 8, 4, 3600)],
+)
+def test_register_and_period_load_effective_daily_hours_for_normal_and_cancelled_orders(
+    report_source, identity, agreed_hours, first_override, expected_ntd,
+):
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from infrastructure.mysql.government_subsidy_period_repository import (
+        MySqlGovernmentSubsidyPeriodRepository, query_case_subsidy_amount,
+    )
+
+    conn = report_source()
+    conn.connection.executescript("""
+        UPDATE orders SET service_days=2;
+        UPDATE orders SET status='訂單取消' WHERE case_no='115000002';
+        UPDATE case_staff_assignments SET generation_id=1 WHERE id=2;
+        UPDATE case_staff_assignments SET generation_id=2 WHERE id=4;
+        INSERT INTO scheduling_aggregates VALUES ('115000001',1),('115000002',2);
+        INSERT INTO scheduling_generations VALUES
+            (1,'115000001','effective',1),(2,'115000002','effective',1);
+        INSERT INTO staff_schedule VALUES
+            ('115000001',2,1,1,1,'2026-01-01',NULL),
+            ('115000001',2,1,1,1,'2026-01-02',8),
+            ('115000001',2,1,0,1,'2026-01-03',8),
+            ('115000001',2,1,1,0,'2026-01-04',NULL),
+            ('115000002',4,2,1,1,'2026-01-01',NULL),
+            ('115000002',4,2,1,1,'2026-01-02',8);
+    """)
+    conn.connection.execute("UPDATE clients SET identity_status=?", (identity,))
+    conn.connection.execute("UPDATE orders SET service_hours_per_day=?", (agreed_hours,))
+    conn.connection.execute("UPDATE staff_schedule SET service_hours_override=? WHERE work_date='2026-01-01'", (first_override,))
+    # Two legal SQL controls: default 3 plus capped 8 at 4h/day (7*300),
+    # or explicit 4 + 8 hours on an 8h/day policy (12*300).
+    for sources in (
+        register._select_established_cases(conn, date(2026, 1, 1), date(2026, 4, 1)),
+        register._fetch_completed_cases(report_source),
+    ):
+        assert [s["case_no"] for s in sources] == ["115000001", "115000002"]
+        assert [register.project_receivable_estimate(s).amount_ntd for s in sources] == [expected_ntd] * 2
+        assert [register._to_register_row(s)["補助款金額"] for s in sources] == [Decimal(expected_ntd)] * 2
+
+    conn.connection.executescript("""
+        CREATE TABLE government_subsidy_period_years (period_year INT, aggregate_version INT);
+        CREATE TABLE government_subsidy_amount_controls (case_no TEXT, amount_mode TEXT, effective_ntd INT);
+        CREATE TABLE government_subsidy_period_entries (id INT, reversal_of_id INT, period_unit TEXT,
+            period_year INT, period_index INT, period_start TEXT, period_end TEXT, amount_ntd INT, paid_on TEXT);
+        CREATE TABLE government_subsidy_period_operations (bank_entry_id INT);
+        CREATE TABLE government_subsidy_period_members (case_no TEXT, receipt_id INT, service_end_date TEXT);
+        CREATE TABLE government_subsidy_amount_changes (id INT, case_no TEXT);
+        CREATE TABLE client_ledger_entries (id INT, reversal_of_entry_id INT, case_no TEXT,
+            amount_ntd INT, occurred_on TEXT, entry_type TEXT);
+        CREATE TABLE subsidy_claim_batch_items (id INT, case_no TEXT);
+        CREATE TABLE government_subsidy_allocations (claim_item_id INT, allocation_type TEXT, allocated_amount INT);
+        INSERT INTO orders VALUES
+            ('115000003','歷史訂單－服務完成',3,NULL,'2026-01-01','2026-01-02',NULL,NULL,2,4,0),
+            ('115000004','訂單完成',4,NULL,'2026-01-01','2026-01-02',NULL,NULL,2,8,0);
+        INSERT INTO clients VALUES
+            (3,'115000003','一般市民','歷史雙胞胎','東區',''),(4,'115000004','一般市民','均勻對照','東區','');
+        INSERT INTO beclass_records VALUES (3,'115000003','115000003','{}');
+        INSERT INTO beclass_record_correction_states VALUES (3,'{"multi_birth_count":"雙胞胎"}');
+        INSERT INTO case_payroll_rate_policy_snapshots VALUES ('115000004',300);
+    """)
+    expected_cases = {"115000001": expected_ntd, "115000002": expected_ntd, "115000003": 3600, "115000004": 2400}
+    for case_no, amount in expected_cases.items():
+        assert query_case_subsidy_amount(conn, case_no).amount_ntd == amount
+    period = MySqlGovernmentSubsidyPeriodRepository(conn).query(SubsidyPeriod("month", 2026, 1))
+    assert {line.case_no: line.amount_ntd for line in period.lines} == expected_cases
+    assert period.total_ntd == sum(expected_cases.values())

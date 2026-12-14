@@ -608,6 +608,93 @@ def test_monthly_does_not_guess_bank_or_split_when_staff_portions_do_not_reconci
     assert report.rows[1].expected_out_ntd == 0
 
 
+@pytest.mark.parametrize("case_no,full_subsidy,subsidy,account", [
+    pytest.param("S2", True, 2800, None, id="full-subsidy-with-unallocated-holiday-premium"),
+    pytest.param("S2", False, None, None, id="unknown-funding"),
+    pytest.param("S2", False, 0, "sinopac", id="formal-zero-subsidy"),
+    pytest.param("N1", False, None, "sinopac", id="non-citizen-policy"),
+])
+def test_monthly_staff_root_without_portions_uses_only_proven_payout_bank(
+    case_no, full_subsidy, subsidy, account,
+):
+    from dataclasses import replace
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    dated = StaffAccountingItem("payroll:holiday", "payable", "薪資", "staff", 5600, 0, False,
+                                "1", "2026-10-15")
+    undated = replace(dated, identity="payroll:undated", due_date=None)
+
+    def case_query(number):
+        case = original_query(number)
+        return replace(case, client_items=(), staff_items=(dated, undated), full_subsidy=full_subsidy,
+            subsidy_ntd=subsidy, unallocated_service_difference_ntd=2800 if full_subsidy else None
+        ) if number == case_no else case
+
+    query.case_query = case_query
+    category = "non_citizen" if case_no == "N1" else "subsidy"
+    report = query.query("2026-10", "2026-10", category, today=today)
+    row = report.rows[0]
+    assert [(item.identity, item.payout_account) for item in row.items if item.direction == "payable"] == [
+        ("payroll:holiday", account),
+    ]
+    assert (row.remaining_out_ntd, row.sinopac_out_ntd, row.taishin_out_ntd) == (
+        5600, 5600 if account == "sinopac" else 0, 0,
+    )
+    assert (row.cash_in_ntd, row.cash_out_ntd) == (500 if case_no == "N1" else 100000, 0)
+    assert report.undated_payable_ntd == 5600
+
+
+@pytest.mark.parametrize("payroll_total,pending_difference,expected_reason", [
+    pytest.param(5600, 2800, "服務差額尚未分配，正式補助金額不變；請核對是否為國定假日加給。",
+                 id="matching-approved-totals-with-unallocated-funding"),
+    pytest.param(5600, None, "正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。",
+                 id="no-unallocated-funding-evidence"),
+    pytest.param(6000, 2800, "正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。",
+                 id="unexpected-payroll-mismatch"),
+    pytest.param(2800, None, None, id="regular-full-subsidy"),
+])
+def test_full_subsidy_handoff_preserves_unallocated_difference_without_increasing_subsidy(
+    monkeypatch, payroll_total, pending_difference, expected_reason,
+):
+    from dataclasses import replace
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from infrastructure.mysql import accounting_workspace_repository as repository
+    from subsystems.client_finance.case_accounting_query import ClientCaseFunding
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, _ = _monthly_query()
+    gross_total = 2800 if payroll_total == 2800 else 5600
+    staff = StaffAccountingItem("payroll:holiday", "payable", "薪資", "staff",
+                               payroll_total, 0, False, "1", "2026-10-15")
+    case = replace(query.case_query("S2"), client_items=(), staff_items=(staff,), full_subsidy=True,
+        full_subsidy_eligibility=True, customer_amount_ntd=0, subsidy_ntd=2800,
+        staff_receivable_ntd=payroll_total, scheme_case_total_ntd=gross_total,
+        unallocated_service_difference_ntd=pending_difference,
+        funding=ClientCaseFunding("S2", "補助市民", Decimal(8), Decimal(40), 2800, floor_fee_ntd=0))
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, args):
+            assert sql.startswith("SELECT") and args == ("S2",)
+        def fetchone(self): return {"status": "訂單完成", "has_customer_subsidy_payable": False}
+
+    connection = SimpleNamespace(cursor=Cursor)
+    monkeypatch.setattr(repository, "build_accounting_workspace",
+        lambda *_args, **_kwargs: SimpleNamespace(query=lambda _: case))
+    result = repository.query_subsidy_payable_handoff(connection, "S2", proposed_scheme="split")
+    assert result.confirmed and result.service_completed and result.full_subsidy
+    assert result.subsidy_ntd == 2800
+    assert result.staff_subsidy_reason == expected_reason
+    if expected_reason:
+        from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+        export = _staff_payment_route({"export_amount_ntd": payroll_total}, result)
+        assert export["payout_status"] == "anomaly" and export["funding_reason"] == expected_reason
+
+
 def test_monthly_reporting_candidates_include_installment_due_date_even_when_parent_is_outside():
     from datetime import date
     from unittest.mock import MagicMock
@@ -2624,6 +2711,79 @@ def test_projection_respects_existing_net_billing_and_switches_on_committed_sche
     evidence = ReconciledSubsidyEvidence((("receipt:1", 24000),), staff_payouts=("payout:1",))
     blocked = workspace.query(case_no)
     assert blocked.scheme_conflict and blocked.remaining_in_ntd == 12000
+
+
+@pytest.mark.parametrize(
+    "nominals, paid, formal, conflict, remaining_by_stage, active_stage",
+    [
+        ((6000, 24000, 6000), (0, 0, 0), 0, False, (6000, 3600, 0), "deposit"),
+        ((6000, 24000, 6000), (6000, 3600, 0), 0, False, (0, 0, 0), "scheme"),
+        ((6000, 24000, 6000), (6000, 1200, 0), 4000, False, (0, 2400, 0), "first"),
+        ((0, 13200, 6000), (0, 9600, 0), 0, False, (0, 0, 0), "scheme"),
+        ((0, 9600, 0), (0, 4000, 0), 0, False, (0, 5600, 0), "first"),
+        ((6000, 24000, 6000), (6000, 3600, 0), 0, True, (0, 20400, 6000), "first"),
+    ],
+    ids=("stale-unpaid", "stale-paid", "stale-formal-credit", "current-gross", "current-net", "conflicting-evidence"),
+)
+def test_direct_collection_uses_current_principal_without_rewriting_original_rows(
+    monkeypatch, nominals, paid, formal, conflict, remaining_by_stage, active_stage,
+):
+    from types import SimpleNamespace
+
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent
+    from infrastructure.mysql import client_reminder_collection
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+    from subsystems.finance_import.case_list_accounting import resolve_case_collection
+
+    case_no = "SHORTENED-DIRECT"
+    stages = ("deposit", "first", "second")
+    items = tuple(
+        ClientAccountingItem(
+            stage, "receivable", stage, "Customer", nominal, received, bool(received),
+            "1", "2026-10-01", payment_stage=stage, subsidy_covered_ntd=formal if stage == "second" else 0,
+        )
+        for stage, nominal, received in zip(stages, nominals, paid, strict=True)
+    )
+    plan = CaseSubsidyPlan(case_no, 1, (SubsidyPlanEvent(1, "direct", "fixture", "2026-10-02"),))
+    evidence = ReconciledSubsidyEvidence(
+        tuple((stage, amount) for stage, amount in zip(stages, paid, strict=True) if amount),
+        staff_payouts=("conflicting-subsidy-payout",) if conflict else (),
+    )
+    terms = ClientCasePaymentTerms()
+    collection = resolve_case_collection(
+        items, terms, has_client_cash=bool(sum(paid)), staff_total=19200, subsidy=9600,
+        gross_total=19200, evidence=evidence, arrangement=None, plan=plan,
+    )
+    state = SimpleNamespace(case_client=lambda _: "Customer", dismissed=lambda *args, **kwargs: {})
+    workspace = AccountingWorkspace(
+        state, lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
+        plan=lambda _: plan, subsidy=lambda _: 9600, case_total=lambda _: 19200,
+        payment_terms=lambda _: terms, subsidy_evidence=lambda *args, **kwargs: evidence,
+    )
+    case = workspace.query(case_no)
+    assert case.client_net_payable_ntd == 9600
+    assert case.customer_amount_ntd == sum(nominals)
+    assert case.received_ntd == sum(paid)
+    assert case.client_items == items
+    assert sum(item.subsidy_covered_ntd for item in case.client_items) == formal
+    assert case.remaining_in_ntd == sum(remaining_by_stage)
+    assert collection.collection_progress.stage == active_stage
+    expected_active_amount = remaining_by_stage[stages.index(active_stage)] if active_stage in stages else 0
+    assert collection.collection_progress.remaining_ntd == expected_active_amount
+    assert collection.conflict is conflict
+
+    source = SimpleNamespace(customer_collection=collection.customer_collection, accounting_read_failed=False)
+    monkeypatch.setattr(client_reminder_collection, "_collection_sources", lambda _connection, _cases: {case_no: source})
+    effective_rows = client_reminder_collection.effective_reminder_rows(
+        object(),
+        [
+            dict(case_no=case_no, case_status="in_service", subsidy_candidate=True,
+                 obligation_identity=item.identity, amount_due_ntd=item.remaining_ntd)
+            for item in items
+        ],
+    )
+    assert tuple(row["amount_due_ntd"] for row in effective_rows) == remaining_by_stage
 
 
 def test_finance_case_list_status_filter_is_applied_before_pagination_and_failures(monkeypatch):
