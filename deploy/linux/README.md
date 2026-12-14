@@ -4,10 +4,10 @@
 
 ## 安裝入口
 
-- 不帶參數執行 `deploy/linux/install.sh` 只顯示計畫。它不會安裝軟體、啟動程序或改設定。先以可信任的 Ubuntu LTS 套件來源安裝 MySQL **8.0**、Redis 7 與所需的 cloudflared（公開 Tunnel 不由安裝器啟用）。不承接 MariaDB 或現行 Windows 資料庫。
+- 不帶參數執行 `deploy/linux/install.sh` 只顯示計畫。安裝入口使用系統 `python3`，不代裝系統套件。請先確認 Ubuntu LTS 有 Python 3、MySQL **8.0** 與 Redis 7。應用服務使用包內 Python 與依賴，不需要在主機安裝 pip、Node.js 或 uv。不承接 MariaDB 或現行 Windows 資料庫，也不自動啟用公開 Tunnel。
 - 用 `--prepare-only --root /tmp/<現有專用資料夾>` 查看隔離的 FHS 配置。這模式會生成測試秘密，但完全不連 MySQL、不執行 systemd、不啟用排程。相同配置可以重跑，保留已產生的秘密；同名但不同的設定不覆寫。
 - `--wizard --prepare-only --root <隔離目錄>` 可互動輸入 HTTPS 網域及預覽；`--config <0600 檔案>` 可非互動提供其他外部整合欄位。使用純文字 `KEY=VALUE`；不支援 shell 注入或覆寫認證／資料庫設定。公開來源需為 HTTPS hostname。預覽只輸出設定路徑，不顯示秘密，也不打開公開網路。
-- 首裝條件：經審查的 Ubuntu LTS 專用主機與空的 MySQL root Unix socket；不得佔用預定的 Redis／應用埠（Ubuntu 預裝的 Redis 預設服務若占用埠，須由操作者先確認並處理，工具不會代為停機）。準備兩個不同版號、獨立 React manifest 的已簽 release，與可信公鑰。供已授權的操作員明確啟動：`sudo deploy/linux/install.sh --apply --release <current bundle dir> --previous-release <previous bundle dir> --public-key <offline trust anchor> --confirm-fresh 'INSTALL union_db'`。單一 bundle 不會繞過現行正式 artifact contract。
+- 首裝條件：經審查的 Ubuntu LTS 專用主機與空的 MySQL root Unix socket；不得佔用預定的 Redis／應用埠（Ubuntu 預裝的 Redis 預設服務若占用埠，須由操作者先確認並處理，工具不會代為停機）。準備兩個不同版號、獨立 React manifest 的已簽 release，與已離線核對的可信公鑰。以 sudo 首裝時，`--public-key` 須指向 root 擁有、群組和其他使用者都不能寫入的普通檔案（例如模式 `0644`）。不要用 SSH 複製後仍由一般使用者擁有的檔案直接驗簽。供已授權的操作員明確啟動：`sudo deploy/linux/install.sh --apply --release <current bundle dir> --previous-release <previous bundle dir> --public-key <offline trust anchor> --confirm-fresh 'INSTALL union_db'`。單一 bundle 不會繞過現行正式 artifact contract。
 - 首裝先驗兩份包和 artifact，後以既有 owner 在不存在的本機 `union_db` 建 canonical schema，建同一庫範圍的非 root 應用帳號。對已存在的業務 DB 一律停止；不自動 migration、不 DROP、不接管。新程式與舊日誌不共用 Windows 路徑。若任一步出錯，保留寫入前後受控狀態供人工核對，不重新初始化。兩個版本及秘密檔位於 `/opt/union`、`/etc/union`、業務資料在 `/var/lib/union`；TOTP 和回執 HMAC 應另行離線保存，不在終端輸出值。
 
 ## 服務與維運

@@ -75,9 +75,12 @@ sudo systemctl disable --now redis-server.service
 sudo systemctl start mysql.service
 mysql_local() { sudo mysql --protocol=socket --batch --skip-column-names --user=root "$@"; }
 test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');")" = 0
+# Root must verify against a root-owned trust anchor; SCP copied the test key
+# under the SSH user for the standalone non-root signature controls above.
+sudo install -o root -g root -m 0644 public.pem /root/union-test-public.pem
 wizard() {
   printf '\n\n' | sudo ./linux/install.sh --wizard --apply --release current --previous-release previous \
-    --public-key public.pem --confirm-fresh 'INSTALL union_db'
+    --public-key /root/union-test-public.pem --confirm-fresh 'INSTALL union_db'
 }
 # Empty ports isolate the existing-database admission check from the
 # separate occupied-port refusal after a successful install.
