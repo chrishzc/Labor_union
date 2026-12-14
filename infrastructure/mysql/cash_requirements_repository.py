@@ -37,8 +37,9 @@ class MySqlCashRequirementsRepository:
             ) for r in cursor.fetchall())
         staff_items = self._staff.load_case(case_no, date.min)
         current = self._case_query(case_no) if self._case_query is not None else None
-        hours = row["historical_hours"]
-        if hours is None and row["work_day_count"] and row["service_hours_per_day"] is not None:
+        published = bool(row.get("formal_schedule_published"))
+        hours = row.get("formal_work_hours") if published else row["historical_hours"]
+        if not published and hours is None and row["work_day_count"] and row["service_hours_per_day"] is not None:
             hours = Decimal(str(row["work_day_count"])) * Decimal(str(row["service_hours_per_day"]))
         return CashRequirementCase(
             str(case_no), str(row["client_name"]), str(row["order_status"]), bool(row["has_arrangement"]),
@@ -61,6 +62,15 @@ class MySqlCashRequirementsRepository:
 _CASES_SQL = f"""
 SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_status,
        o.service_hours_per_day,
+       {formal_payroll_evidence_sql('aggregate')} AS formal_schedule_published,
+       (SELECT SUM(COALESCE(s.service_hours_override,o.service_hours_per_day))
+          FROM staff_schedule s
+          JOIN scheduling_generations g ON g.id=s.generation_id AND g.case_no=s.case_no AND g.status='effective'
+          JOIN case_staff_assignments a ON a.id=s.assignment_id AND a.case_no=s.case_no
+                   AND a.generation_id=s.generation_id AND a.staff_id=s.staff_id
+                   AND a.status IN ('planned','active','completed')
+          WHERE s.case_no=o.case_no AND s.generation_id=aggregate.effective_generation_id
+               AND s.effective_marker=1 AND s.is_work_day=1) AS formal_work_hours,
        CASE WHEN o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
             THEN COALESCE(day_event.historical_floor_fee_ntd,o.floor_fee) ELSE o.floor_fee END AS floor_fee,
        CASE WHEN o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')

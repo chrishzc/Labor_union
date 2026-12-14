@@ -3,12 +3,16 @@ import json
 import os
 from argparse import Namespace
 from contextlib import closing
+from datetime import date
+from decimal import Decimal
 from uuid import uuid4
 
 import pymysql
 import pytest
 
 from infrastructure.mysql import mysql_adapter
+from infrastructure.mysql.accounts_payable_preflight_repository import load_export_preflight
+from infrastructure.mysql.cash_requirements_repository import MySqlCashRequirementsRepository
 from infrastructure.mysql.accounting_workspace_repository import (
     build_accounting_workspace,
 )
@@ -123,6 +127,10 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
             cursor.execute("UPDATE scheduling_aggregates SET effective_generation_id=%s WHERE case_no=%s", (generation, case))
             _seed_principal(cursor, case, generation, 1, 14400, paid_a)
             _seed_principal(cursor, case, generation, 2, 4800, paid_b)
+        cursor.execute(
+            "UPDATE staff_schedule SET service_hours_override=5 "
+            "WHERE case_no IN (%s,%s) AND work_date='2026-09-01'", cases,
+        )
     connection.commit()
 
     result = query_staff_case_settlement_batch(connection, cases)
@@ -144,3 +152,15 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
         assert state.ongoing_completed is detailed.ongoing_completed is listed[state.case_no].accounting.ongoing_completed
         assert state.ongoing_blocking_reasons == detailed.ongoing_blocking_reasons
         assert state.ongoing_blocking_reasons == listed[state.case_no].accounting.ongoing_blocking_reasons
+    assert listed[cases[0]].accounting.ongoing_completed is False
+    assert "staff_payroll_overpayment" in listed[cases[0]].accounting.ongoing_blocking_reasons
+    assert "staff_payroll_pending" in listed[cases[0]].accounting.ongoing_blocking_reasons
+    assert "staff_payroll_overpayment" not in listed[cases[1]].accounting.ongoing_blocking_reasons
+    assert "staff_payroll_pending" not in listed[cases[1]].accounting.ongoing_blocking_reasons
+
+    preflight = load_export_preflight(connection, date(2026, 10, 15))
+    blocked = {item.case_no: item.reason for item in preflight.blocked_settlement_cases}
+    assert "超付" in blocked[cases[0]]
+    assert "超付" not in blocked.get(cases[1], "")
+    cash_cases = {item.case_no: item for item in MySqlCashRequirementsRepository(connection).query_cases(None, 50)}
+    assert {cash_cases[case].service_hours for case in cases} == {Decimal("13")}
