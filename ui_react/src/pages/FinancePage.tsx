@@ -212,7 +212,7 @@ export const FinancePage: React.FC = () => {
   const [reload, setReload] = useState(0);
   const [openAccountingBusy, setOpenAccountingBusy] = useState(false);
   const openAccountingInFlight = useRef(false);
-  const [openAccountingNotice, setOpenAccountingNotice] = useState<{ message: string; error: boolean } | null>(null);
+  const [openAccountingNotice, setOpenAccountingNotice] = useState<{ message: string; error: boolean; blockedCases?: string[]; changes?: string } | null>(null);
   const refreshOpenAccounting = async () => {
     if (openAccountingInFlight.current) return;
     openAccountingInFlight.current = true;
@@ -222,17 +222,18 @@ export const FinancePage: React.FC = () => {
       const result = await monthlyAccountingClient.refreshOpenAccounting();
       views.invalidateFinance();
       setReload(value => value + 1);
-      const summary = `已掃描 ${result.scanned_cases} 筆案件，更新 ${result.updated_cases} 筆，略過 ${result.skipped_root_or_settled_cases} 筆 Root 核銷或已結清案件。`;
+      const summary = `已掃描 ${result.scanned_cases} 筆，更新 ${result.updated_cases} 筆（略過 ${result.skipped_root_or_settled_cases} 筆 Root 核銷或已結清）`;
       const blocked = result.blocked_settlement_cases;
       setOpenAccountingNotice({
-        message: summary + (result.rebalanced_installments ? `已整理 ${result.rebalanced_installments} 筆分期。` : '')
+        message: summary + (blocked.length ? `，另有 ${blocked.length} 筆需人工核對。` : '。')
+          + (result.failed_cases ? `另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : ''),
+        changes: (result.rebalanced_installments ? `已整理 ${result.rebalanced_installments} 筆分期。` : '')
           + (result.recomputed_principal_cases ? `已重算 ${result.recomputed_principal_cases} 筆案件本金。` : '')
           + (result.created_subsidy_refunds ? `已建立 ${result.created_subsidy_refunds} 筆補助退款。` : '')
           + (result.retired_subsidy_installments ? `已清理 ${result.retired_subsidy_installments} 筆舊補助分期。` : '')
-          + (result.created_subsidy_coverage_receipts ? `已補記 ${result.created_subsidy_coverage_receipts} 筆補助抵充。` : '')
-          + (blocked.length ? `待核對本金、退款、分期或追償：${blocked.join('、')}。` : '')
-          + (result.failed_cases ? `另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : ''),
-        error: result.failed_cases > 0 || blocked.length > 0,
+          + (result.created_subsidy_coverage_receipts ? `已補記 ${result.created_subsidy_coverage_receipts} 筆補助抵充。` : ''),
+        blockedCases: blocked,
+        error: result.failed_cases > 0,
       });
     } catch (error) {
       setOpenAccountingNotice({
@@ -557,7 +558,20 @@ export const FinancePage: React.FC = () => {
     </button>
   );
   const refreshOpenAccountingStatus = openAccountingNotice && (
-    <p role={openAccountingNotice.error ? 'alert' : 'status'}>{openAccountingNotice.message}</p>
+    <div>
+      <p role={openAccountingNotice.error ? 'alert' : 'status'}>{openAccountingNotice.message}</p>
+      {openAccountingNotice.changes && <p>{openAccountingNotice.changes}</p>}
+      {!!openAccountingNotice.blockedCases?.length && (
+        <details>
+          <summary>查看 {openAccountingNotice.blockedCases.length} 筆待核對案號</summary>
+          <ul>
+            {openAccountingNotice.blockedCases.map(caseNo => <li key={caseNo}>{caseNo}</li>)}
+          </ul>
+        </details>
+      )}
+      <button type="button" className="finance-btn-secondary" aria-label="關閉帳務重整提示"
+        onClick={() => setOpenAccountingNotice(null)}>關閉</button>
+    </div>
   );
 
 

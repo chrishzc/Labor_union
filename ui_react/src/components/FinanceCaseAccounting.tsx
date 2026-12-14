@@ -35,9 +35,9 @@ import { FinanceImportCorrectionForm } from './FinanceImportCorrectionForm';
 import { BankTransactionFacts } from './FinanceBankReconciliationWorkspace';
 import { bankReconciliationUnavailableReason, financeImportReviewReason, isTaishinStaffSubsidy } from '../adapters/finance/finance_import_query_adapter';
 import { AccountingParametersCard } from './AccountingParametersCard';
-import { UnsettledAccountingAdjustment } from './UnsettledAccountingAdjustment';
+import { UnsettledAccountingAdjustment, type AdjustmentStatus } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
-import { accountingPricingClient, casePricingReadError, type CasePricing, type UnsettledAdjustment } from '../api/client_finance/accounting_pricing_client';
+import { accountingPricingClient, casePricingReadError, type CasePricing } from '../api/client_finance/accounting_pricing_client';
 import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
@@ -686,11 +686,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const[adjustmentBusy,setAdjustmentBusy]=useState(false);
  const[payrollMismatchSource,setPayrollMismatchSource]=useState<{caseNo:string;revision:number}|null>(null);
  const[payrollPreviewRequest,setPayrollPreviewRequest]=useState<{caseNo:string;sequence:number}|null>(null);
- const[adjustmentReadySource,setAdjustmentReadySource]=useState<{caseNo:string;revision:number}|null>(null);
- const reportAdjustmentStatus=useCallback((status:UnsettledAdjustment['status']|undefined)=>setAdjustmentReadySource(
-   old=>status==='ready'?(old?.caseNo===initialCase&&old.revision===revision?old:{caseNo:initialCase,revision})
-     :old?.caseNo===initialCase&&old.revision===revision?null:old,
- ),[initialCase,revision]);
+ const[adjustmentSource,setAdjustmentSource]=useState<({caseNo:string;revision:number}&AdjustmentStatus)|null>(null);
+ const reportAdjustmentStatus=useCallback((result:AdjustmentStatus|undefined)=>setAdjustmentSource(old=>{
+   const current=old?.caseNo===initialCase&&old.revision===revision;
+   if(!result)return current?null:old;
+   if(current&&old.status===result.status&&old.reasonCode===result.reasonCode)return old;
+   return {caseNo:initialCase,revision,...result};
+ }),[initialCase,revision]);
  const reportPayrollMismatch=useCallback((mismatch:boolean)=>setPayrollMismatchSource(
    old=>mismatch?(old?.caseNo===initialCase&&old.revision===revision?old:{caseNo:initialCase,revision})
      :old?.caseNo===initialCase&&old.revision===revision?null:old,
@@ -860,7 +862,11 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const payrollMismatch = payrollMismatchSource?.caseNo===initialCase && payrollMismatchSource.revision===revision;
  const payrollNeedsReview = !isEstablishedUnserved && (payrollMembersPending || payrollSourcePending || payrollMismatch);
  const payrollCaseHistorical = data?.historical_stages === true;
- const payrollHistoricalUnconfirmed = payrollCaseHistorical && (adjustmentReadySource?.caseNo !== initialCase || adjustmentReadySource.revision !== revision);
+ const currentAdjustment = adjustmentSource?.caseNo===initialCase && adjustmentSource.revision===revision
+  ? adjustmentSource : null;
+ const payrollHistoricalUnconfirmed = payrollCaseHistorical && currentAdjustment?.status !== 'ready';
+ const payrollHistoricalFrozen = payrollCaseHistorical && currentAdjustment?.status === 'blocked'
+  && currentAdjustment.reasonCode === 'payroll_frozen_difference_requires_review';
 
  const refundItems = data?.client_items.filter(row => row.direction === 'payable').map(row => {
   const remaining = row.remaining_ntd == null ? null : BigInt(row.remaining_ntd);
@@ -1320,7 +1326,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
       : '月嫂尚未建立正式應付，請核對排班與薪資來源。')
       : payrollMismatch ? '正式排班與目前月嫂應付有差額，請先預覽最新計算。'
       : '月嫂應付來源待核對，請先確認個別月嫂的服務量、計薪費率或付款來源。'}</p>
-    {payrollHistoricalUnconfirmed && <p>請先核對正式歷史服務歸屬與原應付來源；來源未確認，不可在此更正。</p>}
+    {payrollHistoricalUnconfirmed && <p>{payrollHistoricalFrozen
+      ? '本案月嫂明細已核銷或經人工鎖定，請另行核對差額，不可在此覆寫。'
+      : '請先核對正式歷史服務歸屬與原應付來源；來源未確認，不可在此更正。'}</p>}
     <button type="button" className="finance-btn-secondary"
       disabled={payrollHistoricalUnconfirmed||accountingBusy||accountingDraft||state.loading===true||pendingAccountingRefresh}
       onClick={()=>setPayrollPreviewRequest(old=>({caseNo:initialCase,sequence:(old?.sequence??0)+1}))}>
