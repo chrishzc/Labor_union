@@ -2,14 +2,17 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from infrastructure.mysql import open_accounting_refresh_repository as repository
 from infrastructure.mysql.client_subsidy_obligation_writer import SubsidyCoverageLockContention
 
 
 class CaseTransaction:
-    def __init__(self, scheme, result):
+    def __init__(self, scheme, result, *, formal_historical=False):
         self.scheme = scheme
         self.result = result
+        self.formal_historical = formal_historical
         self.commits = self.rollbacks = 0
         self.trace = []
 
@@ -41,6 +44,7 @@ class CaseTransaction:
         elif "AS client_open" in sql:
             self.row = {
                 "client_open": True, "staff_open": False, "stale_at_start": False, "saved_scheme": self.scheme,
+                "formal_historical": self.formal_historical,
             }
         else:
             raise AssertionError(sql)
@@ -106,7 +110,6 @@ def test_confirmed_split_calls_coverage_and_returns_retryable_conflict(monkeypat
     from infrastructure.mysql import accounting_due_date, client_subsidy_obligation_writer as writer
     from infrastructure.mysql.subsidy_confirmation_repository import apply_manual_subsidy_plan
     from subsystems.finance_import.accounting_workspace import AccountingConflict
-    import pytest
 
     conn = CaseTransaction("split", None)
     preview = SimpleNamespace(
@@ -126,3 +129,33 @@ def test_confirmed_split_calls_coverage_and_returns_retryable_conflict(monkeypat
         apply_manual_subsidy_plan(conn, preview, "test-admin", "manual")
     assert conn.trace == ["dates", "client"]
     assert conn.commits == 0  # The plan owner, not this adapter, owns the transaction.
+
+
+@pytest.mark.parametrize("refund_needs_review", [False, True])
+def test_historical_refresh_preserves_independent_payroll_and_split_coverage(monkeypatch, refund_needs_review):
+    """CF-SUBSIDY-COVERAGE-01 and PAYROLL-DETAIL-FREEZE-01: each owner keeps its existing guard."""
+    conn = CaseTransaction("split", [object()], formal_historical=True)
+    _stub_pipeline(monkeypatch, conn)
+
+    def payroll(cursor, case_no, *, actor, refresh_client, staff_review_reasons):
+        assert cursor is conn and case_no == "test-case" and actor == "test-admin"
+        assert not refresh_client
+        conn.trace.append("payroll")
+        staff_review_reasons.append("payroll_frozen_difference_requires_review")
+        return True
+
+    def refund_check(*_):
+        if refund_needs_review:
+            raise repository.SettlementReviewRequired("client_early_end_refund_missing")
+
+    monkeypatch.setattr(repository, "MySqlUnsettledAccountingAdjustment",
+                        lambda _: SimpleNamespace(refresh_in_transaction=payroll))
+    monkeypatch.setattr(repository, "_require_early_end_refund_covered", refund_check)
+    result = repository.MySqlOpenAccountingRefreshRepository(conn).refresh_case("test-case", actor="test-admin")
+    assert result.changed and result.recomputed_principal == 1 and result.settlement_blocked
+    assert result.created_subsidy_coverage_receipts == int(not refund_needs_review)
+    assert conn.commits == 1
+    assert conn.trace == (
+        ["order", "payroll", "dates"] if refund_needs_review
+        else ["order", "client", "payroll", "plan", "dates", "coverage"]
+    )

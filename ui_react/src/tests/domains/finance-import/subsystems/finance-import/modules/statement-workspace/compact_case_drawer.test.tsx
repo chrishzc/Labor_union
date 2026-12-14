@@ -170,6 +170,53 @@ it('歷史本金已受保護時，逐人差額可讀回，但未知試算不補�
   }
 });
 
+const lockedPayrollRow = {
+  obligation_identity: 'historical:91', staff_id: 7, assignment_id: 91,
+  before_ntd: 72000, after_ntd: null, paid_ntd: 60000,
+  remaining_before_ntd: 12000, remaining_after_ntd: null, service_days: 28, service_hours: 224,
+  delta_ntd: null, action: 'protected',
+} as const;
+
+it('部分薪資受保護時維持原帳，仍可預覽其他未建帳明細', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({ ...facts(), historical_stages: true });
+  vi.mocked(accountingPricingClient.unsettledAdjustment).mockResolvedValue({
+    ...modernAdjustment, reason_code: 'payroll_frozen_difference_requires_review', payroll_rows: [
+      lockedPayrollRow, { ...modernAdjustment.payroll_rows[1], assignment_id: 92,
+        action: 'create_missing', before_ntd: 0, remaining_before_ntd: 0 },
+    ],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  const payroll = within(await screen.findByLabelText('月嫂薪資'));
+  const action = await payroll.findByRole('button', { name: '前往帳務更正預覽' });
+  expect(action).toBeEnabled();
+  fireEvent.click(action);
+  const review = await screen.findByLabelText('帳務更正預覽');
+  expect(review).toHaveTextContent('未結清 NT$ 12,000（維持原帳）');
+  expect(review).not.toHaveTextContent('未取得');
+  expect(review).toHaveTextContent('未建帳，預計新增');
+  expect(screen.getByLabelText('未結清帳務差額')).toHaveTextContent(
+    '部分月嫂明細已核銷或經人工鎖定。這些明細的差額須另行核對，其他未核銷明細仍可更正。',
+  );
+  expect(accountingPricingClient.applyUnsettledAdjustment).not.toHaveBeenCalled();
+});
+
+it('歷史月嫂明細全部受保護時說明原因，且不可在此更正', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({ ...facts(), historical_stages: true });
+  vi.mocked(accountingPricingClient.unsettledAdjustment).mockResolvedValue({
+    ...modernAdjustment, status: 'blocked', reason_code: 'payroll_frozen_difference_requires_review',
+    preview_fingerprint: null, payroll_rows: [lockedPayrollRow], client_rows: [],
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  const payroll = within(await screen.findByLabelText('月嫂薪資'));
+  expect(await payroll.findByRole('button', { name: '前往帳務更正預覽' })).toBeDisabled();
+  const region = screen.getByLabelText('未結清帳務差額');
+  expect(region).toHaveTextContent('本案月嫂明細皆已核銷或經人工鎖定，差額須另行核對，此處不可直接更正。');
+  expect(region).not.toHaveTextContent('其他未核銷明細仍可更正');
+  expect(payroll.getByText('本案月嫂明細已核銷或經人工鎖定，請另行核對差額，不可在此覆寫。')).toBeVisible();
+  expect(payroll.queryByText(/請先核對正式歷史服務歸屬與原應付來源/)).not.toBeInTheDocument();
+  expect(accountingPricingClient.applyUnsettledAdjustment).not.toHaveBeenCalled();
+});
+
 it('更正預覽過期，必須取得新的預覽、不得重用舊指紋', async () => {
   vi.mocked(financeAccountingClient.query).mockResolvedValue({ ...facts(), historical_stages: false });
   const check = vi.mocked(accountingPricingClient.unsettledAdjustment).mockResolvedValue(modernAdjustment);

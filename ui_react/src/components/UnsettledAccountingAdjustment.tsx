@@ -8,7 +8,9 @@ function amount(value: number | bigint | null | undefined): string {
   return value == null ? '未取得' : `NT$ ${value.toLocaleString('zh-TW')}`;
 }
 
-function adjustmentReason(code: string | null): string {
+export type AdjustmentStatus = { status: UnsettledAdjustment['status']; reasonCode: string | null };
+
+function adjustmentReason(code: string | null, status: UnsettledAdjustment['status']): string {
   if (code === 'protected_accounting_difference') {
     return '正式立帳與最新服務試算有差額，本頁不會自動改寫帳款。';
   }
@@ -20,6 +22,11 @@ function adjustmentReason(code: string | null): string {
   }
   if (code === 'payroll_entitlement_mismatch') {
     return '排班與月嫂薪資立帳不同步。請核對整案月嫂的應付增減後，再確認更正。';
+  }
+  if (code === 'payroll_frozen_difference_requires_review') {
+    return status === 'blocked'
+      ? '本案月嫂明細皆已核銷或經人工鎖定，差額須另行核對，此處不可直接更正。'
+      : '部分月嫂明細已核銷或經人工鎖定。這些明細的差額須另行核對，其他未核銷明細仍可更正。';
   }
   if (code === 'historical_payroll_source_requires_review') {
     return '歷史案件缺少可驗證的排班、採納或計價來源。請先到歷史案件帳務補齊來源，不會據此補建應付。';
@@ -50,7 +57,7 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
   onApplied: () => void;
   previewRequest?: number;
   onPayrollMismatch?: (mismatch: boolean) => void;
-  onAdjustmentStatus?: (status: UnsettledAdjustment['status'] | undefined) => void;
+  onAdjustmentStatus?: (status: AdjustmentStatus | undefined) => void;
 }) {
   // The parent mounts a separate instance per case. Revision changes invalidate the preview.
   const staffIdentity = useStaffIdentityLabels();
@@ -140,7 +147,7 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
       if (error instanceof ApiHttpError && (error.status === 409 || error.status === 422 || error.status === 403)) {
         setFeedback(error.code === 'unsettled_adjustment_stale'
           ? '帳務資料已變更，請重新預覽差額後再確認。'
-          : error.status === 403 ? '目前帳號無權更正未結清帳務。' : adjustmentReason(error.code));
+          : error.status === 403 ? '目前帳號無權更正未結清帳務。' : adjustmentReason(error.code, 'blocked'));
         setPreview(undefined);
       } else {
         setFeedback('未收到帳務更正回執。請先核對最新帳務；以同一預覽及原因重試時不會重複套用。');
@@ -156,13 +163,15 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
 
   useEffect(() => {
     const payrollMismatch = !!summary && summary.status !== 'not_needed' && (
-      ['payroll_entitlement_mismatch', 'historical_payroll_source_requires_review', 'payroll_funding_requires_review'].includes(summary.reason_code ?? '')
+      ['payroll_entitlement_mismatch', 'payroll_frozen_difference_requires_review', 'historical_payroll_source_requires_review', 'payroll_funding_requires_review'].includes(summary.reason_code ?? '')
       || summary.payroll_rows.some(row => row.action === 'create_missing' || row.before_ntd !== row.after_ntd)
     );
     onPayrollMismatch?.(payrollMismatch);
   }, [summary, onPayrollMismatch]);
 
-  useEffect(() => onAdjustmentStatus?.(summary?.status), [summary, onAdjustmentStatus]);
+  useEffect(() => {
+    onAdjustmentStatus?.(summary && { status: summary.status, reasonCode: summary.reason_code });
+  }, [summary, onAdjustmentStatus]);
 
   useEffect(() => {
     if (disabled || busy || previewRequest <= servedRequest.current) return;
@@ -182,7 +191,7 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
   return <section className="finance-case-block" aria-label="未結清帳務差額" ref={region} tabIndex={-1}>
     <h3>未結清帳務差額</h3>
     {success && <p role="status">已確認帳務更正，正在讀取最新正式帳務。</p>}
-    {summary && summary.status !== 'not_needed' && <p>{adjustmentReason(summary.reason_code)}</p>}
+    {summary && summary.status !== 'not_needed' && <p>{adjustmentReason(summary.reason_code, summary.status)}</p>}
     {feedback && <p role="alert">{feedback}</p>}
     {reviewRequested && !busy && summary?.status === 'not_needed' &&
       <p role="status">依目前正式排班與帳務來源，沒有可更正的差額。</p>}
@@ -215,7 +224,8 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
           {row.action === 'protected' && <strong>已有保護，原帳不覆寫；</strong>}
           {row.delta_ntd != null && <span>增減 {row.delta_ntd > 0 ? '+' : ''}{amount(row.delta_ntd)}；</span>}
           本金 {amount(row.before_ntd)} → {row.after_ntd == null ? '待核對' : amount(row.after_ntd)}；已入帳 {amount(row.paid_ntd)}；
-          未結清 {amount(row.remaining_before_ntd)} → {amount(row.remaining_after_ntd)}
+          未結清 {amount(row.remaining_before_ntd)}{row.action === 'protected' && row.remaining_after_ntd == null
+            ? '（維持原帳）' : ` → ${amount(row.remaining_after_ntd)}`}
         </li>)}
       </ul>}
       <p>{preview

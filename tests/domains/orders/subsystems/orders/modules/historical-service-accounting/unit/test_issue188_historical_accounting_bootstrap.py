@@ -60,6 +60,8 @@ class _LoadCursor:
                 "completed_on": date(2026, 4, 20),
                 "staff_payment_due_date": None,
             }
+        elif "FROM orders o JOIN clients ON clients.case_no=o.case_no" in normalized:
+            self._one = {"case_no": "CASE-188", "pricing_policy_id": None, "pricing_override_event_id": None}
         elif "FROM historical_order_pairing_evidence evidence" in statement:
             self._all = (
                 {

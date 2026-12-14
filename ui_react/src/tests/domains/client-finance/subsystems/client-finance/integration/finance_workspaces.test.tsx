@@ -541,7 +541,7 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     expect(pricing).toHaveBeenCalledTimes(priceReads + 1);
     expect(pricing).toHaveBeenLastCalledWith(fixture.selected);
     expect(parameters.getAllByText('$450').length).toBeGreaterThan(0);
-    expect(drawer.getByText(/已重算 1 筆案件本金。已建立 1 筆補助退款。已清理 1 筆舊補助分期。已補記 2 筆補助抵充。/)).toHaveAttribute('role', 'status');
+    expect(drawer.getByText(/已重算 1 筆案件本金。已建立 1 筆補助退款。已清理 1 筆舊補助分期。已補記 2 筆補助抵充。/)).toBeVisible();
   });
 
   it('keeps the draft and defers rereading until pricing changes are reverted', async () => {
@@ -563,13 +563,43 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     const reads = vi.mocked(financeAccountingClient.query).mock.calls.length;
     fireEvent.click(drawer.getByRole('button', { name: /重新整理未結清帳務/ }));
 
-    expect(await drawer.findByText(/已掃描 1 筆案件，更新 1 筆/)).toBeVisible();
+    expect(await drawer.findByText(/已掃描 1 筆，更新 1 筆/)).toBeVisible();
     expect(hourlyRate).toHaveValue(420);
     expect(financeAccountingClient.query).toHaveBeenCalledTimes(reads);
 
     fireEvent.change(hourlyRate, { target: { value: '300' } });
     expect(await drawer.findByRole('heading', { name: `${fixture.selected} · 重新讀取後客戶` })).toBeVisible();
     expect(financeAccountingClient.query).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it.each([0, 1])('separates manual review from %s actual refresh failures and lets staff expand or dismiss the result', async failedCases => {
+    vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting').mockResolvedValue({
+      as_of: '2026-11-01T00:00:00Z', scanned_cases: 6, scanned_open_cases: 4,
+      updated_cases: 1, skipped_root_or_settled_cases: 2, skipped_root_settled_cases: 2,
+      updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
+      failed_cases: failedCases, rebalanced_installments: 0, synced_projections: 0,
+      blocked_settlement_cases: ['REVIEW-101', 'REVIEW-102'],
+    });
+    openFinance();
+    fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
+
+    const result = await screen.findByText(/另有 2 筆需人工核對/);
+    expect(result).toHaveAttribute('role', failedCases ? 'alert' : 'status');
+    if (!failedCases) expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(result).toHaveTextContent('已掃描 6 筆，更新 1 筆（略過 2 筆 Root 核銷或已結清）');
+    expect(result).not.toHaveTextContent('REVIEW-101');
+
+    const toggle = screen.getByText('查看 2 筆待核對案號');
+    const details = toggle.closest('details');
+    expect(details).not.toHaveAttribute('open');
+    fireEvent.click(toggle);
+    expect(details).toHaveAttribute('open');
+    expect(screen.getByText('REVIEW-101')).toBeVisible();
+    expect(screen.getByText('REVIEW-102')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: '關閉帳務重整提示' }));
+    expect(result).not.toBeInTheDocument();
+    expect(toggle).not.toBeInTheDocument();
   });
 
   it.each([500, 503])('keeps a %s response pending without exposing its original text', async status => {
@@ -601,7 +631,7 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
     expect(await screen.findByText('已有帳務作業正在進行。')).toHaveAttribute('role', 'alert');
     fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
-    expect(await screen.findByText(/已掃描 3 筆案件，更新 1 筆/)).toHaveAttribute('role', 'status');
+    expect(await screen.findByText(/已掃描 3 筆，更新 1 筆/)).toHaveAttribute('role', 'status');
     expect(screen.queryByText('已有帳務作業正在進行。')).not.toBeInTheDocument();
     expect(refresh).toHaveBeenCalledTimes(2);
   });

@@ -90,7 +90,6 @@ def refresh_open_accounting(
             skipped += int(result.root_settled)
             if result.settlement_blocked:
                 blocked.append(case_no)
-                continue
             updated += int(result.changed)
             recomputed += result.recomputed_principal
             new_refunds += result.created_subsidy_refunds

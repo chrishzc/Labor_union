@@ -21,9 +21,10 @@ from domains.orders.lifecycle import LifecycleImpactCandidate
 from domains.orders.floor_fee import prorate_historical_floor_fee
 from domains.orders.historical_service_accounting import HistoricalAssignmentServiceFact
 from domains.orders.terms import ServiceTimeTerms
-from domains.payroll.calculation import DEFAULT_PAYROLL_POLICY_VERSION, AssignmentRateSnapshot, PayrollPolicyKind
+from domains.payroll.calculation import DEFAULT_PAYROLL_POLICY_VERSION, AssignmentRateSnapshot, PayrollPolicyKind, PayrollTerms
 from domains.scheduling.assignment_plan import AssignmentPlanDomainError, AssignmentPlanIssue, first_shift_conflict
 from domains.scheduling.generation import AssignmentIdentityResolution, SchedulingGenerationCandidate
+from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
 from infrastructure.mysql.assignment_plan_repository import ensure_scheduling_aggregate
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
 from infrastructure.mysql.historical_assignment_writer import MySqlHistoricalAssignmentWriter
@@ -40,7 +41,7 @@ from infrastructure.mysql.scheduling_occupancy_facts import CompletedOccupancyRe
 from infrastructure.mysql.scheduling_replacement_writer import persist_scheduling_replacement
 from infrastructure.mysql.staff_payout_repository import query_staff_funding_portions
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
-from shared_kernel.fingerprints import PreviewFingerprint
+from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.orders.historical_service_accounting_workflow import (
@@ -439,6 +440,30 @@ class MySqlHistoricalServiceAccountingRepository:
                 "WHERE o.case_no=%s AND o.status<>'cancelled'" + suffix, (case_no,),
             )
             historical_payouts = {row["obligation_identity"] for row in cursor.fetchall()}
+            formal_completed = (initial_completed_on is not None
+                                and facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED)
+            if formal_completed:
+                detail_mutability = classify_staff_obligation_mutability(cursor, case_no, lock=for_update)
+                if detail_mutability.root_closed:
+                    raise ValueError("historical_accounting_already_marked")
+                policy = (_select_case_payroll_policy(cursor, case_no, for_update, required=False)
+                          or _select_historical_default_payroll_policy(cursor, case_no, for_update))
+                source = PayrollTermsSourceFacts(
+                    case_no, int(account["aggregate_version"]) if account else 0,
+                    tuple(SourceAssignmentPayrollTerms(
+                        _assignment_id(item.assignment_identity), item.staff_id, item.rate_snapshot.policy_version,
+                        item.rate_snapshot.policy_kind, adjustment_total=item.effective_adjustment,
+                        hourly_rate=item.rate_snapshot.hourly_rate,
+                    ) for item in facts.assignments),
+                    obligations, facts.staff_payment_due_date, policy,
+                )
+                cursor.execute(
+                    "SELECT total_actual_service_days FROM historical_service_day_projections WHERE case_no=%s" + suffix,
+                    (case_no,),
+                )
+                projection = cursor.fetchone()
+                current_days = int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days
+                return facts, source, current_days, people, payable_versions, (), (), (), None
             pending = ()
             if any(item.obligation_identity in historical_payouts and (
                 not item.historically_settled or not item.payout_history_exists
@@ -569,6 +594,57 @@ class MySqlHistoricalServiceAccountingRepository:
         return (facts, source, int(projection["total_actual_service_days"]) if projection else facts.contracted_service_days,
                 people, payable_versions, manual_amounts, tuple(previous_funding), pending, replacement_split)
 
+    def preview_formal_schedule_payroll(self, comparison, schedule, *, for_update: bool):
+        from domains.payroll.calculation import OfficialAssignmentServiceFacts, build_case_payroll_candidate
+        from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
+
+        facts = comparison.facts
+        by_staff = {item.staff_id: item for item in facts.assignments}
+        with _cursor(self._connection) as cursor:
+            order = select_order(cursor, facts.case_no, lock=for_update)
+            pricing = load_case_pricing(cursor, order, lock=for_update)
+            mutability = classify_staff_obligation_mutability(cursor, facts.case_no, lock=for_update)
+        tiers = payroll_tiers(pricing) if pricing is not None else None
+        calculated = build_case_payroll_candidate(
+            tuple(OfficialAssignmentServiceFacts(by_staff[item.staff_id].assignment_identity, item.staff_id,
+                                                 item.service_dates) for item in schedule.assignments),
+            tuple(replace(item.rate_snapshot, tiered=tiers,
+                          hourly_rate=MoneyNTD(tiers.base_rate) if tiers else item.rate_snapshot.hourly_rate)
+                  for item in facts.assignments),
+            PayrollTerms(facts.contracted_service_days, _decimal_hours(facts.service_hours_per_day),
+                         facts.contractual_floor_fee),
+        )
+        by_assignment = {item.assignment_identity: item for item in calculated.assignments}
+        people = tuple(replace(
+            prior,
+            actual_service_days=by_assignment[prior.assignment_identity].official_service_day_count,
+            actual_hours=float(by_assignment[prior.assignment_identity].actual_hours),
+            double_pay_hours=float(by_assignment[prior.assignment_identity].double_pay_hours),
+            hourly_rate=by_assignment[prior.assignment_identity].hourly_rate,
+            service_salary=by_assignment[prior.assignment_identity].service_salary,
+            floor_fee_allocated=by_assignment[prior.assignment_identity].floor_fee_allocated,
+            effective_adjustments=by_assignment[prior.assignment_identity].effective_adjustments,
+            total_payable=by_assignment[prior.assignment_identity].total_payable,
+        ) for prior in comparison.payroll.assignments)
+        amounts = {item.staff_id: item.total_payable.amount for item in calculated.assignments}
+        protected = tuple(
+            (identity, value["staff_id"], int(value["amount_due_ntd"]), mutability.decision(identity).reason_code)
+            for identity, value in mutability.evidence.items() if not mutability.decision(identity).mutable
+        )
+        review = ("payroll_frozen_difference_requires_review",) if any(
+            amounts.get(staff_id, 0) != amount for _, staff_id, amount, _ in protected
+        ) else ()
+        detail = fingerprint_payload({
+            "calculated": calculated.fingerprint.value,
+            "protected": sorted(protected),
+            "funding": [(identity, [(part.funding_kind, part.amount_ntd, part.decision.reason_code)
+                                    for part in parts]) for identity, parts in sorted(mutability.installments.items())],
+        }).value
+        return replace(comparison, payroll=replace(
+            comparison.payroll, assignments=people, earned_floor_fee=calculated.earned_floor_fee,
+            total_payable=calculated.total_payable, fingerprint=calculated.fingerprint,
+        )), review, detail
+
     def price_initial_historical_attribution(
         self, comparison: HistoricalServiceAccountingCandidate, completed_on: date, *, for_update: bool,
     ) -> tuple[HistoricalServiceAccountingCandidate, HistoricalFundingSchedule]:
@@ -631,13 +707,31 @@ class MySqlHistoricalServiceAccountingRepository:
             by_staff = {item.staff_id: assignments[item.assignment_identity] for item in facts.assignments}
             if preview.formal_schedule is not None:
                 self._persist_formal_schedule(cursor, preview, by_staff, command, actor, reason, key, correlation)
+            formal_completed = (preview.formal_schedule is not None
+                                and facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED)
+            accounting_pending = preview.accounting_pending
+            formal_payroll_version = None
+            if formal_completed:
+                from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
+
+                adjustment = MySqlUnsettledAccountingAdjustment(self._connection)
+                plan = adjustment.plan_formal_historical_in_transaction(cursor, facts.case_no)
+                adjustment.apply_formal_historical_in_transaction(
+                    cursor, facts.case_no, plan, actor=actor, reason=reason, key=key,
+                )
+                accounting_pending = plan.staff_review_reasons
+                cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE",
+                               (facts.case_no,))
+                observed = cursor.fetchone()
+                formal_payroll_version = int(observed["aggregate_version"]) if observed else facts.payroll_version
             mapped = {key: f"assignment:{value}" for key, value in assignments.items()}
             mapped_candidate = replace(
                 candidate,
                 facts=replace(facts,
                     client_finance_version=(preview.volume_repricing.client_version + int(preview.volume_repricing.client_changed)
                                             if preview.volume_repricing else facts.client_finance_version),
-                    payroll_version=(preview.volume_repricing.payroll_version + int(preview.volume_repricing.payroll_changed)
+                    payroll_version=(formal_payroll_version if formal_payroll_version is not None else
+                                     preview.volume_repricing.payroll_version + int(preview.volume_repricing.payroll_changed)
                                      if preview.volume_repricing and preview.volume_repricing.payroll_version is not None
                                      else preview.payroll.resulting_payroll_version if preview.payroll else facts.payroll_version),
                     assignments=tuple(sorted((
@@ -658,11 +752,11 @@ class MySqlHistoricalServiceAccountingRepository:
             request = SimpleNamespace(idempotency_key=key, actor=actor, reason=reason, correlation_id=correlation)
             receipt = self.persist(request, mapped_candidate, command_fingerprint=command.value,
                                    evidence=intent.evidence, funding=preview.funding,
-                                   original_funding=preview.original_funding, accounting_pending=preview.accounting_pending,
+                                   original_funding=preview.original_funding, accounting_pending=accounting_pending,
                                    financial_plan=preview.volume_repricing)
             if preview.reopen:
                 self._reopen_attribution(cursor, order, facts, preview, key, actor, reason, correlation)
-            if preview.payroll is None:
+            if formal_completed or preview.payroll is None:
                 return receipt
             cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (facts.case_no,))
             cursor.execute("SELECT current_event_id FROM historical_service_day_projections WHERE case_no=%s FOR UPDATE", (facts.case_no,))

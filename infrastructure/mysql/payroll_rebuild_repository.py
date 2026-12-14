@@ -83,9 +83,11 @@ class PayrollRebuildMySqlUnitOfWork(MySqlUnitOfWork):
 
 
 class MySqlPayrollRebuildRepository:
-    def __init__(self, connection, *, finalize_projected_due_date: bool = False) -> None:
+    def __init__(self, connection, *, finalize_projected_due_date: bool = False,
+                 checked_detail_correction: bool = False) -> None:
         self._connection = connection
         self._finalize_projected_due_date = finalize_projected_due_date
+        self._checked_detail_correction = checked_detail_correction
 
     def synchronize_installments(self, case_no, payroll):
         from infrastructure.mysql.payroll_installments import persist_payroll_installments
@@ -94,7 +96,7 @@ class MySqlPayrollRebuildRepository:
 
     def load(self, case_no: str, *, for_update: bool) -> PayrollRebuildFacts:
         with _cursor(self._connection) as cursor:
-            root = _load_root(cursor, case_no, for_update)
+            root = _load_root(cursor, case_no, for_update, missing_payroll_ok=self._checked_detail_correction)
             assignments = _load_assignments(cursor, root, for_update)
             schedules = _load_schedules(cursor, root, assignments, for_update)
             rates = _load_rates(cursor, assignments, for_update)
@@ -148,7 +150,7 @@ class MySqlPayrollRebuildRepository:
             return tuple(int(row["assignment_id"]) for row in cursor.fetchall())
 
     def resolve_handover_obligations(
-        self, facts: PayrollRebuildFacts, *, for_update: bool,
+        self, facts: PayrollRebuildFacts, *, for_update: bool, keep_unmatched: bool = False,
     ) -> PayrollRebuildFacts:
         """Match immutable paid roots to their current same-caregiver family."""
         from infrastructure.mysql.order_terms_read_model import _select_payroll_assignment_ancestry
@@ -163,7 +165,7 @@ class MySqlPayrollRebuildRepository:
                        if source == item["id"] or source in ancestry[item["id"]]]
             if len(matches) == 1:
                 resolved.append(replace(obligation, assignment_identity=_assignment_identity(matches[0])))
-            elif not matches and obligation.amount_due.is_zero:
+            elif not matches and (keep_unmatched or obligation.amount_due.is_zero):
                 resolved.append(obligation)
             else:
                 raise ValueError("payroll_handover_settlement_required")
@@ -171,17 +173,28 @@ class MySqlPayrollRebuildRepository:
 
     def persist_rebuild(self, persistence: PayrollRebuildPersistence) -> None:
         with _cursor(self._connection) as cursor:
+            if self._checked_detail_correction:
+                from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+                case_no = persistence.request.case_no
+                mutability = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+                if any(not mutability.decision(action.obligation_identity).mutable
+                       or action.action is StaffObligationActionKind.APPEND_FROZEN_DELTA
+                       for action in persistence.preview.actions):
+                    raise ValueError("staff_obligation_frozen")
+                cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (case_no,))
             for ordinal, action in enumerate(
                 persistence.preview.actions,
                 start=1,
             ):
                 from infrastructure.mysql.payroll_amount_correction_repository import persist_controlled_payroll_amount
-                if (not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)
+                if (not self._checked_detail_correction
+                        and not isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)
                         and persist_controlled_payroll_amount(self._connection,cursor,persistence,action)):
                     continue
                 if action.action is StaffObligationActionKind.UNCHANGED:
                     continue
-                _persist_action(cursor, persistence, action, ordinal)
+                _persist_action(cursor, persistence, action, ordinal,
+                                checked_detail_correction=self._checked_detail_correction)
             _advance_version(cursor, persistence)
             if persistence.synchronize_due_date:
                 _sync_projected_order_due_date(cursor, persistence)
@@ -441,13 +454,15 @@ def lock_service_pay_owners(connection, case_no: str, *, for_update: bool = True
         )
 
 
-def _load_root(cursor, case_no, lock):
+def _load_root(cursor, case_no, lock, *, missing_payroll_ok=False):
     cursor.execute(_ROOT_SELECT_SQL + _lock_clause(lock), (case_no,))
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         raise ValueError("invalid_payroll_facts")
     if row["aggregate_version"] is None:
-        raise ValueError("payroll_case_account_missing")
+        if not missing_payroll_ok:
+            raise ValueError("payroll_case_account_missing")
+        row = {**row, "aggregate_version": 0}
     if row["scheduling_case_no"] is None:
         raise ValueError("payroll_scheduling_aggregate_missing")
     if row["effective_generation_id"] is None:
@@ -714,11 +729,14 @@ def _existing_obligations(rows):
     )
 
 
-def _persist_action(cursor, persistence, action, ordinal):
+def _persist_action(cursor, persistence, action, ordinal, *, checked_detail_correction=False):
     if action.action is StaffObligationActionKind.CREATE:
         _create_service_obligation(cursor, persistence, action, ordinal)
         return
     if action.action is StaffObligationActionKind.REPLACE_UNPAID:
+        if checked_detail_correction:
+            _replace_unpaid_obligation(cursor, persistence, action, ordinal, checked_detail_correction=True)
+            return
         if (action.delta_amount.is_zero and action.due_date is not None
                 and isinstance(persistence.preview.payroll, HistoricalCasePayrollCandidate)):
             _set_historical_missing_due_date(cursor, persistence, action)
@@ -774,10 +792,10 @@ def _create_service_obligation(cursor, persistence, action, ordinal):
 
 
 # Kept cohesive because immutable rebuild event and projection CAS cannot separate.
-def _replace_unpaid_obligation(cursor, persistence, action, ordinal):
+def _replace_unpaid_obligation(cursor, persistence, action, ordinal, *, checked_detail_correction=False):
     from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, sync_unpaid_installments_for_amount
 
-    if has_confirmed_payroll_split(cursor, persistence.request.case_no):
+    if not checked_detail_correction and has_confirmed_payroll_split(cursor, persistence.request.case_no):
         sync_unpaid_installments_for_amount(
             cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
         )
@@ -802,7 +820,7 @@ def _replace_unpaid_obligation(cursor, persistence, action, ordinal):
         "UPDATE staff_obligations SET amount_due_ntd=%s,due_date=%s,status=%s,"
         "current_event_id=%s,payroll_version=%s "
         "WHERE obligation_identity=%s AND case_no=%s "
-        "AND payout_history_exists=0",
+        + ("" if checked_detail_correction else "AND payout_history_exists=0"),
         (
             action.after_amount.amount,
             action.due_date,
