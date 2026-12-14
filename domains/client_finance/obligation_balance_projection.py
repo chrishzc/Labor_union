@@ -154,13 +154,15 @@ class CustomerCollectionAmount:
 
 def project_customer_subsidy_collection(
     stages: tuple[CustomerCollectionStage, ...], *,
-    case_total_ntd: int, subsidy_ntd: int,
+    case_total_ntd: int, subsidy_ntd: int, cap_at_current_net_payable: bool = False,
 ) -> tuple[CustomerCollectionAmount, ...]:
     """Project who owes the open stage balances; never alter cash or formal receipts.
 
     Limit expected relief to the subsidy not yet formally applied and to the
     part of the obligation schedule still above the customer's net liability.
     The latter avoids deducting again when legacy obligations were opened net.
+    With a confirmed direct arrangement and a verified current principal,
+    exclude stale principal above the current total from collection as well.
     """
     priority = {"deposit": 0, "first": 1, "second": 2}
     if (
@@ -178,7 +180,9 @@ def project_customer_subsidy_collection(
     if formal > subsidy_ntd:
         return ()
     excess = sum(row.nominal_ntd for row in stages) - (case_total_ntd - subsidy_ntd) - formal
-    budget = min(subsidy_ntd - formal, max(0, excess))
+    budget = max(0, excess)
+    if not cap_at_current_net_payable:
+        budget = min(subsidy_ntd - formal, budget)
     by_identity = {}
     for row in sorted(stages, key=lambda row: priority[row.stage], reverse=True):
         projected = min(budget, row.remaining_ntd)

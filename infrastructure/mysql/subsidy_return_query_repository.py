@@ -1,6 +1,11 @@
 """Read customer subsidy-return case facts in one bounded snapshot query."""
 
+from collections import defaultdict
 from decimal import Decimal
+import json
+
+from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleVolume, HistoricalAggregateVolume
+from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
@@ -32,9 +37,7 @@ class MySqlSubsidyReturnQueryRepository:
 
 
 def _facts(row):
-    hours = row['actual_service_hours']
-    if hours is None and row['service_days'] is not None and row['service_hours_per_day'] is not None:
-        hours = Decimal(str(row['service_days'])) * Decimal(str(row['service_hours_per_day']))
+    volume, hours = _service_volume(row)
     return SubsidyReturnCaseFacts(
         row['case_no'], row['client_name'], row['order_status'], row['identity_status'],
         None if hours is None else Decimal(str(hours)),
@@ -44,8 +47,52 @@ def _facts(row):
         None if not row['open_return_count'] else int(row['formal_amount_ntd']),
         row['formal_due_date'] if row['due_date_count'] == 1 and not row['missing_due_count'] else None,
         bool(row['return_count']) and row['settled_return_count'] == row['return_count'],
-        _pricing(row),
+        _pricing(row), volume,
     )
+
+
+_HISTORICAL_STATUSES = {
+    OrderLifecycleStatus.HISTORICAL_UNSERVED,
+    OrderLifecycleStatus.HISTORICAL_IN_SERVICE,
+    OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+    OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+}
+
+
+def _service_volume(row):
+    # Adopted totals are authoritative; they do not prove a day-by-day distribution.
+    if row['actual_service_hours'] is not None:
+        total = Decimal(str(row['actual_service_hours']))
+        return HistoricalAggregateVolume(total), total
+
+    if not row.get('historical_adopted') and row['order_status'] not in _HISTORICAL_STATUSES:
+        schedule = _schedule_volume(row.get('schedule_days'))
+        if schedule is not None:
+            return schedule, sum((hours for hours, _ in schedule.days), Decimal(0))
+    if row['service_days'] is None or row['service_hours_per_day'] is None:
+        return None, None
+    days, daily_hours = int(row['service_days']), Decimal(str(row['service_hours_per_day']))
+    total = days * daily_hours
+    if (row.get('historical_adopted') or row.get('schedule_days') or row['order_status'] in
+            _HISTORICAL_STATUSES | {OrderLifecycleStatus.CANCELLED, OrderLifecycleStatus.ESTABLISHED_UNSERVED}):
+        return HistoricalAggregateVolume(total), total
+    return AgreedVolume(days, daily_hours), total
+
+
+def _schedule_volume(payload):
+    if not payload:
+        return None
+    days = defaultdict(list)
+    for work_date, hours, has_override in json.loads(payload):
+        if hours is None:
+            return None
+        days[work_date].append((Decimal(str(hours)), bool(has_override)))
+    # Same-day handovers can share the daily limit only if every partial shift has hours.
+    if any(len(shifts) > 1 and not all(explicit for _, explicit in shifts) for shifts in days.values()):
+        return None
+    return DailyScheduleVolume(tuple(
+        (sum((hours for hours, _ in shifts), Decimal(0)), False) for _, shifts in sorted(days.items())
+    )) if days else None
 
 
 def _pricing(row):
@@ -54,15 +101,30 @@ def _pricing(row):
     return CasePricingTerms(row['identity_status'], IdentityRule(row['pricing_rule']),
         Decimal(str(row['pricing_subsidy_hours'])),
         HourlyRates(int(Decimal(str(row['pricing_client_covered']))), int(Decimal(str(row['pricing_client_excess'])))),
-        HourlyRates(int(Decimal(str(row['pricing_payroll_covered']))), int(Decimal(str(row['pricing_payroll_excess'])))))
+        HourlyRates(int(Decimal(str(row['pricing_payroll_covered']))), int(Decimal(str(row['pricing_payroll_excess'])))),
+        daily_subsidy_hours=(None if row.get('pricing_daily_subsidy_hours') is None
+                            else Decimal(str(row['pricing_daily_subsidy_hours']))))
 
 
 _SELECT = f"""
 SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_status,
-       pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
+       pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,pricing.pricing_daily_subsidy_hours,
        pricing.pricing_client_covered,pricing.pricing_client_excess,
        pricing.pricing_payroll_covered,pricing.pricing_payroll_excess,
        o.service_days,o.service_hours_per_day,
+       EXISTS (SELECT 1 FROM historical_order_adoption_receipts adoption
+               WHERE adoption.case_no=o.case_no AND adoption.outcome='adopted') AS historical_adopted,
+       (SELECT JSON_ARRAYAGG(JSON_ARRAY(CAST(s.work_date AS CHAR),
+                 CAST(COALESCE(s.service_hours_override,o.service_hours_per_day) AS CHAR),
+                 s.service_hours_override IS NOT NULL))
+          FROM staff_schedule s JOIN case_staff_assignments a
+            ON a.id=s.assignment_id AND a.generation_id=s.generation_id
+         WHERE s.generation_id=schedule.effective_generation_id AND s.effective_marker=1 AND s.is_work_day=1
+           AND a.status NOT IN ('cancelled','replaced')
+           AND (o.actual_start_date IS NULL OR s.work_date>=o.actual_start_date)
+           AND (o.actual_end_date IS NULL OR s.work_date<=o.actual_end_date)
+           AND (o.status<>'訂單取消' OR (o.actual_start_date IS NOT NULL AND o.actual_end_date IS NOT NULL))
+       ) AS schedule_days,
        COALESCE(day_event.historical_floor_fee_ntd,o.floor_fee) AS floor_fee,
        day_projection.total_actual_service_hours AS actual_service_hours,
        terms.client_hourly_rate_ntd,COALESCE(o.actual_end_date,o.end_date) AS actual_end_date,
@@ -72,6 +134,7 @@ SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_statu
        payable.formal_amount_ntd,payable.formal_due_date,payable.due_date_count,payable.missing_due_count
 FROM orders o JOIN clients c ON c.id=o.client_id
 LEFT JOIN ({CASE_PRICING_FACTS_SQL}) pricing ON pricing.case_no=o.case_no
+LEFT JOIN scheduling_aggregates schedule ON schedule.case_no=o.case_no
 LEFT JOIN client_payment_terms terms ON terms.case_no=o.case_no
 LEFT JOIN historical_service_day_projections day_projection ON day_projection.case_no=o.case_no
 LEFT JOIN historical_service_day_events day_event ON day_event.id=day_projection.current_event_id

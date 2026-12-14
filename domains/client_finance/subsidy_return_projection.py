@@ -5,7 +5,14 @@ from datetime import date
 from decimal import Decimal
 
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
-from domains.client_finance.subsidy_coverage import derive_subsidy_coverage, normalize_subsidy_policy_identity
+from domains.client_finance.subsidy_coverage import (
+    AgreedVolume,
+    DailyScheduleVolume,
+    HistoricalAggregateVolume,
+    ServiceVolumeBasis,
+    derive_subsidy_coverage,
+    normalize_subsidy_policy_identity,
+)
 from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
 
 
@@ -23,6 +30,7 @@ def project_subsidy_return(
     formal_amount_ntd: int | None, formal_due_date: date | None,
     return_settled: bool,
     pricing: CasePricingTerms | None = None,
+    service_volume: ServiceVolumeBasis | None = None,
 ) -> SubsidyReturnProjection | None:
     """Show eligible cases before posting, using the frozen customer terms rate.
 
@@ -40,9 +48,15 @@ def project_subsidy_return(
     if service_hours is None or floor_fee is None:
         return SubsidyReturnProjection(None, due_date, True)
     if pricing is not None:
-        amount = pricing.subsidy_return(service_hours)
+        amount = pricing.subsidy_return_for_volume(service_volume or HistoricalAggregateVolume(service_hours))
         return SubsidyReturnProjection(amount, due_date, True) if amount else None
-    coverage = derive_subsidy_coverage(identity, service_hours, floor_fee)
+    coverage = derive_subsidy_coverage(
+        identity, service_hours, floor_fee,
+        service_days=service_volume.service_days if isinstance(service_volume, AgreedVolume) else None,
+        daily_service_hours=service_volume.daily_hours if isinstance(service_volume, AgreedVolume) else None,
+        daily_hours_sequence=tuple(hours for hours, _ in service_volume.days)
+        if isinstance(service_volume, DailyScheduleVolume) else None,
+    )
     if coverage.is_full_subsidy_order or coverage.subsidy_hours == 0:
         return None
     if client_hourly_rate_ntd is None or client_hourly_rate_ntd <= 0:

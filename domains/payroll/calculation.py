@@ -7,13 +7,18 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
 
+from domains.client_finance.subsidy_coverage import (
+    DailyScheduleVolume,
+    SubsidyAllocationSegment,
+    allocate_subsidy_hours,
+)
 from domains.orders.floor_fee import (
     allocate_largest_remainder,
     prorate_floor_fee,
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.money import MoneyNTD
-from domains.payroll.tiered_rates import TieredPayrollRate, price_hours
+from domains.payroll.tiered_rates import TieredPayrollRate
 from shared_kernel.validation import (
     require_canonical_text,
     require_nonnegative_integer,
@@ -280,7 +285,7 @@ def _allocate_floor_fee(earned_floor_fee, facts, terms):
 def _build_assignment_candidate(
     facts: OfficialAssignmentServiceFacts, rate: AssignmentRateSnapshot,
     terms: PayrollTerms, floor_fee: MoneyNTD, adjustments: MoneyNTD,
-    consumed_by_date: dict[date, Decimal] | None = None,
+    allocation_by_date: dict[date, SubsidyAllocationSegment],
 ) -> AssignmentPayrollCandidate:
     service_day_count = len(facts.service_dates)
     hours_by_date = _hours_by_date(facts, terms.service_hours_per_day)
@@ -297,13 +302,15 @@ def _build_assignment_candidate(
     ))
     covered_salary = excess_salary = covered_holiday_salary = 0
     if rate.tiered is not None:
-        consumed = consumed_by_date or {}
         for day in facts.service_dates:
-            covered, excess = price_hours(((hours_by_date[day], False),), rate.tiered, consumed.get(day, Decimal(0)))
+            allocation = allocation_by_date[day]
+            covered, excess = _price_tiered_hours(allocation.covered_hours, allocation.excess_hours, rate.tiered)
             covered_salary += covered
             excess_salary += excess
         for day, offset, hours in segments:
-            covered, excess = price_hours(((hours, False),), rate.tiered, consumed.get(day, Decimal(0)) + offset)
+            # Add the holiday premium over the same covered interval; do not spend coverage again.
+            covered_hours = max(Decimal(0), min(hours, allocation_by_date[day].covered_hours - offset))
+            covered, excess = _price_tiered_hours(covered_hours, hours - covered_hours, rate.tiered)
             covered_holiday_salary += covered
             covered_salary += covered
             excess_salary += excess
@@ -334,13 +341,35 @@ def _whole_ntd(value: Decimal | int) -> int:
     return int(value)
 
 
+def _price_tiered_hours(covered: Decimal, excess: Decimal, rate: TieredPayrollRate) -> tuple[int, int]:
+    amounts = covered * rate.covered_rate, excess * rate.excess_rate
+    if any(value != value.to_integral_value() for value in amounts):
+        raise ValueError("payroll_tiered_amount_must_be_whole_ntd")
+    return int(amounts[0]), int(amounts[1])
+
+
 def _build_assignment_candidates(facts, rates, terms, floor_fees, adjustments):
-    ordered_days = sorted(pair for item in facts for pair in _hours_by_date(item, terms.service_hours_per_day).items())
-    consumed = {}
-    running = Decimal(0)
-    for day, hours in ordered_days:
-        consumed[day] = running
-        running += hours
+    ordered_days = sorted(
+        (day, hours, item.assignment_identity)
+        for item in facts
+        for day, hours in _hours_by_date(item, terms.service_hours_per_day).items()
+    )
+    allocations = {}
+    consumed = Decimal(0)
+    for day, hours, identity in ordered_days:
+        tier = rates[identity].tiered
+        if tier is None:
+            # Preserve the existing chronology for service without a tier snapshot.
+            consumed += hours
+            continue
+        allocation = allocate_subsidy_hours(
+            DailyScheduleVolume(((hours, False),)),
+            subsidy_limit=tier.subsidy_hours,
+            daily_subsidy_limit=tier.daily_subsidy_hours,
+            consumed=consumed,
+        )
+        allocations[day] = allocation.segments[0]
+        consumed = allocation.consumed_after
     return tuple(
         _build_assignment_candidate(
             item,
@@ -348,7 +377,7 @@ def _build_assignment_candidates(facts, rates, terms, floor_fees, adjustments):
             terms,
             floor_fees[item.assignment_identity],
             adjustments[item.assignment_identity],
-            consumed,
+            allocations,
         )
         for item in facts
     )

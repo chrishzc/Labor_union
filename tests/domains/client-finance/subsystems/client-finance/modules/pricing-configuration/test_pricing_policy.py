@@ -944,8 +944,8 @@ def test_mixed_hours_below_case_cap_still_owe_daily_excess_for_social_pricing():
     assert sum(stage.amount.amount for stage in plan.stage_plans) == 1_200
 
 
-@pytest.mark.parametrize(("overrides", "expected"), [((), 4_800), (((date(2027, 1, 1), 4),), 2_400)])
-def test_cancellation_return_keeps_uniform_basis_but_caps_mixed_schedule(overrides, expected):
+@pytest.mark.parametrize(("overrides", "expected"), [((), 3_600), (((date(2027, 1, 1), 4),), 3_000)])
+def test_cancellation_return_caps_both_uniform_and_mixed_schedule(overrides, expected):
     from domains.client_finance.obligation_planning import (
         ClientFinanceTermsSourceFacts, build_client_finance_cancellation_impact,
     )
@@ -956,7 +956,7 @@ def test_cancellation_return_keeps_uniform_basis_but_caps_mixed_schedule(overrid
     dates = (date(2027, 1, 1), date(2027, 1, 2))
     rates = HourlyRates(300, 300)
     pricing = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates,
-                               daily_subsidy_hours=Decimal(4))
+                               daily_subsidy_hours=Decimal(6))
     source = ClientFinanceTermsSourceFacts(
         "test", 0, _current_charge_facts(pricing, ()).payment_terms, (), (),
         existing_subsidy_return_count=1, pricing=pricing,

@@ -111,7 +111,8 @@ def month_start(value: str) -> date:
     return result
 
 
-def _project_items(case_no: str, client_name: str, item: FundingItem) -> tuple[MonthlyAccountingItem, ...]:
+def _project_items(case: CaseAccounting, item: FundingItem, *, category: str) -> tuple[MonthlyAccountingItem, ...]:
+    case_no, client_name = case.case_no, case.client_name
     account: PayoutAccount | None = None
     if item.direction == "payable" and isinstance(item, StaffAccountingItem):
         # The reporting rows must reconcile to the unchanged formal obligation.
@@ -140,8 +141,12 @@ def _project_items(case_no: str, client_name: str, item: FundingItem) -> tuple[M
             and sum(row.remaining_ntd for row in projected) == item.remaining_ntd
         ):
             return tuple(projected)
-        # Incomplete splits remain a single obligation; do not guess a payout bank.
-        account = None if portions else "sinopac"
+        # Only a proven self-pay root can use the unsplit Sinopac fallback.
+        # Missing or incomplete portions do not identify a payout bank.
+        self_pay_only = not case.full_subsidy and not case.scheme_conflict and (
+            case.subsidy_ntd == 0 or (category == "non_citizen" and case.subsidy_ntd is None)
+        )
+        account = "sinopac" if not portions and self_pay_only else None
     elif item.direction == "payable" and isinstance(item, ClientAccountingItem):
         if item.obligation_type == "subsidy_return":
             account = "taishin"
@@ -174,7 +179,7 @@ class MonthlyAccountingQuery:
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
                     continue
-                for projected in _project_items(case_no, case.client_name, item):
+                for projected in _project_items(case, item, category=categories[case_no]):
                     if item.direction == "receivable" and (amount := projected_collection.get(item.identity)) is not None:
                         projected = replace(projected, expected_ntd=amount.expected_ntd, remaining_ntd=amount.remaining_ntd)
                     due = projected.due_date

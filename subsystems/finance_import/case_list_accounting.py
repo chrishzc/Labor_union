@@ -217,6 +217,7 @@ def resolve_case_collection(
                 item.identity, item.payment_stage, item.expected_ntd, item.remaining_ntd, item.subsidy_covered_ntd,
             ) for item in stages if item.direction == "receivable" and item.payment_stage is not None),
             case_total_ntd=scheme_total, subsidy_ntd=subsidy,
+            cap_at_current_net_payable=(scheme == "direct" and case_total_available and gross_total is not None),
         )
     projected_sources = collection_sources
     if projection:

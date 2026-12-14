@@ -7,6 +7,7 @@ from typing import Protocol
 
 from domains.client_finance.subsidy_return_projection import project_subsidy_return
 from domains.client_finance.pricing_policy import CasePricingTerms
+from domains.client_finance.subsidy_coverage import ServiceVolumeBasis
 from domains.orders.lifecycle import OrderLifecycleStatus
 
 
@@ -25,6 +26,7 @@ class SubsidyReturnCaseFacts:
     formal_due_date: date | None
     return_settled: bool
     pricing: CasePricingTerms | None = None
+    service_volume: ServiceVolumeBasis | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +69,7 @@ def query_subsidy_returns(repository: SubsidyReturnQueryRepository, *, page_size
             completed_on=fact.actual_end_date,
             has_formal_return=fact.has_formal_return, formal_amount_ntd=fact.formal_amount_ntd,
             formal_due_date=fact.formal_due_date, return_settled=fact.return_settled,
-            pricing=fact.pricing,
+            pricing=fact.pricing, service_volume=fact.service_volume,
         )
         if projection is None:
             continue
