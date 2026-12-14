@@ -45,6 +45,7 @@ def resolve_case_collection(
     gross_total: int | None, evidence: ReconciledSubsidyEvidence,
     arrangement: CaseArrangement | None, plan: CaseSubsidyPlan | None,
     case_total_available: bool = True, subsidy_amount_manual: bool = False,
+    has_staff_subsidy_installments: bool = False,
 ) -> CaseCollectionAccounting:
     stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
     customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
@@ -176,8 +177,24 @@ def resolve_case_collection(
             evidence.ambiguous or evidence.government_received or evidence.staff_payouts or evidence.customer_refunds
         ))
     )
+    zero_subsidy_conflict = subsidy == 0 and (
+        has_staff_subsidy_installments
+        or evidence.ambiguous or evidence.government_received or evidence.staff_payouts or evidence.customer_refunds
+        or (funding is not None and funding.has_subsidy_return)
+        or any(item.obligation_type == "subsidy_return" or item.subsidy_covered_ntd > 0 for item in client_items)
+    )
+    # A legacy bank/receipt plan with missing proof is a conflict, not clean zero subsidy.
+    stale_evidence_plan = event is not None and saved_source != "manual" and (
+        decision.scheme != saved_scheme or event.evidence_identity not in decision.evidence_identities
+    )
+    no_subsidy_required = subsidy == 0 and eligibility is not True and not (
+        conflict or zero_subsidy_conflict or stale_evidence_plan
+    )
     scheme, scheme_reason, scheme_sources = "unknown", None, ()
-    if conflict:
+    if zero_subsidy_conflict:
+        conflict = True
+        scheme_reason = "zero_subsidy_funding_conflict"
+    elif conflict:
         scheme_reason = "subsidy_confirmation_evidence_changed"
     elif direct:
         scheme, scheme_reason = "direct", None
@@ -188,6 +205,8 @@ def resolve_case_collection(
             scheme_reason = "full_subsidy_scheme_required" if full_subsidy else (
                 pending_reasons[0] if pending_reasons else "historical_total_amount_missing"
             )
+    elif no_subsidy_required:
+        pass  # An old manual selection is not a subsidy money fact.
     elif saved_source == "manual" and saved_scheme is not None:
         scheme, scheme_reason = saved_scheme, None
     elif event is not None:
@@ -246,6 +265,10 @@ def resolve_case_collection(
             projected_sources, historical=terms.historical_stages or (bool(projection) and stages_prove_total),
         )
     )
+    if no_subsidy_required:
+        progress = replace(progress, no_subsidy_required=True)
+        if progress.stage == "scheme" and progress.sources_complete and fully_received is True:
+            progress = replace(progress, stage="settled", remaining_ntd=0)
     if (projection or (full_subsidy and scheme in {"split", "direct"})) and progress.stage == "scheme" and progress.sources_complete:
         progress = replace(progress, remaining_ntd=0, customer_subsidy_cleared=True)
     if not progress.sources_complete and not pending_reasons:
@@ -260,7 +283,8 @@ def resolve_case_collection(
         tuple(pending_reasons),
         progress,
         ongoing_customer_clear and (
-            (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
+            (no_subsidy_required and progress.stage == "settled")
+            or (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
         ),
         cash, net_payable, projection,
     )

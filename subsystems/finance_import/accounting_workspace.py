@@ -344,6 +344,7 @@ class AccountingWorkspace:
                         "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
                         "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
                         "direct_arrangement_subsidy_cash_conflict", "direct_arrangement_pending_subsidy_return",
+                        "subsidy_plan_not_required", "zero_subsidy_funding_conflict",
                     }:
                         raise ArrangementNotReady(preview.blocker)
                     if ((preview.payables or preview.blocker or preview_fingerprint is not None)
@@ -530,6 +531,10 @@ class AccountingWorkspace:
             subsidy=subsidy, gross_total=gross_total, evidence=evidence,
             arrangement=arrangement, plan=plan, case_total_available=self.case_total is not None,
             subsidy_amount_manual=bool(subsidy_detail and getattr(subsidy_detail, "manually_controlled", False)),
+            has_staff_subsidy_installments=any(
+                portion.funding_kind == "subsidy" and portion.amount_ntd > 0
+                for item in staff_items for portion in item.funding_portions
+            ),
         )
         subsidy = collection.subsidy
         funding = terms.funding

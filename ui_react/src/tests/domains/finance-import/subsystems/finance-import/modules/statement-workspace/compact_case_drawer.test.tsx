@@ -1791,6 +1791,36 @@ it.each([false,true])('正式直付且衝突%s時，保留正確工會處理狀�
  expect(await screen.findByText(conflict?'補助安排與收款來源衝突，待核對':/政府直退／工會不經手/)).toBeVisible();
  if(conflict)expect(screen.queryByText(/政府直退／工會不經手/)).not.toBeInTheDocument();
 });
+it('已確認非市民零補助，不提供方案設定或政府補助入口', async () => {
+ const base = facts();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base, subsidy_ntd: 0, scheme: 'unknown',
+  collection_progress: {...base.collection_progress!, no_subsidy_required: true}});
+ vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no: caseNo, identity_status: '非市民'} as never);
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onOpenGovernmentList={vi.fn()}/>);
+
+ const message = await screen.findByText('非市民・無政府補助（不需設定補助方案）');
+ const section = within(message.closest('details')!);
+ expect(message).toBeVisible();
+ expect(section.queryByText('補助方案待確認')).not.toBeInTheDocument();
+ expect(section.queryByRole('button', {name: /設定補助方案|修改補助方案|前往政府補助清單/})).not.toBeInTheDocument();
+});
+
+it('零補助仍有原退款與衝突時，顯示異常並保留核對入口', async () => {
+ const base = facts();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base, subsidy_ntd: 0, scheme: 'unknown',
+  scheme_conflict: true, scheme_pending_reason: 'zero_subsidy_funding_conflict',
+  collection_progress: {...base.collection_progress!, no_subsidy_required: false},
+  client_items: [...base.client_items, {...base.client_items[0], identity: 'old-subsidy-return',
+   obligation_type: 'subsidy_return', direction: 'payable'}]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onOpenGovernmentList={vi.fn()}/>);
+
+ const message = await screen.findByText(/仍有補助紀錄/);
+ const section = within(message.closest('details')!);
+ expect(message).toBeVisible();
+ expect(section.queryByText(/不需設定補助方案/)).not.toBeInTheDocument();
+ expect(section.getByRole('button', {name: '前往政府補助清單 →'})).toBeVisible();
+});
+
 it.each([
  [12000,true],[null,true],[0,true],[12000,false],[null,false],
 ] as const)('補助金額 %s 與方案設定權限 %s 各自讀回',async(subsidy,canEdit)=>{

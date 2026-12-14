@@ -33,7 +33,7 @@ def test_case_list_total_preserves_unknown_and_formal_zero(
         return estimate if fallback_to_agreed_estimate else None
 
     monkeypatch.setattr(repository, "_query_client_items", lambda *_: ())
-    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (staff_total, None))
+    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (staff_total, None, False))
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: False)
     monkeypatch.setattr(repository, "_has_cancellation_settlement", lambda *_: False)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms())
@@ -88,7 +88,7 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
             receipt_identity="client:2" if confirmation == "stale_receipt" else "client:1",
         ),))
     monkeypatch.setattr(repository, "_query_client_items", lambda *_: (covered,))
-    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (300, "甲、乙"))
+    monkeypatch.setattr(repository, "_query_staff_total", lambda *_: (300, "甲、乙", False))
     monkeypatch.setattr(repository, "_has_client_cash", lambda *_: True)
     monkeypatch.setattr(repository, "query_case_payment_terms", lambda *_: ClientCasePaymentTerms(
         zero_stages=frozenset({PaymentStage.FIRST, PaymentStage.SECOND}),
@@ -2987,8 +2987,9 @@ def test_current_advance_refund_reconfirmation_reuses_one_unpaid_owner_item(monk
                                   obligation_type='subsidy_return')
     detail = SimpleNamespace(client_items=(refund,), staff_items=(), subsidy_plan=state.subsidy_plan('PLAN-CASE'),
                              subsidy_ntd=latest_ntd, staff_receivable_ntd=19200, historical_stages=False,
-                             scheme='advance', scheme_conflict=False, subsidy_pending_reason=None,
-                             scheme_case_total_ntd=19200, funding=None)
+                             scheme='unknown' if latest_ntd == 0 else 'advance', scheme_conflict=latest_ntd == 0,
+                             scheme_pending_reason='zero_subsidy_funding_conflict' if latest_ntd == 0 else None,
+                             subsidy_pending_reason=None, scheme_case_total_ntd=19200, funding=None)
     workspace.query = lambda *a, **kw: detail
     cursor = Mock()
     cursor.fetchall.return_value = ({'obligation_identity': 'refund', 'status': 'open', 'amount_due_ntd': 12000,
@@ -3016,12 +3017,18 @@ def test_current_advance_refund_reconfirmation_reuses_one_unpaid_owner_item(monk
     assert not workspace.preview_subsidy_plan('PLAN-CASE', 'advance', 1).payables
     detail.subsidy_pending_reason = None
     detail.scheme_conflict = True
+    original_scheme_reason = detail.scheme_pending_reason
+    detail.scheme_pending_reason = 'subsidy_confirmation_evidence_changed'
     assert not workspace.preview_subsidy_plan('PLAN-CASE', 'advance', 1).payables
-    detail.scheme_conflict = False
+    detail.scheme_conflict = latest_ntd == 0
+    detail.scheme_pending_reason = original_scheme_reason
     # Receipt posted after the preview invalidates it, even if the whole case stays frozen.
     rows = cursor.fetchall.return_value
     cursor.fetchall.return_value = ({**rows[0], "has_history": True},)
-    with pytest.raises(AccountingConflict, match='subsidy_plan_preview_changed'):
+    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+    expected_error = ArrangementNotReady if latest_ntd == 0 else AccountingConflict
+    expected_code = 'zero_subsidy_funding_conflict' if latest_ntd == 0 else 'subsidy_plan_preview_changed'
+    with pytest.raises(expected_error, match=expected_code):
         workspace.save_subsidy_plan('PLAN-CASE', 'advance', 1, 'stale', 'admin:1', preview.fingerprint.value)
     assert not update.called
     assert len(state.events) == 1
@@ -3032,7 +3039,11 @@ def test_current_advance_refund_reconfirmation_reuses_one_unpaid_owner_item(monk
     update.assert_called_once_with(cursor, 'PLAN-CASE', 'refund', latest_ntd, 7, 'update', 'admin:1')
     assert len(state.events) == 2
     automatic = subsidy_confirmation_repository.preview_manual_subsidy_plan(connection, 'PLAN-CASE', 'advance', 1)
-    assert automatic.payables == () and automatic.confirmation_only
+    assert automatic.payables == ()
+    if latest_ntd == 0:
+        assert automatic.blocker == 'zero_subsidy_funding_conflict'
+    else:
+        assert automatic.confirmation_only
 
 
 @pytest.mark.parametrize("protection", ["wholly_unpaid", "paid_or_linked", "manual_amount", "root_closed"])
@@ -3071,3 +3082,81 @@ def test_existing_client_close_refund_owner_preserves_paid_and_manual_evidence(m
                      if c.args[0].startswith(('UPDATE', 'INSERT', 'DELETE'))]
         assert [sql.split()[1] for sql, _ in mutations] == ['client_obligations', 'client_finance_accounts']
         assert mutations[0][1] == (0, 'settled', 3, refund.identity, 'PLAN-CASE')
+
+
+@pytest.mark.parametrize(
+    ('subsidy', 'evidence_kind', 'second_received', 'expected_stage', 'no_subsidy', 'conflict'),
+    [
+        (0, None, 5000, 'settled', True, False),
+        (0, None, 0, 'second', True, False),
+        (12000, None, 5000, 'scheme', False, False),
+        (None, None, 5000, 'scheme', False, False),
+        (0, 'refund', 5000, 'scheme', False, True),
+        (0, 'payout', 5000, 'scheme', False, True),
+        (0, 'installment', 5000, 'scheme', False, True),
+        (0, 'coverage', 5000, 'scheme', False, True),
+    ],
+)
+def test_zero_subsidy_collection_follows_cash_stages_and_keeps_conflicts_visible(
+    subsidy, evidence_kind, second_received, expected_stage, no_subsidy, conflict,
+):
+    """22A §2.2 SCHEME-ZERO-01: zero subsidy skips scheme setup, not original obligations or conflicting evidence."""
+    from domains.finance_import.statement_archive import ReconciledSubsidyEvidence
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+    from subsystems.finance_import.case_list_accounting import resolve_case_collection
+
+    items = tuple(
+        ClientAccountingItem(
+            stage, 'receivable', stage, '客戶', 5000, received, received > 0, 'v1', None,
+            payment_stage=stage, subsidy_covered_ntd=5000 if stage == 'second' and evidence_kind == 'coverage' else 0,
+        )
+        for stage, received in (('deposit', 5000), ('first', 5000), ('second', second_received))
+    )
+    if evidence_kind == 'refund':
+        items += (ClientAccountingItem('refund', 'payable', '補助退款', '客戶', 12000, 0, False, 'v1', None,
+                                       obligation_type='subsidy_return'),)
+    view = resolve_case_collection(
+        items, ClientCasePaymentTerms(), has_client_cash=True,
+        staff_total=14000, subsidy=subsidy, gross_total=15000, arrangement=None, plan=None,
+        evidence=ReconciledSubsidyEvidence(staff_payouts=('payout',) if evidence_kind == 'payout' else ()),
+        **({'has_staff_subsidy_installments': True} if evidence_kind == 'installment' else {}),
+    )
+
+    assert view.collection_progress.stage == expected_stage
+    assert view.collection_progress.no_subsidy_required is no_subsidy
+    assert view.ongoing_completed is (expected_stage == 'settled')
+    assert view.conflict is conflict
+    assert view.scheme_reason == ('zero_subsidy_funding_conflict' if conflict else None)
+
+
+@pytest.mark.parametrize('scheme', ('split', 'advance', 'direct'))
+def test_zero_subsidy_plan_preview_and_save_cannot_add_an_event(monkeypatch, scheme):
+    """22A §2.2 SCHEME-ZERO-01: no plan event, subsidy installment or refund is written for a clean zero case."""
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from domains.finance_import.statement_archive import CollectionProgress
+    from infrastructure.mysql import accounting_workspace_repository, subsidy_confirmation_repository
+    from subsystems.finance_import.accounting_workspace import ArrangementNotReady
+
+    state, workspace = _plan_workspace()
+    workspace.query = lambda *_a, **_kw: SimpleNamespace(
+        collection_progress=CollectionProgress('deposit', False, no_subsidy_required=True),
+        subsidy_ntd=0, staff_receivable_ntd=14000,
+    )
+    monkeypatch.setattr(accounting_workspace_repository, 'build_accounting_workspace', lambda _: workspace)
+    repo = SimpleNamespace(cursor=Mock(side_effect=AssertionError('No subsidy writer should be reached')))
+    workspace.subsidy_plan_preview = partial(subsidy_confirmation_repository.preview_manual_subsidy_plan, repo)
+    workspace.subsidy_plan_apply = partial(subsidy_confirmation_repository.apply_manual_subsidy_plan, repo)
+
+    proposal = workspace.preview_subsidy_plan('PLAN-CASE', scheme, 0)
+    assert proposal.blocker == 'subsidy_plan_not_required'
+    assert not proposal.payables and not proposal.installments and proposal.refund_plan is None
+    with pytest.raises(ArrangementNotReady, match='subsidy_plan_not_required'):
+        workspace.save_subsidy_plan('PLAN-CASE', scheme, 0, 'confirm', 'admin:1', proposal.fingerprint.value)
+    with pytest.raises(ArrangementNotReady, match='subsidy_plan_not_required'):
+        subsidy_confirmation_repository.apply_manual_subsidy_plan(repo, proposal, 'admin:1', 'direct-writer')
+    assert not state.events
+    assert state.rollbacks == 1
+    repo.cursor.assert_not_called()

@@ -51,6 +51,10 @@ def _error(error):
     if isinstance(error, ValueError) and str(error).startswith("invalid_accounting_"):
         return typed_http_error(422, "validation", "invalid_accounting_range", "請選擇有效的起訖月份、案件類別及統計口徑，起始月份不可晚於結束月份。", "finance-workspace")
     if isinstance(error, ArrangementNotReady):
+        if str(error) == "subsidy_plan_not_required":
+            return typed_http_error(422, "validation", str(error), "本案無政府補助，不需設定補助方案。", "finance-workspace")
+        if str(error) == "zero_subsidy_funding_conflict":
+            return typed_http_error(422, "validation", str(error), "本案政府補助金額為零，但仍有既有補助紀錄。請先核對該筆原始立帳或核銷。", "finance-workspace")
         if str(error) == "direct_arrangement_pending_subsidy_return":
             return typed_http_error(422, "validation", str(error), "本案仍有待付補助退款。若確定未曾出款，請由案件帳務的差額處理確認不用再補付／退款，再重新預檢方案三。", "finance-workspace")
         if str(error) == "full_subsidy_advance_not_allowed":
