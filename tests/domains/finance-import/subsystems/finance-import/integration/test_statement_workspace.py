@@ -77,7 +77,7 @@ def test_case_list_producer_requires_current_formal_scheme_for_covered_collectio
 
     case_no = "synthetic-list-case"
     covered = ClientAccountingItem(
-        "deposit", "receivable", "", "", 200, 100, True, "1", None,
+        "deposit", "receivable", "", "", 300, 200, True, "1", None,
         payment_stage="deposit", subsidy_covered_ntd=100,
     )
     plan = CaseSubsidyPlan(case_no)
@@ -1707,6 +1707,10 @@ def test_manual_plan_replays_original_operation_after_later_change_and_rejects_c
     ("advance", False), ("advance", True), ("split", False), ("direct", False), ("direct", True),
 ])
 def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, scheme, legacy_direct):
+    from infrastructure.mysql import client_subsidy_obligation_writer
+    # This port fixture models no persistent client-finance account.
+    monkeypatch.setattr(client_subsidy_obligation_writer, "lock_subsidy_coverage_account", lambda *_: False)
+
     from contextlib import nullcontext
     from decimal import Decimal
     from functools import partial
@@ -1755,7 +1759,8 @@ def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, schem
         assert preview.blocker is None
         workspace.save_subsidy_plan("PLAN-CASE", scheme, 0, "operation", "admin:1", preview.fingerprint.value)
         detail = workspace.query("PLAN-CASE")
-        assert detail.scheme == scheme and detail.ongoing_completed
+        assert detail.scheme == scheme
+        assert detail.ongoing_completed is (scheme == "direct")
         assert detail.scheme_pending_reason is None and state.commits == 1
         assert workspace.subsidy_plan_history("PLAN-CASE").selected_scheme == scheme
         if scheme == "direct":
@@ -1767,6 +1772,10 @@ def test_full_subsidy_manual_plan_validates_preview_and_apply(monkeypatch, schem
 
 @pytest.mark.parametrize("allocation", ["missing", "mismatched", "allocated", "fully_funded", "primary", "primary_without_capacity"])
 def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, allocation):
+    from infrastructure.mysql import client_subsidy_obligation_writer
+    # This port fixture models no persistent client-finance account.
+    monkeypatch.setattr(client_subsidy_obligation_writer, "lock_subsidy_coverage_account", lambda *_: False)
+
     from contextlib import nullcontext
     from datetime import date
     from functools import partial
@@ -2192,7 +2201,8 @@ def test_client_accounting_coverage_is_not_cash_and_reversal_restores_due(phase)
 
     def receipt(receipt_id, reversal=None):
         payload = CoverageReceiptPayload(
-            "case", 7, 3, (CoverageReceiptTarget("first:case", 12000),), "worker", "verified", reversal,
+            "case", 7, (CoverageReceiptTarget("first:case", 12000),), "worker", "verified", reversal,
+            government_period_receipt_id=3,
         )
         snapshot = _snapshot(payload)
         return dict(
@@ -2281,13 +2291,9 @@ def test_case_get_exposes_subsidy_coverage_separately_from_cash(coverage, expect
     assert item["settled"] is bool(coverage)
 
 
-@pytest.mark.parametrize("coverage, remaining, progress, complete", [
-    (0, 12000, "first", False),
-    (11000, 1000, "first", False),
-    (12000, 0, "scheme", True),
-])
-def test_current_split_coverage_completes_collection_without_inventing_cash(coverage, remaining, progress, complete):
-    from domains.finance_import.statement_archive import CaseSubsidyPlan, SubsidyPlanEvent
+@pytest.mark.parametrize("coverage, complete", [(0, False), (11000, False), (12000, True)])
+def test_current_split_coverage_completes_collection_without_inventing_cash(coverage, complete):
+    from domains.finance_import.statement_archive import CaseSubsidyPlan, ReconciledSubsidyEvidence, SubsidyPlanEvent
     from subsystems.client_finance.case_accounting_query import ClientAccountingItem
     from subsystems.finance_import.accounting_workspace import AccountingWorkspace
 
@@ -2309,14 +2315,16 @@ def test_current_split_coverage_completes_collection_without_inventing_cash(cove
     workspace = AccountingWorkspace(
         State(), lambda *args, **kwargs: (items, ()), lambda *args, **kwargs: ((), ()),
         plan=lambda case: CaseSubsidyPlan(case, 1, (SubsidyPlanEvent(1, "split", "admin:1", "2026-11-01"),)),
+        case_total=lambda _: 48000, subsidy=lambda _: 12000,
+        subsidy_evidence=lambda *args, **kwargs: ReconciledSubsidyEvidence((("client:20", 36000),)),
     )
     result = workspace.query(case_no)
     assert result.scheme == "split"
     assert result.receivable_ntd == 48000
     assert result.received_ntd == result.customer_paid_ntd == 36000
-    assert result.customer_fully_received is False
-    assert result.remaining_in_ntd == remaining
-    assert result.collection_progress is not None and result.collection_progress.stage == progress
+    assert result.customer_fully_received is True
+    assert result.remaining_in_ntd == 0
+    assert result.collection_progress is not None and result.collection_progress.stage == "scheme"
     assert result.ongoing_completed is complete
 
 
@@ -3212,7 +3220,9 @@ def test_zero_subsidy_plan_preview_and_save_cannot_add_an_event(monkeypatch, sch
     from unittest.mock import Mock
 
     from domains.finance_import.statement_archive import CollectionProgress
-    from infrastructure.mysql import accounting_workspace_repository, subsidy_confirmation_repository
+    from infrastructure.mysql import (
+        accounting_workspace_repository, client_subsidy_obligation_writer, subsidy_confirmation_repository,
+    )
     from subsystems.finance_import.accounting_workspace import ArrangementNotReady
 
     state, workspace = _plan_workspace()
@@ -3221,7 +3231,13 @@ def test_zero_subsidy_plan_preview_and_save_cannot_add_an_event(monkeypatch, sch
         subsidy_ntd=0, staff_receivable_ntd=14000,
     )
     monkeypatch.setattr(accounting_workspace_repository, 'build_accounting_workspace', lambda _: workspace)
-    repo = SimpleNamespace(cursor=Mock(side_effect=AssertionError('No subsidy writer should be reached')))
+    # A split confirmation may acquire the owner locks before reading the
+    # fresh zero-subsidy facts. No writer may be reached after this read.
+    owner_lock = Mock(return_value=False)
+    monkeypatch.setattr(client_subsidy_obligation_writer, "lock_subsidy_coverage_account", owner_lock)
+    from contextlib import nullcontext
+    owner_cursor = object()
+    repo = SimpleNamespace(cursor=Mock(return_value=nullcontext(owner_cursor)))
     workspace.subsidy_plan_preview = partial(subsidy_confirmation_repository.preview_manual_subsidy_plan, repo)
     workspace.subsidy_plan_apply = partial(subsidy_confirmation_repository.apply_manual_subsidy_plan, repo)
 
@@ -3230,6 +3246,13 @@ def test_zero_subsidy_plan_preview_and_save_cannot_add_an_event(monkeypatch, sch
     assert not proposal.payables and not proposal.installments and proposal.refund_plan is None
     with pytest.raises(ArrangementNotReady, match='subsidy_plan_not_required'):
         workspace.save_subsidy_plan('PLAN-CASE', scheme, 0, 'confirm', 'admin:1', proposal.fingerprint.value)
+    if scheme == "split":
+        repo.cursor.assert_called_once_with()
+        owner_lock.assert_called_once_with(owner_cursor, "PLAN-CASE")
+    else:
+        repo.cursor.assert_not_called()
+        owner_lock.assert_not_called()
+    repo.cursor.reset_mock()
     with pytest.raises(ArrangementNotReady, match='subsidy_plan_not_required'):
         subsidy_confirmation_repository.apply_manual_subsidy_plan(repo, proposal, 'admin:1', 'direct-writer')
     assert not state.events

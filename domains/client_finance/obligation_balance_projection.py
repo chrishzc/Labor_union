@@ -23,9 +23,9 @@ class VerifiedCoverageReceipt:
     case_no: str
     receipt_id: int
     payout_allocation_id: int
-    government_receipt_id: int
     targets: tuple[tuple[str, MoneyNTD], ...]
     original_receipt_id: int | None = None
+    government_receipt_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +80,8 @@ def project_obligation_balances(
     for receipt in receipts:
         if (
             receipt.case_no != case_no or receipt.receipt_id in seen_ids
-            or min(receipt.receipt_id, receipt.payout_allocation_id, receipt.government_receipt_id) <= 0
+            or min(receipt.receipt_id, receipt.payout_allocation_id) <= 0
+            or (receipt.government_receipt_id is not None and receipt.government_receipt_id <= 0)
             or not receipt.targets
             or any(not identity or amount.amount <= 0 for identity, amount in receipt.targets)
             or len(dict(receipt.targets)) != len(receipt.targets)

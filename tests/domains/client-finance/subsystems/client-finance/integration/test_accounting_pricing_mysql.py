@@ -4292,9 +4292,11 @@ def test_historical_accounting_subsidy_coverage_automates_exact_balance_and_comp
             finally:
                 observed.close()
 
-        source = VerifiedCoverageSource(case_no, staff_allocation_id, government_id, 12000, "gross")
-        payload = CoverageReceiptPayload(case_no, staff_allocation_id, government_id, (CoverageReceiptTarget(identity, 12000),),
+        source = VerifiedCoverageSource(case_no, staff_allocation_id, 12000, "gross",
+                                        government_period_receipt_id=government_id)
+        payload = CoverageReceiptPayload(case_no, staff_allocation_id, (CoverageReceiptTarget(identity, 12000),),
                                          "synthetic", "verified exact test allocation",
+                                         government_period_receipt_id=government_id,
                                          lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64,
                                                                         (CoverageTargetProof(identity, event_id),)))
         target = PreparedCoverageTarget(identity, 48000, 36000, 0, 12000, event_id)
@@ -4602,13 +4604,13 @@ def _seed_applied_staff_coverage_case():
             )
         connection.commit()
         payload = CoverageReceiptPayload(
-            case_no, staff_allocation_id, 456, (CoverageReceiptTarget(identity, 12000),),
-            "synthetic", "verified exact test allocation",
+            case_no, staff_allocation_id, (CoverageReceiptTarget(identity, 12000),),
+            "synthetic", "verified exact test allocation", government_period_receipt_id=456,
             lineage=CoverageReceiptLineage(case_no, (cash_id,), "c" * 64, (CoverageTargetProof(identity, event_id),)),
         )
         command = PreparedCoverageWrite(
             payload,
-            VerifiedCoverageSource(case_no, staff_allocation_id, 456, 12000, "gross"),
+            VerifiedCoverageSource(case_no, staff_allocation_id, 12000, "gross", government_period_receipt_id=456),
             0,
             "a" * 64,
             (PreparedCoverageTarget(identity, 48000, 36000, 0, 12000, event_id),),

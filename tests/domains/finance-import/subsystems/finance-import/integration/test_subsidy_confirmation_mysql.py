@@ -1913,11 +1913,18 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
         _assert_original_split_payout_and_government_reversals(connection, case)
 
 
-@pytest.mark.parametrize(('last_source', 'multi_stage', 'ambiguous'), [
-    ('client', False, False), ('government', False, False), ('staff', False, False),
-    ('government', True, False), ('government', True, True),
-], ids=['client', 'government', 'staff', 'one-payout-clears-two-stages', 'multi-payout-lineage-ambiguous'])
-def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, multi_stage, ambiguous):
+@pytest.mark.parametrize(('last_source', 'multi_stage', 'ambiguous', 'historical'), [
+    ('client', False, False, False), ('client', False, False, True),
+    ('staff', False, False, False),
+    ('refresh', False, False, False), ('refresh', False, False, True),
+    ('government', True, False, False), ('government', True, True, False),
+], ids=[
+    'client-no-government', 'historical-client-no-government', 'staff-no-government',
+    'refresh-no-government', 'historical-refresh-no-government',
+    'legacy-one-payout-clears-two-stages', 'multi-payout-lineage-ambiguous',
+])
+def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, multi_stage, ambiguous, historical):
+    """22A split: original self-pay plus verified subsidy payout can settle without government cash."""
     import hashlib
     import json
 
@@ -1926,7 +1933,6 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
     )
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
-    from infrastructure.mysql.government_period_difference_repository import initialize_balance
     from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from subsystems.client_finance.reconciliation_workflow import (
@@ -1936,7 +1942,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     from subsystems.government_subsidy.period_reconciliation import SubsidyPeriodView
 
     # The multi-stage control starts with gross customer receivables before adopting the split plan.
-    case, name, staff_identity = seed(connection, False, 'advance' if multi_stage else 'split',
+    case, name, staff_identity = seed(connection, historical, 'advance' if multi_stage else 'split',
                                      paid=False, total=48000, single_receivable=not multi_stage)
     target = case + ':first'
     correlation = CorrelationId(case + ':coverage-last')
@@ -1959,22 +1965,6 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
                           'amount_ntd,allocation_ordinal) VALUES(%s,%s,%s,%s)', (entry, identity, receipts, ordinal))
                 q.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s WHERE obligation_identity=%s',
                           (remaining, 'open' if remaining else 'settled', identity))
-        connection.commit()
-
-    def seed_government():
-        nonlocal government_id
-        period = SubsidyPeriod('month', 2026, 9)
-        government = MySqlGovernmentSubsidyPeriodRepository(connection)
-        with connection.cursor() as q:
-            q.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES (%s)", (period.year,))
-            q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
-                      "currency,bank_references,warnings,raw_payload,classification_type) "
-                      "VALUES(%s,'legacy','2026-11-20','incoming',12000,0,'TWD','{}','[]','{}','government_subsidy')",
-                      (uuid4().hex + uuid4().hex,))
-            government_id = government._insert(q, period, q.lastrowid, 12000, None, case + ':gov-source', 'synthetic')
-            q.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
-                      "VALUES(%s,%s,'2026-09-10',12000)", (government_id, case))
-            initialize_balance(q, government_id, 12000, 12000)
         connection.commit()
 
     def seed_staff_payout():
@@ -2086,7 +2076,6 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         return response
 
     if last_source == 'client':
-        seed_government()
         seed_staff_payout()
         seed_split_plan()
         apply_client_entry()
@@ -2095,15 +2084,36 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         seed_staff_payout()
         seed_split_plan()
         if ambiguous:
-            assert "subsidy_coverage_stage_ambiguous" not in read_case_response().json()["data"]["accounting_pending_reasons"]
+            assert "subsidy_coverage_stage_ambiguous" in read_case_response().json()["data"]["accounting_pending_reasons"]
         apply_government_entry()
+    elif last_source == 'refresh':
+        from infrastructure.mysql.mysql_adapter import DB_CONFIG
+        from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+
+        seed_client_cash()
+        seed_staff_payout()
+        seed_split_plan()
+        refresh = MySqlOpenAccountingRefreshRepository(connection)
+        assert case in refresh.candidates('', 10_000)
+        assert not read_case_response().json()["data"]["ongoing_completed"]
+        result = refresh.refresh_case(case, actor='synthetic')
+        assert result.changed and not result.settlement_blocked
+        coverage_reader = MySqlClientSubsidyCoverageReceipts(connection)
+        # A second connection must see the receipt, not just the connection
+        # that attempted the write before its unit of work exited.
+        with pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor, autocommit=True) as reader:
+            committed = MySqlClientSubsidyCoverageReceipts(reader).list_for_case(case).receipts
+            assert len(committed) == 1
+        assert not refresh.refresh_case(case, actor='synthetic-after').changed
+        assert coverage_reader.list_for_case(case).receipts == committed
     else:
         seed_client_cash()
-        seed_government()
         seed_split_plan()
         apply_staff_entry()
 
     with connection.cursor() as q:
+        q.execute("SELECT receipt_id FROM government_subsidy_period_members WHERE case_no=%s", (case,))
+        assert [row['receipt_id'] for row in q.fetchall()] == ([government_id] if government_id is not None else [])
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (target,))
         assert q.fetchone() == ({'amount_due_ntd': 6000, 'status': 'open'} if ambiguous else
                                 {'amount_due_ntd': 0, 'status': 'settled'})
@@ -2135,13 +2145,15 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
             output.write_text(response.text, encoding="utf-8")
         return
     assert len(receipts) == 1
-    assert receipts[0].payload.government_period_receipt_id == government_id
+    assert receipts[0].payload.government_period_receipt_id is None
     expected_targets = {target: 6000, case + ':second': 6000} if multi_stage else {target: 12000}
     assert {row.obligation_identity: row.amount_ntd for row in receipts[0].payload.targets} == expected_targets
 
     response = read_case_response()
     data = response.json()["data"]
     assert "subsidy_coverage_stage_ambiguous" not in data["accounting_pending_reasons"]
+    assert data['ongoing_completed'] is True
+    assert not _coverage_case_on_ongoing_list(connection, case)
     assert (data["case_total_ntd"], data["subsidy_ntd"], data["client_net_payable_ntd"]) == (48000, 12000, 36000)
     assert data["remaining_in_ntd"] == data["collection_progress"]["remaining_ntd"] == 0
     covered_items = {row["identity"]: row for row in response.json()["data"]["client_items"]
@@ -2150,19 +2162,50 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     assert all(row["noncash_ntd"] == 0 and row["remaining_ntd"] == 0 and row["settled"]
                for row in covered_items.values())
     assert sum(row["actual_ntd"] for row in response.json()["data"]["client_items"]) == 36000
-    if contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH"):
-        if last_source == "government":
-            from pathlib import Path
+    if (contract_path := os.environ.get("SUBSIDY_COVERAGE_CONTRACT_PATH")) and (
+        last_source == "government" or (last_source == "client" and not historical)
+    ):
+        from pathlib import Path
 
-            output = Path(contract_path)
-            if multi_stage:
-                output = output.with_stem(output.stem + "-multi")
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(response.text, encoding="utf-8")
+        output = Path(contract_path)
+        if multi_stage:
+            output = output.with_stem(output.stem + "-multi")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(response.text, encoding="utf-8")
+
+    if last_source == 'staff' or (last_source == 'client' and not historical):
+        if last_source == 'staff':
+            _reverse_original_coverage_staff_payout(connection, case)
+        else:
+            _reverse_original_coverage_client_cash(connection, case)
+        original, reversal = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
+        assert original == receipts[0] and original.payload.government_period_receipt_id is None
+        assert reversal.payload.reversal.original_receipt_id == original.id
+        assert reversal.payload.government_period_receipt_id is None
+        reopened = read_case_response().json()["data"]
+        assert reopened["ongoing_completed"] is False
+        assert not any(row["subsidy_covered_ntd"] for row in reopened["client_items"])
+        assert _coverage_case_on_ongoing_list(connection, case)
+        with connection.cursor() as q:
+            q.execute("SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s", (target,))
+            assert q.fetchone() == {
+                'amount_due_ntd': 12000 if last_source == 'staff' else 48000, 'status': 'open',
+            }
 
     if multi_stage:
         from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
 
+        # Install the exact prior-release JSON representation as a fixture. The
+        # newly minted receipt above must not have this legacy government key.
+        assert MySqlClientSubsidyCoverageReceipts(connection).list_active_for_source(
+            case, source_kind='government_receipt', source_id=government_id,
+        ) == ()
+        legacy = _plant_old_government_coverage_reference(connection, case, receipts[0].id, government_id)
+        assert legacy.payload.government_period_receipt_id == government_id
+        assert read_case_response().json()["data"]["ongoing_completed"] is True
+        assert MySqlClientSubsidyCoverageReceipts(connection).list_active_for_source(
+            case, source_kind='government_receipt', source_id=government_id,
+        ) == (legacy,)
         with connection.cursor() as q:
             q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,"
                       "currency,bank_references,warnings,raw_payload,classification_type) "
@@ -2180,6 +2223,113 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         assert {row["identity"]: row["remaining_ntd"] for row in after if row["remaining_ntd"] > 0} == expected_targets
         assert not any(row["subsidy_covered_ntd"] for row in after)
         assert sum(row["actual_ntd"] for row in after) == 36000
+        old_original, old_reversal = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
+        assert old_original == legacy
+        assert old_reversal.payload.reversal.original_receipt_id == legacy.id
+        assert old_reversal.payload.government_period_receipt_id == government_id
+
+
+
+def _plant_old_government_coverage_reference(connection, case, receipt_id, government_id):
+    import hashlib
+    import json
+
+    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
+
+    assert isinstance(government_id, int) and government_id > 0
+    with connection.cursor() as q:
+        q.execute("SELECT result_snapshot FROM client_finance_apply_receipts WHERE id=%s", (receipt_id,))
+        snapshot = json.loads(q.fetchone()["result_snapshot"])
+        snapshot["government_period_receipt_id"] = government_id
+        prior = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        q.execute(
+            "UPDATE client_finance_apply_receipts SET result_snapshot=%s,command_fingerprint=%s "
+            "WHERE case_no=%s AND id=%s", (prior, hashlib.sha256(prior.encode()).hexdigest(), case, receipt_id),
+        )
+    connection.commit()
+    receipt, = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
+    return receipt
+
+
+def _coverage_case_on_ongoing_list(connection, case):
+    from functools import partial
+
+    from api.dependencies.orders_stage_projection import build_orders_stage_projection_application
+    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
+    from infrastructure.mysql.order_summary_query_repository import MySqlOrderSummaryQueryRepository
+    from subsystems.finance_import.case_list_query import CaseListFilter, query_finance_case_list_page
+    from subsystems.orders.summary_query import OrderSummaryQueryService
+
+    page = query_finance_case_list_page(
+        OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(connection)).query,
+        build_orders_stage_projection_application(connection).query,
+        partial(query_case_list_accounting_batch, connection),
+        filters=CaseListFilter("ongoing", None, "all", date(2026, 11, 20)),
+        query_text=case, after_case_no=None, page_size=50,
+    )
+    return any(entry.order.case_no == case for entry in page.items)
+
+
+def _reverse_original_coverage_staff_payout(connection, case):
+    from api.dependencies.staff_payout import build_staff_payout_application
+    from domains.staff_payables.reconciliation import StaffPayoutEventType
+    from infrastructure.mysql.staff_payout_repository import build_reversal_reopen_identity
+    from subsystems.staff_payables.payout_reconciliation import StaffPayoutApplyRequest, StaffPayoutSelection
+
+    with connection.cursor() as q:
+        q.execute("SELECT e.id,l.obligation_identity FROM staff_payout_events e "
+                  "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                  "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+                  "WHERE o.case_no=%s AND e.event_type='payout'", (case,))
+        payout, = q.fetchall()
+    workflow = build_staff_payout_application(connection)
+    selected = StaffPayoutSelection(
+        StaffPayoutEventType.REVERSAL, (), (payout['obligation_identity'],),
+        reopen_fact_identity=build_reversal_reopen_identity(payout['id'], date(2026, 11, 20)),
+    )
+    correlation = CorrelationId(case + ':reverse-original-payout')
+    preview = workflow.preview(selected, correlation)
+    command = StaffPayoutApplyRequest(
+        selected, ExpectedVersion(preview.staff_payables_version), ExpectedVersion(preview.bank_facts_version),
+        preview.fingerprint, IdempotencyKey(case + ':reverse-original-payout'),
+        ActorContext('synthetic'), 'Reopen original Taishin payout', correlation,
+    )
+    applied = workflow.apply(command)
+    assert applied.event_type is StaffPayoutEventType.REVERSAL
+    assert workflow.apply(command) == applied
+
+
+def _reverse_original_coverage_client_cash(connection, case):
+    from domains.client_finance.client_refund_reversal import ClientFinanceCorrectionType
+    from infrastructure.mysql.client_refund_reversal_repository import (
+        ClientRefundReversalMySqlUnitOfWork, MySqlClientRefundReversalRepository,
+    )
+    from subsystems.client_finance.client_refund_reversal_workflow import (
+        ClientRefundReversalApplyRequest, ClientRefundReversalSelection, ClientRefundReversalWorkflow,
+    )
+
+    with connection.cursor() as q:
+        q.execute("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'", (case,))
+        paid, = q.fetchall()
+    repository = MySqlClientRefundReversalRepository(connection)
+    workflow = ClientRefundReversalWorkflow(repository, lambda: ClientRefundReversalMySqlUnitOfWork(connection))
+    selected = ClientRefundReversalSelection(
+        case, ClientFinanceCorrectionType.REVERSAL, reversal_target_identities=(str(paid['id']),),
+        reversal_occurred_on='2026-09-03',
+    )
+    correlation = CorrelationId(case + ':reverse-original-cash')
+    preview = workflow.preview(selected, correlation)
+    command = ClientRefundReversalApplyRequest(
+        selected, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey(case + ':reverse-original-cash'), ActorContext('synthetic'),
+        'Reopen original self-pay receipt', correlation,
+    )
+    repository.bind_apply_request(command)
+    try:
+        applied = workflow.apply(command)
+        assert workflow.apply(command) == applied
+    finally:
+        repository.clear_apply_request()
 
 
 def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=True):
@@ -2232,7 +2382,7 @@ def _seed_coverage_lock_case(connection, *, with_government, with_staff_payout=T
     return case
 
 
-def _coverage_lock_client_command(connection, case):
+def _coverage_lock_client_command(connection, case, *, amount=36000):
     import hashlib
     import json
 
@@ -2250,8 +2400,8 @@ def _coverage_lock_client_command(connection, case):
         batch = q.lastrowid
         q.execute("INSERT INTO finance_import_rows(dedup_fingerprint,batch_id,format_id,transaction_date,credit,"
                   "direction,bank_references,warnings,raw_payload,classification_type) "
-                  "VALUES(%s,%s,'sinopac','2026-09-02',36000,'incoming','{}','[]','{}','client_receipt')",
-                  (hashlib.sha256(case.encode()).hexdigest(), batch))
+                  "VALUES(%s,%s,'sinopac','2026-09-02',%s,'incoming','{}','[]','{}','client_receipt')",
+                  (hashlib.sha256(case.encode()).hexdigest(), batch, amount))
         row_id = int(q.lastrowid)
         q.execute("INSERT INTO finance_import_classification_events(batch_id,finance_import_row_id,classification_version,"
                   "canonical_fact_version,classification_type,disposition,decision_facts_fingerprint,target_identities,"
@@ -2325,15 +2475,23 @@ def test_subsidy_coverage_lock_contention_rolls_back_last_client_entry_then_retr
     assert len(MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts) == 1
 
 
-@pytest.mark.parametrize('missing_source', ['staff', 'government'])
+@pytest.mark.parametrize('missing_source', ['staff', 'taishin', 'self-pay'])
 def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection, missing_source):
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
 
     # A genuinely missing source is different from a locked formal allocation.
     case = _seed_coverage_lock_case(
-        connection, with_government=missing_source != 'government', with_staff_payout=missing_source != 'staff',
+        connection, with_government=False, with_staff_payout=missing_source != 'staff',
     )
-    workflow, repository, command = _coverage_lock_client_command(connection, case)
+    if missing_source == 'taishin':
+        with connection.cursor() as q:
+            q.execute("UPDATE finance_import_rows b JOIN staff_payout_events e ON e.finance_import_row_id=b.id "
+                      "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                      "JOIN staff_obligations o ON o.obligation_identity=l.obligation_identity "
+                      "SET b.format_id='sinopac' WHERE o.case_no=%s", (case,))
+        connection.commit()
+    amount = 35999 if missing_source == 'self-pay' else 36000
+    workflow, repository, command = _coverage_lock_client_command(connection, case, amount=amount)
     repository.bind_apply_request(command)
     try:
         receipt = workflow.apply(command)
@@ -2342,9 +2500,9 @@ def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection,
         repository.clear_apply_request()
     with connection.cursor() as q:
         q.execute('SELECT amount_due_ntd,status FROM client_obligations WHERE obligation_identity=%s', (case + ':first',))
-        assert q.fetchone() == {'amount_due_ntd': 12000, 'status': 'open'}
+        assert q.fetchone() == {'amount_due_ntd': 48000 - amount, 'status': 'open'}
         q.execute("SELECT amount_ntd FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt' ORDER BY id", (case,))
-        assert [row['amount_ntd'] for row in q.fetchall()] == [36000]
+        assert [row['amount_ntd'] for row in q.fetchall()] == [amount]
         q.execute("SELECT COUNT(*) AS refund_count FROM client_obligations WHERE case_no=%s AND obligation_type='refund'", (case,))
         assert q.fetchone()['refund_count'] == 0
     assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
@@ -2356,7 +2514,7 @@ def test_subsidy_coverage_missing_source_does_not_block_client_entry(connection,
     before_coverage = build_accounting_workspace(connection).query(case)
     assert before_coverage.scheme == "split" and not before_coverage.ongoing_completed
     assert before_coverage.client_net_payable_ntd == 36000
-    assert before_coverage.remaining_in_ntd == before_coverage.collection_progress.remaining_ntd == 0
+    assert before_coverage.remaining_in_ntd == before_coverage.collection_progress.remaining_ntd == 36000 - amount
     assert MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts == ()
 
 

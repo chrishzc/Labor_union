@@ -707,6 +707,11 @@ def preview_manual_subsidy_plan(
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
+    if for_update and scheme == "split":
+        from infrastructure.mysql.client_subsidy_obligation_writer import lock_subsidy_coverage_account
+
+        with connection.cursor() as cursor:
+            lock_subsidy_coverage_account(cursor, case_no)
     case = build_accounting_workspace(connection).query(case_no, for_update=for_update)
     progress = getattr(case, "collection_progress", None)
     if progress is not None and progress.no_subsidy_required:
@@ -993,3 +998,21 @@ def apply_manual_subsidy_plan(connection: Any, preview: SubsidyPlanPreview, acto
     if not preview.blocker:
         with connection.cursor() as cursor:
             sync_unpaid_case_due_dates(cursor, preview.case_no, completed=True, actor=actor)
+
+        if preview.scheme == "split":
+            _apply_confirmed_split_coverage(connection, preview.case_no, actor)
+
+
+def _apply_confirmed_split_coverage(connection: Any, case_no: str, actor: str) -> None:
+    from infrastructure.mysql.client_subsidy_obligation_writer import (
+        SubsidyCoverageLockContention, attempt_subsidy_coverage, lock_subsidy_coverage_account,
+    )
+    from subsystems.finance_import.accounting_workspace import AccountingConflict
+
+    with connection.cursor() as cursor:
+        if not lock_subsidy_coverage_account(cursor, case_no):
+            return
+    try:
+        attempt_subsidy_coverage(connection, case_no=case_no, actor=actor, reason="confirmed_split_subsidy_plan")
+    except SubsidyCoverageLockContention as error:
+        raise AccountingConflict("subsidy_coverage_retry_required") from error

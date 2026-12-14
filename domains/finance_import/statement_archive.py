@@ -36,6 +36,7 @@ class ReconciledSubsidyEvidence:
     customer_refunds: tuple[str, ...] = ()
     government_received: bool = False
     ambiguous: bool = False
+    staff_subsidy_paid_ntd: int | None = None
 
     @property
     def customer_received(self) -> int:

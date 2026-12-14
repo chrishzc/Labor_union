@@ -65,12 +65,6 @@ def resolve_case_collection(
         customer_amount = sum(item.expected_ntd for item in collection_sources) if complete_terms else None
         customer_paid = sum(item.received_ntd for item in collection_sources) if complete_terms else None
         fully_received = all(item.received_ntd >= item.expected_ntd for item in collection_sources) if complete_terms else None
-    # Coverage clears a receivable, but is not a customer cash receipt.
-    coverage_settles_collection = (
-        not terms.historical_stages and complete_terms
-        and any(item.subsidy_covered_ntd > 0 for item in collection_sources)
-        and all(item.received_ntd + item.subsidy_covered_ntd >= item.expected_ntd for item in collection_sources)
-    )
     funding = terms.funding
     eligibility = terms.full_subsidy_eligibility
     contract_total = gross_total if gross_total is not None else funding.total_ntd if funding else None
@@ -215,7 +209,6 @@ def resolve_case_collection(
         else:
             scheme_reason = "subsidy_confirmation_evidence_changed"
             conflict = True
-    legacy_customer_clear = fully_received is True or coverage_settles_collection
     net_payable = (
         scheme_total - subsidy
         if scheme_total is not None and subsidy is not None and 0 <= subsidy <= scheme_total
@@ -250,14 +243,12 @@ def resolve_case_collection(
             by_identity[item.identity].remaining_ntd == 0 if item.identity in by_identity else item.remaining_ntd == 0
             for item in customer_items
         )
-    # A split's collection can be clear while the original, formal government
-    # / staff settlement still must be tracked on the ongoing list.
-    split_formally_covered = (
-        fully_received is True and bool(projection) and subsidy is not None
-        and sum(item.subsidy_covered_ntd for item in stages) == subsidy
-    )
+    # The net bill can appear paid before the original gross obligations have
+    # received formal coverage. Only the owner's receipts or a proven net bill
+    # together with the exact staff subsidy payout count as settlement.
     ongoing_customer_clear = (
-        (legacy_customer_clear or split_formally_covered) if scheme == "split" else fully_received is True
+        _split_is_settled(customer_items, evidence, scheme_total, subsidy, cash if full_subsidy else None)
+        if scheme == "split" else fully_received is True
     )
     progress = (
         CollectionProgress("scheme", True) if full_subsidy and not funding_conflict
@@ -289,6 +280,36 @@ def resolve_case_collection(
         cash, net_payable, projection,
     )
 
+
+
+def _split_is_settled(
+    receivables: list[ClientAccountingItem], evidence: ReconciledSubsidyEvidence,
+    total: int | None, subsidy: int | None, full_subsidy_cash: FullSubsidyClientCash | None,
+) -> bool:
+    if (total is None or subsidy is None or not 0 < subsidy <= total
+            or evidence.ambiguous or evidence.customer_refunds):
+        return False
+    net = total - subsidy
+    if full_subsidy_cash is not None:
+        return (
+            full_subsidy_cash.reconciled
+            and full_subsidy_cash.open_general_refund_ntd == 0
+            and evidence.staff_subsidy_paid_ntd == subsidy
+        )
+    if not receivables or any(item.remaining_ntd for item in receivables):
+        return False
+    billed = sum(item.expected_ntd for item in receivables)
+    covered = sum(item.subsidy_covered_ntd for item in receivables)
+    if billed == total and 0 < covered <= subsidy:
+        # The coverage receipt already proves the exact allocation. With an
+        # ordinary refund, its credited part plus original cash still equals T.
+        return evidence.customer_received + covered == total
+    return (
+        billed == net and net > 0 and covered == 0
+        and evidence.customer_received == net
+        and all(item.actual_ntd >= item.expected_ntd for item in receivables)
+        and evidence.staff_subsidy_paid_ntd == subsidy
+    )
 
 def historical_obligations_mismatch(
     client_items: tuple[ClientAccountingItem, ...], collection: CaseCollectionAccounting,

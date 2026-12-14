@@ -86,7 +86,8 @@ def test_coverage_receipt_proves_exact_ordinary_refund_and_preserves_prior_paylo
     )
 
     standard = CoverageReceiptLineage("A", (20,), "c" * 64, (CoverageTargetProof("receivable:30", 99),))
-    original = CoverageReceiptPayload("A", 10, 50, (CoverageReceiptTarget("receivable:30", 9600),), "test", "", lineage=standard)
+    original = CoverageReceiptPayload("A", 10, (CoverageReceiptTarget("receivable:30", 9600),), "test", "",
+                                      lineage=standard, government_period_receipt_id=50)
     for version, proof in ((2, standard), (3, replace(standard, general_refund_ledger_id=21, general_refund_ntd=2400))):
         payload = replace(original, lineage=proof)
         snapshot = _snapshot(payload)
@@ -102,7 +103,7 @@ def test_coverage_receipt_proves_exact_ordinary_refund_and_preserves_prior_paylo
 
 
 def test_subsidy_credit_waits_for_last_formal_source_in_either_order_and_does_not_recredit():
-    for overrides in ({"staff_payouts": ()}, {"cash": None}, {"government": None}):
+    for overrides in ({"staff_payouts": ()}, {"cash": None}):
         assert plan_subsidy_funded_settlement(split_facts(**overrides)).status == CoverageStatus.PENDING
     facts = split_facts()
     credit, = plan_subsidy_funded_settlement(facts).credits
@@ -177,7 +178,7 @@ FORMAL_STAGE = ObligationBalanceFacts(
     "A", "receivable:30", "gross", MoneyNTD(48_000), MoneyNTD(36_000), MoneyNTD(0),
 )
 FORMAL_COVERAGE = VerifiedCoverageReceipt(
-    "A", 7, 10, 50, (("receivable:30", MoneyNTD(12_000)),),
+    "A", 7, 10, (("receivable:30", MoneyNTD(12_000)),), government_receipt_id=50,
 )
 
 
@@ -283,11 +284,13 @@ def test_obligation_projection_repricing_keeps_full_coverage_pending_without_ref
 @pytest.mark.parametrize("kind,source,ids", [
     ("staff_allocation", 11, (8,)),
     ("staff_allocation", 10, ()),
+    ("staff_allocation", 13, (11,)),
     ("government_receipt", 50, (8,)),
     ("government_receipt", 51, (10,)),
     ("customer_receipt", 101, (8,)),
     ("customer_receipt", 102, (10,)),
     ("customer_receipt", 999, ()),
+    ("customer_receipt", 104, (11,)),
     ("general_refund", 103, (10,)),
     ("general_refund", 101, ()),
 ])
@@ -306,12 +309,13 @@ def test_original_subsidy_source_reversal_targets_active_case_receipts_across_pa
             "A", (cash,), "a" * 64, (proof,), 103 if receipt_id == 10 else None, 200 if receipt_id == 10 else None,
         )
         payload = CoverageReceiptPayload(
-            "A", allocation, government, (CoverageReceiptTarget(proof.obligation_identity, 1000),),
-            "tester", "synthetic", lineage=lineage,
+            "A", allocation, (CoverageReceiptTarget(proof.obligation_identity, 1000),),
+            "tester", "synthetic", lineage=lineage, government_period_receipt_id=government,
         )
         return StoredCoverageReceipt(receipt_id, f"{allocation}:apply", receipt_id, payload)
 
     retired, kept, other = original(7, 10, 50, 101), original(8, 11, 50, 101), original(10, 12, 51, 102)
+    unbound = original(11, 13, None, 104)
     reversal = StoredCoverageReceipt(
         9, "10:reverse", 9, replace(retired.payload, reversal=CoverageReceiptReversal(7, "source:90")),
     )
@@ -322,7 +326,7 @@ def test_original_subsidy_source_reversal_targets_active_case_receipts_across_pa
         reads.append((case_no, after_key, lock))
         if after_key is None:
             return CoverageReceiptPage((retired,), "10:apply")
-        return CoverageReceiptPage((reversal, kept, other), None)
+        return CoverageReceiptPage((reversal, kept, other, unbound), None)
 
     monkeypatch.setattr(repo, "list_for_case", page)
     result = repo.list_active_for_source("A", source_kind=kind, source_id=source, lock=True)
