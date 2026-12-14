@@ -676,8 +676,11 @@ def _synchronize_multiple_assignments(
         )
         if include_review_sources:
             fact = outcome.service_fact
+            actual_hours = fact.actual_service_hours
+            if actual_hours is None and service_hours is not None:
+                actual_hours = fact.actual_service_days * service_hours
             item.update(service_days=fact.actual_service_days,
-                        service_hours=float(fact.actual_service_hours or fact.actual_service_days * service_hours),
+                        service_hours=float(actual_hours) if actual_hours is not None else None,
                         proposed_ntd=outcome.action.after_amount.amount if original is None else None)
         items.append(item)
 

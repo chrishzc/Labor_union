@@ -139,7 +139,6 @@ class UnsettledAdjustmentApplyBody(PricingModel):
 class UnsettledAdjustmentAmountRow(PricingModel):
     obligation_identity: str
     before_ntd: int
-    after_ntd: int | None
     paid_ntd: int
     remaining_before_ntd: int | None
     remaining_after_ntd: int | None
@@ -151,6 +150,7 @@ class UnsettledClientAdjustmentRow(UnsettledAdjustmentAmountRow):
 
 
 class UnsettledPayrollAdjustmentRow(UnsettledAdjustmentAmountRow):
+    after_ntd: int | None
     staff_id: int
     assignment_id: int | None = None
     service_days: int | None = None
