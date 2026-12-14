@@ -90,7 +90,8 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     );
     expect(read).toHaveBeenCalledTimes(1);
     await act(async () => release());
-    expect(await screen.findByText(/更新 1 筆，略過 1 筆 Root/)).toHaveAttribute('role', 'status');
+    const notice = await screen.findByText('已掃描 3 筆，更新 1 筆（略過 1 筆 Root 核銷或已結清）。');
+    expect(notice).toHaveAttribute('role', 'status');
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     post.mockRejectedValueOnce(new Error('connection lost'));
     fireEvent.click(refresh);
