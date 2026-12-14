@@ -114,7 +114,7 @@ describe('finance import operation identity after an observed result',()=>{
           settlement_ntd: null, remaining_ntd: null, blocker: '客戶實際墊款依據不足' },
       }] });
     chooseWorkbook();
-    await expectNotDispatched(/早於本筆正式到期日/);
+    await expectNotDispatched(/出款日在正式預計退款月份之前/);
     expect(screen.queryByRole('region', { name: '補助處理預檢' })).not.toBeInTheDocument();
   });
 

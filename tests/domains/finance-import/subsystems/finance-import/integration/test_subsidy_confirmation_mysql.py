@@ -202,7 +202,7 @@ def _save_manual_plan(connection, case: str, scheme: str, *, event_only: bool = 
     connection.commit()
 
 
-@pytest.mark.parametrize('scenario', ['unique_month', 'same_month', 'no_month', 'suffix', 'wrong_suffix', 'missing_date', 'rematch'])
+@pytest.mark.parametrize('scenario', ['unique_month', 'first_day_of_month', 'same_month', 'no_month', 'suffix', 'wrong_suffix', 'missing_date', 'rematch'])
 def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp_path, scenario):
     from contextlib import closing
     from api.dependencies.finance_import import get_finance_import_query_service
@@ -216,7 +216,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
     _save_manual_plan(connection, first, 'advance', event_only=True)
     _save_manual_plan(connection, second, 'advance', event_only=True)
     before_receipts = {case: original_receipt_snapshot(connection, case) for case in (first, second)}
-    date_on = date(2026, 10 if scenario == 'no_month' else 11, 15)
+    date_on = date(2026, 10 if scenario == 'no_month' else 11, 1 if scenario == 'first_day_of_month' else 15)
     memo = name + ' GB,轉入0000000000000003'
     if scenario in {'suffix', 'wrong_suffix'}:
         suffix_case = first
@@ -233,7 +233,7 @@ def test_shared_client_name_refund_uses_the_unique_eligible_case(connection, tmp
     before = {case: snapshot(connection, case) for case in (first, second)}
     app = application(connection)
     correlation = CorrelationId('synthetic-shared-client-name')
-    plan = app.preview_batch(receipt.batch_identity, correlation)
+    plan = app.preview_batch(receipt.batch_identity, correlation, automatic=scenario == 'first_day_of_month')
     row, = plan.rows
     reason = {
         'same_month': 'client_subsidy_multiple_same_month_cases',

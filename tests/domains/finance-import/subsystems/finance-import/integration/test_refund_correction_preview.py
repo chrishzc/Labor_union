@@ -278,7 +278,7 @@ def test_taishin_subsidy_real_readers_correction_posting_and_recovery_replay(mon
     due=None if issue=='due' else date(2026,3,15)
     memo='合成月嫂甲 HC115003' if issue=='memo_staff' else '無辨識資料' if issue=='memo_missing' else 'HC115004' if issue=='memo_case' else 'HC115003'
     bank={'id':97,'format_id':'taishin','direction':'outgoing','memo':memo,'debit':cash,'credit':0,
-          'currency':'USD' if issue=='currency' else 'TWD','transaction_date':None if issue=='date' else date(2026,3,14) if issue=='early' else date(2026,3,15),
+          'currency':'USD' if issue=='currency' else 'TWD','transaction_date':None if issue=='date' else date(2026,3,1) if issue=='early' else date(2026,3,15),
           'effective_classification_type':'client_subsidy_return','reconciliation_status':'pending','ledger_entry_id':None,
           'resolved_counterparty_account':None,'bank_references':{}}
     before=deepcopy(bank)
@@ -328,7 +328,6 @@ def test_taishin_subsidy_real_readers_correction_posting_and_recovery_replay(mon
     code={'date':'bank_transaction_date_missing','currency':'bank_currency_not_twd','due':'due_date_missing',
           'memo_missing':'client_subsidy_memo_recipient_unconfirmed','memo_staff':'client_subsidy_memo_staff_matched',
           'memo_case':'client_subsidy_memo_case_mismatch'}.get(issue)
-    if issue=='early' and not covered:code='subsidy_advance_not_due'
     # These are existing canonical sources under fresh re-verification, not new
     # imports that classify a missing memo or a staff memo as customer subsidy.
     if issue!='memo_case':
