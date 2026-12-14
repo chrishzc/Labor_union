@@ -52,9 +52,9 @@ scp -q -P 22133 "${options[@]}" -r deploy/linux "$root/current" "$root/previous"
 guest bash -se <<'GUEST'
 set -euo pipefail
 cd acceptance
-test ! -e /etc/union && test ! -e /opt/union
+[[ ! -e /etc/union && ! -e /opt/union ]]
 ./linux/install.sh | grep -F '此模式零變更'
-test ! -e /etc/union && test ! -e /opt/union
+[[ ! -e /etc/union && ! -e /opt/union ]]
 mkdir -m 700 preview rejected
 printf '\n\n' | ./linux/install.sh --wizard --prepare-only --root preview
 test -f preview/etc/union/union.env
@@ -79,6 +79,14 @@ wizard() {
   printf '\n\n' | sudo ./linux/install.sh --wizard --apply --release current --previous-release previous \
     --public-key public.pem --confirm-fresh 'INSTALL union_db'
 }
+# Empty ports isolate the existing-database admission check from the
+# separate occupied-port refusal after a successful install.
+mysql_local -e 'CREATE DATABASE lu_test_ubuntu_existing; CREATE TABLE lu_test_ubuntu_existing.sentinel (id INT PRIMARY KEY); INSERT INTO lu_test_ubuntu_existing.sentinel VALUES (41);'
+if wizard > preexisting.log 2>&1; then echo 'Existing MySQL database was admitted' >&2; exit 1; fi
+grep -F '不接管、不重新初始化' preexisting.log
+test "$(mysql_local -e 'SELECT id FROM lu_test_ubuntu_existing.sentinel;')" = 41
+[[ ! -e /etc/union && ! -e /opt/union ]]
+mysql_local -e 'DROP DATABASE lu_test_ubuntu_existing;'
 if ! wizard; then
   sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
     mysql.service redis-server@main.service redis-server@registration.service \
@@ -105,13 +113,16 @@ test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0
 PROBE
 bash verify-runtime
-state() {
-  {
-    mysql_local -e "SELECT @@server_uuid; SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='union_db'; SHOW GRANTS FOR 'union_app'@'127.0.0.1';"
-    sudo sh -c 'sha256sum /etc/union/union.env /etc/union/secrets/*'
-    readlink /opt/union/current /opt/union/previous
-  } | sha256sum
-}
+cat > read-installed-state <<'STATE'
+#!/usr/bin/env bash
+set -euo pipefail
+{
+  sudo mysql --protocol=socket --batch --skip-column-names --user=root \
+    -e "SELECT @@server_uuid; SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='union_db'; SHOW GRANTS FOR 'union_app'@'127.0.0.1';"
+  sudo sh -c 'sha256sum /etc/union/union.env /etc/union/secrets/*'
+  readlink /opt/union/current /opt/union/previous
+} | sha256sum
+STATE
 # Compare every canonical constraint tuple from the original join against the
 # exact optimized statement shipped in the current package.
 sudo /opt/union/current/runtime/bin/python3 - <<'PYMYSQL'
@@ -151,10 +162,10 @@ old = rows(legacy, ("union_db",), 120)
 assert old == new and new, "CHECK snapshot changed"
 assert any(row[4] for row in new), "no CHECK clauses compared"
 PYMYSQL
-state > before
+bash read-installed-state > before
 if wizard > rerun.log 2>&1; then echo 'Non-empty reinstall unexpectedly succeeded' >&2; exit 1; fi
 grep -E '不接管、不重新初始化|不接管既有服務' rerun.log
-state > after
+bash read-installed-state > after
 cmp before after
 GUEST
 ssh "${options[@]}" -p 22133 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:127.0.0.1:8000 ubuntu@127.0.0.1 &
@@ -176,7 +187,7 @@ tunnel_pid=
 before="$(guest cat /proc/sys/kernel/random/boot_id)"
 guest sudo systemctl reboot || true
 wait_boot "$before"
-guest 'for i in {1..90}; do if bash acceptance/verify-runtime; then exit 0; fi; sleep 3; done; exit 1'
+guest 'cd acceptance; for i in {1..90}; do if bash verify-runtime; then bash read-installed-state | cmp before -; exit; fi; sleep 3; done; exit 1'
 ssh "${options[@]}" -p 22133 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:127.0.0.1:8000 ubuntu@127.0.0.1 &
 tunnel_pid=$!
 verify_browser
