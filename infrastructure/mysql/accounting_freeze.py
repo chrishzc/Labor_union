@@ -101,29 +101,33 @@ class StaffObligationMutability:
         return StaffDetailMutability("payroll_root_accounting_closed" if self.root_closed else None)
 
 
-def staff_detail_mutability(*, root_closed: bool, controlled: bool, paid_ntd: int) -> StaffDetailMutability:
+def staff_detail_mutability(
+    *, root_closed: bool, controlled: bool, paid_ntd: int, posted_history: bool = False,
+) -> StaffDetailMutability:
     """Decide mutability for one principal or funding segment, not its case."""
     reason = (
         "payroll_root_accounting_closed" if root_closed else
         "payroll_amount_controlled" if controlled else
-        "payroll_detail_reconciled" if paid_ntd > 0 else None
+        "payroll_detail_reconciled" if paid_ntd != 0 or posted_history else None
     )
     return StaffDetailMutability(reason, paid_ntd)
 
 
 def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) -> StaffObligationMutability:
     """Read staff settlement decisions under the case's existing owner locks."""
-    from infrastructure.mysql.staff_payout_repository import _funding_settlements
+    from infrastructure.mysql.staff_payout_repository import (
+        _funding_settlement_rows, project_staff_funding_settlements, staff_funding_kind_for_bank,
+    )
 
     suffix = " FOR UPDATE" if lock else ""
     root_closed = _case_has_fact(
         cursor, case_no, "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", lock=lock,
     )
     cursor.execute(
-        "SELECT obligation_identity FROM staff_obligations "
+        "SELECT obligation_identity,payout_history_exists FROM staff_obligations "
         "WHERE case_no=%s AND status<>'cancelled' ORDER BY obligation_identity" + suffix, (case_no,),
     )
-    identities = tuple(row["obligation_identity"] for row in cursor.fetchall())
+    obligations = tuple(cursor.fetchall())
     evidence = _staff_payment_evidence(cursor, case_no)
     cursor.execute(
         "SELECT o.obligation_identity, COALESCE(SUM(CASE WHEN p.event_type='payout' "
@@ -136,12 +140,22 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
     detail_paid = {row["obligation_identity"]: int(row["paid"]) for row in cursor.fetchall()}
     principals = {}
     installments = {}
-    for identity in identities:
-        paid, unclassified = _funding_settlements(cursor, identity)
+    for obligation in obligations:
+        identity = obligation["obligation_identity"]
+        funding_rows = _funding_settlement_rows(cursor, identity)
+        paid, unclassified = project_staff_funding_settlements(funding_rows)
+        posted_kinds = {staff_funding_kind_for_bank(item["format_id"]) for item in funding_rows}
+        direct_links = sum(int(item["link_count"]) for item in funding_rows)
         row = evidence.get(identity, {})
+        linked_elsewhere = int(row.get("payout_link_count", 0)) > direct_links
+        historical_payment = bool(row.get("historical_payment_exists"))
+        unmatched_flag = (bool(obligation["payout_history_exists"]) or row.get("status") == "settled") and not direct_links
         total_paid = max(sum(paid.values()), detail_paid.get(identity, 0), int(row.get("paid", 0)))
         controlled = has_staff_principal_control(cursor, identity, lock=lock)
-        principal = staff_detail_mutability(root_closed=root_closed, controlled=controlled, paid_ntd=total_paid)
+        principal = staff_detail_mutability(
+            root_closed=root_closed, controlled=controlled, paid_ntd=total_paid,
+            posted_history=bool(direct_links or linked_elsewhere or historical_payment or unmatched_flag),
+        )
         principals[identity] = principal
 
         cursor.execute(
@@ -149,7 +163,10 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
             "WHERE obligation_identity=%s ORDER BY funding_kind" + suffix, (identity,),
         )
         portions = tuple(cursor.fetchall())
-        unexplained = unclassified or total_paid != sum(paid.values())
+        unexplained = (
+            unclassified or None in posted_kinds or linked_elsewhere or historical_payment
+            or unmatched_flag or total_paid != sum(paid.values())
+        )
         installments[identity] = tuple(
             StaffInstallmentMutability(
                 part["funding_kind"], int(part["amount_ntd"]), part["due_date"],
@@ -158,6 +175,7 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
                 staff_detail_mutability(
                     root_closed=root_closed, controlled=controlled,
                     paid_ntd=paid.get(part["funding_kind"], 0),
+                    posted_history=part["funding_kind"] in posted_kinds,
                 ),
             )
             for part in portions
@@ -328,7 +346,10 @@ def _staff_payment_evidence(cursor, case_no):
         f"ANY_VALUE({effective_staff_obligation_amount('root')}) AS amount_due_ntd,"
         "COALESCE(SUM(CASE WHEN p.event_type='payout' THEN l.allocated_amount_ntd "
         "WHEN p.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END),0) "
-        "+ COALESCE(MAX(CASE WHEN historical.confirmation_kind='paid' THEN historical.amount_snapshot_ntd END),0) AS paid "
+        "+ COALESCE(MAX(CASE WHEN historical.confirmation_kind='paid' THEN historical.amount_snapshot_ntd END),0) AS paid,"
+        "COUNT(l.payout_event_id) AS payout_link_count,"
+        "MAX(historical.confirmation_kind IS NOT NULL OR EXISTS (SELECT 1 FROM historical_staff_payout_obligation_links h "
+        "WHERE h.obligation_identity=obligation.obligation_identity)) AS historical_payment_exists "
         "FROM staff_obligations root LEFT JOIN historical_staff_payout_projections historical "
         "ON historical.obligation_identity=root.obligation_identity "
         "AND historical.obligation_payroll_version=root.payroll_version "
