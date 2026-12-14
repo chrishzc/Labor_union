@@ -16,7 +16,7 @@ from domains.client_finance.obligation_balance_projection import (
 )
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
-from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL, valid_allocation_entry_sql
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
 from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
@@ -115,11 +115,7 @@ class _StaffEvidence(BaseModel):
     reconciliation_status: str | None = None
 
 
-_ALLOCATION_KINDS = f"""(
-    l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance') OR
-    (l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL})
-     AND base.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance'))
-)"""
+_ALLOCATION_KINDS = valid_allocation_entry_sql("l", "base")
 
 
 _CLIENT_OBLIGATIONS_SQL = (

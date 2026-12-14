@@ -14,8 +14,9 @@ from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 
 from pymysql.err import OperationalError
 from pymysql.cursors import DictCursor
+from infrastructure.mysql.client_ledger_allocation_sql import valid_allocation_entry_sql
 from domains.client_finance.ledger_entry_types import (
-    CLIENT_ALLOCATION_ENTRY_TYPES, CLIENT_ALLOCATION_INCREASE_TYPES, CLIENT_ALLOCATION_REVERSAL_TYPES,
+    CLIENT_ALLOCATION_REVERSAL_TYPES,
     CLIENT_LEDGER_ENTRY_TYPES,
 )
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, normalize_subsidy_policy_identity
@@ -822,7 +823,8 @@ def query_case_accounting(
             "FROM client_ledger_entries l JOIN client_ledger_obligation_allocations x ON x.ledger_entry_id=l.id "
             "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
             "LEFT JOIN finance_import_rows b ON b.id=l.finance_import_row_id "
-            "WHERE l.case_no=%s ORDER BY l.id,x.allocation_ordinal" + lock, (case_no,),
+            f"WHERE l.case_no=%s AND {valid_allocation_entry_sql('l', 'base')} "
+            "ORDER BY l.id,x.allocation_ordinal" + lock, (case_no,),
         )
         allocations = cursor.fetchall()
         cursor.execute(
@@ -885,10 +887,6 @@ def query_case_accounting(
         ))
     for row in allocations:
         kind = row["entry_type"]
-        if kind not in CLIENT_ALLOCATION_ENTRY_TYPES:
-            continue
-        if kind in CLIENT_ALLOCATION_REVERSAL_TYPES and row["reversed_type"] not in CLIENT_ALLOCATION_INCREASE_TYPES:
-            continue
         identity = row["obligation_identity"]
         amount = int(row["amount_ntd"]) * (-1 if kind in CLIENT_ALLOCATION_REVERSAL_TYPES else 1)
         sums[identity] = sums.get(identity, 0) + amount
