@@ -190,6 +190,7 @@ const CANONICAL_RICH_MENU_ROUTES: Readonly<Record<string, string>> = {
   'target:staff_schedule': '/line-staff-schedule',
   'target:staff_verification': '/line-identity?target=staff_verification',
   'target:staff_payout': '/line-staff-payout',
+  'target:staff_profile_update': '/line-staff-profile-update',
   'target:customer_service': '/line-mobile-admin?target=customer_service',
   'target:scheduling_review': '/line-mobile-admin?target=scheduling_review',
   'target:staff_review': '/line-mobile-admin?target=staff_review',

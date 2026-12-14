@@ -5,6 +5,8 @@ on:
       - '.github/workflows/line-rich-menu.yml'
       - 'api/**/line_rich_menu*'
       - 'domains/line/rich_menu*.py'
+      - 'line/static/identity.html'
+      - 'line/static/gateway.html'
       - 'subsystems/line/rich_menu*.py'
       - 'infrastructure/line/rich_menu*.py'
       - 'tests/domains/external-integration/subsystems/line/**'
@@ -29,6 +31,12 @@ jobs:
       - run: python -m pip install -r requirements.txt pytest
       - name: Verify publication model and isolated LINE provider
         run: python -m pytest -vv tests/domains/external-integration/subsystems/line/infrastructure/test_line_rich_menu_provider_saga.py
+      - name: Verify Rich Menu audience and standalone LIFF targets
+        run: >-
+          python -m pytest -vv
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_rich_menu_draft.py::test_rich_menu_accepts_scheduling_review_for_union_staff
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_rich_menu_draft.py::test_rich_menu_rejects_scheduling_review_for_other_audiences
+          tests/domains/external-integration/subsystems/line/infrastructure/test_line_liff_entrypoint.py::test_liff_targets_route_to_existing_pages
       - uses: actions/setup-node@v6
         with:
           node-version: "24"

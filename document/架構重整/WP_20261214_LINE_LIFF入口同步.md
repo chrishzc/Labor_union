@@ -1,6 +1,6 @@
 # LINE LIFF 入口同步工作包
 
-- 狀態：已核准，待實作與驗收。基準 `9ed98ec8a9c6e548f2a2941e62f18277ee6ab2f4`。
+- 狀態：已實作，候選版待遠端 CI 與人工驗收。基準 `9ed98ec8a9c6e548f2a2941e62f18277ee6ab2f4`。
 - 範圍：表單設定、Rich Menu、兩入口導流、新純 Ubuntu 安裝器。不得改動既有受眾授權、對外 LINE 發送、正式部署、現有參數安全與帳務。
 
 | 驗收 | 舊缺口與結果 |
@@ -11,3 +11,7 @@
 | Ubuntu 環境變數 | `LINE_STAFF_SCHEDULE_LIFF_ID`、`LINE_STAFF_ENTRY_LIFF_ID`、`LINE_STAFF_APPLICATION_LIFF_ID` 可匯入；未設定仍可省略，不改舊必填。 |
 
 結案要求：固定版 TypeScript／Vite、指定三支 Vitest、LIFF 入口與 Ubuntu 測試以及 Rich Menu draft 驗證；列出未跑或與基線相同的失敗。未經使用者同意不合併。
+
+本機：指定 Vitest 17/17；TypeScript（從 ui_react 執行）與 Vite 建置通過。按原樣從 repo 根目錄執行 npm --prefix 指令會在根目錄尋找設定，基線與修正版均不適用。Python 擴充測試 112 通過，另 2 項（Rich Menu 圖片位元比較、既有 Draft API alias 欄位）在固定 main 亦失敗，未改無關模組。Chromium 以隔離回應執行 3 個直接 target 與 3 個 nested liff.state 導流，舊版不跳、修正後 6/6；無 case_no 仍保留引導。未呼叫真實 LINE 或部署。
+
+訪客 Rich Menu 沿規格 29 保留原「月嫂認證」；新月嫂相關頁可從授權入口進入但不新增訪客選單 target。匯款回報留在 LINE 提醒，不在唯讀的訂金 LIFF 增加按鈕。
