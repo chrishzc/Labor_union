@@ -23,7 +23,14 @@ def query_case_staff_accounting_availability(
         cursor.execute(
             "SELECT o.status,"
             "o.staff_payment_due_date,p.current_event_id AS day_event_id,"
-            "agg.effective_generation_id,"
+            # Imported history may have a generation pointer for work-day evidence only.
+            "CASE WHEN EXISTS(SELECT 1 FROM case_staff_assignments linked "
+            "WHERE linked.case_no=o.case_no AND linked.generation_id=agg.effective_generation_id "
+            "AND linked.status IN ('planned','active','completed')) OR EXISTS("
+            "SELECT 1 FROM scheduling_command_receipts schedule_receipt "
+            "WHERE schedule_receipt.case_no=o.case_no "
+            "AND schedule_receipt.resulting_generation_id=agg.effective_generation_id) "
+            "THEN agg.effective_generation_id END AS effective_generation_id,"
             "JSON_EXTRACT(day_event.result_snapshot,'$.accounting_pending') AS attribution_accounting_pending,"
             "(SELECT receipt.id FROM historical_order_adoption_receipts receipt "
             "WHERE receipt.case_no=o.case_no AND receipt.outcome='adopted' "

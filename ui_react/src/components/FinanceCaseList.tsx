@@ -324,7 +324,7 @@ export function FinanceCaseList({
                       </div>
                     </td>
                     <td>{order.staff_display_label ?? order.staff_name ?? order.scheduled_staff_display_label ?? order.recommended_staff_display_label ?? '待確認'}</td>
-                    <td className="finance-num">{money(caseTotal)}</td>
+                    <td className="finance-num">{caseTotal == null ? '—' : money(caseTotal)}</td>
                     <td>
                       <div className="finance-ongoing-item">
                         {needsReview ? (

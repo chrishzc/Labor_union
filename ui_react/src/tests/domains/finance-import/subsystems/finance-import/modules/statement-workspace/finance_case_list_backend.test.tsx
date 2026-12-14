@@ -162,7 +162,7 @@ describe('original finance case list with the backend page', () => {
     const review = await screen.findByRole('button', { name: '帳務待查核（點擊開啟）' });
     const row = review.closest('tr')!;
     expect(within(row).getByText('同名客戶')).toBeVisible();
-    expect(row.querySelector('.finance-num')).toHaveTextContent('待確認');
+    expect(row.querySelector('.finance-num')).toHaveTextContent('—');
     expect(within(row).queryByText('NT$ 0')).not.toBeInTheDocument();
     expect(screen.getByText('有 1 案帳務異常待查核，已保留於清單中，請點擊該案查看')).toBeVisible();
     expect(screen.getByText('搜尋範圍共 1 案；已顯示全部進行中案件')).toBeVisible();

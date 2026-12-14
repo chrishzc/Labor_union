@@ -968,6 +968,11 @@ def test_staff_availability_uses_both_effective_handover_assignments_after_histo
     assert result[0].pending_reasons == ()
     assert result[0].obligation_identities == ("staff-existing:17",)
     assert result[1].pending_reasons == ("historical_payroll_obligation_not_established",)
+    root_sql, root_params = connection.selects[0]
+    assert root_params == ("CASE-1",)
+    assert "linked.generation_id=agg.effective_generation_id" in root_sql
+    assert "schedule_receipt.resulting_generation_id=agg.effective_generation_id" in root_sql
+    assert "THEN agg.effective_generation_id END AS effective_generation_id" in root_sql
     schedule_sql, params = connection.selects[1]
     assert params == ("CASE-1", 19)
     assert "day.effective_marker=1" in schedule_sql and "day.is_work_day=1" in schedule_sql
