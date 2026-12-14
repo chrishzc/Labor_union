@@ -39,7 +39,9 @@ describe('LINE Rich Menu query 接線', () => {
   it('將 LIFF 草稿參數解析成開啟網址', () => {
     expect(resolveRichMenuUri('?target=staff_schedule')).toBe('/line-staff-schedule');
     expect(resolveRichMenuUri('?target=staff_payout')).toBe('/line-staff-payout');
-    expect(resolveRichMenuUri('?target=staff_verification')).toBe('/line-identity?target=staff_verification');
+    expect(resolveRichMenuUri('?target=staff_verification')).toBe('/line-staff-gateway');
+    expect(resolveRichMenuUri('?target=staff_entry')).toBe('/line-staff-gateway');
+    expect(resolveRichMenuUri('?target=staff_verification&direct=1')).toBe('/line-identity?target=staff_verification&direct=1');
     expect(resolveRichMenuUri('?target=order_tracking')).toBe('/line-mobile-admin?target=order_tracking');
     expect(resolveRichMenuUri('?target=dashboard')).toBe('/line-mobile-admin?target=dashboard');
     // Older published menu links now reach the retired-page guidance.

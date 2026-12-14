@@ -47,6 +47,22 @@ describe('LineRichMenuDraftActionEditor', () => {
     fireEvent.change(screen.getByLabelText('LIFF target／網址'), { target: { value: '?target=staff_schedule' } });
     expect(screen.getByLabelText('LIFF target／網址')).toHaveValue('?target=staff_schedule');
   });
+  it('offers the new/existing staff gateway to visitor menus', () => {
+    const initial = structuredClone(DRAFT);
+    initial.definition.menus[0].audience_role = 'visitor';
+    render(<Harness initial={initial} />);
+    fireEvent.change(screen.getByLabelText('點擊後的動作'), { target: { value: 'uri' } });
+    expect(screen.getByRole('option', { name: /月嫂服務入口（新／舊月嫂分流）/ })).toHaveValue('?target=staff_entry');
+    fireEvent.change(screen.getByLabelText('LIFF target／網址'), { target: { value: '?target=staff_entry' } });
+    expect(screen.getByLabelText('LIFF target／網址')).toHaveValue('?target=staff_entry');
+  });
+  it.each(['staff', 'union_staff', 'union_staff_page'] as const)('hides the staff gateway option for %s menus', role => {
+    const initial = structuredClone(DRAFT);
+    initial.definition.menus[0].audience_role = role;
+    render(<Harness initial={initial} />);
+    fireEvent.change(screen.getByLabelText('點擊後的動作'), { target: { value: 'uri' } });
+    expect(screen.queryByRole('option', { name: /staff_entry/ })).not.toBeInTheDocument();
+  });
   it('processing versions expose the business reason without editable controls', () => {
     const initial = structuredClone(DRAFT); initial.publication_locks[0] = { ...initial.publication_locks[0], state: 'processing', readonly_reason: '此版本正在發布處理中' };
     render(<Harness initial={initial} />);
