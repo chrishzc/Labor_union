@@ -22,6 +22,7 @@ from domains.finance_import.cancellation_code import (
 )
 from domains.finance_import.statement_archive import bank_import_type
 from domains.finance_import.ingestion import FinanceWorkbookIngestionReceipt
+from domains.finance_import.planning import StaffSubsidyCaseCandidate
 from domains.finance_import.transaction_classifier import (
     TAISHIN_CASE_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_MEMO_REASON, TAISHIN_CLIENT_SUBSIDY_NAME_MEMO_REASON,
     TAISHIN_CLIENT_SUBSIDY_SHARED_NAME_REASON,
@@ -219,6 +220,7 @@ class StaffSubsidyManualReviewQualification:
     allowed: bool = False
     unavailable_reason: str | None = None
     target: StaffSubsidyReviewTarget | None = None
+    cross_month_candidates: tuple[StaffSubsidyCaseCandidate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,13 +588,21 @@ class FinanceImportQueryService:
                             'requires_selection': True,
                         }
                         item['reconciliation_unavailable_reason'] = None
+                    if qualification.cross_month_candidates:
+                        item['staff_subsidy_cross_month_candidates'] = [{
+                            'case_no': candidate.case_no, 'payable_due_date': candidate.payable_due_date,
+                            'payable_amount_ntd': candidate.payable_amount_ntd,
+                        } for candidate in qualification.cross_month_candidates]
                     if qualification.unavailable_reason is not None:
                         item['reconciliation_unavailable_reason'] = qualification.unavailable_reason
                 if (row["format_id"] in {"sinopac", "taishin"} and row["direction"] == "outgoing"
                         and not row.get("is_manual_supplement") and row.get("classification_version") is not None
                         and (row["classification_type"] in {"staff_payout", "staff_salary", "client_refund"}
+                             or (row["format_id"] == "taishin" and row["classification_type"] == "client_subsidy_return")
                              or row["review_reason"] == MANUAL_BANK_CASE_REASONS[0])):
-                    case_hint = (item.get("cases") or (None,))[0] or (item.get("reconciliation_target") or {}).get("case_no")
+                    case_hint = None if row["classification_type"] == "client_subsidy_return" else (
+                        (item.get("cases") or (None,))[0] or (item.get("reconciliation_target") or {}).get("case_no")
+                    )
                     candidates = sinopac_purpose_candidates(
                         cursor, row, row["classification_type"], _text_tuple(row.get("classification_evidence") or []),
                         _text_tuple(row.get("target_identities") or []),
@@ -1689,7 +1699,11 @@ def _bank_transaction(row, cases, reconciliation_target=None, reconciliation_una
             row.get("batch_identity") if row["transaction_status"] == "pending"
             and row["disposition"] != "blocked" and bank == "taishin" and row["direction"] == "outgoing"
             and row["classification_type"] == "client_subsidy_return" and len(cases) == 1
-            and not (reconciliation_target and reconciliation_target["obligation_identities"]) else None
+            and (not (reconciliation_target and reconciliation_target["obligation_identities"])
+                 or row.get("recorded_pending_reason") in {
+                     "subsidy_confirmation_plan_conflict", "subsidy_scheme_selection_required",
+                     "subsidy_direct_arrangement_active",
+                 }) else None
         ),
         "staff_subsidy_batch_identity": (
             row.get("batch_identity") if row["transaction_status"] == "pending"

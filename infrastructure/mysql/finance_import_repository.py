@@ -162,7 +162,9 @@ class MySqlFinanceImportRepository:
     def pair_unreconciled_bank_row(self, row_id, case_no, purpose, person_id, actor, *, expected_classification_version=None):
         from infrastructure.mysql.historical_reprocess_repository import _normalized_row
         from subsystems.finance_import.identity_maps import load_finance_identity_maps
-        from subsystems.finance_import.staging import bank_case_candidates, MANUAL_BANK_CASE_REASONS, sinopac_purpose_candidates
+        from subsystems.finance_import.staging import (
+            bank_case_candidates, dated_subsidy_refund_candidates, MANUAL_BANK_CASE_REASONS, sinopac_purpose_candidates,
+        )
 
         with _mysql_cursor(self._connection) as cursor:
             batch_ids = _lock_bank_batch(cursor, row_id)
@@ -226,9 +228,11 @@ class MySqlFinanceImportRepository:
                 else sinopac_purpose_candidates(
                     cursor, source, event["classification_type"], _json_text_tuple(event["evidence"]),
                     _json_text_tuple(event["target_identities"]),
-                    case_no=case_no,
+                    case_no=None if event["classification_type"] == "client_subsidy_return" else case_no,
                 )
             )
+            if expected_classification_version is None and kind == "client_subsidy_return":
+                candidates = dated_subsidy_refund_candidates(cursor, candidates, row.get("transaction_date"))
             if not any(all(candidate[key] == value for key, value in choice.items()) for candidate in candidates):
                 return "conflict"
             cursor.execute("SELECT client_id FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))

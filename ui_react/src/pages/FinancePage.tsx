@@ -755,6 +755,7 @@ export const FinancePage: React.FC = () => {
               preview={reviewRowIdentity === reviewedRow.row_identity ? batchPreview : { kind: 'idle' }}
               job={applyJob} outcome={batchOutcome} submitted={submittedFinanceCommand !== undefined}
               busy={importBusy || bankRowActionBusy}
+              onOpenCase={linkedCaseNo ? undefined : caseNo => requestLeave(() => setBankCaseView(caseNo))}
               onPreview={selections => void previewBankBatch(reviewRoute.batchIdentity, selections, false, reviewedRow.row_identity)}
               onApply={preview => void applyImportedBatch(preview)}
               onObserve={(jobId, expected) => void observeApplyOutcome(jobId, expected)} />}

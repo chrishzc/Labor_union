@@ -83,8 +83,13 @@ def qualify_staff_subsidy_manual_review(
     if len(identities) == 1 and _is_same_month(transaction_date, candidates[0].due_date):
         return StaffSubsidyManualReviewQualification()
     cases = tuple(dict.fromkeys(entry.case_no for entry in candidates))
+    cross_month = tuple(
+        StaffSubsidyCaseCandidate(entry.case_no, entry.due_date.isoformat(), entry.remaining_ntd)
+        for entry in candidates
+    ) if not any(_is_same_month(transaction_date, entry.due_date) for entry in candidates) else ()
     return StaffSubsidyManualReviewQualification(
         allowed=True, target=StaffSubsidyReviewTarget(cases[0], identities, staff_id, cases),
+        cross_month_candidates=cross_month,
     )
 
 
@@ -313,6 +318,8 @@ def resolve_subsidy_confirmation(connection, candidate, *, for_update=False):
                     cursor.execute(f'SELECT case_no FROM {table} WHERE case_no=%s FOR UPDATE', (case_no,))
                     cursor.fetchall()
         plan = state.subsidy_plan(case_no, for_update=for_update)
+        if scheme == 'advance':
+            pending = replace(pending, verified_subsidy_case_no=case_no)
         if state.arrangement(case_no, for_update=for_update).direct_confirmed:
             raise ValueError("subsidy_direct_arrangement_active")
         if plan.selected_scheme is None:

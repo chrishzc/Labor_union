@@ -94,15 +94,10 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   const [error, setError] = useState('');
   const active = useRef(false);
   const isSubsidyReturn = row.classification_type === 'client_subsidy_return';
-  const target = row.reconciliation_target;
-  if (isSubsidyReturn && (
-    row.status !== 'pending' || row.disposition === 'blocked' || !target
-    || target.staff_id !== null || target.obligation_identities.length === 0
-  )) return null;
-
-  const purposeReview = !isSubsidyReturn && row.disposition !== 'blocked' ? row.purpose_review : null;
-  const candidates = reviewPurpose ? purposeReview?.candidates ?? [] : offerPairing && !isSubsidyReturn
-    ? row.pairing_candidates ?? []
+  if (row.status !== 'pending') return null;
+  const purposeReview = row.disposition !== 'blocked' ? row.purpose_review : null;
+  const candidates = reviewPurpose ? purposeReview?.candidates ?? [] : offerPairing
+    ? (row.pairing_candidates ?? []).filter(candidate => !isSubsidyReturn || candidate.purpose === 'client_subsidy_return')
     : [];
   const run = async (action: () => Promise<number>, onDone: () => void, failure: string) => {
     if (disabled || active.current) return;
@@ -138,6 +133,7 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
       const visibleCandidates = candidates
         .filter(candidate => !hideZeroCandidates || knownAmount(candidate) !== 0n)
         .sort((a, b) => {
+          if (isSubsidyReturn && !reviewPurpose) return 0;
           const left = knownAmount(a);
           const right = knownAmount(b);
           const rankDifference = candidateRank(left) - candidateRank(right);
@@ -259,13 +255,14 @@ export function BankTransactionReviewActions({ row, offerPairing, disabled, onBu
   </>;
 }
 
-export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy, onPreview, onApply, onObserve }: {
+export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy, onPreview, onApply, onObserve, onOpenCase }: {
   row: FinanceBankTransaction;
   preview: LoadState<FinanceImportBatchPreview>;
   job: LoadState<FinanceImportJobAccepted>;
   outcome: LoadState<FinanceImportBatchOutcome>;
   submitted: boolean;
   busy: boolean;
+  onOpenCase?: (caseNo: string) => void;
   onPreview: (selections?: Record<string, string>) => void;
   onApply: (preview: FinanceImportBatchPreview) => void;
   onObserve: (jobId: string, expected: { batchIdentity: string; previewFingerprint: string }) => void;
@@ -298,6 +295,7 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
   const item = rowPreview;
   if (!item) return <p role="alert">本次預檢未回傳原交易，請重新查詢原流水。</p>;
   const plan = item.subsidy_preflight;
+  const verifiedCase = item.verified_subsidy_case_no;
   const canApply = !plan?.confirmation_only && checked.apply_allowed && checked.counts.ready_dispatch > 0 && item.disposition === 'create';
   const completed = outcome.kind === 'ready' && outcome.data.status === 'succeeded';
   const pending = job.kind === 'loading' || outcome.kind === 'loading' || (submitted && outcome.kind !== 'ready');
@@ -311,6 +309,15 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
         {candidate.case_no} · {candidate.payable_due_date} · {financeMoney(candidate.payable_amount_ntd)}
       </button>)}
     </fieldset>}
+    {!plan && verifiedCase && onOpenCase && <button type="button" className="finance-btn-secondary"
+      onClick={() => onOpenCase(verifiedCase)}>開啟案件 {verifiedCase}</button>}
+    {row.staff_subsidy_manual_review_allowed === true && !!row.staff_subsidy_cross_month_candidates?.length && <>
+      <p>其他月份的待付月嫂補助。請從單筆人工核對選取，不會自動核銷。</p>
+      <ul>{row.staff_subsidy_cross_month_candidates.map((candidate, index) => <li
+        key={`${candidate.case_no}:${candidate.payable_due_date}:${index}`}>
+        {candidate.case_no} · 預計撥款 {candidate.payable_due_date} · 待付 {financeMoney(candidate.payable_amount_ntd)}
+      </li>)}</ul>
+    </>}
     {plan && <>
       <p><strong>{plan.case_no} · {plan.scheme === 'split' ? '補助轉交月嫂' : '補助款退還客戶'} · 明細候選</strong></p>
       <p>本案補助 {financeMoney(plan.subsidy_ntd)} · 銀行原實付 {financeMoney(plan.bank_cash_ntd)}</p>

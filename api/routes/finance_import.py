@@ -1006,6 +1006,7 @@ def _row_payload(row):
         "client_receipt_review": _materialize(row.client_receipt_review),
         "pending_reason": row.pending_reason,
         "subsidy_preflight": preflight,
+        "verified_subsidy_case_no": row.verified_subsidy_case_no,
         "staff_subsidy_cases": _materialize(row.staff_subsidy_cases),
         "selected_staff_subsidy_case": row.selected_staff_subsidy_case,
     }

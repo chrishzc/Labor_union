@@ -96,6 +96,12 @@ export const SINOPAC_REFUND_BLOCKERS: Readonly<Record<string, string>> = {
 };
 
 export const TAISHIN_SUBSIDY_REFUND_BLOCKERS: Readonly<Record<string, string>> = {
+  subsidy_confirmation_plan_conflict: '案件目前不是方案二，與退還客戶先墊補助的用途衝突。請至案件帳務核對補助方案。',
+  subsidy_scheme_selection_required: '案件尚未確認補助方案。請至案件帳務核對補助方案。',
+  subsidy_direct_arrangement_active: '案件已確認政府直接撥款（方案三），不能核銷成退還客戶先墊補助。請至案件帳務查閱。',
+  subsidy_service_not_completed: '案件尚未完成服務，不能核銷補助退還。請至案件帳務核對服務狀態。',
+  subsidy_amount_not_positive: '案件沒有正額補助可退還，請至案件帳務核對補助金額。',
+  client_subsidy_multiple_same_month_cases: '同月有多筆客戶補助退款案件。請比對原始銀行備註與案件後再核對。',
   bank_transaction_date_missing: '原銀行流水缺少交易日，無法核銷客戶補助退款。',
   bank_currency_not_twd: '原銀行流水幣別不是新臺幣，無法核銷客戶補助退款。',
   outgoing_client_refund_no_open_obligation: '本案沒有可供本次核對的未清客戶補助退款單，請重新查詢款項。',

@@ -317,6 +317,9 @@ def test_mixed_statement_continues_with_eligible_rows_and_corrected_workbook(con
             key = row.subsidy_preflight.case_no if row.subsidy_preflight else conflict
             pending.setdefault(key, []).append(row.pending_reason)
     assert sorted(pending[conflict]) == ['subsidy_confirmation_plan_conflict', 'subsidy_service_not_completed']
+    blocked_refund, = [row for row in plan.rows if row.pending_reason == 'subsidy_confirmation_plan_conflict']
+    assert blocked_refund.verified_subsidy_case_no == conflict
+    assert blocked_refund.subsidy_preflight is None
     assert pending[wrong_month] == ['outgoing_client_refund_month_no_match']
     assert pending[short_paid] == ['outgoing_client_refund_amount_mismatch']
     assert pending[no_advance] == ['客戶實際墊款依據不足，保留既有款項並待確認。']
@@ -487,6 +490,59 @@ def test_shared_name_with_suffix_can_manually_reconcile_cross_month(connection, 
         assert cursor.fetchone() == {'status':'settled','amount_due_ntd':0}
         cursor.execute('SELECT reconciliation_status FROM finance_import_rows WHERE id=%s', (row_id,))
         assert cursor.fetchone()['reconciliation_status'] == 'reconciled'
+
+
+def test_taishin_subsidy_purpose_correction_is_case_scoped_versioned_and_does_not_post(connection, tmp_path):
+    from subsystems.client_finance.virtual_account_resolution import build_client_virtual_account
+    from subsystems.finance_import.query import FinanceImportQueryService
+
+    customer_name = '合成收款對象' + uuid4().hex[:8].translate(str.maketrans('0123456789', 'qrstuvwxyz'))
+    case, _, _ = seed(connection, False, 'advance', client_name=customer_name)
+    other, _, _ = seed(connection, False, 'advance', client_name=customer_name)
+    suffix = build_client_virtual_account(case)[-6:]
+    batch = bank_source(connection, tmp_path, case, '', 'advance',
+                        memo_override=f'HC{suffix}{customer_name}補助款')
+    app = application(connection)
+    row, = app.preview_batch(batch, CorrelationId('subsidy-purpose')).rows
+    assert row.classification_type.value == 'client_subsidy_return'
+    row_id = int(row.row_identity.rsplit(':', 1)[-1])
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT staff_id,client_id FROM orders WHERE case_no=%s', (case,))
+        owner = cursor.fetchone()
+        cursor.execute('SELECT client_id FROM orders WHERE case_no=%s', (other,))
+        other_client = cursor.fetchone()['client_id']
+        cursor.execute('UPDATE staff SET name=%s WHERE id=%s', (customer_name, owner['staff_id']))
+    connection.commit()
+    before = snapshot(connection, case), snapshot(connection, other)
+    listed, = FinanceImportQueryService(connection).bank_transactions(
+        bank='taishin', direction='outgoing', status='pending', start=None, end=None,
+        search='', limit=1, before_row_id=None, row_id=row_id,
+    )['items']
+    review = listed['purpose_review']
+    assert {(entry['case_no'], entry['purpose'], entry['person_id']) for entry in review['candidates']} == {
+        (case, 'staff_salary', owner['staff_id']), (case, 'client_refund', owner['client_id']),
+    }
+    version = review['classification_version']
+    correct = app.workflow.pair_unreconciled_bank_row
+    actor = ActorContext('synthetic')
+    assert correct(row_id, other, 'client_refund', other_client, actor,
+                   expected_classification_version=version) == 'conflict'
+    assert correct(row_id, case, 'staff_salary', owner['staff_id'], actor,
+                   expected_classification_version=version + 1) == 'conflict'
+    assert correct(row_id, case, 'staff_salary', owner['staff_id'], actor,
+                   expected_classification_version=version) == 'paired'
+    assert correct(row_id, case, 'staff_salary', owner['staff_id'], actor,
+                   expected_classification_version=version) == 'conflict'
+    assert (snapshot(connection, case), snapshot(connection, other)) == before
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT classification_version,classification_type FROM finance_import_classification_events "
+                       "WHERE finance_import_row_id=%s ORDER BY classification_version", (row_id,))
+        assert cursor.fetchall() == [
+            {'classification_version': version, 'classification_type': 'client_subsidy_return'},
+            {'classification_version': version + 1, 'classification_type': 'staff_payout'},
+        ]
+        cursor.execute('SELECT reconciliation_status FROM finance_import_rows WHERE id=%s', (row_id,))
+        assert cursor.fetchone() == {'reconciliation_status': 'pending'}
 
 
 @pytest.mark.parametrize('close_older', (False, True), ids=('dates-only', 'exclude-root-closed'))
@@ -808,6 +864,9 @@ def test_staff_subsidy_without_suffix_supports_manual_cross_month(connection, tm
     listed, = query.bank_transactions(bank='taishin', direction='outgoing', status='pending', start=None,
         end=None, search='', limit=1, before_row_id=None, row_id=int(row_id))['items']
     assert listed['staff_subsidy_manual_review_allowed'] is not same_month
+    assert listed.get('staff_subsidy_cross_month_candidates', []) == ([] if same_month else [{
+        'case_no': case, 'payable_due_date': '2026-11-15', 'payable_amount_ntd': 12000,
+    }])
     if not same_month:
         assert row.pending_reason == 'outgoing_staff_payout_month_no_match'
         assert listed['reconciliation_target']['obligation_identities'] == [identity]

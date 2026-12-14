@@ -182,7 +182,7 @@ function resolveFinanceImportReview(
     if ((row.bank === 'taishin' || row.bank === undefined) && row.classification_type === 'client_subsidy_return') {
       if (code === 'bank_fact_not_eligible') return MISSING_REVIEW_REASON;
       if (['refund_requires_exact_settlement','allocation_exceeds_obligation'].includes(code)) return TAISHIN_SUBSIDY_REFUND_BLOCKERS.outgoing_client_refund_amount_mismatch;
-      return TAISHIN_SUBSIDY_REFUND_BLOCKERS[code] ?? MISSING_REVIEW_REASON;
+      return TAISHIN_SUBSIDY_REFUND_BLOCKERS[code] ?? REVIEW_REASON_LABELS[code] ?? MISSING_REVIEW_REASON;
     }
     if (row.bank === 'sinopac' && row.classification_type === 'client_refund') {
       if (code === 'counterparty_identity_type_conflict') return MISSING_REVIEW_REASON;
