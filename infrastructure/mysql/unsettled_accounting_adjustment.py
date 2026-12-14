@@ -23,6 +23,7 @@ from infrastructure.mysql.client_finance_terms_writer import persist_client_fina
 from infrastructure.mysql.client_payments_query_repository import (
     ClientCoverageReconciliationRequired, query_case_accounting,
 )
+from infrastructure.mysql.formal_payroll_schedule import find_formal_payroll_generation
 from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
 from infrastructure.mysql.order_terms_read_model import (
     is_holiday_pricing_excluded, load_calculable_client_finance_facts, lock_staff_mutexes,
@@ -303,8 +304,7 @@ class MySqlUnsettledAccountingAdjustment:
             OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
         )
         if historical:
-            schedule = select_scheduling_aggregate(cursor, case_no, lock=lock)
-            if not schedule or schedule["effective_generation_id"] is None:
+            if find_formal_payroll_generation(cursor, case_no, lock=lock) is None:
                 return self._historical_plan(cursor, order, lock=lock)
         elif order["status"] not in (
             OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED,
@@ -326,11 +326,24 @@ class MySqlUnsettledAccountingAdjustment:
         if mutability.root_closed:
             return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
         payroll_repository = MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True)
-        payroll_facts = payroll_repository.load(case_no, for_update=lock)
-        if historical:
-            payroll_facts = payroll_repository.resolve_handover_obligations(
-                payroll_facts, for_update=lock, keep_unmatched=True,
-            )
+        try:
+            payroll_facts = payroll_repository.load(case_no, for_update=lock)
+        except ValueError as error:
+            if str(error) not in ("payroll_effective_generation_missing", "payroll_scheduling_aggregate_missing"):
+                raise
+            return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
+        if payroll_facts.existing_obligations:
+            try:
+                payroll_facts = payroll_repository.resolve_handover_obligations(
+                    payroll_facts, for_update=lock, keep_unmatched=True,
+                )
+            except ValueError as error:
+                if str(error) not in ("payroll_handover_settlement_required", "payroll_assignment_lineage_invalid"):
+                    raise
+                return _Plan(UnsettledAdjustmentView("blocked", "payroll_backfill_original_obligation_conflict"))
+            existing_assignments = {item.assignment_identity for item in payroll_facts.existing_obligations}
+            if len(existing_assignments) != len(payroll_facts.existing_obligations):
+                return _Plan(UnsettledAdjustmentView("blocked", "payroll_backfill_original_obligation_conflict"))
         if not any(row.effective for row in payroll_facts.service_facts):
             return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
         calculated = build_case_payroll_candidate(
@@ -395,10 +408,14 @@ class MySqlUnsettledAccountingAdjustment:
             elif not general_payroll:
                 return _Plan(UnsettledAdjustmentView("not_needed"))
         member_by_assignment = {member.assignment_identity: member for member in payroll.payroll.assignments}
+        first_establishment = False
         if any(action.action is StaffObligationActionKind.CREATE for action in changed_payroll):
             if not general_payroll:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             potential = lock_service_pay_owners(self.connection, case_no, for_update=lock)
+            first_establishment = not potential and not root_evidence and all(
+                action.action is StaffObligationActionKind.CREATE for action in changed_payroll
+            )
             lineage_conflicts = frozenset(
                 action.obligation_identity
                 for action in changed_payroll if action.action is StaffObligationActionKind.CREATE
@@ -437,15 +454,22 @@ class MySqlUnsettledAccountingAdjustment:
                     or original.handover_corrections_exist
                     or (member is not None and member.staff_id != int(source["staff_id"]))):
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
+        confirmed_split = bool(scheme and scheme["scheme"] == "split")
         try:
             funding = self._plan_installments(
                 cursor, case_no, payroll, changed_payroll, mutability,
-                confirmed_split=bool(scheme and scheme["scheme"] == "split"), lock=lock,
+                confirmed_split=confirmed_split, lock=lock,
             )
         except ValueError as error:
             if str(error) not in _FUNDING_REVIEW_ERRORS:
                 raise
-            return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
+            if not (first_establishment and confirmed_split and self._can_defer_partial_split(case_no)):
+                return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
+            funding = _InstallmentPlan(review=("payroll_funding_requires_review",))
+        if first_establishment and confirmed_split and funding.held_ids and self._can_defer_partial_split(case_no):
+            # A partial split without funding rows cannot produce a bank
+            # export. No prior principal or split can be stranded here.
+            funding = _InstallmentPlan(review=("payroll_funding_requires_review",))
         installment_updates = funding.updates
         review = tuple(dict.fromkeys((*review, *funding.review)))
         if funding.held_ids:
@@ -577,6 +601,15 @@ class MySqlUnsettledAccountingAdjustment:
                 updates.append((identity, different))
         return _InstallmentPlan(tuple(updates), held_ids, review)
 
+    def _can_defer_partial_split(self, case_no: str) -> bool:
+        from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+        handoff = query_subsidy_payable_handoff(self.connection, case_no)
+        # Full subsidy has a distinct unsplit Taishin route. Do not expose
+        # a new payment there as a side effect of deferring partial funding.
+        return (handoff.confirmed and handoff.scheme == "split" and not handoff.full_subsidy
+                and handoff.subsidy_ntd is not None and handoff.subsidy_ntd > 0)
+
     def _historical_plan(self, cursor, order, *, lock):
         case_no = order["case_no"]
         prior_roots = lock_service_pay_owners(self.connection, case_no, for_update=lock)
@@ -611,11 +644,15 @@ class MySqlUnsettledAccountingAdjustment:
                 staff, assignment, item.get("service_days"), item.get("service_hours"),
                 after-before if after is not None else None, "create_missing" if after is not None else "protected",
             ))
+        pending_reasons = frozenset(
+            str(item["pending_reason"]) for item in (historical, *proposed) if item.get("pending_reason")
+        )
+        funding_pending = bool(pending_reasons)
         can_confirm = (
             order["status"] == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED and not prior_roots
             and len(items) == len(proposed) and bool(proposed)
-            and not historical.get("pending_reason")
-            and all(item.get("obligation_identity") and item.get("due_date") and not item.get("pending_reason")
+            and pending_reasons <= {"historical_payroll_funding_pending"}
+            and all(item.get("obligation_identity") and item.get("due_date")
                     and item.get("service_days") and item.get("service_hours") and item.get("proposed_ntd", 0) > 0
                     for item in proposed)
         )
@@ -633,14 +670,17 @@ class MySqlUnsettledAccountingAdjustment:
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1" + (" FOR UPDATE" if lock else ""), (case_no,),
         )
         scheme = cursor.fetchone()
-        if scheme and scheme["scheme"] == "split":
+        if funding_pending and (not scheme or scheme["scheme"] != "split"
+                                or not self._can_defer_partial_split(case_no)):
             return _Plan(replace(view, reason_code="payroll_funding_requires_review"))
+        review = ("payroll_funding_requires_review",) if funding_pending else ()
         fingerprint = fingerprint_payload({
             "case": case_no, "order_version": order["lifecycle_version"], "scheme": scheme,
             "historical_review": historical,
         }).value
-        return _Plan(replace(view, status="ready", reason_code="payroll_entitlement_mismatch",
-                             preview_fingerprint=fingerprint), historical_preview=historical)
+        return _Plan(replace(view, status="ready", reason_code=review[0] if review else "payroll_entitlement_mismatch",
+                             preview_fingerprint=fingerprint), historical_preview=historical,
+                     staff_review_reasons=review)
 
 
 def _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view):

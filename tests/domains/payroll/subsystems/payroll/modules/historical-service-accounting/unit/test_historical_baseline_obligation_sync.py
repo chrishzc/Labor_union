@@ -117,7 +117,7 @@ def test_historical_backfill_preserves_existing_unpaid_root_and_selects_only_mis
         {**_ASSIGNMENT, "id": 18, "staff_id": 4, "item_service_days": 3},
     )
     connection = ReadOnlyConnection(
-        {"status": _ORDER["status"]}, _ORDER, None, assignments, (_UNPAID,),
+        {"status": _ORDER["status"]}, {"effective_generation_id": None}, _ORDER, None, assignments, (_UNPAID,),
     )
     persisted = []
     monkeypatch.setattr(historical, "lock_service_pay_owners", lambda *_: (ExistingServicePayOwner(17, 3, False),))

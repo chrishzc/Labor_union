@@ -125,6 +125,7 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "select_scheduling_aggregate", lambda *_args, **_kw: {
         "aggregate_version": 10, "effective_generation_id": conn.scheduling_generation,
     })
+    monkeypatch.setattr(adjustment, "find_formal_payroll_generation", lambda *_args, **_kw: conn.scheduling_generation)
     monkeypatch.setattr(adjustment, "preflight_staff_ids", lambda *_args: (1, 2))
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
@@ -662,3 +663,53 @@ def test_unresolved_split_capacity_holds_funding_without_blocking_confirmed_clie
     _, writer, _ = conn.changed[0]
     assert [action.obligation_identity for action in writer.actions] == ["staff:1"]
     assert conn.funding_writes[("staff:1", "client")][0] == 9600
+
+
+def test_current_payroll_correction_uses_verified_same_staff_lineage(situation, monkeypatch):
+    """Payroll §3.2/3.4: a replacement generation does not create a second root for the same work."""
+    conn, service = situation
+    first, second = conn.payroll.existing_obligations
+    previous = replace(first, assignment_identity="assignment:91")
+    conn.payroll = replace(conn.payroll, existing_obligations=(previous, second))
+    calls = []
+
+    def match_lineage(facts, *, for_update, keep_unmatched):
+        assert keep_unmatched
+        assert facts.existing_obligations[0] == previous
+        calls.append(for_update)
+        return replace(facts, existing_obligations=(first, second))
+
+    monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository", lambda *_a, **_k: SimpleNamespace(
+        load=lambda *_a, **_k: conn.payroll, resolve_handover_obligations=match_lineage,
+    ))
+    view = service.query(CASE)
+    assert view.status == "ready"
+    assert [(r.obligation_identity, r.assignment_id, r.action) for r in view.payroll_rows] == [
+        ("staff:1", 1, "adjust_unpaid"), ("staff:2", 2, "adjust_unpaid"),
+    ]
+    service.apply(CASE, view.preview_fingerprint, "one principal per caregiver", "clerk", "lineage-check")
+    _, payroll, _ = next(item for item in conn.changed if item[0] == "payroll")
+    assert [(a.obligation_identity, a.action.value) for a in payroll.actions] == [
+        ("staff:1", "replace_unpaid"), ("staff:2", "replace_unpaid"),
+    ]
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize("ambiguous", [True, False])
+def test_current_payroll_correction_holds_ambiguous_formal_lineage(situation, monkeypatch, ambiguous):
+    """Payroll §3.2: multiple plausible owners must not produce a write-capable preview."""
+    conn, service = situation
+
+    def resolve(facts, **_kwargs):
+        if ambiguous:
+            raise ValueError("payroll_handover_settlement_required")
+        first, second = facts.existing_obligations
+        return replace(facts, existing_obligations=(first, replace(second, assignment_identity=first.assignment_identity)))
+
+    monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository", lambda *_a, **_k: SimpleNamespace(
+        load=lambda *_a, **_k: conn.payroll, resolve_handover_obligations=resolve,
+    ))
+    view = service.query(CASE)
+    assert (view.status, view.reason_code) == ("blocked", "payroll_backfill_original_obligation_conflict")
+    assert view.preview_fingerprint is None
+    assert not conn.changed

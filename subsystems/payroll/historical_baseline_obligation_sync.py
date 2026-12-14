@@ -22,6 +22,7 @@ from domains.payroll.historical_calculation import (
 )
 from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
 from domains.payroll.tiered_rates import TieredPayrollRate, price_historical_assignments
+from infrastructure.mysql.formal_payroll_schedule import find_formal_payroll_generation
 from infrastructure.mysql.payroll_rebuild_repository import (
     MySqlPayrollRebuildRepository,
     _amount_index,
@@ -137,6 +138,12 @@ def synchronize_missing_completed_payroll(
     if status == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED:
         return CompletedPayrollBackfillResult("skipped", "historical_payroll_settled_source_required")
     if status == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+        formal = backfill_formal_historical_payroll(
+            connection, case_no, actor=actor, key=key, correlation_id=correlation_id,
+            assignment_id=assignment_id, staff_id=staff_id, record_durable_result=record_durable_result,
+        )
+        if formal is not None:
+            return formal
         observed = synchronize_historical_payroll(
             connection, case_no, actor=actor, _backfill_scope=(assignment_id, staff_id),
             _durable_backfill_identity=durable_identity,
@@ -154,6 +161,38 @@ def synchronize_missing_completed_payroll(
         facts, existing, actor=actor, key=key, correlation_id=correlation_id,
         assignment_id=assignment_id, staff_id=staff_id,
         record_durable_result=record_durable_result,
+    )
+
+
+def backfill_formal_historical_payroll(
+    connection: Any,
+    case_no: str,
+    *,
+    actor: ActorContext,
+    key: IdempotencyKey,
+    correlation_id: CorrelationId,
+    assignment_id: int | None = None,
+    staff_id: int | None = None,
+    record_durable_result: bool = False,
+) -> CompletedPayrollBackfillResult | None:
+    """Borrow the caller's transaction and its order lock; None selects the legacy source."""
+    from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+
+    with connection.cursor() as cursor:
+        if find_formal_payroll_generation(cursor, case_no, lock=True) is None:
+            return None
+        if classify_staff_obligation_mutability(cursor, case_no, lock=True).root_closed:
+            return CompletedPayrollBackfillResult("skipped", "historical_payroll_root_accounting_closed")
+    repository = MySqlPayrollRebuildRepository(connection, checked_detail_correction=True)
+    try:
+        facts = repository.load(case_no, for_update=True)
+    except ValueError as error:
+        return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
+    owners = lock_service_pay_owners(connection, case_no)
+    return PayrollRebuildWorkflow(repository, cast(Any, None)).backfill_completed_in_unit_of_work(
+        facts, owners, actor=actor, key=key, correlation_id=correlation_id,
+        assignment_id=assignment_id, staff_id=staff_id, record_durable_result=record_durable_result,
+        formal_historical=True,
     )
 
 
