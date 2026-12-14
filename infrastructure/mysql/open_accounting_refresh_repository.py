@@ -58,7 +58,8 @@ _OPEN_STAFF_PRINCIPAL = f"""
         SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open'
         AND s.obligation_kind='service_pay' AND s.direction='payable_to_staff'
         AND {selectable_staff_obligation("s")} AND {effective_staff_obligation_amount("s")}>0
-        AND (o.status NOT IN ('歷史訂單－服務完成','歷史訂單－帳務完成') OR
+        AND ((o.status NOT IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
+              AND NOT (o.status='訂單完成' AND COALESCE({_LAST_SCHEME} IN ('advance','direct'),FALSE))) OR
              {effective_staff_obligation_amount("s")} <> COALESCE((
                  SELECT SUM(CASE WHEN e.event_type='payout' THEN l.allocated_amount_ntd
                                  WHEN e.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END)

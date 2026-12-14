@@ -104,7 +104,9 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
     """The legacy plan can require work even when both roots were fully paid."""
     from contextlib import contextmanager
     import sqlite3
-    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+    from infrastructure.mysql.open_accounting_refresh_repository import (
+        MySqlOpenAccountingRefreshRepository, _OPEN_STAFF_PRINCIPAL,
+    )
 
     database = sqlite3.connect(":memory:")
     database.row_factory = sqlite3.Row
@@ -117,6 +119,8 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         CREATE TABLE payroll_amount_controls(obligation_identity TEXT,settlement_base_ntd INT,effective_ntd INT);
         CREATE TABLE finance_case_subsidy_plan_events(case_no TEXT,version INT,scheme TEXT);
         CREATE TABLE finance_case_accounting_markers(case_no TEXT);
+        CREATE TABLE staff_payout_events(id INT,event_type TEXT);
+        CREATE TABLE staff_payout_obligation_links(payout_event_id INT,obligation_identity TEXT,allocated_amount_ntd INT);
     """)
     for case_no in ("complete", "missing", "stale", "superseded", "root-closed", "not-complete"):
         status = "服務中" if case_no == "not-complete" else "歷史訂單－服務完成"
@@ -158,6 +162,33 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         assert repository.candidates("", 100) == ("missing", "stale")
         assert repository.candidates("missing", 1) == ("stale",)
         assert repository.count_root_or_settled() == 4
+
+        # A paid modern service-pay root stays open at its principal. It must
+        # bypass repricing for a completed confirmed advance/direct, including
+        # on replay, without masking unpaid, overpaid or non-completed cases.
+        database.execute("UPDATE staff_obligations SET status='open' WHERE case_no='missing'")
+        database.execute("UPDATE orders SET status='訂單完成' WHERE case_no='missing'")
+        database.execute("INSERT INTO staff_payout_events VALUES(1,'payout')")
+        database.execute("INSERT INTO staff_payout_obligation_links VALUES(1,'staff:missing',36000)")
+
+        def has_open_principal():
+            return database.execute(
+                f"SELECT {_OPEN_STAFF_PRINCIPAL} FROM orders o WHERE case_no='missing'".replace("%%", "%"),
+            ).fetchone()[0]
+
+        assert not has_open_principal()
+        database.execute("INSERT INTO client_obligations VALUES('missing','open','subsidy_return')")
+        assert not has_open_principal()
+        database.execute("UPDATE staff_payout_obligation_links SET allocated_amount_ntd=35999")
+        assert has_open_principal()
+        database.execute("UPDATE staff_payout_obligation_links SET allocated_amount_ntd=36001")
+        assert has_open_principal()
+        database.execute("UPDATE staff_payout_obligation_links SET allocated_amount_ntd=36000")
+        database.execute("UPDATE orders SET status='服務中' WHERE case_no='missing'")
+        assert has_open_principal()
+        database.execute("UPDATE orders SET status='訂單完成' WHERE case_no='missing'")
+        database.execute("INSERT INTO finance_case_subsidy_plan_events VALUES('missing',2,'split')")
+        assert has_open_principal()
     finally:
         database.close()
 

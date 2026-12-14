@@ -2076,11 +2076,15 @@ def test_refresh_open_recalculates_stale_principal_using_current_case_price(conn
     change_fee(connection, 16_800, "bulk-refresh-original-fee")
     original = receipt_facts(connection)["obligations"]
     assert sum(item["amount_due_ntd"] for item in original) == 36_000
+    received_ntd = 0
     if partial_overpayment:
-        first = next(item for item in original if item["payment_stage"] == "first")
-        assert first["amount_due_ntd"] > 8_000
-        selection = (first["obligation_identity"],)
-        receive(connection, bank_source(connection, 8_000, selection), selection, "bulk-refresh-old-receipt", partial=True)
+        # The floor fee belongs to the deposit, not the first installment.
+        deposit = next(item for item in original if item["payment_stage"] == "deposit")
+        received_ntd = deposit["amount_due_ntd"] - 1
+        assert deposit["amount_due_ntd"] - 16_800 < received_ntd < deposit["amount_due_ntd"]
+        selection = (deposit["obligation_identity"],)
+        receive(connection, bank_source(connection, received_ntd, selection), selection, "bulk-refresh-old-receipt",
+                partial=True)
     cash = cash_snapshot(connection)
 
     def principal():
@@ -2103,7 +2107,7 @@ def test_refresh_open_recalculates_stale_principal_using_current_case_price(conn
 
     original_client, original_staff = principal()
     assert sum(item["amount_due_ntd"] for item in original_client) == 36_000
-    assert sum(item["outstanding_ntd"] for item in original_client) == (28_000 if partial_overpayment else 36_000)
+    assert sum(item["outstanding_ntd"] for item in original_client) == 36_000 - received_ntd
     assert sum(item["amount_due_ntd"] for item in original_staff) == 36_000
     with connection.cursor() as cursor:
         # Fixture boundary only: the current formal price owns the corrected floor

@@ -3107,8 +3107,8 @@ def test_verified_legacy_staff_cash_allows_only_subsidy_refund(connection, tmp_p
             "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,36000,36000,0,'completed',1,%s)",
             (identity, staff_id, payout_id),
         )
-        cur.execute("UPDATE staff_obligations SET status='settled',payout_history_exists=1 WHERE obligation_identity=%s",
-                    (identity,))
+        # The payout projection settles the balance; the obligation retains its original principal.
+        cur.execute("UPDATE staff_obligations SET payout_history_exists=1 WHERE obligation_identity=%s", (identity,))
         cur.execute("SELECT * FROM staff_payout_events WHERE id=%s", (payout_id,))
         original_payout = cur.fetchone()
         assert has_only_verified_self_pay_funding(cur, case, lock=False, require_paid=True)
