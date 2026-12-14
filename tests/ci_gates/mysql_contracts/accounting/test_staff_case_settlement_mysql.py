@@ -142,7 +142,7 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
             _seed_principal(cursor, case, generation, 1, 14400, paid_a, reverse=case == cases[2])
             _seed_principal(cursor, case, generation, 2, 4800, paid_b)
         cursor.execute(
-            "UPDATE staff_schedule SET service_hours_override=5 "
+            "UPDATE staff_schedule SET service_hours_override=4 "
             "WHERE case_no IN (%s,%s,%s) AND work_date='2026-09-01'", cases,
         )
     connection.commit()
@@ -178,7 +178,7 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
     assert "超付" in blocked[cases[0]]
     assert "超付" not in blocked.get(cases[1], "")
     cash_cases = {item.case_no: item for item in MySqlCashRequirementsRepository(connection).query_cases(None, 50)}
-    assert {cash_cases[case].service_hours for case in cases} == {Decimal("13")}
+    assert {cash_cases[case].service_hours for case in cases} == {Decimal("12")}
     assert listed[cases[2]].accounting.ongoing_completed is False
     assert "staff_payroll_pending" in listed[cases[2]].accounting.ongoing_blocking_reasons
     with connection.cursor() as cursor:
