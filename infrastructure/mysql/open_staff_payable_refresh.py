@@ -13,6 +13,7 @@ from domains.payroll.installments import PayrollInstallment
 from domains.payroll.tiered_rates import funding_due_date
 from infrastructure.mysql.staff_payable_refresh_writer import (
     lock_staff_payable_refresh_roots,
+    locked_staff_refresh_funding_kinds,
     staff_payable_refresh_is_protected,
     write_staff_payable_refresh,
 )
@@ -68,17 +69,22 @@ def refresh_open_staff_payables(
             raise SettlementReviewRequired(decision.reason_code)
         if isinstance(decision, NoChange):
             continue
+        principal_controlled = bool(row["principal_controlled"])
+        locked_funding = locked_staff_refresh_funding_kinds(cursor, key) if row["linked"] else frozenset()
         due_date = None
-        if not history and not net and _needs_due_date(row["due_date"], root_due, only_missing=False):
+        if not principal_controlled and not history and not net and _needs_due_date(
+            row["due_date"], root_due, only_missing=False,
+        ):
             staff += 1
             due_date = root_due
         changed_installments = []
         for old, new in zip(portions, decision.portions, strict=True):
             new_date = old.due_date
             target = funding_due_date(end, directly_subsidized=new.funding_kind == "subsidy")
-            # A previously settled funding leg keeps its original payment date.
-            settled = paid.get(new.funding_kind, 0)
-            if (new.amount > settled and (old.amount > settled or settled == 0)
+            funding_locked = new.funding_kind in locked_funding
+            if funding_locked and new.amount != old.amount:
+                raise SettlementReviewRequired("staff_subsidy_split_schedule_changed")
+            if (not principal_controlled and not funding_locked and new.amount > 0
                     and _needs_due_date(old.due_date, target, only_missing=False)):
                 new_date = target
             changed_date, changed_amount = new_date != old.due_date, new.amount != old.amount
@@ -96,5 +102,6 @@ def refresh_open_staff_payables(
         if not dry_run and (due_date is not None or changed_installments or projected is not None):
             write_staff_payable_refresh(
                 cursor, row, due_date=due_date, installments=changed_installments, projection=projected,
+                locked_funding=locked_funding,
             )
     return orders, staff, dates, amounts, projections

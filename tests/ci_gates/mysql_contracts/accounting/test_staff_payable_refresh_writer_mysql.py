@@ -35,7 +35,7 @@ def disposable_database():
             cursor.execute(f"DROP DATABASE IF EXISTS `{schema}`")
 
 
-def _seed_unpaid_pair(config):
+def _seed_unpaid_pair(config, *, adjustment):
     with closing(pymysql.connect(**config)) as connection, connection.cursor() as cursor:
         cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic client','一般市民')", (_CASE,))
         cursor.execute(
@@ -71,7 +71,7 @@ def _seed_unpaid_pair(config):
             if mode == "manual":
                 cursor.execute(
                     "INSERT INTO payroll_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
-                    "VALUES(%s,%s,'manual',%s,%s)", (identity, _CASE, _NTD, _NTD),
+                    "VALUES(%s,%s,'manual',%s,%s)", (identity, _CASE, _NTD, _NTD + adjustment),
                 )
                 cursor.execute("SELECT amount_mode,settlement_base_ntd FROM payroll_amount_controls WHERE obligation_identity=%s",
                                (identity,))
@@ -91,13 +91,17 @@ def _readback(config):
         return tuple(cursor.fetchall())
 
 
-def test_bulk_refresh_keeps_manual_rows_and_updates_the_uncontrolled_peer(disposable_database):
-    _seed_unpaid_pair(disposable_database)
+@pytest.mark.parametrize("adjustment", [0, 500], ids=["dates-only", "approved-unpaid-amount"])
+def test_bulk_refresh_keeps_manual_rows_and_updates_the_uncontrolled_peer(disposable_database, adjustment):
+    _seed_unpaid_pair(disposable_database, adjustment=adjustment)
     before = _readback(disposable_database)
     assert len(before) == 2
     assert all(row["principal_due"] == row["installment_due"] == _OLD for row in before)
     with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT * FROM orders WHERE case_no=%s FOR UPDATE", (_CASE,))
-        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (0, 1, 1, 0, 0)
+        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (0, 1, 1, int(adjustment > 0), 0)
         connection.commit()
-    assert _readback(disposable_database) == (before[0], {**before[1], "principal_due": _NEW, "installment_due": _NEW})
+    assert _readback(disposable_database) == (
+        {**before[0], "amount_ntd": _NTD + adjustment},
+        {**before[1], "principal_due": _NEW, "installment_due": _NEW},
+    )
