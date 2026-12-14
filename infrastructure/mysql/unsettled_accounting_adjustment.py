@@ -400,10 +400,14 @@ class MySqlUnsettledAccountingAdjustment:
             elif not general_payroll:
                 return _Plan(UnsettledAdjustmentView("not_needed"))
         member_by_assignment = {member.assignment_identity: member for member in payroll.payroll.assignments}
+        first_establishment = False
         if any(action.action is StaffObligationActionKind.CREATE for action in changed_payroll):
             if not general_payroll:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             potential = lock_service_pay_owners(self.connection, case_no, for_update=lock)
+            first_establishment = not potential and not root_evidence and all(
+                action.action is StaffObligationActionKind.CREATE for action in changed_payroll
+            )
             lineage_conflicts = frozenset(
                 action.obligation_identity
                 for action in changed_payroll if action.action is StaffObligationActionKind.CREATE
@@ -442,15 +446,22 @@ class MySqlUnsettledAccountingAdjustment:
                     or original.handover_corrections_exist
                     or (member is not None and member.staff_id != int(source["staff_id"]))):
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
+        confirmed_split = bool(scheme and scheme["scheme"] == "split")
         try:
             funding = self._plan_installments(
                 cursor, case_no, payroll, changed_payroll, mutability,
-                confirmed_split=bool(scheme and scheme["scheme"] == "split"), lock=lock,
+                confirmed_split=confirmed_split, lock=lock,
             )
         except ValueError as error:
             if str(error) not in _FUNDING_REVIEW_ERRORS:
                 raise
-            return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
+            if not (first_establishment and confirmed_split and self._can_defer_partial_split(case_no)):
+                return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
+            funding = _InstallmentPlan(review=("payroll_funding_requires_review",))
+        if first_establishment and confirmed_split and funding.held_ids and self._can_defer_partial_split(case_no):
+            # A partial split without funding rows cannot produce a bank
+            # export. No prior principal or split can be stranded here.
+            funding = _InstallmentPlan(review=("payroll_funding_requires_review",))
         installment_updates = funding.updates
         review = tuple(dict.fromkeys((*review, *funding.review)))
         if funding.held_ids:
@@ -582,6 +593,15 @@ class MySqlUnsettledAccountingAdjustment:
                 updates.append((identity, different))
         return _InstallmentPlan(tuple(updates), held_ids, review)
 
+    def _can_defer_partial_split(self, case_no: str) -> bool:
+        from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+        handoff = query_subsidy_payable_handoff(self.connection, case_no)
+        # Full subsidy has a distinct unsplit Taishin route. Do not expose
+        # a new payment there as a side effect of deferring partial funding.
+        return (handoff.confirmed and handoff.scheme == "split" and not handoff.full_subsidy
+                and handoff.subsidy_ntd is not None and handoff.subsidy_ntd > 0)
+
     def _historical_plan(self, cursor, order, *, lock):
         case_no = order["case_no"]
         prior_roots = lock_service_pay_owners(self.connection, case_no, for_update=lock)
@@ -642,7 +662,8 @@ class MySqlUnsettledAccountingAdjustment:
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1" + (" FOR UPDATE" if lock else ""), (case_no,),
         )
         scheme = cursor.fetchone()
-        if funding_pending and (not scheme or scheme["scheme"] != "split"):
+        if funding_pending and (not scheme or scheme["scheme"] != "split"
+                                or not self._can_defer_partial_split(case_no)):
             return _Plan(replace(view, reason_code="payroll_funding_requires_review"))
         review = ("payroll_funding_requires_review",) if funding_pending else ()
         fingerprint = fingerprint_payload({
