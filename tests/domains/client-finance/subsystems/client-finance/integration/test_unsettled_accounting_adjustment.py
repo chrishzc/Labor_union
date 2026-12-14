@@ -377,6 +377,27 @@ def test_same_total_handover_shows_original_reduction_and_two_new_payables_in_on
     assert ("commit",) in conn.log
 
 
+def test_formal_historical_handover_holds_cancelled_lineage_without_blocking_other_staff(situation):
+    """PAYROLL-DETAIL-FREEZE-01: preserve the original cancelled lineage and repair independently valid staff."""
+    conn, service = situation
+    _staff_handover_fixture(conn)
+    conn.order["status"] = "歷史訂單－服務完成"
+    conn.scheduling_generation = 8
+    conn.prior_roots = (SimpleNamespace(assignment_id=2, staff_id=2, cancelled=True),)
+    preview = service.query(CASE)
+    assert (preview.status, preview.reason_code) == ("ready", "payroll_backfill_original_obligation_conflict")
+    assert [(row.staff_id, row.action) for row in preview.payroll_rows] == [
+        (1, "adjust_unpaid"), (2, "protected"), (3, "create_missing"),
+    ]
+    assert not conn.changed
+    result = service.apply(CASE, preview.preview_fingerprint, "repair valid roots only", "clerk", "historical-repair")
+    assert result.reason_code == "payroll_backfill_original_obligation_conflict"
+    _, persisted, _ = conn.changed[0]
+    assert [(action.assignment_identity, action.after_amount.amount) for action in persisted.actions] == [
+        ("assignment:1", 67200), ("assignment:3", 2400),
+    ]
+
+
 @pytest.mark.parametrize("reason", ["paid", "cancelled_original", "split", "no_due_date", "case_closed"])
 def test_handover_does_not_create_only_missing_rows_if_original_cannot_be_aligned(situation, reason):
     conn, service = situation

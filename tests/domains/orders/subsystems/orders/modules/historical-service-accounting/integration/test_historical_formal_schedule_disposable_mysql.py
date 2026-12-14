@@ -207,8 +207,10 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
         assert len(schedules) == 1
         assert revisions == ({"revision": 1, "service_days": 30},)
         assert len(days) == 30 and all(not row["is_double_pay"] for row in days)
-        assert {row["staff_id"]: (f"assignment:{row['assignment_id']}", row["amount_due_ntd"]) for row in payables} == {
-            staff_id: (legacy_id, 36000) for staff_id, legacy_id in legacy_ids.items()
+        assert len(payables) == 2
+        assert {row["staff_id"]: (row["assignment_id"], row["amount_due_ntd"]) for row in payables} == {
+            case.staff_id: (case.assignment_id, 36000),
+            second_staff: (formal_ids[second_staff], 36000),
         }
         assert notifications == ()
         with connection.cursor() as cursor:

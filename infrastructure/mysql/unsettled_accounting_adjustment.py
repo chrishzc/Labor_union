@@ -15,7 +15,7 @@ from domains.payroll.installments import (
     PayrollInstallment, allocate_primary_staff_subsidy, confirmed_subsidy_installments, payroll_installments,
 )
 from infrastructure.mysql.accounting_freeze import (
-    classify_staff_obligation_mutability, has_client_manual_override,
+    StaffDetailMutability, classify_staff_obligation_mutability, has_client_manual_override,
     has_settled_subsidy_return,
 )
 from infrastructure.mysql.client_difference_repository import _has_separate_correction
@@ -399,13 +399,32 @@ class MySqlUnsettledAccountingAdjustment:
             if not general_payroll:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             potential = lock_service_pay_owners(self.connection, case_no, for_update=lock)
-            if any(
-                root.assignment_id == int(action.assignment_identity.removeprefix("assignment:"))
-                or (root.cancelled and root.staff_id == member_by_assignment[action.assignment_identity].staff_id)
+            lineage_conflicts = frozenset(
+                action.obligation_identity
                 for action in changed_payroll if action.action is StaffObligationActionKind.CREATE
-                for root in potential
-            ):
-                return _Plan(replace(view, status="blocked", reason_code="payroll_backfill_original_obligation_conflict"))
+                if any(
+                    root.assignment_id == int(action.assignment_identity.removeprefix("assignment:"))
+                    or (root.cancelled and root.staff_id == member_by_assignment[action.assignment_identity].staff_id)
+                    for root in potential
+                )
+            )
+            if lineage_conflicts:
+                reason = "payroll_backfill_original_obligation_conflict"
+                if not historical:
+                    return _Plan(replace(view, status="blocked", reason_code=reason))
+                # An old cancelled or ambiguous obligation cannot be recreated.
+                # A different caregiver with an independently proven owner can.
+                review = (*review, reason)
+                current = {
+                    **mutability.obligations,
+                    **{identity: StaffDetailMutability(reason) for identity in lineage_conflicts},
+                }
+                mutability = replace(mutability, obligations=current)
+                changed_payroll = tuple(a for a in changed_payroll if a.obligation_identity not in lineage_conflicts)
+                view = replace(view, payroll_rows=tuple(
+                    replace(row, action="protected", remaining_after_ntd=None)
+                    if row.obligation_identity in lineage_conflicts else row for row in view.payroll_rows
+                ))
         for action in changed_payroll:
             if action.action is StaffObligationActionKind.CREATE:
                 if action.due_date is None:
