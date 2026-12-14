@@ -91,7 +91,7 @@ def _readback(config):
         return tuple(cursor.fetchall())
 
 
-@pytest.mark.parametrize("adjustment", [0, 500], ids=["dates-only", "approved-unpaid-amount"])
+@pytest.mark.parametrize("adjustment", [0, 500], ids=["dates-only", "stale-manual-installment"])
 def test_bulk_refresh_keeps_manual_rows_and_updates_the_uncontrolled_peer(disposable_database, adjustment):
     _seed_unpaid_pair(disposable_database, adjustment=adjustment)
     before = _readback(disposable_database)
@@ -99,9 +99,9 @@ def test_bulk_refresh_keeps_manual_rows_and_updates_the_uncontrolled_peer(dispos
     assert all(row["principal_due"] == row["installment_due"] == _OLD for row in before)
     with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT * FROM orders WHERE case_no=%s FOR UPDATE", (_CASE,))
-        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (0, 1, 1, int(adjustment > 0), 0)
+        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (0, 1, 1, 0, 0)
         connection.commit()
     assert _readback(disposable_database) == (
-        {**before[0], "amount_ntd": _NTD + adjustment},
+        before[0],
         {**before[1], "principal_due": _NEW, "installment_due": _NEW},
     )

@@ -189,59 +189,43 @@ def _sync_staff_dates(
     cursor: Any, order: Mapping[str, Any], end: date, projected_root_due: date | None,
     *, only_missing: bool, dry_run: bool,
 ) -> tuple[int, int, int]:
-    case_no = order["case_no"]
-    cursor.execute(
-        "SELECT p.obligation_identity,p.due_date,p.status,"
-        f"{staff_payout_evidence_sql('p')} AS paid "
-        "FROM staff_obligations p WHERE p.case_no=%s AND p.direction='payable_to_staff' "
-        "ORDER BY p.obligation_identity FOR UPDATE",
-        (case_no,),
-    )
-    roots = tuple(cursor.fetchall())
-    from infrastructure.mysql.accounting_freeze import (
-        is_staff_payroll_accounting_frozen,
+    from infrastructure.mysql.staff_payable_refresh_writer import (
+        StaffObligationWriter,
+        lock_staff_payable_refresh_roots,
     )
 
-    if (any(row["paid"] for row in roots)
-            or is_staff_payroll_accounting_frozen(cursor, case_no, lock=True)):
-        # Client receipts alone do not freeze payroll dates; staff-side
-        # overrides, frozen holiday totals and payout evidence do.
-        return 0, 0, 0
+    case_no = order["case_no"]
+    roots, mutability = lock_staff_payable_refresh_roots(cursor, case_no)
+    writer = StaffObligationWriter(cursor, mutability)
     client_due = funding_due_date(end, directly_subsidized=False)
     subsidy_due = funding_due_date(end, directly_subsidized=True)
     due = (projected_root_due if projected_root_due is not None and projected_root_due in (client_due, subsidy_due)
            else _formal_staff_date(cursor, order, end))
-    orders = int(_needs_due_date(order["staff_payment_due_date"], due, only_missing=only_missing))
-    if orders and not dry_run:
-        cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (due, case_no))
+    can_move_case_projection = not mutability.root_closed and (
+        not mutability.obligations or any(mutability.decision(row["obligation_identity"]).mutable for row in roots)
+    )
+    orders = int(can_move_case_projection and _needs_due_date(order["staff_payment_due_date"], due,
+                                                               only_missing=only_missing))
     staff = installments = 0
     for root in roots:
-        if root["status"] != "open":
-            continue
         key = root["obligation_identity"]
-        if _needs_due_date(root["due_date"], due, only_missing=only_missing):
-            staff += 1
-            if not dry_run:
-                cursor.execute(
-                    "UPDATE staff_obligations SET due_date=%s WHERE obligation_identity=%s AND status='open'",
-                    (due, key),
-                )
-        cursor.execute(
-            "SELECT funding_kind,due_date FROM staff_obligation_installments "
-            "WHERE obligation_identity=%s AND amount_ntd>0 ORDER BY funding_kind FOR UPDATE",
-            (key,),
-        )
-        for portion in cursor.fetchall():
-            kind = portion["funding_kind"]
-            portion_due = subsidy_due if kind == "subsidy" else client_due
-            if _needs_due_date(portion["due_date"], portion_due, only_missing=only_missing):
-                installments += 1
-                if not dry_run:
-                    cursor.execute(
-                        "UPDATE staff_obligation_installments SET due_date=%s "
-                        "WHERE obligation_identity=%s AND funding_kind=%s",
-                        (portion_due, key, kind),
-                    )
+        if not root["funding_not_held"]:
+            continue
+        principal = mutability.decision(key)
+        root_due = due if principal.mutable and _needs_due_date(
+            root["due_date"], due, only_missing=only_missing,
+        ) else None
+        parts = []
+        for part in mutability.installments.get(key, ()):
+            target = subsidy_due if part.funding_kind == "subsidy" else client_due
+            if (part.decision.mutable and part.amount_ntd > 0
+                    and _needs_due_date(part.due_date, target, only_missing=only_missing)):
+                parts.append((part.amount_ntd, target, part.funding_kind))
+        writer.maintain(root, due_date=root_due, installments=parts, dry_run=dry_run)
+        staff += int(root_due is not None)
+        installments += len(parts)
+    if orders and not dry_run:
+        cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (due, case_no))
     return orders, staff, installments
 
 
