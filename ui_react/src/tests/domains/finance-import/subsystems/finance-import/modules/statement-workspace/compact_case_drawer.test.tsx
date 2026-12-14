@@ -360,7 +360,7 @@ it.each([
   message:'已符合建立正式補助分期條件，可於上方「02 補助方案」重新確認以補建分期。'},
 ])('方案一沒有正式分期時唯讀查明原因：$message',async({message,...preview})=>{
  await omitRefundAccount();
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'split',subsidy_payments:[],
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),accounting_action_hints:actionHints({subsidy_installments_missing:true}),scheme:'split',subsidy_payments:[],
   subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'split',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]}});
  vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'split',plan_version:1,
   subsidy_ntd:12000,total_ntd:30000,payables:[],blocker:null,preview_fingerprint:'b'.repeat(64),...preview});
@@ -392,7 +392,7 @@ it.each([false,true])('方案三補助金額唯讀且無空表（全額免自備
 
 it('方案二尚無正式退款時，顯示唯讀補助金額與待結說明，不顯示空表',async()=>{
  await omitRefundAccount();
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',subsidy_payments:[],
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),accounting_action_hints:actionHints({subsidy_refund_pending:true,subsidy_reconfirmation_required:true}),scheme:'advance',subsidy_payments:[],
   subsidy_plan:{...plan,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]}});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  const section=(await screen.findByText('預估補助給付 NT$ 12,000')).closest('details');
@@ -420,7 +420,7 @@ it('方案二已保存但沒有正式退款時，直接顯示正式預檢的中�
   confirmation_only:false,payables:[],blocker:'客戶實際墊款依據不足，保留既有款項並待確認。',
   preview_fingerprint:'b'.repeat(64),
  });
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',subsidy_ntd:12000,
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),accounting_action_hints:actionHints({subsidy_refund_pending:true,subsidy_reconfirmation_required:true}),scheme:'advance',subsidy_ntd:12000,
   client_items:facts().client_items.filter(row=>row.direction!=='payable'),
   subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]},
  });
@@ -502,19 +502,26 @@ it.each([
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, button:'儲存方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, clientOnlyStaff:true, button:'儲存方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, caseSubsidy:0, button:'儲存方案'},
+ {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, backendAllowsRepair:false, button:'儲存方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:12000, fullSubsidy:true, button:'儲存方案'},
  {scheme:'split', evidenceChanged:true, subsidyInstallmentNtd:12000, fullSubsidy:true, button:'重新確認方案'},
  {scheme:'split', evidenceChanged:false, subsidyInstallmentNtd:null, fullSubsidy:true, button:'確認補建分期'},
 ] as const)('同方案確認依帳務狀態放行 %o',async(scenario)=>{
  const {scheme,evidenceChanged,subsidyInstallmentNtd,button} = scenario;
  const caseSubsidy = scenario.caseSubsidy ?? 12000;
- const missingInstallments = caseSubsidy > (subsidyInstallmentNtd ?? 0);
+ const missingInstallments = !('backendAllowsRepair' in scenario) && caseSubsidy > (subsidyInstallmentNtd ?? 0);
  const base = facts();
  const original = {case_no:caseNo,version:1,events:[{version:1,scheme,actor:'甲',created_at:'2026-12-03T00:00:00Z'}]};
  const saved = {...original,version:2};
  const fingerprint = 'e'.repeat(64);
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
   ...base,
+  accounting_action_hints:actionHints({
+   subsidy_installments_pending:scheme==='split' && missingInstallments,
+   subsidy_installments_missing:scheme==='split' && missingInstallments && (subsidyInstallmentNtd??0)===0,
+   subsidy_confirmation_evidence_changed:evidenceChanged,
+   subsidy_reconfirmation_required:evidenceChanged || (scheme==='split' && missingInstallments),
+  }),
   scheme:evidenceChanged ? 'unknown' : scheme,
   full_subsidy:'fullSubsidy' in scenario && scenario.fullSubsidy,
   scheme_conflict:evidenceChanged,
@@ -689,6 +696,15 @@ it.each(['client_subsidy_return','client_refund'] as const)('正式直退的單�
   expect(await screen.findByLabelText('客戶退款核銷')).toBeVisible();
  }
 });
+
+function actionHints(overrides: Partial<NonNullable<CaseAccounting['accounting_action_hints']>>) {
+ return {
+  subsidy_refund_pending:false, subsidy_installments_pending:false, subsidy_installments_missing:false,
+  subsidy_confirmation_evidence_changed:false,
+  subsidy_reconfirmation_required:false, unpaid_subsidy_refund_ntd:null, payroll_review_required:false,
+  ...overrides,
+ };
+}
 
 function facts():CaseAccounting{return {case_no:caseNo,client_name:'合成客戶',receivable_ntd:30000,received_ntd:20000,payable_ntd:30000,paid_ntd:0,pending_warning_count:0,staff_receivable_ntd:30000,subsidy_ntd:12000,customer_amount_ntd:30000,customer_fully_received:false,scheme:'direct',subsidy_plan:plan,ongoing_completed:false,collection_progress:{stage:'first',sources_complete:true,expected_ntd:15000,received_ntd:14000,remaining_ntd:1000,due_date:'2026-11-01'},client_items:([
  ['deposit',6000,6000,0],['first',15000,14000,1000],['second',9000,0,9000]
@@ -2128,7 +2144,7 @@ it('不關抽屜切換案號不殘留前案已結案狀態',async()=>{
 });
 it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async()=>{
  vi.mocked(financeAccountingClient.query).mockResolvedValue({
-  ...facts(), historical_stages:true, scheme:'waiting', staff_items:[],
+  ...facts(), accounting_action_hints:actionHints({payroll_review_required:true}), historical_stages:true, scheme:'waiting', staff_items:[],
   staff_accounting_availability:[{
    assignment_id:1,staff_id:7,staff_union_no:'E007',party:'合成月嫂甲',obligation_identities:[],status:'not_established',
    estimated_amount_ntd:48000,pending_reasons:['historical_payroll_funding_pending'],
@@ -2157,7 +2173,7 @@ it('有逐人薪資試算時仍無正式應付，逐人顯示應付狀態',async
 });
 it('現行兩位月嫂只建帳一位，03 主動提示並保留已建帳列', async () => {
  const base=facts();
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,historical_stages:false,scheme:'advance',
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,accounting_action_hints:actionHints({payroll_review_required:true}),historical_stages:false,scheme:'advance',
   staff_accounting_availability:[
    {assignment_id:1,staff_id:27,party:'已確認月嫂',obligation_identities:['staff'],status:'formal',pending_reasons:[],estimated_self_pay_date:null,estimated_subsidy_date:null},
    {assignment_id:2,staff_id:22,party:'待建帳月嫂',obligation_identities:[],status:'not_established',pending_reasons:['historical_payroll_obligation_not_established'],estimated_self_pay_date:null,estimated_subsidy_date:null},
@@ -2393,7 +2409,7 @@ it('已知補助未選方案仍顯示，缺項原因由後端提供且未知金�
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
 });
 it('方案二未建立正式退款時，預估只在退款表外顯示',async()=>{
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'advance',
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),accounting_action_hints:actionHints({subsidy_refund_pending:true,subsidy_reconfirmation_required:true}),scheme:'advance',
   subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]},
   client_items:[],subsidy_payments:[{recipient:'client',party:'合成客戶',amount_ntd:12000,due_date:'2027-02-15',source:'estimate'}]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
@@ -2883,7 +2899,7 @@ it('現行方案二保留原退款，從案件提示預檢後才更新未出款�
   due_date:'2027-02-15',obligation_type:'subsidy_return'};
  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({case_no:caseNo,order_status:'訂單完成'} as never);
  const data=facts();
- vi.mocked(financeAccountingClient.query).mockResolvedValue({...data,scheme:'advance',subsidy_ntd:9600,
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...data,accounting_action_hints:actionHints({unpaid_subsidy_refund_ntd:12000,subsidy_reconfirmation_required:true}),scheme:'advance',subsidy_ntd:9600,
   subsidy_plan:original, client_items:[...data.client_items,refund]});
  vi.mocked(financeAccountingClient.previewSubsidyPlan).mockResolvedValue({case_no:caseNo,scheme:'advance',plan_version:1,
   subsidy_ntd:9600,total_ntd:19200,confirmation_only:false,blocker:null,preview_fingerprint:fingerprint,original_unpaid_refund_ntd:12000,

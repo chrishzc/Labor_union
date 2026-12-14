@@ -785,9 +785,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const noSubsidy = data?.subsidy_ntd === 0 && !fullSubsidy
   && !data.scheme_conflict && !data.scheme_pending_reason && !data.subsidy_pending_reason
   && noSubsidyRequired(data.collection_progress);
- const confirmationEvidenceChanged = Boolean(planEvent && (
-  data?.scheme_conflict || data?.scheme_pending_reason
- ));
+ const actionHints = data?.accounting_action_hints;
+ const confirmationEvidenceChanged = actionHints?.subsidy_confirmation_evidence_changed === true;
  const directArrangement = data ? isDirectSubsidyArrangement(data) : false;
  const planConfirmed = Boolean(planEvent) || directArrangement;
  const projection = data?.scheme;
@@ -859,9 +858,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const staffAvailability = data?.staff_accounting_availability ?? [];
  const ongoingReasons = [...new Set(data?.ongoing_blocking_reasons ?? [])];
  const payrollMembersPending = staffAvailability.some(item => item.status === 'not_established');
- const payrollSourcePending = staffAvailability.some(item => item.status === 'needs_review');
  const payrollMismatch = payrollMismatchSource?.caseNo===initialCase && payrollMismatchSource.revision===revision;
- const payrollNeedsReview = !isEstablishedUnserved && (payrollMembersPending || payrollSourcePending || payrollMismatch);
+ const payrollNeedsReview = !isEstablishedUnserved && (actionHints?.payroll_review_required === true || payrollMismatch);
  const payrollCaseHistorical = data?.historical_stages === true;
  const currentAdjustment = adjustmentSource?.caseNo===initialCase && adjustmentSource.revision===revision
   ? adjustmentSource : null;
@@ -899,20 +897,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const subsidyPlanVersion = data?.subsidy_plan?.version ?? 0;
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = !noSubsidy && (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
- const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
-  || orderStatus === '歷史訂單－帳務完成';
- const allocatedSubsidy = staffSubsidyPortions.reduce((sum, {portion}) => sum + portion.amount_ntd, 0);
- const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
-  && hasPositiveSubsidy && allocatedSubsidy < (data?.subsidy_ntd ?? 0);
- const unpaidSubsidyRefund = subsidyRefundItems.length === 1 ? subsidyRefundItems[0] : undefined;
- const unpaidRefundAmount = planEvent?.scheme === 'advance' && serviceCompleted && !data?.historical_stages
-  && data?.subsidy_ntd != null && unpaidSubsidyRefund && !unpaidSubsidyRefund.isSettled
-  && BigInt(unpaidSubsidyRefund.row.actual_ntd) === 0n && unpaidSubsidyRefund.remaining != null
-  && unpaidSubsidyRefund.remaining === BigInt(unpaidSubsidyRefund.row.expected_ntd)
-  && BigInt(unpaidSubsidyRefund.row.expected_ntd) !== BigInt(data.subsidy_ntd) ? unpaidSubsidyRefund.row.expected_ntd : undefined;
- const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending
-  || unpaidRefundAmount != null;
+ const subsidyRefundPending = actionHints?.subsidy_refund_pending === true;
+ const unpaidRefundAmount = actionHints?.unpaid_subsidy_refund_ntd;
+ const reconfirmationRequired = actionHints?.subsidy_reconfirmation_required === true;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1377,7 +1364,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
   {selected === 'split' && staffSubsidyPortions.length === 0 && <section aria-label="補助款轉付月嫂">
     <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>
     <p>尚無正式補助分期明細</p>
-    {(data.subsidy_ntd == null || hasPositiveSubsidy) &&
+    {actionHints?.subsidy_installments_missing &&
       <SubsidyPayablesPending key={`split:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="split"/>}
   </section>}
 

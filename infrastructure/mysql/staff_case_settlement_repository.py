@@ -156,7 +156,7 @@ def query_staff_case_settlement_batch(connection, cases):
         facts[case] = StaffSettlementFacts(
             tuple(_line(line) for line in roots[case]),
             tuple((int(item["id"]), int(item["staff_id"]), ancestry.get(int(item["id"]), ())) for item in work),
-            known, bool(recoveries[case]),
+            known, bool(recoveries[case]), order_status=row.get("status"),
         )
     return facts
 

@@ -22,6 +22,7 @@ class StaffSettlementFacts:
     required_assignments: tuple[tuple[int, int, tuple[int, ...]], ...] = ()
     roster_known: bool = False
     recovery_open: bool = False
+    order_status: str | None = None
 
 
 def staff_settlement_blockers(facts: StaffSettlementFacts) -> tuple[str, ...]:

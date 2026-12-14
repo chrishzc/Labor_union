@@ -411,6 +411,16 @@ class CashByFlowView(_StrictModel):
     RT: int
 
 
+class CaseAccountingActionHintsView(_StrictModel):
+    subsidy_refund_pending: bool
+    subsidy_installments_pending: bool
+    subsidy_installments_missing: bool
+    subsidy_confirmation_evidence_changed: bool
+    subsidy_reconfirmation_required: bool
+    unpaid_subsidy_refund_ntd: ExactNtd | None
+    payroll_review_required: bool
+
+
 class CaseAccountingView(_StrictModel):
     manual_supplement_receipt: ManualSupplementReceiptView | None = None
     case_no: str
@@ -447,6 +457,7 @@ class CaseAccountingView(_StrictModel):
     collection_progress: CollectionProgressView | None = None
     subsidy_plan: CaseSubsidyPlanView | None = None
     bank_memos: list[CaseBankMemoView] = Field(default_factory=list)
+    accounting_action_hints: CaseAccountingActionHintsView | None = None
     subsidy_payments: list[SubsidyPaymentView] = Field(default_factory=list)
     estimated_subsidy_payment_date: str | None = None
     zero_stages: list[Literal["deposit", "first", "second"]] = Field(default_factory=list)
