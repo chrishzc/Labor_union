@@ -1,4 +1,5 @@
 """Formal staff evidence must keep the accounting projection open per caregiver."""
+import json
 import os
 from argparse import Namespace
 from contextlib import closing
@@ -8,6 +9,9 @@ import pymysql
 import pytest
 
 from infrastructure.mysql import mysql_adapter
+from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
+from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
 from infrastructure.mysql.staff_case_settlement_repository import (
     query_staff_case_settlement,
     query_staff_case_settlement_batch,
@@ -80,10 +84,20 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
         for case, paid_a, paid_b in ((cases[0], 19200, 0), (cases[1], 14400, 4800)):
             cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic client','非市民')", (case,))
             cursor.execute(
-                "INSERT INTO orders(case_no,client_id,status,start_date,end_date,actual_start_date,actual_end_date) "
-                "VALUES(%s,%s,'訂單完成','2026-09-01','2026-09-02','2026-09-01','2026-09-02')",
+                "INSERT INTO orders(case_no,client_id,status,start_date,end_date,actual_start_date,actual_end_date,"
+                "service_days,service_hours_per_day,floor_fee) "
+                "VALUES(%s,%s,'訂單完成','2026-09-01','2026-09-02','2026-09-01','2026-09-02',2,8,0)",
                 (case, cursor.lastrowid),
             )
+            rates = {"covered": 1200, "excess": 1200}
+            cursor.execute(
+                "INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) "
+                "VALUES(%s,1,%s,'fixture','fixture',UTC_TIMESTAMP(6))",
+                (case, json.dumps({"identity_name": "非市民", "rule": "non_citizen", "subsidy_hours": 0,
+                                   "daily_subsidy_hours": 0, "client": rates, "payroll": rates})),
+            )
+            cursor.execute("UPDATE orders SET pricing_revision=1,pricing_override_event_id=%s WHERE case_no=%s",
+                           (cursor.lastrowid, case))
             cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter) VALUES(%s,1,1)",
                            (case,))
             cursor.execute(
@@ -104,3 +118,14 @@ def test_mysql_projection_keeps_equal_case_total_and_unpaid_caregiver_open(conne
         assert sum(line.actual_ntd for line in result[case].lines) == 19200
     assert staff_settlement_blockers(result[cases[0]]) == ("staff_payroll_overpayment", "staff_payroll_pending")
     assert staff_settlement_blockers(result[cases[1]]) == ()
+
+    # Read the same posted facts through the production list, drawer and
+    # post-refresh receipt. Missing client sources still prevent case closure.
+    listed = query_case_list_accounting_batch(connection, dict.fromkeys(cases, "訂單完成"))
+    drawer = build_accounting_workspace(connection)
+    refreshed = MySqlOpenAccountingRefreshRepository(connection).read_settlement_states(cases)
+    for state in refreshed:
+        detailed = drawer.query(state.case_no)
+        assert state.ongoing_completed is detailed.ongoing_completed is listed[state.case_no].accounting.ongoing_completed
+        assert state.ongoing_blocking_reasons == detailed.ongoing_blocking_reasons
+        assert state.ongoing_blocking_reasons == listed[state.case_no].accounting.ongoing_blocking_reasons

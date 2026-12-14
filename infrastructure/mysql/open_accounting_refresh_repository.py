@@ -27,6 +27,8 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork, TransactionConnec
 from subsystems.finance_import.open_accounting_refresh import (
     CaseRefreshFailed,
     CaseRefreshResult,
+    CaseSettlementReadFailed,
+    RefreshedCaseSettlement,
 )
 from subsystems.finance_import.accounting_workspace import AccountingConflict
 from subsystems.payroll.rebuild_workflow import PayrollRebuildError
@@ -151,6 +153,33 @@ class MySqlOpenAccountingRefreshRepository:
                 (after, limit),
             )
             return tuple(row["case_no"] for row in cursor.fetchall())
+
+    def read_settlement_states(self, case_nos: tuple[str, ...]) -> tuple[RefreshedCaseSettlement, ...]:
+        from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting_batch
+
+        if not case_nos:
+            return ()
+        try:
+            # Use exactly the list's owner snapshot after the write transactions.
+            with MySqlUnitOfWork(self.connection):
+                with self.connection.cursor() as cursor:
+                    placeholders = ",".join("%s" for _ in case_nos)
+                    cursor.execute(f"SELECT case_no,status FROM orders WHERE case_no IN ({placeholders})", case_nos)
+                    orders = {row["case_no"]: row["status"] for row in cursor.fetchall()}
+                sources = query_case_list_accounting_batch(self.connection, orders)
+        except MySQLError as error:
+            raise CaseSettlementReadFailed from error
+        result = []
+        for case_no in case_nos:
+            source = sources.get(case_no)
+            if source is None or source.accounting_read_failed:
+                result.append(RefreshedCaseSettlement(case_no, None, ("case_list_accounting_unavailable",)))
+                continue
+            accounting = source.accounting
+            result.append(RefreshedCaseSettlement(
+                case_no, accounting.ongoing_completed, accounting.ongoing_blocking_reasons,
+            ))
+        return tuple(result)
 
     def refresh_case(self, case_no: str, *, actor: str) -> CaseRefreshResult:
         try:

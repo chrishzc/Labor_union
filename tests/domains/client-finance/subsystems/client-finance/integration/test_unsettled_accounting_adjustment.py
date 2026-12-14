@@ -557,6 +557,8 @@ def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monk
     repository = refresh.MySqlOpenAccountingRefreshRepository(conn)
     monkeypatch.setattr(repository, "count_root_or_settled", lambda: int(conn.accounting_closed))
     monkeypatch.setattr(repository, "candidates", lambda after, _limit: (CASE,) if not after else ())
+    # This test owns only the write transaction; post-commit projection has its own contract.
+    monkeypatch.setattr(repository, "read_settlement_states", lambda _cases: ())
     result = refresh_open_accounting(repository, actor="bulk-refresh")
     assert result.failed_cases == 0
     assert result.blocked_settlement_cases == ((CASE,) if conflict == "overpaid_client" else ())

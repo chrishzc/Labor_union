@@ -24,6 +24,14 @@ from subsystems.finance_import.open_accounting_refresh import (
 router = APIRouter(prefix="/api/v1/finance", tags=["Finance Accounting"])
 
 
+class RefreshedCaseSettlementView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_no: str
+    ongoing_completed: bool | None
+    ongoing_blocking_reasons: tuple[str, ...]
+
+
 class OpenAccountingRefreshView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -45,6 +53,8 @@ class OpenAccountingRefreshView(BaseModel):
     created_subsidy_refunds: NonNegativeInt = 0
     retired_subsidy_installments: NonNegativeInt = 0
     created_subsidy_coverage_receipts: NonNegativeInt = 0
+    settlement_states: tuple[RefreshedCaseSettlementView, ...] = ()
+    settlement_states_omitted: NonNegativeInt = 0
 
 
 def get_open_accounting_refresh_repository() -> Iterator[OpenAccountingRefreshPort]:
