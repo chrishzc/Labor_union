@@ -1923,11 +1923,8 @@ def test_reconciled_subsidy_payout_and_receipt_in_both_orders(connection, tmp_pa
     'refresh-no-government', 'historical-refresh-no-government',
     'legacy-one-payout-clears-two-stages', 'multi-payout-lineage-ambiguous',
 ])
-def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, last_source, multi_stage, ambiguous, historical):
+def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, monkeypatch, last_source, multi_stage, ambiguous, historical):
     """22A split: original self-pay plus verified subsidy payout can settle without government cash."""
-    import hashlib
-    import json
-
     from domains.government_subsidy.period_reconciliation import SubsidyPeriod, SubsidyPeriodLine
     from infrastructure.mysql.client_receipt_reconciliation_repository import (
         ClientReceiptMySqlUnitOfWork, MySqlClientReceiptReconciliationRepository,
@@ -2085,7 +2082,25 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         seed_split_plan()
         if ambiguous:
             assert "subsidy_coverage_stage_ambiguous" in read_case_response().json()["data"]["accounting_pending_reasons"]
-        apply_government_entry()
+        if ambiguous:
+            apply_government_entry()
+        else:
+            # Seed the prior writer's source semantics before INSERT. Do not
+            # modify an immutable receipt or disable the database guard.
+            from infrastructure.mysql import client_subsidy_obligation_writer as writer
+
+            original_plan = writer._plan_verified_coverage
+
+            def with_legacy_government(case_no, rows, balances, total, subsidy, cash, modern_id, payouts, applied):
+                assert case_no == case and modern_id is None
+                with connection.cursor() as q:
+                    q.execute("SELECT receipt_id FROM government_subsidy_period_members WHERE case_no=%s", (case,))
+                    legacy_reference = int(q.fetchone()["receipt_id"])
+                return original_plan(case_no, rows, balances, total, subsidy, cash, legacy_reference, payouts, applied)
+
+            with monkeypatch.context() as fixture:
+                fixture.setattr(writer, "_plan_verified_coverage", with_legacy_government)
+                apply_government_entry()
     elif last_source == 'refresh':
         from infrastructure.mysql.mysql_adapter import DB_CONFIG
         from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
@@ -2145,7 +2160,7 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
             output.write_text(response.text, encoding="utf-8")
         return
     assert len(receipts) == 1
-    assert receipts[0].payload.government_period_receipt_id is None
+    assert receipts[0].payload.government_period_receipt_id == (government_id if multi_stage else None)
     expected_targets = {target: 6000, case + ':second': 6000} if multi_stage else {target: 12000}
     assert {row.obligation_identity: row.amount_ntd for row in receipts[0].payload.targets} == expected_targets
 
@@ -2195,14 +2210,8 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
     if multi_stage:
         from subsystems.government_subsidy.period_reconciliation import PeriodReconciliationApplication
 
-        # Install the exact prior-release JSON representation as a fixture. The
-        # newly minted receipt above must not have this legacy government key.
-        assert MySqlClientSubsidyCoverageReceipts(connection).list_active_for_source(
-            case, source_kind='government_receipt', source_id=government_id,
-        ) == ()
-        legacy = _plant_old_government_coverage_reference(connection, case, receipts[0].id, government_id)
-        assert legacy.payload.government_period_receipt_id == government_id
-        assert read_case_response().json()["data"]["ongoing_completed"] is True
+        legacy = receipts[0]
+        assert type(legacy.payload.government_period_receipt_id) is int
         assert MySqlClientSubsidyCoverageReceipts(connection).list_active_for_source(
             case, source_kind='government_receipt', source_id=government_id,
         ) == (legacy,)
@@ -2227,28 +2236,6 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, l
         assert old_original == legacy
         assert old_reversal.payload.reversal.original_receipt_id == legacy.id
         assert old_reversal.payload.government_period_receipt_id == government_id
-
-
-
-def _plant_old_government_coverage_reference(connection, case, receipt_id, government_id):
-    import hashlib
-    import json
-
-    from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
-
-    assert isinstance(government_id, int) and government_id > 0
-    with connection.cursor() as q:
-        q.execute("SELECT result_snapshot FROM client_finance_apply_receipts WHERE id=%s", (receipt_id,))
-        snapshot = json.loads(q.fetchone()["result_snapshot"])
-        snapshot["government_period_receipt_id"] = government_id
-        prior = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        q.execute(
-            "UPDATE client_finance_apply_receipts SET result_snapshot=%s,command_fingerprint=%s "
-            "WHERE case_no=%s AND id=%s", (prior, hashlib.sha256(prior.encode()).hexdigest(), case, receipt_id),
-        )
-    connection.commit()
-    receipt, = MySqlClientSubsidyCoverageReceipts(connection).list_for_case(case).receipts
-    return receipt
 
 
 def _coverage_case_on_ongoing_list(connection, case):
