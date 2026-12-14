@@ -19,32 +19,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
-    name: Historical accounting Python and MySQL
+  contracts:
+    name: Historical accounting non-DB contracts
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    services:
-      mysql:
-        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
-        env:
-          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
-          MYSQL_ROOT_HOST: "%"
-        ports: ["127.0.0.1:3307:3306"]
-        options: >-
-          --health-cmd="mysqladmin ping --silent"
-          --health-interval=10s --health-timeout=5s --health-retries=10
+    timeout-minutes: 15
     env:
       APP_ENV: development
       ACCESS_CONTROL_PROFILE: local_auth
       ENABLE_ADMIN_AUTH: "true"
-      DB_HOST: 127.0.0.1
-      DB_PORT: "3307"
-      DB_USER: root
-      DB_PASSWORD: ""
-      DB_SSL_MODE: disabled
-      DB_DATABASE: lu_test_historical_${{ github.run_id }}_${{ github.run_attempt }}
-      PRICING_MYSQL: "1"
-      HISTORICAL_ACCOUNTING_CONTRACT_PATH: scratch/historical-accounting-drawer/api-contract.json
     steps:
       - uses: actions/checkout@v6
         with:
@@ -104,6 +86,173 @@ jobs:
           tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_difference_resolution.py
           tests/domains/client-finance/subsystems/client-finance/modules/receipt-reconciliation/unit/test_subsidy_funded_settlement.py
           tests/domains/orders/subsystems/orders/modules/order-terms/contract/test_incomplete_order_terms.py
+          tests/domains/government-subsidy/subsystems/government-subsidy/modules/reconciliation-register-query/test_subsidy_reconciliation_register.py
+      - name: Check Python types and lint at the affected boundaries
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        env:
+          FINANCE_TYPE_BASE_SHA: ${{ inputs.type_base_sha || github.event.pull_request.base.sha || 'HEAD^' }}
+        run: |
+          ruff check --select E9,F63,F7,F82 domains/client_finance/subsidy_coverage.py infrastructure/mysql/client_payments_query_repository.py infrastructure/mysql/case_staff_accounting_repository.py infrastructure/mysql/staff_payout_repository.py infrastructure/mysql/subsidy_confirmation_repository.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/finance_import/accounting_workspace.py subsystems/finance_import/query.py api/schemas/finance_import.py api/dependencies/finance_import.py api/routes/finance_statement_workspace.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/finance_import_owning_domain_composite.py infrastructure/mysql/accounts_payable_export_sources.py infrastructure/mysql/payroll_rebuild_repository.py infrastructure/mysql/finance_import_repository.py infrastructure/mysql/historical_staff_payout_repository.py subsystems/orders/historical_adoption_workflow.py \
+            infrastructure/mysql/accounting_workspace_repository.py \
+            tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py \
+            tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py
+          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py \
+            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py
+          python - <<'PY'
+          import ast
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+
+          files = (
+              'subsystems/finance_import/query.py',
+              'infrastructure/mysql/subsidy_confirmation_repository.py',
+              'infrastructure/mysql/staff_payout_repository.py',
+              'api/dependencies/finance_import.py',
+              'api/schemas/finance_import.py',
+              'infrastructure/mysql/accounting_workspace_repository.py',
+              'tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py',
+              'tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py',
+              'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py',
+          )
+          candidate = Path.cwd().resolve()
+          temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+          base = temporary / 'finance-type-base'
+          checker = shutil.which('pyright')
+          if checker is None:
+              raise SystemExit('Installed Pyright executable is missing')
+
+          def diagnostics(root: Path, label: str) -> Counter[tuple[str, str, str, str, str]]:
+              result = subprocess.run(
+                  [checker, '--outputjson', *files], cwd=root,
+                  capture_output=True, text=True, check=False,
+              )
+              (temporary / f'finance-type-{label}.json').write_text(result.stdout, encoding='utf-8')
+              (temporary / f'finance-type-{label}.stderr').write_text(result.stderr, encoding='utf-8')
+              if result.returncode not in (0, 1) or 'fatal' in result.stderr.lower():
+                  raise RuntimeError(f'{label}: Pyright failed ({result.returncode}): {result.stderr}')
+              report = json.loads(result.stdout)
+              summary = report['summary']
+              entries = report['generalDiagnostics']
+              if (not isinstance(entries, list)
+                      or not isinstance(summary['filesAnalyzed'], int)
+                      or summary['filesAnalyzed'] < len(files)
+                      or summary['errorCount'] != sum(item['severity'] == 'error' for item in entries)
+                      or result.returncode != int(summary['errorCount'] > 0)):
+                  raise RuntimeError(f'{label}: incomplete or inconsistent Pyright output')
+              owners: dict[str, list[tuple[int, int, str]]] = {}
+              for relative in files:
+                  source = (root / relative).read_text(encoding='utf-8')
+                  spans: list[tuple[int, int, str]] = []
+
+                  def visit(node: ast.AST, names: tuple[str, ...] = ()) -> None:
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                          names = (*names, node.name)
+                          start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+                          if node.end_lineno is None:
+                              raise RuntimeError(f'{label}: missing AST range in {relative}')
+                          spans.append((start, node.end_lineno, '.'.join(names)))
+                      for child in ast.iter_child_nodes(node):
+                          visit(child, names)
+
+                  visit(ast.parse(source, filename=relative))
+                  owners[relative] = spans
+              counts: Counter[tuple[str, str, str, str, str]] = Counter()
+              for item in entries:
+                  relative = Path(item['file']).resolve().relative_to(root).as_posix()
+                  if relative not in owners:
+                      raise RuntimeError(f'{label}: unexpected diagnostic file {relative}')
+                  line = item['range']['start']['line'] + 1
+                  matches = [span for span in owners[relative] if span[0] <= line <= span[1]]
+                  owner = min(matches, key=lambda span: span[1] - span[0])[2] if matches else '<module>'
+                  severity = item['severity']
+                  message = item['message']
+                  rule = item.get('rule', '')
+                  if severity not in {'error', 'warning', 'information'} or not isinstance(message, str) or not isinstance(rule, str):
+                      raise RuntimeError(f'{label}: malformed Pyright diagnostic')
+                  counts[(relative, owner, rule, message, severity)] += 1
+              print(f'{label}: {summary["filesAnalyzed"]} files analyzed, {summary["errorCount"]} errors')
+              return counts
+
+          subprocess.run(
+              ['git', 'worktree', 'add', '--detach', str(base), os.environ['FINANCE_TYPE_BASE_SHA']],
+              cwd=candidate, check=True,
+          )
+          try:
+              baseline = diagnostics(base, 'base')
+              current = diagnostics(candidate, 'candidate')
+              added = current - baseline
+              removed = baseline - current
+              new_errors = sum(count for key, count in added.items() if key[-1] == 'error')
+              removed_errors = sum(count for key, count in removed.items() if key[-1] == 'error')
+              print(f'Additional {len(files)}-file scope: {new_errors} new errors, {removed_errors} removed errors')
+              for (relative, owner, rule, message, severity), count in sorted(added.items()):
+                  print(f'{relative}::{owner}: {severity} [{rule}] ({count} new): {message}')
+              if new_errors:
+                  raise SystemExit(f'New Pyright errors in the additional {len(files)}-file scope')
+          finally:
+              subprocess.run(['git', 'worktree', 'remove', str(base)], cwd=candidate, check=True)
+          PY
+      - name: Check completed historical correction boundaries
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
+          pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
+      - name: Check the owning specification and whitespace
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          python scripts/validate_spec_hygiene.py
+          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22B_帳務差額處置與工作台UI正式規格.md
+          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
+          git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
+
+  changes:
+    uses: ./.github/workflows/database-change-scope.yml
+
+  backend:
+    name: Historical accounting Python and MySQL
+    needs: changes
+    if: needs.changes.outputs.database == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_HOST: "%"
+        ports: ["127.0.0.1:3307:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      APP_ENV: development
+      ACCESS_CONTROL_PROFILE: local_auth
+      ENABLE_ADMIN_AUTH: "true"
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3307"
+      DB_USER: root
+      DB_PASSWORD: ""
+      DB_SSL_MODE: disabled
+      DB_DATABASE: lu_test_historical_${{ github.run_id }}_${{ github.run_attempt }}
+      PRICING_MYSQL: "1"
+      HISTORICAL_ACCOUNTING_CONTRACT_PATH: scratch/historical-accounting-drawer/api-contract.json
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install declared test dependencies
+        id: dependencies
+        run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 ruff pyright
       - name: Verify isolated MySQL query to accounting API and read-only snapshots
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
@@ -417,130 +566,6 @@ jobs:
                               database=database, confirm_database=database))
           PYSETUP
           python -m pytest -vv tests/domains/finance-import/subsystems/finance-import/integration/test_subsidy_confirmation_mysql.py::test_sinopac_underpayment_preserves_unsplit_payable
-      - name: Check Python types and lint at the affected boundaries
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        env:
-          FINANCE_TYPE_BASE_SHA: ${{ inputs.type_base_sha || github.event.pull_request.base.sha || 'HEAD^' }}
-        run: |
-          ruff check --select E9,F63,F7,F82 domains/client_finance/subsidy_coverage.py infrastructure/mysql/client_payments_query_repository.py infrastructure/mysql/case_staff_accounting_repository.py infrastructure/mysql/staff_payout_repository.py infrastructure/mysql/subsidy_confirmation_repository.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/finance_import/accounting_workspace.py subsystems/finance_import/query.py api/schemas/finance_import.py api/dependencies/finance_import.py api/routes/finance_statement_workspace.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/finance_import_owning_domain_composite.py infrastructure/mysql/accounts_payable_export_sources.py infrastructure/mysql/payroll_rebuild_repository.py infrastructure/mysql/finance_import_repository.py infrastructure/mysql/historical_staff_payout_repository.py subsystems/orders/historical_adoption_workflow.py \
-            infrastructure/mysql/accounting_workspace_repository.py \
-            tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py \
-            tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py
-          pyright domains/client_finance/subsidy_coverage.py subsystems/client_finance/case_accounting_query.py subsystems/staff_payables/case_accounting_query.py subsystems/payroll/historical_baseline_obligation_sync.py infrastructure/mysql/accounts_payable_export_sources.py \
-            tests/domains/staff-payables/subsystems/staff-payables/integration/test_accounts_payable_export_disposable_mysql.py
-          python - <<'PY'
-          import ast
-          from collections import Counter
-          import json
-          import os
-          from pathlib import Path
-          import shutil
-          import subprocess
-
-          files = (
-              'subsystems/finance_import/query.py',
-              'infrastructure/mysql/subsidy_confirmation_repository.py',
-              'infrastructure/mysql/staff_payout_repository.py',
-              'api/dependencies/finance_import.py',
-              'api/schemas/finance_import.py',
-              'infrastructure/mysql/accounting_workspace_repository.py',
-              'tests/domains/payroll/subsystems/payroll/modules/historical-service-accounting/unit/test_historical_baseline_obligation_sync.py',
-              'tests/domains/staff-payables/subsystems/staff-payables/integration/test_historical_payroll_reconciliation_decoupling_mysql.py',
-              'tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py',
-          )
-          candidate = Path.cwd().resolve()
-          temporary = Path(os.environ['RUNNER_TEMP']).resolve()
-          base = temporary / 'finance-type-base'
-          checker = shutil.which('pyright')
-          if checker is None:
-              raise SystemExit('Installed Pyright executable is missing')
-
-          def diagnostics(root: Path, label: str) -> Counter[tuple[str, str, str, str, str]]:
-              result = subprocess.run(
-                  [checker, '--outputjson', *files], cwd=root,
-                  capture_output=True, text=True, check=False,
-              )
-              (temporary / f'finance-type-{label}.json').write_text(result.stdout, encoding='utf-8')
-              (temporary / f'finance-type-{label}.stderr').write_text(result.stderr, encoding='utf-8')
-              if result.returncode not in (0, 1) or 'fatal' in result.stderr.lower():
-                  raise RuntimeError(f'{label}: Pyright failed ({result.returncode}): {result.stderr}')
-              report = json.loads(result.stdout)
-              summary = report['summary']
-              entries = report['generalDiagnostics']
-              if (not isinstance(entries, list)
-                      or not isinstance(summary['filesAnalyzed'], int)
-                      or summary['filesAnalyzed'] < len(files)
-                      or summary['errorCount'] != sum(item['severity'] == 'error' for item in entries)
-                      or result.returncode != int(summary['errorCount'] > 0)):
-                  raise RuntimeError(f'{label}: incomplete or inconsistent Pyright output')
-              owners: dict[str, list[tuple[int, int, str]]] = {}
-              for relative in files:
-                  source = (root / relative).read_text(encoding='utf-8')
-                  spans: list[tuple[int, int, str]] = []
-
-                  def visit(node: ast.AST, names: tuple[str, ...] = ()) -> None:
-                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                          names = (*names, node.name)
-                          start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
-                          if node.end_lineno is None:
-                              raise RuntimeError(f'{label}: missing AST range in {relative}')
-                          spans.append((start, node.end_lineno, '.'.join(names)))
-                      for child in ast.iter_child_nodes(node):
-                          visit(child, names)
-
-                  visit(ast.parse(source, filename=relative))
-                  owners[relative] = spans
-              counts: Counter[tuple[str, str, str, str, str]] = Counter()
-              for item in entries:
-                  relative = Path(item['file']).resolve().relative_to(root).as_posix()
-                  if relative not in owners:
-                      raise RuntimeError(f'{label}: unexpected diagnostic file {relative}')
-                  line = item['range']['start']['line'] + 1
-                  matches = [span for span in owners[relative] if span[0] <= line <= span[1]]
-                  owner = min(matches, key=lambda span: span[1] - span[0])[2] if matches else '<module>'
-                  severity = item['severity']
-                  message = item['message']
-                  rule = item.get('rule', '')
-                  if severity not in {'error', 'warning', 'information'} or not isinstance(message, str) or not isinstance(rule, str):
-                      raise RuntimeError(f'{label}: malformed Pyright diagnostic')
-                  counts[(relative, owner, rule, message, severity)] += 1
-              print(f'{label}: {summary["filesAnalyzed"]} files analyzed, {summary["errorCount"]} errors')
-              return counts
-
-          subprocess.run(
-              ['git', 'worktree', 'add', '--detach', str(base), os.environ['FINANCE_TYPE_BASE_SHA']],
-              cwd=candidate, check=True,
-          )
-          try:
-              baseline = diagnostics(base, 'base')
-              current = diagnostics(candidate, 'candidate')
-              added = current - baseline
-              removed = baseline - current
-              new_errors = sum(count for key, count in added.items() if key[-1] == 'error')
-              removed_errors = sum(count for key, count in removed.items() if key[-1] == 'error')
-              print(f'Additional {len(files)}-file scope: {new_errors} new errors, {removed_errors} removed errors')
-              for (relative, owner, rule, message, severity), count in sorted(added.items()):
-                  print(f'{relative}::{owner}: {severity} [{rule}] ({count} new): {message}')
-              if new_errors:
-                  raise SystemExit(f'New Pyright errors in the additional {len(files)}-file scope')
-          finally:
-              subprocess.run(['git', 'worktree', 'remove', str(base)], cwd=candidate, check=True)
-          PY
-      - name: Check completed historical correction boundaries
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          ruff check --select E9,F63,F7,F82 domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py infrastructure/mysql/beclass_correction_repository.py infrastructure/mysql/beclass_financial_sync.py infrastructure/mysql/historical_service_accounting_repository.py infrastructure/mysql/pricing_configuration_repository.py api/routes/client_registry.py api/routes/historical_service_accounting.py api/routes/accounting_pricing.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-          pyright domains/orders/historical_service_accounting.py domains/payroll/historical_calculation.py domains/client_finance/historical_obligation_calculation.py subsystems/case_import/beclass_correction_workflow.py subsystems/orders/historical_service_accounting_workflow.py subsystems/client_finance/pricing_configuration.py api/schemas/client_registry.py api/schemas/historical_service_accounting.py api/schemas/accounting_pricing.py
-      - name: Check the owning specification and whitespace
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          python scripts/validate_spec_hygiene.py
-          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22B_帳務差額處置與工作台UI正式規格.md
-          python scripts/validate_spec_hygiene.py --path .arch-map/requirements/22_銀行流水匯入與帳務異常處理正式規格.md
-          git diff --check ${{ github.event.pull_request.base.sha || 'HEAD^' }} HEAD
-
   frontend:
     name: Historical accounting React
     runs-on: ubuntu-latest

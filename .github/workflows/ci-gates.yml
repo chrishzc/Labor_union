@@ -1,0 +1,60 @@
+name: Drop-in CI gates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  invariants-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt pytest httpx2==2.10.0
+      - run: python -m pytest -vv --strict-markers tests/ci_gates/invariants
+
+  changes:
+    uses: ./.github/workflows/database-change-scope.yml
+
+  mysql-contracts-gate:
+    needs: changes
+    if: needs.changes.outputs.database == 'true' && needs.changes.outputs.mysql_contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_ROOT_HOST: '%'
+        ports: ['127.0.0.1:3307:3306']
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      APP_ENV: test
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3307'
+      DB_USER: root
+      DB_PASSWORD: ''
+      DB_DATABASE: lu_test_ci_gates_${{ github.run_id }}_${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt pytest httpx2==2.10.0
+      - run: python -m pytest -vv --strict-markers tests/ci_gates/mysql_contracts
