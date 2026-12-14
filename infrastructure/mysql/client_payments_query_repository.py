@@ -901,7 +901,9 @@ def query_case_accounting(
     for row in (*overages, *refund_overages):
         identity = row["receivable_obligation_identity"]
         sums[identity] = sums.get(identity, 0) + int(row["overage_amount_ntd"])
-    from domains.client_finance.obligation_balance_projection import BalanceReconciliationNeeded, ObligationBalanceFacts
+    from domains.client_finance.obligation_balance_projection import (
+        BalanceReconciliationNeeded, ObligationBalanceFacts, effective_obligation_nominal_ntd,
+    )
     from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
     from infrastructure.mysql.client_subsidy_obligation_balance import load_case_obligation_balances
     from shared_kernel.money import MoneyNTD
@@ -934,9 +936,11 @@ def query_case_accounting(
         # date-only owner events. Nominal amount is remaining plus effective
         # allocated cash; explicit surplus is displayed only in actual cash.
         recognized = int(row.get('recognized_ntd') or 0)
-        expected = int(row["amount_due_ntd"]) + allocated.get(identity, 0) + recognized
-        if row['status']=='settled':
-            expected = max(expected,int(row['after_amount_ntd']))
+        expected = effective_obligation_nominal_ntd(
+            remaining_ntd=int(row["amount_due_ntd"]), allocated_cash_ntd=allocated.get(identity, 0),
+            noncash_ntd=recognized, last_event_amount_ntd=int(row["after_amount_ntd"]),
+            settled=row["status"] == "settled",
+        )
         coverage_balance = covered.get(identity)
         coverage = 0
         if coverage_balance is not None:

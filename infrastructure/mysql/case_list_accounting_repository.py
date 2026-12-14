@@ -15,6 +15,7 @@ from domains.client_finance.obligation_balance_projection import (
     BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts, ReconciliationReason,
 )
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
+from domains.client_finance.obligation_balance_projection import effective_obligation_nominal_ntd
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
 from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL, valid_allocation_entry_sql
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
@@ -321,9 +322,11 @@ def _assemble_client_items(
     covered = {item.facts.identity: item for item in balances if not item.subsidy_coverage.is_zero}
     items: list[ClientAccountingItem] = []
     for row in rows:
-        expected = row.amount_due_ntd + row.allocated_ntd + row.recognized_ntd
-        if row.status == "settled":
-            expected = max(expected, row.after_amount_ntd)
+        expected = effective_obligation_nominal_ntd(
+            remaining_ntd=row.amount_due_ntd, allocated_cash_ntd=row.allocated_ntd,
+            noncash_ntd=row.recognized_ntd, last_event_amount_ntd=row.after_amount_ntd,
+            settled=row.status == "settled",
+        )
         coverage = covered.get(row.obligation_identity)
         if coverage is not None:
             if coverage.due.amount != row.amount_due_ntd or coverage.settled != (row.status == "settled"):
