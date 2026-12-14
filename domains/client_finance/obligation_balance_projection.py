@@ -192,3 +192,12 @@ def project_customer_subsidy_collection(
             row.identity, row.nominal_ntd - row.formally_covered_ntd - projected, row.remaining_ntd - projected,
         )
     return tuple(by_identity[row.identity] for row in stages)
+
+
+def effective_obligation_nominal_ntd(
+    *, remaining_ntd: int, allocated_cash_ntd: int, noncash_ntd: int,
+    last_event_amount_ntd: int, settled: bool,
+) -> int:
+    """Reconstruct nominal principal without counting unallocated cash or subsidy twice."""
+    nominal = remaining_ntd + allocated_cash_ntd + noncash_ntd
+    return max(nominal, last_event_amount_ntd) if settled else nominal
