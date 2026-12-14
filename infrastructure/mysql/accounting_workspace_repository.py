@@ -66,11 +66,12 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
 
 
 def query_reconciled_subsidy_evidence(
-    connection, case_no: str, *, for_update: bool = False,
+    connection, case_no: str, *, for_update: bool = False, include_government: bool = True,
+    nowait: bool = False,
 ) -> ReconciledSubsidyEvidence:
     from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
 
-    lock = ' FOR UPDATE' if for_update else ''
+    lock = (' FOR UPDATE NOWAIT' if nowait else ' FOR UPDATE') if for_update else ''
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT e.id,e.amount_ntd,e.finance_import_row_id,e.entry_type,"
@@ -89,38 +90,41 @@ def query_reconciled_subsidy_evidence(
         )
         ledger = cursor.fetchall()
         cursor.execute(
-            "SELECT DISTINCT e.id,e.finance_import_row_id FROM staff_obligations o "
+            "SELECT DISTINCT e.id,e.finance_import_row_id,l.id AS allocation_id,l.allocated_amount_ntd,"
+            "b.reconciliation_status, EXISTS (SELECT 1 FROM staff_obligation_installments i "
+            "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') AS has_subsidy_installment "
+            "FROM staff_obligations o "
             "JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
             "JOIN staff_payout_events e ON e.id=l.payout_event_id AND e.staff_id=o.staff_id "
             "JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
             "WHERE o.case_no=%s AND e.event_type='payout' "
             "AND b.format_id='taishin' AND b.direction='outgoing' "
             "AND COALESCE(b.summary,'')<>'人工補登' "
-            "AND EXISTS (SELECT 1 FROM staff_obligation_installments i "
-            "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') "
             "AND NOT EXISTS (SELECT 1 FROM staff_payout_events r WHERE r.reversal_of_event_id=e.id "
             "AND r.event_type IN ('return','reversal')) ORDER BY e.id" + lock, (case_no,),
         )
         staff = tuple(cursor.fetchall())
-        cursor.execute(
-            "SELECT e.id FROM government_subsidy_period_members m "
-            "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
-            "WHERE m.case_no=%s AND e.reversal_of_id IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id) "
-            "LIMIT 1" + lock, (case_no,),
-        )
-        government_received = cursor.fetchone() is not None
-        if not government_received:
+        government_received = False
+        if include_government:
             cursor.execute(
-                "SELECT i.id FROM government_subsidy_transactions t "
-                "JOIN government_subsidy_allocations a ON a.transaction_id=t.id "
-                "JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id "
-                "WHERE i.case_no=%s AND t.transaction_status='succeeded' "
-                "AND a.allocation_type IN ('receipt','reversal') "
-                "GROUP BY i.id HAVING SUM(CASE WHEN a.allocation_type='receipt' "
-                "THEN a.allocated_amount ELSE -a.allocated_amount END)>0 LIMIT 1" + lock, (case_no,),
+                "SELECT e.id FROM government_subsidy_period_members m "
+                "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
+                "WHERE m.case_no=%s AND e.reversal_of_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id) "
+                "LIMIT 1" + lock, (case_no,),
             )
             government_received = cursor.fetchone() is not None
+            if not government_received:
+                cursor.execute(
+                    "SELECT i.id FROM government_subsidy_transactions t "
+                    "JOIN government_subsidy_allocations a ON a.transaction_id=t.id "
+                    "JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id "
+                    "WHERE i.case_no=%s AND t.transaction_status='succeeded' "
+                    "AND a.allocation_type IN ('receipt','reversal') "
+                    "GROUP BY i.id HAVING SUM(CASE WHEN a.allocation_type='receipt' "
+                    "THEN a.allocated_amount ELSE -a.allocated_amount END)>0 LIMIT 1" + lock, (case_no,),
+                )
+                government_received = cursor.fetchone() is not None
 
         entries = {}
         reversed_amounts: dict[int, int] = {}
@@ -130,7 +134,8 @@ def query_reconciled_subsidy_evidence(
             reversed_amounts[identity] = reversed_amounts.get(identity, 0) + int(row['reversed_ntd'] or 0)
         receipts = []
         refunds = []
-        staff_payouts = [f"bank:{item['finance_import_row_id']}" for item in staff]
+        staff_payouts = [f"bank:{item['finance_import_row_id']}" for item in staff
+                         if item.get("has_subsidy_installment", True)]
         bank_ids = {int(item['finance_import_row_id']) for item in staff}
         ambiguous = False
         for identity, row in entries.items():
@@ -168,9 +173,16 @@ def query_reconciled_subsidy_evidence(
             ambiguous |= cursor.fetchone() is not None
     return ReconciledSubsidyEvidence(
         tuple(receipts), tuple(dict.fromkeys(staff_payouts)), tuple(dict.fromkeys(refunds)),
-        government_received, ambiguous,
+        government_received, ambiguous, _staff_subsidy_paid_amount(staff),
     )
 
+
+
+def _staff_subsidy_paid_amount(rows) -> int | None:
+    amounts = tuple(row.get("allocated_amount_ntd") for row in rows if row.get("reconciliation_status") != "excluded")
+    return sum(amount for amount in amounts if amount is not None) if (
+        amounts and all(amount is not None and amount > 0 for amount in amounts)
+    ) else None
 
 def query_case_bank_memos(connection, case_no):
     """Read original Taishin notes under the canonical case account; no cash inference."""

@@ -73,7 +73,7 @@ def test_production_route_requires_finance_write_permission_and_returns_no_store
             "updated_order_due_dates": 1, "updated_staff_obligations": 2, "updated_installments": 2,
             "updated_refunds": 1, "failed_cases": 1,
             "rebalanced_installments": 0, "synced_projections": 0, "blocked_settlement_cases": [],
-            "recomputed_principal_cases": 0, "created_subsidy_refunds": 0, "retired_subsidy_installments": 0,
+            "recomputed_principal_cases": 0, "created_subsidy_refunds": 0, "retired_subsidy_installments": 0, "created_subsidy_coverage_receipts": 0,
         }
         assert repo.calls == [(case, "planner") for case in "ABCD"]
 

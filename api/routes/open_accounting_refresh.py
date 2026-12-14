@@ -44,6 +44,7 @@ class OpenAccountingRefreshView(BaseModel):
     recomputed_principal_cases: NonNegativeInt = 0
     created_subsidy_refunds: NonNegativeInt = 0
     retired_subsidy_installments: NonNegativeInt = 0
+    created_subsidy_coverage_receipts: NonNegativeInt = 0
 
 
 def get_open_accounting_refresh_repository() -> Iterator[OpenAccountingRefreshPort]:
