@@ -21,6 +21,9 @@ function adjustmentReason(code: string | null): string {
   if (code === 'payroll_entitlement_mismatch') {
     return '排班與月嫂薪資立帳不同步。請核對整案月嫂的應付增減後，再確認更正。';
   }
+  if (code === 'payroll_frozen_difference_requires_review') {
+    return '部分月嫂明細已核銷或經人工鎖定。這些明細的差額須另行核對，其他未核銷明細仍可更正。';
+  }
   if (code === 'historical_payroll_source_requires_review') {
     return '歷史案件缺少可驗證的排班、採納或計價來源。請先到歷史案件帳務補齊來源，不會據此補建應付。';
   }
@@ -156,7 +159,7 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
 
   useEffect(() => {
     const payrollMismatch = !!summary && summary.status !== 'not_needed' && (
-      ['payroll_entitlement_mismatch', 'historical_payroll_source_requires_review', 'payroll_funding_requires_review'].includes(summary.reason_code ?? '')
+      ['payroll_entitlement_mismatch', 'payroll_frozen_difference_requires_review', 'historical_payroll_source_requires_review', 'payroll_funding_requires_review'].includes(summary.reason_code ?? '')
       || summary.payroll_rows.some(row => row.action === 'create_missing' || row.before_ntd !== row.after_ntd)
     );
     onPayrollMismatch?.(payrollMismatch);

@@ -545,9 +545,12 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
         ))
     workflow = HistoricalServiceAccountingWorkflow(repository, lambda: None)
     preview = workflow.preview_attribution(intent)
-    assert preview.accounting_pending == ("historical_attribution_funding_review_required",)
+    assert preview.accounting_pending == ()
     assert preview.formal_schedule is not None
+    # An effective schedule is priced in the shared detail path. The old
+    # amount-only Payroll impact is deliberately not used for this entry.
     assert preview.payroll is None
+    assert [person.total_payable.amount for person in preview.comparison.payroll.assignments] == [10500, 7000]
     assert validations == [True]
 
     from subsystems.orders.historical_service_accounting_workflow import (
@@ -597,7 +600,7 @@ def test_formal_dates_continue_through_repository_funding_review(monkeypatch, du
         facts = replace(facts, staff_payment_due_date=due_date)
         resolved = workflow.preview_attribution(intent)
         assert resolved.accounting_pending == ()
-        assert resolved.payroll is not None
+        assert resolved.payroll is None
         assert resolved.formal_schedule == preview.formal_schedule
         assert resolved.fingerprint != preview.fingerprint
 

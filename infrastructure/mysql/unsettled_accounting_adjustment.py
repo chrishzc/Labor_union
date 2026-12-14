@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
 import json
 from typing import Literal
 
@@ -10,10 +11,12 @@ from domains.client_finance.obligation_planning import (
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import build_case_payroll_candidate
-from domains.payroll.installments import payroll_installments
+from domains.payroll.installments import (
+    PayrollInstallment, allocate_primary_staff_subsidy, confirmed_subsidy_installments, payroll_installments,
+)
 from infrastructure.mysql.accounting_freeze import (
-    has_client_manual_override, has_paid_subsidy_installment, has_settled_subsidy_return,
-    has_staff_manual_override, has_staff_principal_control, staff_principal_control_predicate,
+    classify_staff_obligation_mutability, has_client_manual_override,
+    has_settled_subsidy_return,
 )
 from infrastructure.mysql.client_difference_repository import _has_separate_correction
 from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
@@ -26,12 +29,9 @@ from infrastructure.mysql.order_terms_read_model import (
     preflight_staff_ids, select_order, select_scheduling_aggregate,
 )
 from infrastructure.mysql.payroll_installments import (
-    sync_unpaid_installments_for_amount, validate_unpaid_installments_for_amount,
+    query_subsidy_completion_date,
 )
 from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository, lock_service_pay_owners
-from infrastructure.mysql.staff_payable_correction_sql import (
-    effective_staff_obligation_amount, staff_obligation_funding_not_held,
-)
 from infrastructure.mysql.pricing_configuration_repository import (
     find_service_shortening_pricing_basis, is_pricing_input_missing,
 )
@@ -46,6 +46,12 @@ from subsystems.payroll.rebuild_workflow import (
     PayrollRebuildPreview, PayrollRebuildWorkflow, StaffObligationActionKind,
     _build_actions, build_source_preview,
 )
+
+
+_FUNDING_REVIEW_ERRORS = frozenset({
+    "staff_subsidy_split_amount_conflict", "staff_subsidy_primary_service_missing",
+    "staff_subsidy_primary_capacity_insufficient", "staff_subsidy_split_schedule_changed",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +100,19 @@ class _Plan:
     view: UnsettledAdjustmentView
     client: ClientFinanceTermsCandidate | None = None
     payroll: PayrollRebuildPreview | None = None
-    installment_ids: tuple[str, ...] = ()
     basis: str | None = None
     shortening_receipt_id: int | None = None
     holiday_default_facts: tuple[tuple[str, int], ...] = ()
     historical_preview: dict | None = None
+    installment_updates: tuple[tuple[str, tuple[PayrollInstallment, ...]], ...] = ()
+    staff_review_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _InstallmentPlan:
+    updates: tuple[tuple[str, tuple[PayrollInstallment, ...]], ...] = ()
+    held_ids: frozenset[str] = frozenset()
+    review: tuple[str, ...] = ()
 
 
 class MySqlUnsettledAccountingAdjustment:
@@ -142,21 +156,27 @@ class MySqlUnsettledAccountingAdjustment:
             unit.commit()
             return result
 
-    def refresh_in_transaction(self, cursor, case_no: str, *, actor: str, refresh_client: bool) -> bool:
+    def refresh_in_transaction(
+        self, cursor, case_no: str, *, actor: str, refresh_client: bool,
+        staff_review_reasons: list[str] | None = None,
+    ) -> bool:
         """Recalculate only eligible unpaid facts under the caller's case transaction."""
         from infrastructure.mysql.open_staff_payable_refresh import SettlementReviewRequired
 
         ids = preflight_staff_ids(cursor, case_no)
         schedule = self._lock_owners(cursor, case_no, ids)
         plan = self._plan(case_no, lock=True, refresh_client=refresh_client)
-        if plan.view.status == "not_needed":
+        if staff_review_reasons is not None:
+            staff_review_reasons.extend(plan.staff_review_reasons)
+        if plan.view.status == "not_needed" or (
+            plan.view.status == "blocked" and plan.view.reason_code in plan.staff_review_reasons
+        ):
             return False
         if (plan.view.status != "ready" or plan.holiday_default_facts
-                or load_frozen_holiday_case_total(cursor, case_no) is not None
-                or has_client_manual_override(cursor, case_no, lock=True)
-                or has_staff_manual_override(cursor, case_no, lock=True)
-                or has_paid_subsidy_installment(cursor, case_no, lock=True)
-                or has_settled_subsidy_return(cursor, case_no, lock=True)):
+                or (plan.client is not None and (
+                    load_frozen_holiday_case_total(cursor, case_no) is not None
+                    or has_client_manual_override(cursor, case_no, lock=True)
+                    or has_settled_subsidy_return(cursor, case_no, lock=True)))):
             raise SettlementReviewRequired(plan.view.reason_code or "protected_principal_requires_review")
         # The current source version/fingerprint identifies the operation, including
         # repeat runs by a different administrator. Updating the facts consumes it.
@@ -168,6 +188,24 @@ class MySqlUnsettledAccountingAdjustment:
         digest = fingerprint_payload({"case": case_no, "fingerprint": fingerprint, "reason": reason, "actor": actor}).value
         self._persist_plan(cursor, case_no, plan, schedule, actor, reason, receipt_key, digest)
         return True
+
+    def plan_formal_historical_in_transaction(self, cursor, case_no: str) -> _Plan:
+        order = select_order(cursor, case_no, lock=True)
+        return self._plan_for_order(cursor, order, lock=True)
+
+    def apply_formal_historical_in_transaction(
+        self, cursor, case_no: str, plan: _Plan, *, actor: ActorContext, reason: str, key: IdempotencyKey,
+    ) -> None:
+        if plan.view.status == "blocked" and plan.view.reason_code not in plan.staff_review_reasons:
+            raise ValueError(plan.view.reason_code or "protected_principal_requires_review")
+        if plan.view.status != "ready":
+            return
+        fingerprint = plan.view.preview_fingerprint
+        receipt_key = "unsettled:historical:" + fingerprint_payload({"key": key.value}).value
+        digest = fingerprint_payload({
+            "case": case_no, "fingerprint": fingerprint, "actor": actor.actor_id, "reason": reason,
+        }).value
+        self._persist_plan(cursor, case_no, plan, None, actor.actor_id, reason, receipt_key, digest)
 
     @staticmethod
     def _lock_owners(cursor, case_no, ids):
@@ -193,28 +231,41 @@ class MySqlUnsettledAccountingAdjustment:
             if observed != plan.historical_preview:
                 raise PricingConflict("unsettled_adjustment_stale")
         if plan.payroll is not None:
-            for action in plan.payroll.actions:
-                if action.obligation_identity in plan.installment_ids:
-                    if not sync_unpaid_installments_for_amount(
-                        cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
-                    ):
-                        raise PricingConflict("payroll_funding_requires_review")
             workflow = PayrollRebuildWorkflow(
-                MySqlPayrollRebuildRepository(self.connection), lambda: MySqlUnitOfWork(self.connection),
+                MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True),
+                lambda: MySqlUnitOfWork(self.connection),
             )
             workflow.persist_source_preview(
                 case_no, plan.payroll, actor=context, key=IdempotencyKey(receipt_key),
                 correlation_id=correlation, synchronize_funding=False, synchronize_due_date=False, reason=reason,
             )
+        if plan.installment_updates:
+            current = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+            for identity, portions in plan.installment_updates:
+                existing = {item.funding_kind: item for item in current.installments.get(identity, ())}
+                for portion in portions:
+                    prior = existing.get(portion.funding_kind)
+                    if not (prior.decision if prior is not None else current.decision(identity)).mutable:
+                        raise PricingConflict("unsettled_adjustment_stale")
+                    cursor.execute(
+                        "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+                        "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
+                        (identity, portion.funding_kind, portion.amount, portion.due_date),
+                    )
         result = replace(
-            plan.view, status="not_needed", reason_code=None, preview_fingerprint=None,
-            client_before_ntd=plan.view.client_after_ntd, payroll_before_ntd=plan.view.payroll_after_ntd,
+            plan.view, status="not_needed",
+            reason_code=plan.staff_review_reasons[0] if plan.staff_review_reasons else None, preview_fingerprint=None,
+            client_before_ntd=plan.view.client_after_ntd,
+            payroll_before_ntd=sum(
+                row.before_ntd if row.action == "protected" or row.after_ntd is None else row.after_ntd
+                for row in plan.view.payroll_rows
+            ) if plan.view.payroll_before_ntd is not None else None,
             client_rows=tuple(replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
                               for row in plan.view.client_rows),
             payroll_rows=tuple(replace(
                 row, before_ntd=row.after_ntd if row.after_ntd is not None else row.before_ntd,
                 remaining_before_ntd=row.remaining_after_ntd, delta_ntd=0, action="unchanged",
-            ) for row in plan.view.payroll_rows),
+            ) if row.action != "protected" else row for row in plan.view.payroll_rows),
         )
         snapshot = {"adjustment": asdict(result)}
         if plan.holiday_default_facts:
@@ -247,46 +298,69 @@ class MySqlUnsettledAccountingAdjustment:
 
     def _plan_for_order(self, cursor, order, *, lock, refresh_client=False):
         case_no = order["case_no"]
-        if order["status"] in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
-                               OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED):
-            return self._historical_plan(cursor, order, lock=lock)
-        if order["status"] not in (
+        suffix = " FOR UPDATE" if lock else ""
+        historical = order["status"] in (
+            OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+        )
+        if historical:
+            schedule = select_scheduling_aggregate(cursor, case_no, lock=lock)
+            if not schedule or schedule["effective_generation_id"] is None:
+                return self._historical_plan(cursor, order, lock=lock)
+        elif order["status"] not in (
             OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED,
         ) or is_holiday_pricing_excluded(cursor, order, lock=lock):
             return _Plan(UnsettledAdjustmentView("not_needed"))
-        suffix = " FOR UPDATE" if lock else ""
-        shortening = find_service_shortening_pricing_basis(cursor, order, lock=lock)
+        shortening = None if historical else find_service_shortening_pricing_basis(cursor, order, lock=lock)
         cursor.execute(
             "SELECT scheme,version FROM finance_case_subsidy_plan_events "
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1" + suffix, (case_no,),
         )
         scheme = cursor.fetchone()
         actual_shortening = shortening if scheme and scheme["scheme"] in ("advance", "direct") else None
-        holiday_baseline = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
-        general_payroll = order["status"] in (OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED)
+        holiday_baseline = None if historical else load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
+        general_payroll = historical or order["status"] in (OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED)
         if not general_payroll and holiday_baseline is None:
             return _Plan(UnsettledAdjustmentView("not_needed"))
 
-        payroll_facts = MySqlPayrollRebuildRepository(self.connection).load(case_no, for_update=lock)
+        mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
+        if mutability.root_closed:
+            return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
+        payroll_repository = MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True)
+        payroll_facts = payroll_repository.load(case_no, for_update=lock)
+        if historical:
+            payroll_facts = payroll_repository.resolve_handover_obligations(
+                payroll_facts, for_update=lock, keep_unmatched=True,
+            )
         if not any(row.effective for row in payroll_facts.service_facts):
             return _Plan(UnsettledAdjustmentView("blocked", "case_pricing_service_facts_required"))
         calculated = build_case_payroll_candidate(
             payroll_facts.service_facts, payroll_facts.rate_snapshots, payroll_facts.terms, payroll_facts.adjustments,
         )
-        base_actions = _build_actions(calculated, payroll_facts.existing_obligations, payroll_facts.staff_payment_due_date)
+        base_actions = _build_actions(
+            calculated,
+            tuple(replace(item, payout_history_exists=not mutability.decision(item.obligation_identity).mutable)
+                  for item in payroll_facts.existing_obligations),
+            payroll_facts.staff_payment_due_date,
+        )
         payroll = build_source_preview(case_no, payroll_facts.payroll_version, calculated, base_actions)
-        staff_roots = _staff_payment_evidence(cursor, case_no)
+        staff_roots = mutability.evidence
         staff_paid = sum(int(row["paid"]) for row in staff_roots.values())
         root_evidence = {row.obligation_identity: row for row in payroll_facts.existing_obligations}
         changed_payroll = tuple(
-            replace(action, due_date=root_evidence[action.obligation_identity].due_date)
+            replace(action, due_date=root_evidence[action.obligation_identity].due_date or action.due_date)
             if action.obligation_identity in root_evidence else action
             for action in payroll.actions if action.delta_amount.amount
         )
+        protected = frozenset(
+            action.obligation_identity for action in changed_payroll
+            if not mutability.decision(action.obligation_identity).mutable
+        )
+        changed_payroll = tuple(action for action in changed_payroll if action.obligation_identity not in protected)
+        review = ("payroll_frozen_difference_requires_review",) if protected else ()
         view = UnsettledAdjustmentView(
             "not_needed", payroll_before_ntd=sum(item.amount_due.amount for item in payroll_facts.existing_obligations),
             payroll_after_ntd=payroll.payroll.total_payable.amount, payroll_paid_ntd=staff_paid,
-            payroll_rows=_payroll_preview_rows(payroll, staff_roots, root_evidence),
+            payroll_rows=_payroll_preview_rows(payroll, staff_roots, root_evidence, mutability),
         )
         client = None
         actions = ()
@@ -294,7 +368,7 @@ class MySqlUnsettledAccountingAdjustment:
         basis = "payroll"
         holiday_defaults = ()
         ledger = ()
-        if actual_shortening is not None or holiday_baseline is not None or refresh_client:
+        if not historical and (actual_shortening is not None or holiday_baseline is not None or refresh_client):
             finance, _ = load_calculable_client_finance_facts(
                 cursor, order, lock=lock, allow_planned=False, preserve_payment_due_dates=True,
             )
@@ -320,17 +394,6 @@ class MySqlUnsettledAccountingAdjustment:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             elif not general_payroll:
                 return _Plan(UnsettledAdjustmentView("not_needed"))
-        if not actions and not changed_payroll:
-            return _Plan(view)
-        if scheme and scheme["scheme"] == "split":
-            return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
-        if changed_payroll:
-            cursor.execute(
-                "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s" + suffix, (case_no,),
-            )
-            if cursor.fetchone() is not None:
-                return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
-
         member_by_assignment = {member.assignment_identity: member for member in payroll.payroll.assignments}
         if any(action.action is StaffObligationActionKind.CREATE for action in changed_payroll):
             if not general_payroll:
@@ -343,57 +406,165 @@ class MySqlUnsettledAccountingAdjustment:
                 for root in potential
             ):
                 return _Plan(replace(view, status="blocked", reason_code="payroll_backfill_original_obligation_conflict"))
-        installment_ids = []
         for action in changed_payroll:
             if action.action is StaffObligationActionKind.CREATE:
                 if action.due_date is None:
                     return _Plan(replace(view, status="blocked", reason_code="payroll_completion_due_date_basis_missing"))
-                member = member_by_assignment[action.assignment_identity]
-                if any(portion.funding_kind == "subsidy" for portion in payroll_installments(member, None)):
-                    return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
                 continue
             original = root_evidence.get(action.obligation_identity)
             source = staff_roots.get(action.obligation_identity)
             member = member_by_assignment.get(action.assignment_identity)
             if (action.action is not StaffObligationActionKind.REPLACE_UNPAID or original is None or source is None
                     or original.handover_corrections_exist
-                    or (member is not None and member.staff_id != int(source["staff_id"]))
-                    or not source.get("funding_not_held", True) or int(source["paid"]) != 0):
+                    or (member is not None and member.staff_id != int(source["staff_id"]))):
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
-            if has_staff_principal_control(cursor, action.obligation_identity, lock=lock):
-                return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
-            try:
-                portions = validate_unpaid_installments_for_amount(
-                    cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
-                    for_update=lock,
-                )
-            except ValueError as error:
-                if str(error) not in {"staff_subsidy_split_schedule_changed", "payroll_installment_amount_below_subsidy"}:
-                    raise
-                return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
-            if any(p.funding_kind == "subsidy" and p.amount > 0 for p in portions):
-                return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
-            if portions:
-                installment_ids.append(action.obligation_identity)
-
+        try:
+            funding = self._plan_installments(
+                cursor, case_no, payroll, changed_payroll, mutability,
+                confirmed_split=bool(scheme and scheme["scheme"] == "split"), lock=lock,
+            )
+        except ValueError as error:
+            if str(error) not in _FUNDING_REVIEW_ERRORS:
+                raise
+            return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
+        installment_updates = funding.updates
+        review = tuple(dict.fromkeys((*review, *funding.review)))
+        if funding.held_ids:
+            changed_payroll = tuple(a for a in changed_payroll if a.obligation_identity not in funding.held_ids)
+            view = replace(view, payroll_rows=tuple(
+                replace(row, action="protected", remaining_after_ntd=None)
+                if row.obligation_identity in funding.held_ids else row for row in view.payroll_rows
+            ))
+        if not actions and not changed_payroll and not installment_updates:
+            return _Plan(replace(view, status="blocked" if review else "not_needed",
+                                 reason_code=review[0] if review else None), staff_review_reasons=review)
         payroll = build_source_preview(case_no, payroll.payroll_version, payroll.payroll, changed_payroll)
         fingerprint = fingerprint_payload({
             "case": case_no, "order_version": order["lifecycle_version"], "basis": basis,
             "scheme": scheme, "holiday_baseline": holiday_baseline, "holiday_defaults": holiday_defaults,
             "amounts": asdict(view),
             "client": client.fingerprint.value if client is not None else None, "payroll": payroll.fingerprint.value,
-            "ledger": tuple((tx.identity, tx.amount_ntd) for tx in ledger), "installments": installment_ids,
+            "ledger": tuple((tx.identity, tx.amount_ntd) for tx in ledger),
+            "installments": tuple((identity, tuple((p.funding_kind, p.amount, p.due_date.isoformat() if p.due_date else None)
+                                                    for p in portions))
+                                  for identity, portions in installment_updates),
+            "funding_before": _installment_fingerprint(mutability),
+            "staff_review": review,
         }).value
         return _Plan(replace(view, status="ready", preview_fingerprint=fingerprint,
                              reason_code=("protected_accounting_difference" if actual_shortening else
-                                          "holiday_difference_pending" if holiday_correction else "payroll_entitlement_mismatch")),
-                     client if actions else None, payroll if changed_payroll else None, tuple(installment_ids), basis,
-                     shortening.receipt_id if shortening is not None else None, holiday_defaults)
+                                          "holiday_difference_pending" if holiday_correction else
+                                          review[0] if review else "payroll_entitlement_mismatch")),
+                     client if actions else None, payroll if changed_payroll else None, basis,
+                     shortening.receipt_id if shortening is not None else None, holiday_defaults,
+                     installment_updates=installment_updates, staff_review_reasons=review)
+
+    def _plan_installments(self, cursor, case_no, payroll, changed, mutability, *, confirmed_split, lock):
+        changed_ids = {action.obligation_identity for action in changed}
+        if not confirmed_split and not changed_ids:
+            return _InstallmentPlan()
+        existing = mutability.installments
+        members = {item.assignment_identity: item for item in payroll.payroll.assignments}
+        mutable = tuple(action for action in payroll.actions
+                        if mutability.decision(action.obligation_identity).mutable)
+        allocations = {}
+        updates = []
+        review = ()
+        held_ids = frozenset()
+        completed_on = query_subsidy_completion_date(cursor, case_no, for_update=lock) if confirmed_split else None
+        if confirmed_split:
+            from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+            subsidy = query_case_subsidy_amount(self.connection, case_no, lock=lock).amount_ntd
+            if completed_on is None or subsidy is None:
+                raise ValueError("staff_subsidy_split_amount_conflict")
+            frozen_subsidy = 0
+            for action in payroll.actions:
+                identity = action.obligation_identity
+                if mutability.decision(identity).mutable:
+                    continue
+                portions = {part.funding_kind: part for part in existing.get(identity, ())}
+                amounts_before = {kind: part.amount_ntd for kind, part in portions.items()}
+                fixed = tuple(part for part in portions.values() if not part.decision.mutable)
+                adjustable = tuple(part for part in portions.values() if part.decision.mutable)
+                # A paid root stays at its original principal. If just one
+                # segment remains unpaid, its only conservative value is the remainder.
+                if len(fixed) == len(adjustable) == 1:
+                    remaining = action.before_amount.amount - fixed[0].amount_ntd
+                    if remaining >= 0:
+                        old = adjustable[0]
+                        amounts_before[old.funding_kind] = remaining
+                        if old.amount_ntd != remaining:
+                            updates.append((identity, (PayrollInstallment(old.funding_kind, remaining, old.due_date),)))
+                frozen_subsidy += amounts_before.get("subsidy", 0)
+            service = {}
+            amounts = {}
+            for action in mutable:
+                member = members.get(action.assignment_identity)
+                if member is not None and action.after_amount.amount > 0:
+                    service[member.staff_id] = (Decimal(str(member.actual_hours)), member.official_service_day_count)
+                    amounts[member.staff_id] = action.after_amount.amount
+            available = subsidy - frozen_subsidy
+            if available < 0:
+                # Posted funding cannot be reduced or moved to another
+                # caregiver. No subsidy remains to allocate on unpaid details.
+                available = 0
+                review = ("payroll_funding_requires_review",)
+            try:
+                allocations = allocate_primary_staff_subsidy(available, service, amounts)
+            except ValueError as error:
+                if str(error) not in _FUNDING_REVIEW_ERRORS:
+                    raise
+                review = ("payroll_funding_requires_review",)
+                # Do not guess where an unresolved positive subsidy goes. A
+                # previously established client-only detail, or a cancellation
+                # to zero, does not depend on the unresolved allocation.
+                independent = frozenset(
+                    action.obligation_identity for action in mutable
+                    if action.after_amount.is_zero or _confirmed_client_only(existing.get(action.obligation_identity, ()))
+                )
+                held_ids = frozenset(action.obligation_identity for action in mutable
+                                     if action.obligation_identity not in independent)
+                allocations = dict.fromkeys(amounts, 0)
+        for action in mutable:
+            identity = action.obligation_identity
+            old = {part.funding_kind: part for part in existing.get(identity, ())}
+            if identity in held_ids or (not confirmed_split and identity not in changed_ids):
+                continue
+            member = members.get(action.assignment_identity)
+            total = action.after_amount.amount
+            if confirmed_split and total > 0:
+                if member is None or completed_on is None:
+                    raise ValueError("staff_subsidy_split_amount_conflict")
+                portions = confirmed_subsidy_installments(total, allocations[member.staff_id], action.due_date, completed_on)
+            elif member is not None and member.tiered_pricing:
+                due_basis = query_subsidy_completion_date(cursor, case_no, for_update=lock)
+                portions = payroll_installments(member, due_basis)
+            elif old and total > 0:
+                subsidy = old["subsidy"].amount_ntd if "subsidy" in old else 0
+                if subsidy > 0:
+                    raise ValueError("staff_subsidy_split_schedule_changed")
+                portions = (PayrollInstallment("client", total, action.due_date),)
+            else:
+                portions = ()
+            targets = {p.funding_kind: p for p in portions}
+            for kind, original in old.items():
+                target = targets.get(kind)
+                targets[kind] = PayrollInstallment(kind, target.amount if target else 0,
+                                                  original.due_date or (target.due_date if target else None))
+            different = tuple(p for kind, p in sorted(targets.items())
+                              if kind not in old or (p.amount, p.due_date) != (old[kind].amount_ntd, old[kind].due_date))
+            if different:
+                updates.append((identity, different))
+        return _InstallmentPlan(tuple(updates), held_ids, review)
 
     def _historical_plan(self, cursor, order, *, lock):
         case_no = order["case_no"]
         prior_roots = lock_service_pay_owners(self.connection, case_no, for_update=lock)
-        evidence = _staff_payment_evidence(cursor, case_no)
+        mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
+        if mutability.root_closed:
+            return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
+        evidence = mutability.evidence
         historical = synchronize_historical_payroll(
             self.connection, case_no, dry_run=True, _include_review_sources=True,
         )
@@ -534,7 +705,7 @@ def _client_preview_rows(client, stage_map, stage_items):
     return tuple(entries)
 
 
-def _payroll_preview_rows(preview, staff_roots, root_evidence):
+def _payroll_preview_rows(preview, staff_roots, root_evidence, mutability):
     members = {item.assignment_identity: item for item in preview.payroll.assignments}
     entries = []
     for action in preview.actions:
@@ -549,8 +720,7 @@ def _payroll_preview_rows(preview, staff_roots, root_evidence):
         original = root_evidence.get(action.obligation_identity)
         protected = (action.action is StaffObligationActionKind.APPEND_FROZEN_DELTA
                      or bool(original and original.handover_corrections_exist)
-                     or bool(source and (paid or source.get("amount_controlled") or
-                                        not source.get("funding_not_held", True))))
+                     or not mutability.decision(action.obligation_identity).mutable)
         label = "unchanged" if before == after else "protected" if protected else (
             "create_missing" if action.action is StaffObligationActionKind.CREATE else "adjust_unpaid")
         remaining_after = remaining_before if before == after else after if not protected else None
@@ -564,6 +734,21 @@ def _payroll_preview_rows(preview, staff_roots, root_evidence):
     return tuple(entries)
 
 
+
+
+def _confirmed_client_only(portions):
+    by_kind = {portion.funding_kind: portion for portion in portions}
+    client, subsidy = by_kind.get("client"), by_kind.get("subsidy")
+    return client is not None and client.amount_ntd > 0 and (subsidy is None or subsidy.amount_ntd == 0)
+
+def _installment_fingerprint(mutability):
+    return tuple(
+        (identity, tuple((part.funding_kind, part.amount_ntd,
+                          part.due_date.isoformat() if part.due_date else None, part.decision.reason_code)
+                         for part in portions))
+        for identity, portions in sorted(mutability.installments.items())
+    )
+
 def _holiday_default_facts(cursor, charge_days, *, lock):
     dates = sorted(day.service_date for day in charge_days)
     if not dates:
@@ -574,30 +759,3 @@ def _holiday_default_facts(cursor, charge_days, *, lock):
     )
     defaults = {row["holiday_date"]: int(row["is_double_pay_default"]) for row in cursor.fetchall()}
     return tuple((day.isoformat(), defaults.get(day, 0)) for day in dates)
-
-
-def _staff_payment_evidence(cursor, case_no):
-    cursor.execute(
-        "SELECT root.obligation_identity,root.assignment_id,root.staff_id,"
-        "CASE WHEN MAX(historical.confirmation_kind) IS NOT NULL THEN 'settled' ELSE root.status END AS status,"
-        f"ANY_VALUE({effective_staff_obligation_amount('root')}) AS amount_due_ntd,"
-        f"ANY_VALUE({staff_obligation_funding_not_held('root')}) AS funding_not_held,"
-        "ANY_VALUE(EXISTS(SELECT 1 FROM payroll_amount_controls control "
-        "WHERE control.obligation_identity=root.obligation_identity "
-        f"AND {staff_principal_control_predicate('control')})) AS amount_controlled,"
-        "COALESCE(SUM(CASE WHEN p.event_type='payout' THEN l.allocated_amount_ntd "
-        "WHEN p.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END),0) "
-        "+ COALESCE(MAX(CASE WHEN historical.confirmation_kind='paid' THEN historical.amount_snapshot_ntd END),0) AS paid "
-        "FROM staff_obligations root LEFT JOIN historical_staff_payout_projections historical "
-        "ON historical.obligation_identity=root.obligation_identity "
-        "AND historical.obligation_payroll_version=root.payroll_version "
-        f"AND historical.amount_snapshot_ntd={effective_staff_obligation_amount('root')} "
-        "LEFT JOIN staff_obligations obligation "
-        "ON obligation.case_no=root.case_no AND (obligation.obligation_identity=root.obligation_identity "
-        "OR obligation.source_obligation_identity=root.obligation_identity) "
-        "LEFT JOIN staff_payout_obligation_links l ON l.obligation_identity=obligation.obligation_identity "
-        "LEFT JOIN staff_payout_events p ON p.id=l.payout_event_id "
-        "WHERE root.case_no=%s AND root.obligation_kind='service_pay' AND root.status<>'cancelled' "
-        "GROUP BY root.obligation_identity,root.assignment_id,root.staff_id,root.status", (case_no,),
-    )
-    return {row["obligation_identity"]: row for row in cursor.fetchall()}

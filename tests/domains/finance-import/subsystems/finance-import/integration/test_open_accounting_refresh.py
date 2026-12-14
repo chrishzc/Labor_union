@@ -114,7 +114,10 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         CREATE TABLE orders(case_no TEXT,status TEXT,staff_payment_due_date DATE);
         CREATE TABLE client_obligations(case_no TEXT,status TEXT,obligation_type TEXT);
         CREATE TABLE staff_obligations(case_no TEXT,status TEXT,obligation_identity TEXT,obligation_kind TEXT,
-            direction TEXT,amount_due_ntd INT,staff_id INT,source_obligation_identity TEXT);
+            direction TEXT,amount_due_ntd INT,staff_id INT,source_obligation_identity TEXT,assignment_id INT);
+        CREATE TABLE scheduling_aggregates(case_no TEXT,effective_generation_id INT);
+        CREATE TABLE case_staff_assignments(id INT,case_no TEXT,generation_id INT,status TEXT);
+        CREATE TABLE staff_schedule(assignment_id INT,generation_id INT,effective_marker INT,is_work_day INT);
         CREATE TABLE staff_obligation_installments(obligation_identity TEXT,amount_ntd INT,funding_kind TEXT);
         CREATE TABLE payroll_amount_controls(obligation_identity TEXT,settlement_base_ntd INT,effective_ntd INT);
         CREATE TABLE finance_case_subsidy_plan_events(case_no TEXT,version INT,scheme TEXT);
@@ -127,7 +130,7 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         database.execute("INSERT INTO orders VALUES(?,?,'2026-10-15')", (case_no, status))
         database.execute("INSERT INTO client_obligations VALUES (?,'settled','first')", (case_no,))
         database.execute(
-            "INSERT INTO staff_obligations VALUES(?,'settled',?,'service_pay','payable_to_staff',36000,1,NULL)",
+            "INSERT INTO staff_obligations VALUES(?,'settled',?,'service_pay','payable_to_staff',36000,1,NULL,NULL)",
             (case_no, "staff:" + case_no),
         )
         database.execute("INSERT INTO staff_obligation_installments VALUES(?,36000,'client')", ("staff:" + case_no,))
@@ -162,6 +165,18 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         assert repository.candidates("", 100) == ("missing", "stale")
         assert repository.candidates("missing", 1) == ("stale",)
         assert repository.count_root_or_settled() == 4
+
+        # Both historical owners already show paid/settled. A newly effective
+        # caregiver with no root must still make the case eligible for refresh.
+        database.executescript("""
+            INSERT INTO scheduling_aggregates VALUES('complete',42);
+            INSERT INTO case_staff_assignments VALUES(7,'complete',42,'completed');
+            INSERT INTO staff_schedule VALUES(7,42,1,1);
+        """)
+        assert repository.candidates("", 100) == ("complete", "missing", "stale")
+        database.execute("UPDATE staff_obligations SET assignment_id=7 WHERE case_no='complete'")
+        database.commit()
+        assert repository.candidates("", 100) == ("missing", "stale")
 
         # A paid modern service-pay root stays open at its principal. It must
         # bypass repricing for a completed confirmed advance/direct, including

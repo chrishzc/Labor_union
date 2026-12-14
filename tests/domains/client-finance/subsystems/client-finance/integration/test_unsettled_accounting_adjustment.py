@@ -11,6 +11,9 @@ from domains.client_finance.obligation_planning import (
 from domains.client_finance.reconciliation import PaymentStage
 from domains.payroll.calculation import OfficialAssignmentServiceFacts, PayrollPolicyKind, PayrollTerms, rate_snapshot
 from infrastructure.mysql import unsettled_accounting_adjustment as adjustment
+from infrastructure.mysql.accounting_freeze import (
+    StaffInstallmentMutability, StaffObligationMutability, staff_detail_mutability,
+)
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientAccountingTransaction
 from subsystems.client_finance.pricing_configuration import PricingConflict
@@ -44,6 +47,9 @@ class _Connection:
             self.row = self.scheme
         elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
             self.row = {"marker": 1} if self.accounting_closed else None
+        elif "INSERT INTO staff_obligation_installments" in sql:
+            identity, kind, value, due = params
+            self.funding_writes[(identity, kind)] = (value, due)
         elif "SELECT c.amount_mode" in sql:
             self.row = self.controls.get(params[0])
         elif "SELECT actor,request_fingerprint,result_snapshot" in sql:
@@ -81,6 +87,10 @@ def situation(monkeypatch):
     conn.holiday_default = 1
     conn.payroll_paid = 0
     conn.funding = ()
+    conn.funding_writes = {}
+    conn.scheduling_generation = None
+    conn.split_subsidy_ntd = 12000
+    conn.legacy_evidence = None
     conn.changed = []
     dates = tuple(ClientChargeDay(day, False) for day in DAYS)
     deposit = ExistingClientStageObligation("deposit", PaymentStage.DEPOSIT, MoneyNTD(12000), MoneyNTD(12000),
@@ -112,7 +122,9 @@ def situation(monkeypatch):
         return result, ledger
 
     monkeypatch.setattr(adjustment, "select_order", lambda *_args, **_kw: conn.order)
-    monkeypatch.setattr(adjustment, "select_scheduling_aggregate", lambda *_args, **_kw: {"aggregate_version": 10})
+    monkeypatch.setattr(adjustment, "select_scheduling_aggregate", lambda *_args, **_kw: {
+        "aggregate_version": 10, "effective_generation_id": conn.scheduling_generation,
+    })
     monkeypatch.setattr(adjustment, "preflight_staff_ids", lambda *_args: (1, 2))
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
@@ -121,16 +133,32 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "load_calculable_client_finance_facts", lambda *_args, **_kw: (conn.finance, None))
     monkeypatch.setattr(adjustment, "query_case_accounting", items)
     monkeypatch.setattr(adjustment, "lock_service_pay_owners", lambda *_args, **_kw: conn.prior_roots, raising=False)
-    monkeypatch.setattr(adjustment, "_staff_payment_evidence", lambda *_args: {
-        "staff:1": {"staff_id": 1, "status": "open", "paid": conn.payroll_paid},
-        "staff:2": {"staff_id": 2, "status": "open", "paid": 0},
-    })
+    def mutable_details(*_args, **_kwargs):
+        evidence = conn.legacy_evidence
+        if evidence is None:
+            evidence = {
+                "staff:1": {"staff_id": 1, "status": "open", "paid": conn.payroll_paid},
+                "staff:2": {"staff_id": 2, "status": "open", "paid": 0},
+            }
+        decisions = {identity: staff_detail_mutability(
+            root_closed=conn.accounting_closed, controlled=identity in conn.controls, paid_ntd=int(row["paid"]),
+        ) for identity, row in evidence.items()}
+        funding = {"staff:1": tuple(StaffInstallmentMutability(
+            portion.funding_kind, portion.amount, portion.due_date, decisions["staff:1"],
+        ) for portion in conn.funding)} if conn.funding else {}
+        return StaffObligationMutability(conn.accounting_closed, decisions, funding, evidence)
+
+    monkeypatch.setattr(adjustment, "classify_staff_obligation_mutability", mutable_details)
+    from infrastructure.mysql import government_subsidy_period_repository as government
+    monkeypatch.setattr(government, "query_case_subsidy_amount",
+                        lambda *_a, **_k: SimpleNamespace(amount_ntd=conn.split_subsidy_ntd))
+    monkeypatch.setattr(adjustment, "query_subsidy_completion_date", lambda *_a, **_k: DAYS[-1])
     monkeypatch.setattr(adjustment, "_has_separate_correction", lambda *_args: False)
     monkeypatch.setattr(adjustment, "_holiday_default_facts",
                         lambda *_args, **_kw: ((DAYS[-1].isoformat(), conn.holiday_default),))
-    monkeypatch.setattr(adjustment, "validate_unpaid_installments_for_amount", lambda *_args, **_kw: conn.funding)
-    monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository",
-                        lambda *_args: SimpleNamespace(load=lambda *_args, **_kw: conn.payroll))
+    monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository", lambda *_a, **_k: SimpleNamespace(
+        load=lambda *_a, **_k: conn.payroll, resolve_handover_obligations=lambda facts, **_k: facts,
+    ))
     monkeypatch.setattr(adjustment, "persist_client_finance_terms_impact",
                         lambda _cursor, command, **options: conn.changed.append(("client", command, options)))
     monkeypatch.setattr(adjustment, "PayrollRebuildWorkflow", lambda *_args: SimpleNamespace(
@@ -200,6 +228,14 @@ def test_protection_blocks_an_affected_principal_and_both_writers(situation, bou
     else:
         conn.controls["staff:1"] = {"amount_mode": "manual", "settlement_base_ntd": None}
     result = service.query(CASE)
+    if boundary in {"paid_payroll", "manual_payroll"}:
+        assert result.status == "ready"
+        assert result.payroll_rows[0].action == "protected"
+        assert result.payroll_rows[1].action == "adjust_unpaid"
+        service.apply(CASE, result.preview_fingerprint, "retain the protected staff detail", "clerk", "detail")
+        _, persisted, _ = next(item for item in conn.changed if item[0] == "payroll")
+        assert [action.obligation_identity for action in persisted.actions] == ["staff:2"]
+        return
     assert result.status == "blocked"
     assert result.reason_code == "protected_principal_requires_review"
     assert result.preview_fingerprint is None
@@ -259,9 +295,10 @@ def test_only_deposit_holiday_shows_pending_delta_without_posting_or_unfreezing(
     assert snapshot["case_results"] == [{"case_no": CASE, "case_total_amount": 21600}]
 
 
-def test_split_is_out_of_scope_and_missing_specific_input_stays_typed(situation):
+def test_unresolvable_split_amount_and_missing_specific_input_stay_typed(situation):
     conn, service = situation
     conn.scheme["scheme"] = "split"
+    conn.split_subsidy_ntd = 999_999
     blocked = service.query(CASE)
     assert (blocked.status, blocked.reason_code) == ("blocked", "payroll_funding_requires_review")
     assert not conn.changed
@@ -354,6 +391,7 @@ def test_handover_does_not_create_only_missing_rows_if_original_cannot_be_aligne
         expected = "payroll_backfill_original_obligation_conflict"
     elif reason == "split":
         conn.scheme = {"scheme": "split", "version": 1}
+        conn.split_subsidy_ntd = 999_999
         expected = "payroll_funding_requires_review"
     elif reason == "case_closed":
         conn.accounting_closed = True
@@ -362,12 +400,19 @@ def test_handover_does_not_create_only_missing_rows_if_original_cannot_be_aligne
         conn.payroll = replace(conn.payroll, staff_payment_due_date=None)
         expected = "payroll_completion_due_date_basis_missing"
     preview = service.query(CASE)
-    assert (preview.status, preview.reason_code) == ("blocked", expected)
-    assert preview.payroll_rows[1].after_ntd == 2400
     if reason == "paid":
+        assert (preview.status, preview.reason_code) == ("ready", "payroll_frozen_difference_requires_review")
+        assert preview.payroll_rows[1].after_ntd == 2400
         row = preview.payroll_rows[0]
         assert row.paid_ntd == 12340 and row.delta_ntd == -4800 and row.action == "protected"
         assert row.remaining_after_ntd is None
+        service.apply(CASE, preview.preview_fingerprint, "build only the unposted staff obligations", "clerk", "mixed")
+        _, persisted, _ = conn.changed[0]
+        assert [item.action.value for item in persisted.actions] == ["create", "create"]
+        return
+    assert (preview.status, preview.reason_code) == ("blocked", expected)
+    if not conn.accounting_closed:
+        assert preview.payroll_rows[1].after_ntd == 2400
     assert not conn.changed and not conn.receipts
 
 
@@ -401,7 +446,7 @@ def test_historical_controlled_path_requires_all_original_adopted_assignments_an
         return {"action": "created", "items": rows}
 
     monkeypatch.setattr(adjustment, "synchronize_historical_payroll", historical)
-    monkeypatch.setattr(adjustment, "_staff_payment_evidence", lambda *_args: evidence)
+    conn.legacy_evidence = evidence
     preview = service.query(CASE)
     assert calls == [(True, None)]
     assert not conn.changed and not conn.receipts
@@ -423,7 +468,7 @@ def test_historical_controlled_path_requires_all_original_adopted_assignments_an
     assert ("commit",) in conn.log
 
 
-@pytest.mark.parametrize("conflict", [None, "overpaid_client", "paid_subsidy", "root_closed"])
+@pytest.mark.parametrize("conflict", [None, "overpaid_client", "root_closed"])
 def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monkeypatch, conflict):
     """#582 / spec 22A: only current unpaid principal, never cash or original IDs."""
     from types import MethodType
@@ -442,8 +487,7 @@ def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monk
     opening_cash = tuple(row.net_receipt_amount for row in conn.finance.existing_obligations)
     opening_ids = tuple(row.obligation_identity for row in conn.finance.existing_obligations)
     paid_flags = {
-        "has_client_manual_override": False, "has_staff_manual_override": False,
-        "has_paid_subsidy_installment": conflict == "paid_subsidy",
+        "has_client_manual_override": False,
         "has_settled_subsidy_return": False,
     }
     for symbol, value in paid_flags.items():
@@ -494,7 +538,7 @@ def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monk
     monkeypatch.setattr(repository, "candidates", lambda after, _limit: (CASE,) if not after else ())
     result = refresh_open_accounting(repository, actor="bulk-refresh")
     assert result.failed_cases == 0
-    assert result.blocked_settlement_cases == ((CASE,) if conflict in {"overpaid_client", "paid_subsidy"} else ())
+    assert result.blocked_settlement_cases == ((CASE,) if conflict == "overpaid_client" else ())
     assert result.skipped_root_settled_cases == int(conflict == "root_closed")
     assert result.recomputed_principal_cases == int(conflict is None)
     assert result.updated_cases == int(conflict is None)
@@ -512,3 +556,88 @@ def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monk
         repeat = refresh_open_accounting(repository, actor="another-admin")
         assert repeat.updated_cases == repeat.recomputed_principal_cases == 0
         assert len(conn.receipts) == 1
+
+
+@pytest.mark.parametrize("posted_subsidy", [False, True], ids=["all-unpaid", "paid-a-kept"])
+def test_formal_historical_split_reconciles_each_payroll_detail(situation, posted_subsidy):
+    """Payroll §3.2: effective schedule prices both people without rewriting the paid owner."""
+    from domains.payroll.installments import PayrollInstallment
+
+    conn, planner = situation
+    conn.order["status"] = "歷史訂單－服務完成"
+    conn.scheduling_generation = 7
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.split_subsidy_ntd = 7200
+    conn.funding = (PayrollInstallment("client", 9600, DUE), PayrollInstallment("subsidy", 7200, DUE))
+    conn.payroll_paid = 7200 if posted_subsidy else 0
+    conn.payroll = replace(conn.payroll, existing_obligations=conn.payroll.existing_obligations[:1])
+
+    preview = planner.query(CASE)
+    assert preview.status == "ready"
+    assert [row.action for row in preview.payroll_rows] == [
+        "protected" if posted_subsidy else "adjust_unpaid", "create_missing",
+    ]
+    if posted_subsidy:
+        assert preview.reason_code == "payroll_frozen_difference_requires_review"
+    assert [(row.before_ntd, row.after_ntd) for row in preview.payroll_rows] == [(16800, 9600), (0, 9600)]
+    assert not conn.changed
+    applied = planner.apply(CASE, preview.preview_fingerprint, "verify official schedule", "clerk", "official-split")
+    (owner, writer, _), = conn.changed
+    assert owner == "payroll"
+    assert [action.obligation_identity for action in writer.actions] == (
+        ["staff-obligation:assignment:2"] if posted_subsidy else ["staff:1", "staff-obligation:assignment:2"]
+    )
+    assert conn.funding_writes[("staff-obligation:assignment:2", "client")][0] == 9600
+    assert conn.funding_writes[("staff-obligation:assignment:2", "subsidy")][0] == 0
+    if posted_subsidy:
+        assert not [kind for identity, kind in conn.funding_writes if identity == "staff:1"]
+        row = applied.payroll_rows[0]
+        assert (row.action, row.before_ntd, row.after_ntd, row.paid_ntd) == ("protected", 16800, 9600, 7200)
+    else:
+        assert conn.funding_writes[("staff:1", "client")][0] == 2400
+
+
+def test_already_posted_subsidy_above_revised_subsidy_never_blocks_unpaid_sibling(situation):
+    """Do not unpost or move the original amount just to make the new plan balance."""
+    from domains.payroll.installments import PayrollInstallment
+
+    conn, planner = situation
+    conn.order["status"] = "歷史訂單－服務完成"
+    conn.scheduling_generation = 7
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.split_subsidy_ntd = 4800
+    conn.funding = (PayrollInstallment("client", 9600, DUE), PayrollInstallment("subsidy", 7200, DUE))
+    conn.payroll_paid = 7200
+    conn.payroll = replace(conn.payroll, existing_obligations=conn.payroll.existing_obligations[:1])
+
+    preview = planner.query(CASE)
+    assert preview.status == "ready"
+    assert preview.payroll_rows[0].action == "protected"
+    assert preview.payroll_rows[1].action == "create_missing"
+    applied = planner.apply(CASE, preview.preview_fingerprint, "preserve posted funding", "clerk", "split-surplus")
+    assert applied.reason_code == "payroll_frozen_difference_requires_review"
+    _, writer, _ = conn.changed[0]
+    assert [action.obligation_identity for action in writer.actions] == ["staff-obligation:assignment:2"]
+    assert all(identity != "staff:1" for identity, _ in conn.funding_writes)
+    assert conn.funding_writes[("staff-obligation:assignment:2", "subsidy")][0] == 0
+    assert conn.funding_writes[("staff-obligation:assignment:2", "client")][0] == 9600
+
+
+def test_unresolved_split_capacity_holds_funding_without_blocking_confirmed_client_only_detail(situation):
+    from domains.payroll.installments import PayrollInstallment
+
+    conn, planner = situation
+    conn.order["status"] = "歷史訂單－服務完成"
+    conn.scheduling_generation = 7
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.split_subsidy_ntd = 12000
+    conn.funding = (PayrollInstallment("client", 16800, DUE), PayrollInstallment("subsidy", 0, DUE))
+
+    preview = planner.query(CASE)
+    assert preview.status == "ready"
+    assert preview.reason_code == "payroll_funding_requires_review"
+    assert [row.action for row in preview.payroll_rows] == ["adjust_unpaid", "protected"]
+    planner.apply(CASE, preview.preview_fingerprint, "keep unresolved subsidy open", "clerk", "split-capacity")
+    _, writer, _ = conn.changed[0]
+    assert [action.obligation_identity for action in writer.actions] == ["staff:1"]
+    assert conn.funding_writes[("staff:1", "client")][0] == 9600

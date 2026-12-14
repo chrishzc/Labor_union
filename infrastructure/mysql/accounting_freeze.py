@@ -1,6 +1,9 @@
 """Shared MySQL predicates for accounting history and manual intervention."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date
+
 from pymysql.cursors import DictCursor
 
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
@@ -64,6 +67,102 @@ def has_staff_principal_control(cursor: DictCursor, obligation_identity: str, *,
     )
     control = cursor.fetchone()
     return control is not None and (control["amount_mode"] == "manual" or control["settlement_base_ntd"] is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class StaffDetailMutability:
+    reason_code: str | None = None
+    paid_ntd: int = 0
+
+    @property
+    def mutable(self) -> bool:
+        return self.reason_code is None
+
+
+@dataclass(frozen=True, slots=True)
+class StaffInstallmentMutability:
+    funding_kind: str
+    amount_ntd: int
+    due_date: date | None
+    decision: StaffDetailMutability
+
+
+@dataclass(frozen=True, slots=True)
+class StaffObligationMutability:
+    root_closed: bool
+    obligations: dict[str, StaffDetailMutability]
+    installments: dict[str, tuple[StaffInstallmentMutability, ...]]
+    evidence: dict[str, dict]
+
+    def decision(self, identity: str) -> StaffDetailMutability:
+        existing = self.obligations.get(identity)
+        if existing is not None:
+            return existing
+        return StaffDetailMutability("payroll_root_accounting_closed" if self.root_closed else None)
+
+
+def staff_detail_mutability(*, root_closed: bool, controlled: bool, paid_ntd: int) -> StaffDetailMutability:
+    """Decide mutability for one principal or funding segment, not its case."""
+    reason = (
+        "payroll_root_accounting_closed" if root_closed else
+        "payroll_amount_controlled" if controlled else
+        "payroll_detail_reconciled" if paid_ntd > 0 else None
+    )
+    return StaffDetailMutability(reason, paid_ntd)
+
+
+def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) -> StaffObligationMutability:
+    """Read staff settlement decisions under the case's existing owner locks."""
+    from infrastructure.mysql.staff_payout_repository import _funding_settlements
+
+    suffix = " FOR UPDATE" if lock else ""
+    root_closed = _case_has_fact(
+        cursor, case_no, "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", lock=lock,
+    )
+    cursor.execute(
+        "SELECT obligation_identity FROM staff_obligations "
+        "WHERE case_no=%s AND status<>'cancelled' ORDER BY obligation_identity" + suffix, (case_no,),
+    )
+    identities = tuple(row["obligation_identity"] for row in cursor.fetchall())
+    evidence = _staff_payment_evidence(cursor, case_no)
+    cursor.execute(
+        "SELECT o.obligation_identity, COALESCE(SUM(CASE WHEN p.event_type='payout' "
+        "THEN l.allocated_amount_ntd WHEN p.event_type IN ('return','reversal') "
+        "THEN -l.allocated_amount_ntd ELSE 0 END),0) AS paid "
+        "FROM staff_obligations o LEFT JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
+        "LEFT JOIN staff_payout_events p ON p.id=l.payout_event_id WHERE o.case_no=%s "
+        "AND o.status<>'cancelled' GROUP BY o.obligation_identity", (case_no,),
+    )
+    detail_paid = {row["obligation_identity"]: int(row["paid"]) for row in cursor.fetchall()}
+    principals = {}
+    installments = {}
+    for identity in identities:
+        paid, unclassified = _funding_settlements(cursor, identity)
+        row = evidence.get(identity, {})
+        total_paid = max(sum(paid.values()), detail_paid.get(identity, 0), int(row.get("paid", 0)))
+        controlled = has_staff_principal_control(cursor, identity, lock=lock)
+        principal = staff_detail_mutability(root_closed=root_closed, controlled=controlled, paid_ntd=total_paid)
+        principals[identity] = principal
+
+        cursor.execute(
+            "SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
+            "WHERE obligation_identity=%s ORDER BY funding_kind" + suffix, (identity,),
+        )
+        portions = tuple(cursor.fetchall())
+        unexplained = unclassified or total_paid != sum(paid.values())
+        installments[identity] = tuple(
+            StaffInstallmentMutability(
+                part["funding_kind"], int(part["amount_ntd"]), part["due_date"],
+                StaffDetailMutability("payroll_funding_owner_unverified", total_paid)
+                if unexplained and principal.reason_code == "payroll_detail_reconciled" else
+                staff_detail_mutability(
+                    root_closed=root_closed, controlled=controlled,
+                    paid_ntd=paid.get(part["funding_kind"], 0),
+                ),
+            )
+            for part in portions
+        )
+    return StaffObligationMutability(root_closed, principals, installments, evidence)
 
 
 def has_staff_payout_history(cursor: DictCursor, case_no: str, *, lock: bool = False) -> bool:
@@ -222,9 +321,32 @@ def has_only_verified_self_pay_funding(
         return False
     return not require_paid or has_self_pay_staff_payout(cursor, case_no, lock=lock)
 
+def _staff_payment_evidence(cursor, case_no):
+    cursor.execute(
+        "SELECT root.obligation_identity,root.assignment_id,root.staff_id,"
+        "CASE WHEN MAX(historical.confirmation_kind) IS NOT NULL THEN 'settled' ELSE root.status END AS status,"
+        f"ANY_VALUE({effective_staff_obligation_amount('root')}) AS amount_due_ntd,"
+        "COALESCE(SUM(CASE WHEN p.event_type='payout' THEN l.allocated_amount_ntd "
+        "WHEN p.event_type IN ('return','reversal') THEN -l.allocated_amount_ntd ELSE 0 END),0) "
+        "+ COALESCE(MAX(CASE WHEN historical.confirmation_kind='paid' THEN historical.amount_snapshot_ntd END),0) AS paid "
+        "FROM staff_obligations root LEFT JOIN historical_staff_payout_projections historical "
+        "ON historical.obligation_identity=root.obligation_identity "
+        "AND historical.obligation_payroll_version=root.payroll_version "
+        f"AND historical.amount_snapshot_ntd={effective_staff_obligation_amount('root')} "
+        "LEFT JOIN staff_obligations obligation "
+        "ON obligation.case_no=root.case_no AND (obligation.obligation_identity=root.obligation_identity "
+        "OR obligation.source_obligation_identity=root.obligation_identity) "
+        "LEFT JOIN staff_payout_obligation_links l ON l.obligation_identity=obligation.obligation_identity "
+        "LEFT JOIN staff_payout_events p ON p.id=l.payout_event_id "
+        "WHERE root.case_no=%s AND root.obligation_kind='service_pay' AND root.status<>'cancelled' "
+        "GROUP BY root.obligation_identity,root.assignment_id,root.staff_id,root.status", (case_no,),
+    )
+    return {row["obligation_identity"]: row for row in cursor.fetchall()}
+
 
 __all__ = [
     "ACCOUNTING_FREEZE_REMINDER",
+    "classify_staff_obligation_mutability",
     "has_client_manual_override",
     "has_paid_subsidy_installment",
     "has_staff_manual_override",

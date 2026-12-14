@@ -68,10 +68,33 @@ _OPEN_STAFF_PRINCIPAL = f"""
              ),0))
     )
 """
+_HISTORICAL_ROSTER = """
+    (o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
+      AND EXISTS (
+          SELECT 1 FROM scheduling_aggregates sa
+          JOIN case_staff_assignments a ON a.generation_id=sa.effective_generation_id AND a.case_no=sa.case_no
+          JOIN staff_schedule d ON d.assignment_id=a.id AND d.generation_id=a.generation_id
+              AND d.effective_marker=1 AND d.is_work_day=1
+          WHERE sa.case_no=o.case_no AND a.status IN ('planned','active','completed')
+      ))
+"""
+_MISSING_HISTORICAL_PAYROLL = f"""
+    ({_HISTORICAL_ROSTER} AND EXISTS (
+        SELECT 1 FROM scheduling_aggregates sa
+        JOIN case_staff_assignments a ON a.generation_id=sa.effective_generation_id AND a.case_no=sa.case_no
+        JOIN staff_schedule d ON d.assignment_id=a.id AND d.generation_id=a.generation_id
+            AND d.effective_marker=1 AND d.is_work_day=1
+        WHERE sa.case_no=o.case_no AND a.status IN ('planned','active','completed')
+          AND NOT EXISTS (SELECT 1 FROM staff_obligations s WHERE s.assignment_id=a.id AND s.case_no=a.case_no
+                          AND s.status<>'cancelled' AND s.obligation_kind='service_pay'
+                          AND s.direction='payable_to_staff' AND {selectable_staff_obligation("s")})
+    ))
+"""
 _CANDIDATE = f"""
 (
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
     OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
+    OR {_MISSING_HISTORICAL_PAYROLL}
     OR {_MISSING_ADVANCE}
     OR {_STALE_FUNDING}
     OR (
@@ -138,24 +161,38 @@ class MySqlOpenAccountingRefreshRepository:
                     return CaseRefreshResult(root_settled=root_accounting_is_closed(self.connection, case_no))
                 cursor.execute(
                     f"SELECT {_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
-                    f"{_STALE_FUNDING} AS stale_at_start "
+                    f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
                 if facts is None:
                     return CaseRefreshResult()
-                _require_early_end_refund_covered(self.connection, cursor, case_no)
                 recomputed = False
-                if facts["client_open"] or facts["staff_open"]:
+                formal_historical = bool(facts.get("formal_historical"))
+                client_review = False
+                try:
+                    _require_early_end_refund_covered(self.connection, cursor, case_no)
+                except SettlementReviewRequired:
+                    if not formal_historical:
+                        raise
+                    client_review = True
+                staff_review: list[str] = []
+                if facts["client_open"] or facts["staff_open"] or formal_historical:
                     recomputed = MySqlUnsettledAccountingAdjustment(self.connection).refresh_in_transaction(
-                        cursor, case_no, actor=actor, refresh_client=bool(facts["client_open"]),
+                        cursor, case_no, actor=actor, refresh_client=bool(facts["client_open"]) and not client_review,
+                        staff_review_reasons=staff_review,
                     )
-                funding = _sync_confirmed_subsidy_plan(self.connection, cursor, case_no, actor=actor)
+                funding = (
+                    _FundingRefresh() if client_review else _sync_confirmed_subsidy_plan(
+                        self.connection, cursor, case_no, actor=actor, split_already_planned=formal_historical,
+                    )
+                )
                 change = sync_unpaid_case_due_dates(
                     cursor, case_no, completed=True, include_cancelled_refunds=True, include_subsidy_refunds=True,
+                    include_staff=not formal_historical, include_refunds=not client_review,
                     refresh_payable_projections=True, actor=actor,
                 )
-                if facts["stale_at_start"]:
+                if facts["stale_at_start"] and not formal_historical:
                     cursor.execute(
                         f"SELECT 1 FROM orders o WHERE o.case_no=%s AND {_STALE_FUNDING}", (case_no,),
                     )
@@ -168,6 +205,7 @@ class MySqlOpenAccountingRefreshRepository:
                     synced_projections=change.synced_projections, recomputed_principal=int(recomputed),
                     created_subsidy_refunds=funding.created_refunds,
                     retired_subsidy_installments=funding.retired_installments,
+                    settlement_blocked=client_review or bool(staff_review),
                 )
                 if result.changed:
                     uow.commit()
@@ -202,7 +240,9 @@ class _FundingRefresh:
     retired_installments: int = 0
 
 
-def _sync_confirmed_subsidy_plan(connection: Any, cursor: Any, case_no: str, *, actor: str) -> _FundingRefresh:
+def _sync_confirmed_subsidy_plan(
+    connection: Any, cursor: Any, case_no: str, *, actor: str, split_already_planned: bool = False,
+) -> _FundingRefresh:
     from infrastructure.mysql.payroll_installments import retire_obsolete_subsidy_portions
     from infrastructure.mysql.subsidy_confirmation_repository import (
         persist_confirmed_refund,
@@ -218,6 +258,8 @@ def _sync_confirmed_subsidy_plan(connection: Any, cursor: Any, case_no: str, *, 
         return _FundingRefresh()
     scheme, version = plan["scheme"], int(plan["version"])
     if scheme == "split":
+        if split_already_planned:
+            return _FundingRefresh()
         return _FundingRefresh(added_installments=_establish_missing_confirmed_split(
             connection, cursor, case_no, version,
         ))
