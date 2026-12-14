@@ -4,6 +4,8 @@ import logging
 from datetime import date
 from typing import Any
 
+from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.accounting_read_predicates import (root_accounting_marker_exists_sql, latest_subsidy_plan_field_sql, lifecycle_statuses_sql)
 from infrastructure.mysql.accounting_due_date import (
     _formal_staff_date,
     _needs_due_date,
@@ -41,6 +43,12 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
     from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
 
+    eligible_statuses = lifecycle_statuses_sql((
+        OrderLifecycleStatus.PENDING_COMPLETION, OrderLifecycleStatus.DISCUSSION,
+        OrderLifecycleStatus.ESTABLISHED, OrderLifecycleStatus.IN_SERVICE,
+        OrderLifecycleStatus.HISTORICAL_IN_SERVICE, OrderLifecycleStatus.COMPLETED,
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+    ))
     started = target.replace(day=1)
     query = f"""
         WITH candidates AS (
@@ -56,13 +64,11 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                          AND d.effective_marker=1 AND d.is_work_day=1) AS work_hours,
                    {effective_end_date_sql()} AS end_date,
                    c.identity_status,
-                   (SELECT pl.scheme FROM finance_case_subsidy_plan_events pl
-                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme,
-                   (SELECT pl.version FROM finance_case_subsidy_plan_events pl
-                    WHERE pl.case_no=o.case_no ORDER BY pl.version DESC LIMIT 1) AS scheme_version
+                   {latest_subsidy_plan_field_sql('o', 'scheme')} AS scheme,
+                   {latest_subsidy_plan_field_sql('o', 'version')} AS scheme_version
             FROM orders o LEFT JOIN clients c ON c.id=o.client_id
             LEFT JOIN scheduling_aggregates agg ON agg.case_no=o.case_no
-            WHERE NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
+            WHERE NOT {root_accounting_marker_exists_sql('o')}
         )
         SELECT c.*,c.identity_status AS client_identity_status,
                p.obligation_identity,p.due_date AS obligation_due,
@@ -77,7 +83,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
         FROM candidates c JOIN staff_obligations p ON p.case_no=c.case_no
         LEFT JOIN staff_payable_projections pr ON pr.obligation_identity=p.obligation_identity
         LEFT JOIN payroll_amount_controls ctrl ON ctrl.obligation_identity=p.obligation_identity
-        WHERE c.order_status IN ('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中','訂單完成','歷史訂單－服務完成')
+        WHERE c.order_status IN {eligible_statuses}
           AND p.status='open' AND p.direction='payable_to_staff' AND {selectable_staff_obligation('p')}
           AND (p.due_date=%s OR EXISTS (SELECT 1 FROM staff_obligation_installments dated
                  WHERE dated.obligation_identity=p.obligation_identity AND dated.amount_ntd>0 AND dated.due_date=%s)
