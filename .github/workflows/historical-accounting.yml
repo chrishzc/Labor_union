@@ -89,6 +89,8 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
           tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
+          tests/domains/orders/subsystems/orders/integration/test_order_cancellation_read_model.py
+          tests/domains/client-finance/subsystems/client-finance/modules/client-subsidy-return-query/test_subsidy_return_volume_basis.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_rebuild_workflow.py
           tests/domains/payroll/subsystems/payroll/integration/test_unpaid_installment_repricing.py
           tests/domains/payroll/subsystems/payroll/integration/test_payroll_terms_writer.py

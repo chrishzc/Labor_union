@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from io import BytesIO
 from typing import Any, Callable
 
@@ -18,6 +18,7 @@ from openpyxl.styles import Font, PatternFill
 from domains.case_import.order_information import project_order_information
 from domains.client_finance.subsidy_coverage import (
     AgreedVolume,
+    DailyScheduleVolume,
     HistoricalAggregateVolume,
     allocate_subsidy_hours,
     default_daily_subsidy_hour_cap,
@@ -143,6 +144,20 @@ _ORDER_REGISTER_STAFF_COLUMNS = """COALESCE(s.name, assigned_staff.name, '') AS 
                        CASE WHEN s.id IS NULL THEN assigned_staff.union_no ELSE s.union_no END AS staff_union_no"""
 
 
+# Effective work days are the same scheduling facts for the register, period,
+# and order projection. A null override means the order's agreed daily hours.
+OFFICIAL_DAILY_SERVICE_HOURS_SQL = """
+    (SELECT JSON_ARRAYAGG(JSON_ARRAY(schedule.work_date,
+                                    COALESCE(schedule.service_hours_override, o.service_hours_per_day)))
+     FROM case_staff_assignments assignment
+     JOIN scheduling_generations generation ON generation.id=assignment.generation_id
+     JOIN staff_schedule schedule ON schedule.assignment_id=assignment.id
+         AND schedule.generation_id=assignment.generation_id
+     WHERE assignment.case_no=o.case_no AND generation.effective_marker=1
+         AND schedule.effective_marker=1 AND schedule.is_work_day=1)
+"""
+
+
 def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
     conn = connection_factory()
     try:
@@ -160,14 +175,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                        {_CASE_PAYROLL_RATE_SQL} AS payroll_hourly_rate_ntd,
                        historical_service.total_actual_service_days AS historical_actual_service_days,
                        historical_service.total_actual_service_hours AS historical_actual_service_hours,
-                       (SELECT COUNT(DISTINCT schedule.work_date)
-                        FROM case_staff_assignments assignment
-                        JOIN scheduling_generations generation ON generation.id=assignment.generation_id
-                        JOIN staff_schedule schedule ON schedule.assignment_id=assignment.id
-                            AND schedule.generation_id=assignment.generation_id
-                        WHERE assignment.case_no=o.case_no AND generation.effective_marker=1
-                            AND schedule.effective_marker=1 AND schedule.is_work_day=1)
-                       AS official_service_days
+                       {OFFICIAL_DAILY_SERVICE_HOURS_SQL} AS official_daily_service_hours
                 FROM orders o
                 LEFT JOIN ({CASE_PRICING_FACTS_SQL}) pricing ON pricing.case_no=o.case_no
                 JOIN clients c ON c.id = o.client_id
@@ -260,14 +268,7 @@ def _select_established_cases(
                        historical_service.total_actual_service_days AS historical_actual_service_days,
                        historical_service.total_actual_service_hours AS historical_actual_service_hours,
                        historical_event.historical_floor_fee_ntd,
-                       (SELECT COUNT(DISTINCT schedule.work_date)
-                        FROM case_staff_assignments assignment
-                        JOIN scheduling_generations generation ON generation.id=assignment.generation_id
-                        JOIN staff_schedule schedule ON schedule.assignment_id=assignment.id
-                            AND schedule.generation_id=assignment.generation_id
-                        WHERE assignment.case_no=o.case_no AND generation.effective_marker=1
-                            AND schedule.effective_marker=1 AND schedule.is_work_day=1)
-                       AS official_service_days
+                       {OFFICIAL_DAILY_SERVICE_HOURS_SQL} AS official_daily_service_hours
                 FROM orders o
                 LEFT JOIN ({CASE_PRICING_FACTS_SQL}) pricing ON pricing.case_no=o.case_no
                 JOIN clients c ON c.id = o.client_id AND c.case_no = o.case_no
@@ -450,12 +451,17 @@ def _subsidy_terms(
     service_days: Decimal | None = None,
     daily_hours: Decimal | None = None,
     daily_subsidy_hours: object | None = None,
+    official_daily_volume: DailyScheduleVolume | None = None,
 ) -> tuple[Decimal, Decimal]:
     hour_limit = _subsidy_hour_limit(eligibility) if subsidy_hour_limit is None else Decimal(str(subsidy_hour_limit))
     if hour_limit <= 0:
         return Decimal("0"), Decimal("0")
-    if service_days is not None and daily_hours is not None:
-        daily_cap = default_daily_subsidy_hour_cap(eligibility) if daily_subsidy_hours is None else Decimal(str(daily_subsidy_hours))
+    daily_cap = default_daily_subsidy_hour_cap(eligibility) if daily_subsidy_hours is None else Decimal(str(daily_subsidy_hours))
+    if official_daily_volume is not None:
+        allocation = allocate_subsidy_hours(
+            official_daily_volume, subsidy_limit=hour_limit, daily_subsidy_limit=daily_cap,
+        )
+    elif service_days is not None and daily_hours is not None:
         if min(daily_hours, daily_cap) <= 0 or service_days <= 0:
             return Decimal("0"), Decimal("0")
         allocation = allocate_subsidy_hours(
@@ -506,7 +512,11 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
     days, hours = Decimal(str(days)), Decimal(str(hours))
     if not days.is_finite() or not hours.is_finite() or days <= 0 or hours <= 0:
         return SubsidyReceivableEstimate(None, "service_volume_pending")
-    total_hours, effective_days = _service_volume(source, hours, days)
+    try:
+        official_volume = _official_daily_volume(source)
+    except ValueError:
+        return SubsidyReceivableEstimate(None, "scheduling_effective_generation_invalid")
+    total_hours, effective_days = _service_volume(source, hours, days, official_volume)
     rate = _effective_payroll_rate(source, require_frozen_rate=require_frozen_rate)
     if rate is None:
         return SubsidyReceivableEstimate(None, "rate_snapshot_missing")
@@ -526,6 +536,7 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
         service_days=None if legacy_full_subsidy else Decimal(str(effective_days or 0)),
         daily_hours=hours,
         daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
+        official_daily_volume=official_volume,
     )
     amount = subsidy_hours * unit_price
     if not amount.is_finite() or amount != amount.to_integral_value():
@@ -537,13 +548,39 @@ def _subsidy_hour_limit(eligibility: object) -> Decimal:
     return default_subsidy_hour_cap(str(eligibility or ""))
 
 
+def _official_daily_volume(source: dict) -> DailyScheduleVolume | None:
+    # Historical adopted aggregates retain their own volume/rate rules.
+    if source.get("order_status") in HISTORICAL_ORDER_STATUSES:
+        return None
+    raw = source.get("official_daily_service_hours")
+    if raw is None:
+        return None
+    try:
+        rows = json.loads(raw, parse_float=Decimal)
+        if not isinstance(rows, list):
+            raise ValueError("invalid JSON result")
+        daily: dict[date, Decimal] = {}
+        for raw_date, raw_hours in rows:
+            work_date = date.fromisoformat(raw_date)
+            hours = Decimal(str(raw_hours))
+            if work_date in daily or not hours.is_finite() or hours <= 0:
+                raise ValueError("ambiguous date or invalid hours")
+            daily[work_date] = hours
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("scheduling_effective_generation_invalid") from exc
+    return DailyScheduleVolume(tuple((daily[day], False) for day in sorted(daily))) if daily else None
+
+
 def _service_volume(
     source: dict,
     daily_hours: Decimal,
     contracted_service_days: Decimal,
+    official_volume: DailyScheduleVolume | None = None,
 ) -> tuple[Decimal, object]:
     if source.get("order_status") == "成立後未服務":
         return Decimal(0), 0
+    if official_volume is not None:
+        return sum((hours for hours, _ in official_volume.days), Decimal(0)), len(official_volume.days)
     if source.get("order_status") == "訂單取消":
         actual_days = Decimal(str(source.get("official_service_days") or 0))
         return actual_days * daily_hours, int(actual_days)
@@ -559,8 +596,11 @@ def _service_volume(
 
 
 def _effective_payroll_rate(source: dict, *, require_frozen_rate: bool = False) -> object | None:
-    if require_frozen_rate and not source.get("pricing_active") and not source.get("pricing_override_active"):
-        return source.get("payroll_hourly_rate_ntd")
+    if (
+        require_frozen_rate and not source.get("pricing_active") and not source.get("pricing_override_active")
+        and source.get("payroll_hourly_rate_ntd") is not None
+    ):
+        return source["payroll_hourly_rate_ntd"]
     if source.get("pricing_override_active"):
         return source.get("pricing_payroll_covered")
     order_information = project_order_information(source.get("survey_details"))
@@ -608,10 +648,12 @@ def _to_register_row(source: dict) -> dict | None:
     service_days = Decimal(str(source.get("service_days") or 0))
     if not actual_start or not actual_end or daily_hours <= 0 or service_days <= 0:
         return None
+    official_volume = _official_daily_volume(source)
     total_service_hours, displayed_service_days = _service_volume(
         source,
         daily_hours,
         service_days,
+        official_volume,
     )
     daily_cap = (
         default_daily_subsidy_hour_cap(source.get("identity_status"))
@@ -627,6 +669,7 @@ def _to_register_row(source: dict) -> dict | None:
         service_days=Decimal(str(displayed_service_days or 0)),
         daily_hours=daily_hours,
         daily_subsidy_hours=source.get("pricing_daily_subsidy_hours"),
+        official_daily_volume=official_volume,
     )
     if (
         subsidy_hours <= 0
