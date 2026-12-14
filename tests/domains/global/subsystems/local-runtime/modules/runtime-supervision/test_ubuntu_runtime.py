@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+from time import monotonic, sleep
 
 import pytest
 
@@ -68,7 +69,74 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "UI_HEALTH_URL=http://127.0.0.1:8000/admin/\n" in worker_env
     assert "DB_" not in worker_env and "TOTP" not in worker_env and "HMAC" not in worker_env
     assert all(value.decode() not in worker_env for value in secret_values.values())
+    for unit in ("union-app", "union-worker", "union-reg-intake", "union-reg-verifier"):
+        contents = (target / "etc/systemd/system" / f"{unit}.service").read_text()
+        assert "ConditionFileIsExecutable=/opt/union/current/runtime/bin/python3" in contents
 
+
+
+def test_native_app_uses_local_management_entrypoint_without_public_line(tmp_path):
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\nprintf '%s\n' \"$@\"\n")
+    python.chmod(0o700)
+    launcher = tmp_path / "union-runtime"
+    launcher.write_text((LINUX / "bin/union-runtime").read_text().replace(
+        "python=/opt/union/current/runtime/bin/python3", f'python="{python}"',
+    ))
+    result = subprocess.run(
+        ["bash", str(launcher), "app"],
+        env={"PATH": os.environ["PATH"], "CREDENTIALS_DIRECTORY": str(tmp_path), "APP_ENV": "production"},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "-m", "uvicorn", "api.nas_apps:management_app", "--factory",
+        "--host", "127.0.0.1", "--port", "8000", "--no-access-log",
+    ]
+
+
+def test_native_worker_launches_only_private_api_workers(tmp_path):
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "internal-shared-key").write_text("x" * 43)
+    launch_log = tmp_path / "launches"
+    launch_log.mkdir()
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/bash\n"
+        'touch "$LAUNCH_LOG/$2"\n'
+        'while true; do sleep 0.1; done\n'
+    )
+    python.chmod(0o700)
+    launcher = tmp_path / "union-runtime"
+    launcher.write_text((LINUX / "bin/union-runtime").read_text().replace(
+        "python=/opt/union/current/runtime/bin/python3", f'python="{python}"',
+    ))
+    environment = {
+        "PATH": os.environ["PATH"],
+        "CREDENTIALS_DIRECTORY": str(credentials),
+        "LAUNCH_LOG": str(launch_log),
+    }
+    trace = tmp_path / "trace"
+    with trace.open("w") as diagnostics:
+        process = subprocess.Popen(
+            ["bash", "-x", str(launcher), "worker"], env=environment, stderr=diagnostics,
+        )
+        try:
+            expected = {"scripts.run_durable_job_worker", "scripts.run_service_monitor", "scripts.run_incident_worker"}
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                names = {path.name for path in launch_log.iterdir()}
+                waits = re.findall(r"^\+ wait -n(.*)$", trace.read_text(), re.MULTILINE)
+                if names.issuperset(expected) and waits:
+                    break
+                sleep(0.02)
+            assert names == expected
+            assert waits and len(waits[0].split()) == len(expected)
+            assert process.poll() is None
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 @pytest.mark.parametrize("inject", [
@@ -126,6 +194,24 @@ def test_prepare_refuses_symlink_and_existing_config_conflict(tmp_path):
     assert run_installer("--prepare-only", "--root", area).returncode == 1
     assert "ENABLE_ADMIN_AUTH=false" in env.read_text()  # no rewrites even if the operator edited badly
     assert (area / "etc/union/secrets/totp-key").read_bytes() == secret
+
+
+def test_packaged_runtime_rejects_incompatible_cpu_before_install(tmp_path):
+    runtime = tmp_path / "runtime/bin"
+    runtime.mkdir(parents=True)
+    python = runtime / "python3"
+    python.write_text("#!/bin/sh\nprintf 'synthetic loader detail\n' >&2\nexit 1\n")
+    python.chmod(0o700)
+
+    with pytest.raises(installer.InstallBlocked, match="x86-64-v2") as error:
+        installer.verify_release_runtime(tmp_path)
+    assert "未建立資料庫或啟動服務" in str(error.value)
+    assert "synthetic loader detail" not in str(error.value)
+
+    python.write_text(
+        '#!/bin/sh\ntest "$1" = -c && test "$2" = "import numpy, pandas"\n'
+    )
+    installer.verify_release_runtime(tmp_path)
 
 
 def test_one_bundle_cannot_apply_and_schema_commands_are_scoped(tmp_path, monkeypatch):

@@ -1408,10 +1408,12 @@ def _schema_snapshot(
     connection = config.connect(database)
     try:
         with connection.cursor() as cursor:
-            def table_metadata(query: str) -> list[dict[str, Any]]:
+            def table_metadata(
+                query: str, parameters: tuple[str, ...] = (database,)
+            ) -> list[dict[str, Any]]:
                 if scoped_tables == set():
                     return []
-                cursor.execute(query, (database,))
+                cursor.execute(query, parameters)
                 rows = [_normalized_row(row) for row in cursor.fetchall()]
                 if scoped_tables is not None:
                     rows = [row for row in rows if row["table_name"] in scoped_tables]
@@ -1461,15 +1463,20 @@ def _schema_snapshot(
                 views = [_normalized_row(row) for row in cursor.fetchall()]
             if scoped_views is not None:
                 views = [row for row in views if row["table_name"] in scoped_views]
+            # LIMIT prevents MySQL from merging the schema-scoped derived table
+            # and repeatedly scanning CHECK metadata for each table constraint.
             constraints = table_metadata(
                 "SELECT tc.table_name,tc.constraint_name,tc.constraint_type,"
                 "tc.enforced,cc.check_clause "
                 "FROM information_schema.table_constraints tc "
-                "LEFT JOIN information_schema.check_constraints cc "
+                "LEFT JOIN (SELECT constraint_schema,constraint_name,check_clause "
+                "FROM information_schema.check_constraints WHERE constraint_schema=%s "
+                "LIMIT 18446744073709551615) cc "
                 "ON cc.constraint_schema=tc.constraint_schema "
                 "AND cc.constraint_name=tc.constraint_name "
                 "WHERE tc.constraint_schema=%s "
-                "ORDER BY tc.table_name,tc.constraint_name"
+                "ORDER BY tc.table_name,tc.constraint_name",
+                (database, database),
             )
             key_columns = table_metadata(
                 "SELECT table_name,constraint_name,column_name,"

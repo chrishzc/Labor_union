@@ -1,0 +1,74 @@
+name: Ubuntu native installer
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/linux/**
+      - scripts/migrate_preserved_database_additive_schema.py
+      - scripts/initialize_nas_schema.py
+      - tests/deployment/ubuntu_native_acceptance.sh
+      - .github/workflows/ubuntu-native-install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubuntu-native-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PREVIOUS_SHA: 2dcd3f7d8e20c576b36c4b2682651173ed076cfc
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@v7
+      - name: Build two distinct signed test packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/native-install"
+          mkdir -m 700 "$root"
+          export UV_PYTHON_INSTALL_DIR="$root/python"
+          uv python install 3.14
+          python="$(uv python find --managed-python 3.14)"
+          runtime="$(dirname "$(dirname "$(realpath "$python")")")"
+          grep -Ev '^(chromadb|playwright|pytest|pyyaml|schemathesis)==' requirements.txt > "$root/pins.txt"
+          uv pip install --python "$python" --target "$root/vendor" -r "$root/pins.txt"
+          git fetch --no-tags --depth=1 origin "$PREVIOUS_SHA"
+          git worktree add --detach "$root/previous-source" "$PREVIOUS_SHA"
+          umask 077
+          openssl genpkey -algorithm Ed25519 -out "$root/private.pem"
+          trap 'rm -f "$root/private.pem"' EXIT
+          openssl pkey -in "$root/private.pem" -pubout -out "$root/public.pem"
+          make_bundle() (
+            cd "$1"
+            local output="$2" version="$3" revision
+            export VITE_ACCESS_CONTROL_PROFILE=production PYTHONPATH="$root/vendor"
+            npm ci --prefix ui_react --ignore-scripts
+            revision="$("$python" -c 'import json; print(json.load(open("config/react_admin_api_compatibility.registry.json"))["active_revision"])')"
+            "$python" -m scripts.build_react_admin_artifact --build --output "$root/$output-frontend" \
+              --source-ref "$(git rev-parse HEAD)" --api-compatibility-revision "$revision"
+            "$python" deploy/linux/package_release.py --runtime "$runtime" \
+              --vendor "$root/vendor" --frontend "$root/$output-frontend" --output "$root/$output" \
+              --version "$version" --min-compatible-version 1.0.0 --origin https://updates.example.invalid \
+              --signing-key "$root/private.pem"
+          )
+          make_bundle "$GITHUB_WORKSPACE" current 1.0.1
+          make_bundle "$root/previous-source" previous 1.0.0
+      - name: Boot a fresh Ubuntu VM and test the actual wizard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq -o Acquire::Languages=none update
+          sudo apt-get -qq install --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+          bash tests/deployment/ubuntu_native_acceptance.sh "$RUNNER_TEMP/native-install"
