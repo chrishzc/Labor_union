@@ -1,4 +1,4 @@
-"""Refresh date projections one case at a time without changing settlement facts."""
+"""Refresh unsettled amounts and projections without rewriting settlement facts."""
 
 from __future__ import annotations
 
@@ -22,11 +22,15 @@ class CaseRefreshResult:
     rebalanced_installments: int = 0
     synced_projections: int = 0
     settlement_blocked: bool = False
+    recomputed_principal: int = 0
+    created_subsidy_refunds: int = 0
+    retired_subsidy_installments: int = 0
 
     @property
     def changed(self) -> bool:
         return any((self.orders, self.staff_obligations, self.installments, self.refunds,
-                    self.rebalanced_installments, self.synced_projections))
+                    self.rebalanced_installments, self.synced_projections, self.recomputed_principal,
+                    self.created_subsidy_refunds, self.retired_subsidy_installments))
 
 
 class CaseRefreshFailed(Exception):
@@ -54,6 +58,9 @@ class OpenAccountingRefreshResult:
     blocked_settlement_cases: tuple[str, ...] = ()
     skipped_root_or_settled_cases: int = 0
     as_of: datetime | None = None
+    recomputed_principal_cases: int = 0
+    created_subsidy_refunds: int = 0
+    retired_subsidy_installments: int = 0
 
 
 def refresh_open_accounting(
@@ -64,7 +71,7 @@ def refresh_open_accounting(
     as_of = current_business_instant()
     skipped_at_start = repository.count_root_or_settled()
     scanned = updated = skipped = orders = obligations = installments = refunds = failed = 0
-    rebalanced = projections = 0
+    rebalanced = projections = recomputed = new_refunds = retired = 0
     blocked: list[str] = []
     after = ""
     while candidates := repository.candidates(after, batch_size):
@@ -74,13 +81,16 @@ def refresh_open_accounting(
                 result = repository.refresh_case(case_no, actor=actor)
             except CaseRefreshFailed:
                 failed += 1
-                _logger.warning("Open accounting date refresh failed: case_no=%s", case_no, exc_info=True)
+                _logger.warning("Open accounting refresh failed: case_no=%s", case_no, exc_info=True)
                 continue
             skipped += int(result.root_settled)
             if result.settlement_blocked:
                 blocked.append(case_no)
                 continue
             updated += int(result.changed)
+            recomputed += result.recomputed_principal
+            new_refunds += result.created_subsidy_refunds
+            retired += result.retired_subsidy_installments
             rebalanced += result.rebalanced_installments
             projections += result.synced_projections
             orders += result.orders
@@ -91,4 +101,5 @@ def refresh_open_accounting(
     return OpenAccountingRefreshResult(
         scanned, updated, skipped, orders, obligations, installments, refunds, failed,
         rebalanced, projections, tuple(blocked), skipped_at_start, as_of,
+        recomputed_principal_cases=recomputed, created_subsidy_refunds=new_refunds, retired_subsidy_installments=retired,
     )

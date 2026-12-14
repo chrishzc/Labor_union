@@ -995,3 +995,47 @@ def test_holiday_staff_premium_uses_daily_and_cumulative_subsidy_limits(
     assert actual.staff_covered_amount - baseline.staff_covered_amount == covered_premium
     assert actual.staff_excess_amount - baseline.staff_excess_amount == excess_premium
     assert actual.staff_total_amount - baseline.staff_total_amount == covered_premium + excess_premium
+
+
+@pytest.mark.parametrize("has_bound_terms", [True, False])
+def test_pricing_query_preserves_bound_terms_without_guessing_unavailable_totals(monkeypatch, has_bound_terms):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from infrastructure.mysql import order_terms_read_model, pricing_configuration_repository as adapter
+    from subsystems.client_finance.pricing_configuration import CasePricingKnownTerms
+
+    bound_terms = terms(IdentityRule.CITIZEN)
+    order = {"case_no": "A", "status": "服務中", "pricing_revision": 4, "pricing_override_event_id": 38}
+    repository = adapter.MySqlPricingConfigurationRepository(SimpleNamespace(cursor=lambda: nullcontext(object())))
+
+    def incomplete_payroll(*args, **kwargs):
+        raise ValueError("payroll_rate_policy_not_found")
+
+    def read_order(cursor, case_no, *, lock):
+        assert (case_no, lock) == ("A", False)
+        return order
+
+    def read_bound_terms(cursor, order_row):
+        assert order_row is order
+        return bound_terms if has_bound_terms else None
+
+    def unavailable_total(connection, case_no):
+        assert case_no == "A"
+        raise ValueError("payroll_bootstrap_required")
+
+    monkeypatch.setattr(repository, "case", incomplete_payroll)
+    monkeypatch.setattr(order_terms_read_model, "select_order", read_order)
+    monkeypatch.setattr(adapter, "load_case_pricing", read_bound_terms)
+    monkeypatch.setattr(adapter, "query_case_pricing_total", unavailable_total)
+
+    if not has_bound_terms:
+        with pytest.raises(ValueError, match="^payroll_rate_policy_not_found$"):
+            repository.case_for_query("A")
+        return
+
+    result = repository.case_for_query("A")
+    assert isinstance(result, CasePricingKnownTerms)
+    assert (result.terms, result.revision, result.source) == (bound_terms, 4, "manual")
+    assert result.case_total_amount is None
+    assert result.accounting_pending == ("payroll_rate_policy_not_found",)

@@ -16,6 +16,13 @@ class PayrollInstallment:
     due_date: date | None
 
 
+@dataclass(frozen=True)
+class ObsoleteSubsidyPortion:
+    identity: str
+    amount_ntd: int
+    due_date: date | None
+
+
 def unpaid_client_installment_amount(new_total: int, fixed_subsidy: int) -> int:
     if new_total < fixed_subsidy:
         raise ValueError("payroll_installment_amount_below_subsidy")

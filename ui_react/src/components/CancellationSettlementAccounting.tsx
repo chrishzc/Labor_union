@@ -1,7 +1,5 @@
 import type { CaseAccounting } from '../api/finance_import/finance_accounting_client';
-import { financeMoney } from './FinanceReceiptsWorkspace';
-
-const money = (value: number | bigint | null | undefined) => value == null ? '待確認' : financeMoney(value);
+import { financeMoney as money } from '../shared/finance_presentation';
 
 export function CancellationSettlementAccounting({ data, registry = false }: { data: CaseAccounting; registry?: boolean }) {
   const settlement = data.cancellation_settlement;

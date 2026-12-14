@@ -1,6 +1,6 @@
 """Current installment projection derived from canonical Payroll obligations."""
 
-from domains.payroll.installments import PayrollInstallment, payroll_installments, rebalance_unpaid_installments
+from domains.payroll.installments import ObsoleteSubsidyPortion, PayrollInstallment, payroll_installments, rebalance_unpaid_installments
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql, select_effective_end_date, staff_payout_evidence_sql
 
 
@@ -108,6 +108,39 @@ def establish_confirmed_subsidy_installments(cursor, identity, portions, *, repl
     if replace_unpaid_client_only:
         sql += ' ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)'
     cursor.executemany(sql, tuple((identity, p.funding_kind, p.amount, p.due_date) for p in portions))
+
+
+def preview_obsolete_subsidy_portions(case) -> tuple[ObsoleteSubsidyPortion, ...]:
+    """Retire only a surplus subsidy projection; retain the surviving principal."""
+    obsolete = []
+    for item in case.staff_items:
+        by_kind = {p.funding_kind: p for p in item.funding_portions}
+        subsidy = by_kind.get("subsidy")
+        if subsidy is None or subsidy.amount_ntd <= 0:
+            continue
+        client = by_kind.get("client")
+        if (item.direction != "payable" or not item.summary_included
+                or client is None or client.amount_ntd != item.expected_ntd
+                or item.noncash_ntd != 0 or item.unallocated_surplus_ntd != 0
+                or not 0 <= item.actual_ntd <= item.expected_ntd):
+            # Do not leave a mixed plan by cleaning only some of the roots.
+            return ()
+        obsolete.append(ObsoleteSubsidyPortion(item.identity, subsidy.amount_ntd, subsidy.due_date))
+    return tuple(obsolete)
+
+
+def retire_obsolete_subsidy_portions(cursor, portions: tuple[ObsoleteSubsidyPortion, ...]) -> None:
+    """Apply the checked preview without rewriting its client segment or any cash event."""
+    from subsystems.finance_import.accounting_workspace import AccountingConflict
+
+    for portion in portions:
+        cursor.execute(
+            "DELETE FROM staff_obligation_installments WHERE obligation_identity=%s "
+            "AND funding_kind='subsidy' AND amount_ntd=%s AND due_date <=> %s",
+            (portion.identity, portion.amount_ntd, portion.due_date),
+        )
+        if cursor.rowcount != 1:
+            raise AccountingConflict("subsidy_plan_preview_changed")
 
 
 def payment_date_projection(portions):

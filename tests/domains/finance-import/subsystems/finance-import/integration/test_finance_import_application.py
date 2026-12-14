@@ -120,3 +120,43 @@ def test_dry_run_rolls_back_and_keeps_batch_id_private(monkeypatch) -> None:
     assert manifest["reconciled_counts"] == {"client_receipt": 1}
     assert connection.rollbacks == 1
     assert connection.closed
+
+
+def test_protected_advance_requires_a_single_row_confirmation_for_new_refund():
+    """A bulk rematch must not establish a protected payable that a human has not reviewed."""
+    from unittest.mock import Mock
+
+    from domains.finance_import.planning import (
+        CanonicalFinanceImportRow, FinanceClassificationType, FinanceImportBatchFacts,
+        FinanceImportDisposition, SubsidyConfirmationPreflight,
+    )
+    from shared_kernel.fingerprints import PreviewFingerprint
+    from shared_kernel.money import MoneyNTD
+    from subsystems.finance_import.import_workflow import FinanceImportWorkflow
+
+    row = CanonicalFinanceImportRow(
+        'finance-import-row:1', 0, MoneyNTD(12000), FinanceClassificationType.CLIENT_SUBSIDY_RETURN,
+        FinanceImportDisposition.BUSINESS_PENDING, PreviewFingerprint('a'*64),
+    )
+    from dataclasses import replace
+
+    facts = FinanceImportBatchFacts('finance-import-batch:1', 0, 1, 1, 0, 'b'*64, '1', '1', (row,))
+    port = Mock()
+    port.resolve.return_value = replace(
+        row, disposition=FinanceImportDisposition.CREATE, target_identities=('refund:1',),
+        subsidy_preflight=SubsidyConfirmationPreflight(
+            'PLAN-CASE', 'advance', 1, 12000, 36000, requires_single_row_confirmation=True,
+        ),
+    )
+    workflow = FinanceImportWorkflow(Mock(), port, Mock())
+
+    automatic = workflow._build_resolved_plan(facts, automatic=True)
+    whole_import = workflow._build_resolved_plan(facts)
+    rematch = workflow._pending_plan(facts, {row.row_identity})
+    for plan in (automatic, whole_import, rematch):
+        assert not plan.dispatchable_rows
+        assert plan.rows[0].pending_reason == 'subsidy_requires_manual_confirmation'
+    confirmed = workflow._build_resolved_plan(facts, review_row_identity=row.row_identity)
+    assert confirmed.dispatchable_rows == (port.resolve.return_value,)
+    assert confirmed.fingerprint != whole_import.fingerprint
+    port.post.assert_not_called()

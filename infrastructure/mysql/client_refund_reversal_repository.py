@@ -526,7 +526,7 @@ def _load_refund_return_bank_rows(cursor, identities, lock):
 def _load_subsidy_payout_funding(cursor, selection, bank_rows, lock, *, proposed_rows=None):
     suffix = ' FOR UPDATE' if lock else ''
     cursor.execute(
-        'SELECT obligation.obligation_identity,obligation.amount_due_ntd,obligation.due_date,'
+        'SELECT obligation.obligation_identity,obligation.amount_due_ntd,obligation.due_date,obligation.status,'
         'COALESCE(orders.actual_end_date,orders.end_date) service_end_date '
         'FROM client_obligations obligation JOIN orders ON orders.case_no=obligation.case_no '
         f"WHERE obligation.obligation_identity IN ({_placeholders(selection.obligation_identities)}) "
@@ -535,7 +535,8 @@ def _load_subsidy_payout_funding(cursor, selection, bank_rows, lock, *, proposed
         (*selection.obligation_identities, selection.case_no))
     obligations = tuple(cursor.fetchall())
     if proposed_rows is not None:
-        if obligations:
+        if obligations and (len(obligations) != 1 or obligations[0].get('status') != 'cancelled'
+                            or obligations[0]['amount_due_ntd'] != 0):
             raise ValueError('subsidy_proposed_target_conflict')
         obligations = proposed_rows
     if tuple(row['obligation_identity'] for row in obligations) != selection.obligation_identities or not bank_rows:

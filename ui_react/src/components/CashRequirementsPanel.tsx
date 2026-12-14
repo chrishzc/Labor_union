@@ -1,3 +1,4 @@
+import { financeMoney as money } from '../shared/finance_presentation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 /** Cash planning presentation; does not create, settle, or export payment instructions. */
 import { useEffect, useState } from 'react';
@@ -5,7 +6,6 @@ import { cashRequirementsQueryClient, type CashRequirementRow } from '../api/acc
 
 const TYPES = { staff_payable: '月嫂應付款', client_refund: '客戶一般退款', client_subsidy_return: '客戶補助退款' };
 const SOURCES = { staff_obligation: '月嫂應付帳務', historical_payroll: '歷史服務資料試算', missing_payroll: '排班案件・帳務待確認', client_refund: '客戶退款單', subsidy_estimate: '排班服務量與客戶付款條款' };
-const money = (amount: number | null) => amount === null ? '待確認' : `NT$ ${amount.toLocaleString('zh-TW')}`;
 type State = { kind: 'loading' } | { kind: 'error'; message: string } | { kind: 'ready'; rows: CashRequirementRow[] };
 
 export function CashRequirementsPanel({ revision = 0 }: { revision?: number }) {
