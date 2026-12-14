@@ -102,7 +102,10 @@ def _seed_principal(cursor, case, generation, ordinal, expected, actual, *, reve
             actual = 0
         # The production list and drawer reject cash with no corresponding
         # owner projection, independently of the new read-side proof.
-        status = "anomaly" if actual > expected else "completed" if actual == expected else "partially_paid"
+        status = (
+            "payable" if actual == 0 else "anomaly" if actual > expected
+            else "completed" if actual == expected else "partially_paid"
+        )
         cursor.execute(
             "INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
             "balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,%s,%s,%s,%s,1,%s)",
