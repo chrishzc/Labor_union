@@ -421,3 +421,94 @@ def test_historical_controlled_path_requires_all_original_adopted_assignments_an
     assert [dry_run for dry_run, _actor in calls] == [True, True, False]
     assert calls[-1][1].actor_id == "clerk"
     assert ("commit",) in conn.log
+
+
+@pytest.mark.parametrize("conflict", [None, "overpaid_client", "paid_subsidy", "root_closed"])
+def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monkeypatch, conflict):
+    """#582 / spec 22A: only current unpaid principal, never cash or original IDs."""
+    from types import MethodType
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+    from subsystems.finance_import.open_accounting_refresh import refresh_open_accounting
+
+    conn, _service = situation
+    conn.accounting_closed = conflict == "root_closed"
+    if conflict == "overpaid_client":
+        first = conn.finance.existing_obligations[1]
+        conn.finance = replace(conn.finance, existing_obligations=(
+            conn.finance.existing_obligations[0], replace(
+                first, net_receipt_amount=MoneyNTD(8000), net_settled_amount=MoneyNTD(8000),
+            ),
+        ))
+    opening_cash = tuple(row.net_receipt_amount for row in conn.finance.existing_obligations)
+    opening_ids = tuple(row.obligation_identity for row in conn.finance.existing_obligations)
+    paid_flags = {
+        "has_client_manual_override": False, "has_staff_manual_override": False,
+        "has_paid_subsidy_installment": conflict == "paid_subsidy",
+        "has_settled_subsidy_return": False,
+    }
+    for symbol, value in paid_flags.items():
+        monkeypatch.setattr(adjustment, symbol, lambda *_a, value=value, **_k: value)
+
+    original_execute = conn.execute
+
+    def execute(self, sql, params=()):
+        if "SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE" in sql:
+            self.row = {"case_no": CASE}
+        elif "AS client_open" in sql:
+            self.row = {"client_open": 1, "staff_open": 1, "stale_at_start": 0}
+        else:
+            original_execute(sql, params)
+
+    monkeypatch.setattr(conn, "execute", MethodType(execute, conn))
+    due_dates = []
+    monkeypatch.setattr(refresh, "root_accounting_is_closed", lambda *_a: conn.accounting_closed)
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", lambda *_a: None)
+    monkeypatch.setattr(refresh, "_sync_confirmed_subsidy_plan", lambda *_a, **_k: refresh._FundingRefresh())
+    monkeypatch.setattr(refresh, "sync_unpaid_case_due_dates", lambda *_a, **_k: (
+        due_dates.append(CASE) or SimpleNamespace(orders=0, staff_obligations=0, installments=0,
+                                                   refunds=0, rebalanced_installments=0, synced_projections=0)
+    ))
+
+    def persist_client(_cursor, command, **options):
+        assert options == {"synchronize_government": False, "synchronize_payment_terms": False}
+        amounts = {row.obligation_identity: row.after_amount for row in command.candidate.actions}
+        conn.finance = replace(conn.finance, existing_obligations=tuple(
+            replace(row, contracted_amount=amounts.get(row.obligation_identity, row.contracted_amount))
+            for row in conn.finance.existing_obligations
+        ))
+
+    def persist_staff(_case_no, preview, **options):
+        assert options["synchronize_funding"] is False
+        amounts = {row.obligation_identity: row.after_amount for row in preview.actions}
+        conn.payroll = replace(conn.payroll, existing_obligations=tuple(
+            replace(row, amount_due=amounts.get(row.obligation_identity, row.amount_due))
+            for row in conn.payroll.existing_obligations
+        ))
+
+    monkeypatch.setattr(adjustment, "persist_client_finance_terms_impact", persist_client)
+    monkeypatch.setattr(adjustment, "PayrollRebuildWorkflow", lambda *_a: SimpleNamespace(
+        persist_source_preview=persist_staff,
+    ))
+    repository = refresh.MySqlOpenAccountingRefreshRepository(conn)
+    monkeypatch.setattr(repository, "count_root_or_settled", lambda: int(conn.accounting_closed))
+    monkeypatch.setattr(repository, "candidates", lambda after, _limit: (CASE,) if not after else ())
+    result = refresh_open_accounting(repository, actor="bulk-refresh")
+    assert result.failed_cases == 0
+    assert result.blocked_settlement_cases == ((CASE,) if conflict in {"overpaid_client", "paid_subsidy"} else ())
+    assert result.skipped_root_settled_cases == int(conflict == "root_closed")
+    assert result.recomputed_principal_cases == int(conflict is None)
+    assert result.updated_cases == int(conflict is None)
+    expected = 36_000 if conflict else 19_200
+    assert sum(row.contracted_amount.amount for row in conn.finance.existing_obligations) == expected
+    assert sum(row.amount_due.amount for row in conn.payroll.existing_obligations) == expected
+    assert tuple(row.obligation_identity for row in conn.finance.existing_obligations) == opening_ids
+    assert tuple(row.net_receipt_amount for row in conn.finance.existing_obligations) == opening_cash
+    assert len(conn.receipts) == int(conflict is None)
+    assert conn.log.count(("begin",)) == 1
+    assert conn.log.count(("commit",)) == int(conflict is None)
+    assert conn.log.count(("rollback",)) == int(conflict is not None)
+    assert due_dates == ([CASE] if conflict is None else [])
+    if conflict is None:
+        repeat = refresh_open_accounting(repository, actor="another-admin")
+        assert repeat.updated_cases == repeat.recomputed_principal_cases == 0
+        assert len(conn.receipts) == 1

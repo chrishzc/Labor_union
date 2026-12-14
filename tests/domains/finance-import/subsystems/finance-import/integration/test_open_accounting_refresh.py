@@ -73,6 +73,7 @@ def test_production_route_requires_finance_write_permission_and_returns_no_store
             "updated_order_due_dates": 1, "updated_staff_obligations": 2, "updated_installments": 2,
             "updated_refunds": 1, "failed_cases": 1,
             "rebalanced_installments": 0, "synced_projections": 0, "blocked_settlement_cases": [],
+            "recomputed_principal_cases": 0, "created_subsidy_refunds": 0, "retired_subsidy_installments": 0,
         }
         assert repo.calls == [(case, "planner") for case in "ABCD"]
 
@@ -83,7 +84,10 @@ def test_batch_reports_blocked_case_separately_from_failure_and_applied_repairs(
             if case_no == "A":
                 return CaseRefreshResult(settlement_blocked=True)
             if case_no == "D":
-                return CaseRefreshResult(rebalanced_installments=2, synced_projections=1)
+                return CaseRefreshResult(
+                    rebalanced_installments=2, synced_projections=1, recomputed_principal=1,
+                    created_subsidy_refunds=1, retired_subsidy_installments=2,
+                )
             return super().refresh_case(case_no, actor=actor)
 
     result = refresh_open_accounting(BlockedRepository(), actor="test-admin")
@@ -91,3 +95,166 @@ def test_batch_reports_blocked_case_separately_from_failure_and_applied_repairs(
     assert result.updated_cases == result.failed_cases == 1
     assert result.rebalanced_installments == 2
     assert result.synced_projections == 1
+    assert result.recomputed_principal_cases == 1
+    assert result.created_subsidy_refunds == 1
+    assert result.retired_subsidy_installments == 2
+
+
+def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
+    """The legacy plan can require work even when both roots were fully paid."""
+    from contextlib import contextmanager
+    import sqlite3
+    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+
+    database = sqlite3.connect(":memory:")
+    database.row_factory = sqlite3.Row
+    database.executescript("""
+        CREATE TABLE orders(case_no TEXT,status TEXT,staff_payment_due_date DATE);
+        CREATE TABLE client_obligations(case_no TEXT,status TEXT,obligation_type TEXT);
+        CREATE TABLE staff_obligations(case_no TEXT,status TEXT,obligation_identity TEXT,obligation_kind TEXT,
+            direction TEXT,amount_due_ntd INT,staff_id INT,source_obligation_identity TEXT);
+        CREATE TABLE staff_obligation_installments(obligation_identity TEXT,amount_ntd INT,funding_kind TEXT);
+        CREATE TABLE payroll_amount_controls(obligation_identity TEXT,settlement_base_ntd INT,effective_ntd INT);
+        CREATE TABLE finance_case_subsidy_plan_events(case_no TEXT,version INT,scheme TEXT);
+        CREATE TABLE finance_case_accounting_markers(case_no TEXT);
+    """)
+    for case_no in ("complete", "missing", "stale", "superseded", "root-closed", "not-complete"):
+        status = "服務中" if case_no == "not-complete" else "歷史訂單－服務完成"
+        database.execute("INSERT INTO orders VALUES(?,?,'2026-10-15')", (case_no, status))
+        database.execute("INSERT INTO client_obligations VALUES (?,'settled','first')", (case_no,))
+        database.execute(
+            "INSERT INTO staff_obligations VALUES(?,'settled',?,'service_pay','payable_to_staff',36000,1,NULL)",
+            (case_no, "staff:" + case_no),
+        )
+        database.execute("INSERT INTO staff_obligation_installments VALUES(?,36000,'client')", ("staff:" + case_no,))
+        database.execute("INSERT INTO finance_case_subsidy_plan_events VALUES(?,1,'advance')", (case_no,))
+    database.executemany("INSERT INTO client_obligations VALUES (?, 'settled','subsidy_return')", [("complete",), ("stale",)])
+    database.execute("INSERT INTO staff_obligation_installments VALUES('staff:stale',12000,'subsidy')")
+    database.execute("INSERT INTO finance_case_subsidy_plan_events VALUES('superseded',2,'direct')")
+    database.execute("INSERT INTO finance_case_accounting_markers VALUES('root-closed')")
+    database.commit()
+
+    class Connection:
+        def begin(self): database.execute("BEGIN")
+        def rollback(self): database.rollback()
+        def commit(self): database.commit()
+
+        @contextmanager
+        def cursor(self):
+            class Cursor:
+                def execute(self, sql, params=()):
+                    self.result = database.execute(sql.replace("%s", "?").replace("%%", "%"), params)
+
+                def fetchall(self):
+                    return self.result.fetchall()
+
+                def fetchone(self):
+                    return self.result.fetchone()
+
+            yield Cursor()
+
+    repository = MySqlOpenAccountingRefreshRepository(Connection())
+    try:
+        assert repository.candidates("", 100) == ("missing", "stale")
+        assert repository.candidates("missing", 1) == ("stale",)
+        assert repository.count_root_or_settled() == 4
+    finally:
+        database.close()
+
+
+def test_refresh_uses_existing_confirmed_plan_when_no_unpaid_principal(monkeypatch):
+    """Old paid rows don't block B; a conflicting fresh preview does."""
+    from types import SimpleNamespace
+
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh, payroll_installments, subsidy_confirmation_repository
+
+    class Connection:
+        def __init__(self):
+            self.ledger = ("original-legacy-payout:36000", "original-client-payment:36000")
+            self.funding = {"client": 36000, "subsidy": 12000}
+            self.refund = None
+            self.commits = self.rollbacks = 0
+            self.current_plan = {"scheme": "advance", "version": 4}
+            self.blocker = None
+
+        def begin(self): pass
+        def commit(self): self.commits += 1
+        def rollback(self): self.rollbacks += 1
+        def cursor(self): return self
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+
+        def execute(self, statement, parameters):
+            assert parameters == ("history-test",)
+            if "case_no FROM orders" in statement:
+                self.result = {"case_no": "history-test"}
+            elif statement.startswith("SELECT 1 FROM finance_case_accounting_markers"):
+                self.result = None
+            elif "AS client_open" in statement:
+                self.result = (
+                    {"client_open": False, "staff_open": False, "stale_at_start": True}
+                    if self.refund is None else None
+                )
+            elif "SELECT scheme,version" in statement:
+                self.result = self.current_plan
+            elif "AS missing_refund" in statement:
+                self.result = {"missing_refund": self.refund is None, "stale_funding": "subsidy" in self.funding}
+            elif statement.startswith("SELECT 1 FROM orders o"):
+                self.result = {"unresolved": True} if "subsidy" in self.funding else None
+            else:
+                raise AssertionError(statement)
+
+        def fetchone(self): return self.result
+
+    conn = Connection()
+    stages = []
+    def no_principal(_conn):
+        raise AssertionError("already settled roots must not enter Step A")
+
+    def preview(_conn, case_no, scheme, version, **kwargs):
+        assert case_no == "history-test" and (scheme, version) == ("advance", 4)
+        assert kwargs == {"for_update": True}
+        return SimpleNamespace(blocker=conn.blocker, obsolete_staff_subsidy_portions=("old-subsidy",),
+                               confirmation_only=False, refund_plan=12_000,
+                               fingerprint=SimpleNamespace(value="reviewed-version"))
+
+    def retire(cursor, portions):
+        assert cursor is conn and portions == ("old-subsidy",)
+        stages.append("retire")
+        del conn.funding["subsidy"]
+
+    def persist(wrapped, case_no, plan, actor, _key, _correlation, source):
+        assert wrapped is conn and case_no == "history-test"
+        assert plan == 12_000 and source == "history-test:confirmed-plan:4"
+        assert actor.actor_id == "bulk-refresh"
+        stages.append("refund")
+        conn.refund = plan
+
+    def due_dates(*_args, **_kwargs):
+        assert stages == ["retire", "refund"]
+        stages.append("dates")
+        return SimpleNamespace(orders=0, staff_obligations=0, installments=0, refunds=0,
+                               rebalanced_installments=0, synced_projections=0)
+
+    monkeypatch.setattr(refresh, "MySqlUnsettledAccountingAdjustment", no_principal)
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", lambda *_args: None)
+    monkeypatch.setattr(refresh, "has_only_verified_self_pay_funding", lambda *_a, **_kw: True)
+    monkeypatch.setattr(refresh, "sync_unpaid_case_due_dates", due_dates)
+    monkeypatch.setattr(payroll_installments, "retire_obsolete_subsidy_portions", retire)
+    monkeypatch.setattr(subsidy_confirmation_repository, "preview_manual_subsidy_plan", preview)
+    monkeypatch.setattr(subsidy_confirmation_repository, "persist_confirmed_refund", persist)
+    repository = refresh.MySqlOpenAccountingRefreshRepository(conn)
+
+    original_ledger = conn.ledger
+    conn.blocker = "subsidy_confirmation_plan_conflict"
+    blocked = repository.refresh_case("history-test", actor="bulk-refresh")
+    assert blocked.settlement_blocked and not blocked.changed
+    assert stages == [] and conn.refund is None and conn.funding == {"client": 36000, "subsidy": 12000}
+
+    conn.blocker = None
+    result = repository.refresh_case("history-test", actor="bulk-refresh")
+    assert result.created_subsidy_refunds == result.retired_subsidy_installments == 1
+    assert not repository.refresh_case("history-test", actor="bulk-refresh").changed
+    assert stages == ["retire", "refund", "dates"] and conn.commits == 1
+    assert conn.current_plan == {"scheme": "advance", "version": 4}
+    assert conn.ledger == original_ledger and conn.funding == {"client": 36000}

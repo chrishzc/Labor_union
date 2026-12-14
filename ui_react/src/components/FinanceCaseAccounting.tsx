@@ -650,7 +650,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
   </section>;
 }
 
-export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
+export function FinanceCaseAccounting({initialCase='',embedded=false,revision:parentRevision=0,onChanged,onIdentity,bankReconciliation,reviewObligation,settlementFocus,onOpenGovernmentList}: {initialCase?:string;embedded?:boolean;revision?:number;onChanged?:(mode?:'snapshot')=>void;onIdentity?:(caseNo:string,name:string)=>void;onBank?:()=>void;onSubsidy?:(caseNo:string)=>void;onLegacy?:(caseNo:string)=>void;bankReconciliation?:{row:FinanceBankTransaction;onPosted:()=>void;onBusyChange:(busy:boolean)=>void;onViewCase?:()=>void;externalPurposeReview?:boolean;previewRefundOnMount?:boolean};reviewObligation?:string;settlementFocus?:'client_settlement'|'staff_payout';onOpenGovernmentList?:()=>void}){
  const staffIdentity = useStaffIdentityLabels();
  const views=useAdminOperationsViews();
  const {requestLeave}=useUnsavedNavigation();
@@ -704,6 +704,12 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,onChanged,o
  const reportReconciliationBusy=useCallback((busy:boolean)=>setReconciliationBusy(busy),[]);
  useEffect(()=>{bankReconciliation?.onBusyChange(accountingBusy);return()=>bankReconciliation?.onBusyChange(false);},[accountingBusy,bankReconciliation?.onBusyChange]);
  useEffect(()=>subscribeCaseAccountingChanges(caseNo=>{if(caseNo===initialCase)setPendingAccountingRefresh(true);}),[initialCase]);
+ const lastParentRevision=useRef(parentRevision);
+ useEffect(()=>{
+   if(lastParentRevision.current===parentRevision)return;
+   lastParentRevision.current=parentRevision;
+   setPendingAccountingRefresh(true);
+ },[parentRevision]);
  useEffect(()=>{if(pendingAccountingRefresh&&!accountingBusy&&!accountingDraft){setPendingAccountingRefresh(false);setRevision(v=>v+1);}},[pendingAccountingRefresh,accountingBusy,accountingDraft]);
  useEffect(()=>{
    if(!bankReconciliation)return;

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pymysql.cursors import DictCursor
 
+from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
 from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 
 
@@ -142,8 +143,30 @@ _STAFF_SELF_PAY_BANK_EVIDENCE = (
     "LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
 )
 
+# A legacy import is not itself a bank identity. Require a formal ordinary staff
+# payout classification, same root allocation, and no conflicting purpose.
+_LEGACY_SELF_PAY = (
+    "b.format_id='legacy' AND b.classification_type IN ('staff_payout','staff_salary') "
+    "AND o.status<>'cancelled' AND o.direction='payable_to_staff' "
+    "AND o.obligation_kind='service_pay' "
+    "AND LOWER(CONCAT_WS(' ',b.source_bank_account,b.summary,b.memo,b.classification_reason)) "
+    "NOT REGEXP 'taishin|staff_legacy_subsidy|台新|臺新|補助|p台|r台' "
+    "AND NOT EXISTS (SELECT 1 FROM finance_import_classification_events origin "
+    "WHERE origin.finance_import_row_id=b.id "
+    "AND LOWER(CONCAT_WS(' ',origin.reason,origin.evidence)) "
+    "REGEXP 'taishin|staff_legacy_subsidy|台新|臺新|補助|p台|r台') "
+    # A transfer fee may make the bank cash less than the credited amount, never more.
+    "AND e.amount_ntd <= (SELECT SUM(credited.allocated_amount_ntd) "
+    "FROM staff_payout_obligation_links credited WHERE credited.payout_event_id=e.id) "
+    "AND (SELECT SUM(paid.allocated_amount_ntd) FROM staff_payout_obligation_links paid "
+    "JOIN staff_payout_events paid_event ON paid_event.id=paid.payout_event_id "
+    "WHERE paid.obligation_identity=o.obligation_identity AND paid_event.event_type='payout') "
+    f"<= {effective_staff_obligation_amount('o')}"
+)
+
 _CONFIRMED_SELF_PAY = (
-    "e.event_type='payout' AND e.staff_id=o.staff_id AND b.format_id='sinopac' "
+    "e.event_type='payout' AND e.staff_id=o.staff_id AND (b.format_id='sinopac' OR ("
+    + _LEGACY_SELF_PAY + ")) "
     "AND b.direction='outgoing' AND b.reconciliation_status<>'excluded' "
     "AND COALESCE(b.summary,'')<>'人工補登' "
     "AND NOT EXISTS (SELECT 1 FROM staff_payout_obligation_links other "

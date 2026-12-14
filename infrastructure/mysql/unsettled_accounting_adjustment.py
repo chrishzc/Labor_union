@@ -11,7 +11,10 @@ from domains.client_finance.obligation_planning import (
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.calculation import build_case_payroll_candidate
 from domains.payroll.installments import payroll_installments
-from infrastructure.mysql.accounting_freeze import has_staff_principal_control, staff_principal_control_predicate
+from infrastructure.mysql.accounting_freeze import (
+    has_client_manual_override, has_paid_subsidy_installment, has_settled_subsidy_return,
+    has_staff_manual_override, has_staff_principal_control, staff_principal_control_predicate,
+)
 from infrastructure.mysql.client_difference_repository import _has_separate_correction
 from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
 from infrastructure.mysql.client_payments_query_repository import (
@@ -115,12 +118,7 @@ class MySqlUnsettledAccountingAdjustment:
             ids = preflight_staff_ids(cursor, case_no)
         with MySqlUnitOfWork(self.connection) as unit:
             with self.connection.cursor(DictCursor) as cursor:
-                # Serialize on the same order/assignment owners as a formal terms change.
-                select_order(cursor, case_no, lock=True)
-                schedule = select_scheduling_aggregate(cursor, case_no, lock=True)
-                lock_staff_mutexes(cursor, ids)
-                if preflight_staff_ids(cursor, case_no) != ids:
-                    raise PricingConflict("unsettled_adjustment_stale")
+                schedule = self._lock_owners(cursor, case_no, ids)
                 cursor.execute(
                     "SELECT actor,request_fingerprint,result_snapshot FROM admin_command_receipts "
                     "WHERE command_family='unsettled-accounting-adjustment/v1' AND idempotency_key=%s FOR UPDATE",
@@ -140,65 +138,106 @@ class MySqlUnsettledAccountingAdjustment:
                 plan = self._plan(case_no, lock=True)
                 if plan.view.status != "ready" or plan.view.preview_fingerprint != fingerprint:
                     raise PricingConflict("unsettled_adjustment_stale")
-                context, correlation = ActorContext(actor), CorrelationId(receipt_key)
-                if plan.client is not None:
-                    persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
-                        plan.client, IdempotencyKey(receipt_key), context, reason,
-                        correlation, "unsettled-adjustment", plan.basis or receipt_key,
-                    ), synchronize_government=False, synchronize_payment_terms=False)
-                if plan.historical_preview is not None:
-                    observed = synchronize_historical_payroll(
-                        self.connection, case_no, actor=context, _include_review_sources=True,
-                    )
-                    if observed != plan.historical_preview:
-                        raise PricingConflict("unsettled_adjustment_stale")
-                if plan.payroll is not None:
-                    for action in plan.payroll.actions:
-                        if action.obligation_identity in plan.installment_ids:
-                            if not sync_unpaid_installments_for_amount(
-                                cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
-                            ):
-                                raise PricingConflict("payroll_funding_requires_review")
-                    workflow = PayrollRebuildWorkflow(
-                        MySqlPayrollRebuildRepository(self.connection), lambda: MySqlUnitOfWork(self.connection),
-                    )
-                    workflow.persist_source_preview(
-                        case_no, plan.payroll, actor=context, key=IdempotencyKey(receipt_key),
-                        correlation_id=correlation, synchronize_funding=False, synchronize_due_date=False, reason=reason,
-                    )
-                result = replace(
-                    plan.view, status="not_needed", reason_code=None, preview_fingerprint=None,
-                    client_before_ntd=plan.view.client_after_ntd, payroll_before_ntd=plan.view.payroll_after_ntd,
-                    client_rows=tuple(replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
-                                      for row in plan.view.client_rows),
-                    payroll_rows=tuple(replace(
-                        row, before_ntd=row.after_ntd if row.after_ntd is not None else row.before_ntd,
-                        remaining_before_ntd=row.remaining_after_ntd, delta_ntd=0, action="unchanged",
-                    ) for row in plan.view.payroll_rows),
-                )
-                snapshot = {"adjustment": asdict(result)}
-                if plan.holiday_default_facts:
-                    # This is a new accepted baseline, not permission to unfreeze
-                    # the old receipts or any future holiday change.
-                    snapshot["frozen_schedule_version"] = int(schedule["aggregate_version"])
-                    snapshot["holiday_default_facts"] = plan.holiday_default_facts
-                    snapshot["case_results"] = [{"case_no": case_no, "case_total_amount": result.client_after_ntd}]
-                    if plan.shortening_receipt_id is not None:
-                        snapshot["service_shortening_receipts"] = {case_no: plan.shortening_receipt_id}
-                cursor.execute(
-                    "INSERT INTO admin_command_receipts "
-                    "(command_family,idempotency_key,request_fingerprint,preview_fingerprint,actor,reason,result_snapshot) "
-                    "VALUES('unsettled-accounting-adjustment/v1',%s,%s,%s,%s,%s,%s)",
-                    (receipt_key, digest, fingerprint, actor, reason, json.dumps(snapshot)),
-                )
+                result = self._persist_plan(cursor, case_no, plan, schedule, actor, reason, receipt_key, digest)
             unit.commit()
             return result
 
-    def _plan(self, case_no: str, *, lock: bool) -> _Plan:
+    def refresh_in_transaction(self, cursor, case_no: str, *, actor: str, refresh_client: bool) -> bool:
+        """Recalculate only eligible unpaid facts under the caller's case transaction."""
+        from infrastructure.mysql.open_staff_payable_refresh import SettlementReviewRequired
+
+        ids = preflight_staff_ids(cursor, case_no)
+        schedule = self._lock_owners(cursor, case_no, ids)
+        plan = self._plan(case_no, lock=True, refresh_client=refresh_client)
+        if plan.view.status == "not_needed":
+            return False
+        if (plan.view.status != "ready" or plan.holiday_default_facts
+                or load_frozen_holiday_case_total(cursor, case_no) is not None
+                or has_client_manual_override(cursor, case_no, lock=True)
+                or has_staff_manual_override(cursor, case_no, lock=True)
+                or has_paid_subsidy_installment(cursor, case_no, lock=True)
+                or has_settled_subsidy_return(cursor, case_no, lock=True)):
+            raise SettlementReviewRequired(plan.view.reason_code or "protected_principal_requires_review")
+        # The current source version/fingerprint identifies the operation, including
+        # repeat runs by a different administrator. Updating the facts consumes it.
+        reason = "重新整理未結清帳務"
+        fingerprint = plan.view.preview_fingerprint
+        receipt_key = "unsettled:refresh:" + fingerprint_payload(
+            {"case": case_no, "fingerprint": fingerprint},
+        ).value
+        digest = fingerprint_payload({"case": case_no, "fingerprint": fingerprint, "reason": reason, "actor": actor}).value
+        self._persist_plan(cursor, case_no, plan, schedule, actor, reason, receipt_key, digest)
+        return True
+
+    @staticmethod
+    def _lock_owners(cursor, case_no, ids):
+        # Serialize on order, schedule, then each staff mutex, as for terms changes.
+        select_order(cursor, case_no, lock=True)
+        schedule = select_scheduling_aggregate(cursor, case_no, lock=True)
+        lock_staff_mutexes(cursor, ids)
+        if preflight_staff_ids(cursor, case_no) != ids:
+            raise PricingConflict("unsettled_adjustment_stale")
+        return schedule
+
+    def _persist_plan(self, cursor, case_no, plan, schedule, actor, reason, receipt_key, digest):
+        context, correlation = ActorContext(actor), CorrelationId(receipt_key)
+        if plan.client is not None:
+            persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
+                plan.client, IdempotencyKey(receipt_key), context, reason,
+                correlation, "unsettled-adjustment", plan.basis or receipt_key,
+            ), synchronize_government=False, synchronize_payment_terms=False)
+        if plan.historical_preview is not None:
+            observed = synchronize_historical_payroll(
+                self.connection, case_no, actor=context, _include_review_sources=True,
+            )
+            if observed != plan.historical_preview:
+                raise PricingConflict("unsettled_adjustment_stale")
+        if plan.payroll is not None:
+            for action in plan.payroll.actions:
+                if action.obligation_identity in plan.installment_ids:
+                    if not sync_unpaid_installments_for_amount(
+                        cursor, action.obligation_identity, action.before_amount.amount, action.after_amount.amount,
+                    ):
+                        raise PricingConflict("payroll_funding_requires_review")
+            workflow = PayrollRebuildWorkflow(
+                MySqlPayrollRebuildRepository(self.connection), lambda: MySqlUnitOfWork(self.connection),
+            )
+            workflow.persist_source_preview(
+                case_no, plan.payroll, actor=context, key=IdempotencyKey(receipt_key),
+                correlation_id=correlation, synchronize_funding=False, synchronize_due_date=False, reason=reason,
+            )
+        result = replace(
+            plan.view, status="not_needed", reason_code=None, preview_fingerprint=None,
+            client_before_ntd=plan.view.client_after_ntd, payroll_before_ntd=plan.view.payroll_after_ntd,
+            client_rows=tuple(replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
+                              for row in plan.view.client_rows),
+            payroll_rows=tuple(replace(
+                row, before_ntd=row.after_ntd if row.after_ntd is not None else row.before_ntd,
+                remaining_before_ntd=row.remaining_after_ntd, delta_ntd=0, action="unchanged",
+            ) for row in plan.view.payroll_rows),
+        )
+        snapshot = {"adjustment": asdict(result)}
+        if plan.holiday_default_facts:
+            # This is a new accepted baseline, not permission to unfreeze
+            # the old receipts or any future holiday change.
+            snapshot["frozen_schedule_version"] = int(schedule["aggregate_version"])
+            snapshot["holiday_default_facts"] = plan.holiday_default_facts
+            snapshot["case_results"] = [{"case_no": case_no, "case_total_amount": result.client_after_ntd}]
+            if plan.shortening_receipt_id is not None:
+                snapshot["service_shortening_receipts"] = {case_no: plan.shortening_receipt_id}
+        cursor.execute(
+            "INSERT INTO admin_command_receipts "
+            "(command_family,idempotency_key,request_fingerprint,preview_fingerprint,actor,reason,result_snapshot) "
+            "VALUES('unsettled-accounting-adjustment/v1',%s,%s,%s,%s,%s,%s)",
+            (receipt_key, digest, plan.view.preview_fingerprint, actor, reason, json.dumps(snapshot)),
+        )
+        return result
+
+    def _plan(self, case_no: str, *, lock: bool, refresh_client: bool = False) -> _Plan:
         try:
             with self.connection.cursor(DictCursor) as cursor:
                 order = select_order(cursor, case_no, lock=lock)
-                return self._plan_for_order(cursor, order, lock=lock)
+                return self._plan_for_order(cursor, order, lock=lock, refresh_client=refresh_client)
         except ClientCoverageReconciliationRequired:
             return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
         except ValueError as error:
@@ -206,7 +245,7 @@ class MySqlUnsettledAccountingAdjustment:
                 raise
             return _Plan(UnsettledAdjustmentView("blocked", str(error)))
 
-    def _plan_for_order(self, cursor, order, *, lock):
+    def _plan_for_order(self, cursor, order, *, lock, refresh_client=False):
         case_no = order["case_no"]
         if order["status"] in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
                                OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED):
@@ -255,7 +294,7 @@ class MySqlUnsettledAccountingAdjustment:
         basis = "payroll"
         holiday_defaults = ()
         ledger = ()
-        if actual_shortening is not None or holiday_baseline is not None:
+        if actual_shortening is not None or holiday_baseline is not None or refresh_client:
             finance, _ = load_calculable_client_finance_facts(
                 cursor, order, lock=lock, allow_planned=False, preserve_payment_due_dates=True,
             )
@@ -268,8 +307,9 @@ class MySqlUnsettledAccountingAdjustment:
             holiday_correction = holiday_baseline is not None and _only_deposit(
                 ledger, stage_map, payroll_facts.existing_obligations,
             )
-            if (actual_shortening or holiday_correction) and not _full_subsidy(finance):
-                basis = f"shortening:{actual_shortening.receipt_id}" if actual_shortening else "holiday"
+            if (actual_shortening or holiday_correction or (refresh_client and holiday_baseline is None)) and not _full_subsidy(finance):
+                basis = (f"shortening:{actual_shortening.receipt_id}" if actual_shortening
+                         else "holiday" if holiday_correction else "unpaid-refresh")
                 client, view = _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view)
                 if view.status == "blocked":
                     return _Plan(view)

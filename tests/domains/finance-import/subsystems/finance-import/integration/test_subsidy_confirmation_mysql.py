@@ -3062,3 +3062,114 @@ def test_released_subsidy_policy_replay_writes_only_confirmed_advance_refund(con
     assert installments == ()
     apply(connection, [])
     assert refund_and_split_rows() == (refunds, ())
+
+
+@pytest.mark.parametrize('entry', ('manual-switch', 'refresh', 'bank-new'))
+def test_verified_legacy_staff_cash_allows_only_subsidy_refund(connection, tmp_path, entry):
+    """22A §2.2: 36k verified legacy self-pay remains immutable; only R台 changes."""
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.accounting_freeze import has_only_verified_self_pay_funding
+    from subsystems.finance_import.import_workflow import FinanceImportApplyRequest
+
+    case, name, identity = seed(connection, False, 'advance', total=36000, single_receivable=True)
+    state = build_accounting_workspace(connection).state
+    state.append_subsidy_plan(case, 1, 'split' if entry == 'manual-switch' else 'advance',
+                              'synthetic', case + ':imported-plan')
+    with connection.cursor() as cur:
+        cur.execute("SELECT staff_id FROM staff_obligations WHERE obligation_identity=%s", (identity,))
+        staff_id = cur.fetchone()['staff_id']
+        if entry != 'bank-new':
+            # Legal principal already corrected; the old 48k survives only in the funding projection.
+            cur.execute(
+                "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
+                "VALUES(%s,'client',36000,'2026-09-15'),(%s,'subsidy',12000,'2026-11-15')", (identity, identity),
+            )
+        cur.execute(
+            "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,debit,direction,"
+            "bank_references,warnings,raw_payload,classification_type,reconciliation_status) "
+            "VALUES(%s,'legacy','2026-09-15',36000,'outgoing','{}','[]','{}','staff_salary','reconciled')",
+            (uuid4().hex + uuid4().hex,),
+        )
+        bank_id = cur.lastrowid
+        cur.execute(
+            "INSERT INTO staff_payout_events(staff_id,finance_import_row_id,event_type,amount_ntd,occurred_on,"
+            "bank_account_identity_hash,reconciliation_reference,idempotency_key,actor,reason) "
+            "VALUES(%s,%s,'payout',36000,'2026-09-15',%s,%s,%s,'synthetic','Original historical bank payout')",
+            (staff_id, bank_id, 'a' * 64, case + ':pay-ref', case + ':pay'),
+        )
+        payout_id = cur.lastrowid
+        cur.execute(
+            "INSERT INTO staff_payout_obligation_links(payout_event_id,obligation_identity,"
+            "allocated_amount_ntd,allocation_ordinal) VALUES(%s,%s,36000,1)", (payout_id, identity),
+        )
+        cur.execute(
+            "INSERT INTO staff_payable_projections(obligation_identity,staff_id,obligation_amount_ntd,"
+            "net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id) VALUES(%s,%s,36000,36000,0,'completed',1,%s)",
+            (identity, staff_id, payout_id),
+        )
+        cur.execute("UPDATE staff_obligations SET status='settled',payout_history_exists=1 WHERE obligation_identity=%s",
+                    (identity,))
+        cur.execute("SELECT * FROM staff_payout_events WHERE id=%s", (payout_id,))
+        original_payout = cur.fetchone()
+        assert has_only_verified_self_pay_funding(cur, case, lock=False, require_paid=True)
+    connection.commit()
+    before = original_receipt_snapshot(connection, case)
+    workspace = build_accounting_workspace(connection)
+    if entry == 'manual-switch':
+        proposal = workspace.preview_subsidy_plan(case, 'advance', 1)
+        assert not proposal.confirmation_only
+        assert len(proposal.payables) == 1 and proposal.payables[0].amount_ntd == 12000
+        workspace.save_subsidy_plan(case, 'advance', 1, case + ':switch', 'synthetic', proposal.fingerprint.value)
+    elif entry == 'refresh':
+        from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+
+        refresh = MySqlOpenAccountingRefreshRepository(connection)
+        assert refresh.candidates(str(int(case) - 1).zfill(len(case)), 1) == (case,)
+        before_refresh = snapshot(connection, case)
+        receipt = refresh.refresh_case(case, actor='synthetic')
+        assert receipt.changed and not receipt.settlement_blocked
+        assert receipt.created_subsidy_refunds == 1 and receipt.retired_subsidy_installments == 1
+        after = snapshot(connection, case)
+        assert after['finance_case_subsidy_plan_events'] == before_refresh['finance_case_subsidy_plan_events']
+        replay = refresh.refresh_case(case, actor='synthetic')
+        assert not replay.settlement_blocked
+        assert replay.created_subsidy_refunds == 0 and replay.retired_subsidy_installments == 0
+        assert snapshot(connection, case) == after
+    if entry != 'bank-new':
+        with connection.cursor() as cur:
+            cur.execute("SELECT funding_kind,amount_ntd FROM staff_obligation_installments "
+                        "WHERE obligation_identity=%s", (identity,))
+            assert tuple(cur.fetchall()) == ({'funding_kind': 'client', 'amount_ntd': 36000},)
+            cur.execute(
+                "SELECT status,amount_due_ntd FROM client_obligations "
+                "WHERE case_no=%s AND obligation_type='subsidy_return'", (case,),
+            )
+            assert tuple(cur.fetchall()) == ({'status': 'open', 'amount_due_ntd': 12000},)
+
+    batch = bank_source(connection, tmp_path, case, name, 'advance', cash=12000,
+                        transaction_date=date(2026, 11, 1))
+    app = application(connection)
+    correlation = CorrelationId(case + ':legacy-refund')
+    candidate, = app.preview_batch(batch, correlation).rows
+    plan = app.preview_batch(batch, correlation, review_row_identity=candidate.row_identity)
+    assert plan.dispatchable_rows
+    if entry == 'bank-new':
+        assert plan.rows[0].subsidy_preflight.requires_single_row_confirmation
+        assert plan.rows[0].subsidy_preflight.proposed_refund.amount.amount == 12000
+    request = FinanceImportApplyRequest(
+        batch, ExpectedVersion(plan.batch_version), plan.fingerprint, IdempotencyKey(case + ':refund'),
+        ActorContext('synthetic'), '', correlation, review_row_identity=candidate.row_identity,
+    )
+    receipt = app.apply_batch(request)
+    assert receipt.reconciled_count == 1
+    assert app.apply_batch(request) == receipt
+    assert original_receipt_snapshot(connection, case) == before
+    with connection.cursor() as cur:
+        cur.execute("SELECT * FROM staff_payout_events WHERE id=%s", (payout_id,))
+        assert cur.fetchone() == original_payout
+        cur.execute(
+            "SELECT o.status,o.amount_due_ntd,e.after_amount_ntd FROM client_obligations o "
+            "JOIN client_obligation_events e ON e.id=o.current_event_id "
+            "WHERE o.case_no=%s AND o.obligation_type='subsidy_return'", (case,),
+        )
+        assert tuple(cur.fetchall()) == ({'status': 'settled', 'amount_due_ntd': 0, 'after_amount_ntd': 12000},)
