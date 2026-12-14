@@ -51,5 +51,7 @@ def test_12000_to_11000_only_creates_a_difference_when_already_reconciled(
         assert after[0][owner["assignment_id"]]["obligation_identity"] == identity
         assert after[0][owner["assignment_id"]]["amount_due_ntd"] == 11000
         assert after[2:] == before[2:]
-        assert sum(item["amount_ntd"] for item in after[1]) == 11000
+        assert [(item["funding_kind"], item["amount_ntd"]) for item in after[1]] == [
+            ("client", 5000), ("subsidy", 6000),
+        ]
         assert adjustments == ()

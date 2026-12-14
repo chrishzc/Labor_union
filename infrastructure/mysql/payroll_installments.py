@@ -28,7 +28,7 @@ _HAS_INSTALLMENT_PAYOUT = (
 )
 
 
-def _unpaid_installment_source(cursor, identity, *, for_update):
+def _unpaid_installment_source(cursor, identity, *, for_update, allow_manual=False):
     suffix = " FOR UPDATE" if for_update else ""
     cursor.execute(
         "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,c.amount_mode,"
@@ -37,7 +37,7 @@ def _unpaid_installment_source(cursor, identity, *, for_update):
         "WHERE o.obligation_identity=%s AND o.obligation_kind='service_pay'" + suffix, (identity,))
     root = cursor.fetchone()
     if (not root or root["status"] != "open" or root["payout_history_exists"]
-            or root["has_payout"] or root.get("amount_mode") == "manual"
+            or root["has_payout"] or (not allow_manual and root.get("amount_mode") == "manual")
             or root["settlement_base_ntd"] is not None):
         return ()
     cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
@@ -47,15 +47,15 @@ def _unpaid_installment_source(cursor, identity, *, for_update):
 
 
 def validate_unpaid_installments_for_amount(
-    cursor, identity, old_total_ntd, new_total_ntd, *, for_update=False,
+    cursor, identity, old_total_ntd, new_total_ntd, *, for_update=False, allow_manual=False,
 ) -> tuple[PayrollInstallment, ...]:
-    portions = _unpaid_installment_source(cursor, identity, for_update=for_update)
+    portions = _unpaid_installment_source(cursor, identity, for_update=for_update, allow_manual=allow_manual)
     return rebalance_unpaid_installments(portions, old_total_ntd, new_total_ntd) if portions else ()
 
 
-def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_total_ntd, *, for_update=True):
+def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_total_ntd, *, for_update=True, allow_manual=False):
     portions = validate_unpaid_installments_for_amount(
-        cursor, identity, old_total_ntd, new_total_ntd, for_update=for_update,
+        cursor, identity, old_total_ntd, new_total_ntd, for_update=for_update, allow_manual=allow_manual,
     )
     if not portions:
         return False
@@ -149,10 +149,13 @@ def hourly_rate_projection(pricing):
     return f"補助內 {pricing.payroll.covered} 元／時；用盡後 {pricing.payroll.excess} 元／時"
 
 
-def persist_payroll_installments(cursor, case_no, candidate, identities=None, *, unchanged_paid=frozenset(), staff_ids=None):
+def persist_payroll_installments(
+    cursor, case_no, candidate, identities=None, *, unchanged_paid=frozenset(), staff_ids=None, assignment_ids=None,
+):
     tiered = tuple(item for item in candidate.assignments
                    if item.tiered_pricing and item.assignment_identity not in unchanged_paid
-                   and (staff_ids is None or item.staff_id in staff_ids))
+                   and (staff_ids is None or item.staff_id in staff_ids)
+                   and (assignment_ids is None or int(item.assignment_identity.rsplit(":", 1)[-1]) in assignment_ids))
     if not tiered:
         return
     if any(item.covered_holiday_salary for item in tiered):

@@ -11,13 +11,15 @@ def _today():
     return datetime.now(ZoneInfo('Asia/Taipei')).date()
 
 
-def _sync_unpaid_source_amount(cursor, identity, old_total, new_total):
+def _sync_unpaid_source_amount(cursor, identity, old_total, new_total, *, allow_manual=False):
     from infrastructure.mysql.payroll_installments import sync_unpaid_installments_for_amount
 
-    if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total):
+    if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total, allow_manual=allow_manual):
         from infrastructure.mysql.staff_payable_refresh_writer import set_unpaid_staff_projection_amount
 
         set_unpaid_staff_projection_amount(cursor, identity, new_total)
+        return True
+    return False
 
 
 def persist_historical_source_amounts(connection, plan, actor, reason, key):
@@ -218,18 +220,22 @@ class MySqlPayrollAmountRepository:
             decision=payroll_amount_decision(item.mode,item.effective_ntd,item.computed_ntd,command.action,command.amount_ntd)
             from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, persist_payroll_installments
 
+            funding_rebalanced = False
             if decision.delta_ntd and has_confirmed_payroll_split(cursor, command.case_no):
                 try:
-                    _sync_unpaid_source_amount(cursor, item.identity, item.effective_ntd, decision.effective_ntd)
+                    funding_rebalanced = _sync_unpaid_source_amount(
+                        cursor, item.identity, item.effective_ntd, decision.effective_ntd, allow_manual=True,
+                    )
                 except ValueError as error:
                     raise PayrollAmountConflict(str(error)) from error
-            _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
+            assignment_id = _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
                 item.effective_ntd,command.action,command.key,_digest(command),command.actor,command.reason,command.expected_version+1)
-            from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
-            from domains.payroll.calculation import build_case_payroll_candidate
-            facts=MySqlPayrollRebuildRepository(self.connection).load(command.case_no,for_update=False)
-            candidate=build_case_payroll_candidate(facts.service_facts,facts.rate_snapshots,facts.terms,facts.adjustments)
-            persist_payroll_installments(cursor,command.case_no,candidate)
+            if not funding_rebalanced:
+                from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+                from domains.payroll.calculation import build_case_payroll_candidate
+                facts=MySqlPayrollRebuildRepository(self.connection).load(command.case_no,for_update=False)
+                candidate=build_case_payroll_candidate(facts.service_facts,facts.rate_snapshots,facts.terms,facts.adjustments)
+                persist_payroll_installments(cursor, command.case_no, candidate, assignment_ids={assignment_id})
             cursor.execute('UPDATE payroll_case_accounts SET aggregate_version=aggregate_version+1 WHERE case_no=%s AND aggregate_version=%s',(command.case_no,command.expected_version))
             if cursor.rowcount!=1:
                 raise PayrollAmountConflict('payroll_amount_stale')
@@ -274,6 +280,7 @@ def _persist_amount(connection,cursor,case_no,identity,mode,computed,effective,b
         staff_version=int(cursor.fetchone()['aggregate_version'])
         for projection in _projection_rows(cursor,(identity,)):
             _upsert_projection(cursor,projection,staff_version)
+    return int(row["assignment_id"])
 
 
 def _separate_payroll_difference(connection,cursor,row,delta,key,actor,reason,version):
