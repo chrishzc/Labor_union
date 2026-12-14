@@ -2,7 +2,7 @@
 Description=Labor Union durable worker and local supervisors
 Requires=union-app.service
 After=union-app.service
-ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+ConditionFileIsExecutable=/opt/union/current/runtime/bin/python3
 OnFailure=union-alert@%n.service
 StartLimitIntervalSec=300s
 StartLimitBurst=5

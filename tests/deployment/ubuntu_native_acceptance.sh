@@ -24,9 +24,10 @@ printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat "$vm/id.pub")" > "
 cloud-localds "$vm/seed.img" "$vm/seed/user-data" "$vm/seed/meta-data"
 if [[ -c /dev/kvm ]]; then sudo chown "$(id -un)" /dev/kvm; fi
 accel=tcg
-if [[ -w /dev/kvm ]]; then accel=kvm; fi
-printf 'QEMU accelerator: %s\n' "$accel"
-qemu-system-x86_64 -machine "pc,accel=$accel" -smp 2 -m 2560 -display none \
+cpu=max
+if [[ -w /dev/kvm ]]; then accel=kvm; cpu=host; fi
+printf 'QEMU accelerator: %s, CPU: %s\n' "$accel" "$cpu"
+qemu-system-x86_64 -machine "pc,accel=$accel" -cpu "$cpu" -smp 2 -m 2560 -display none \
   -serial "file:$vm/serial.log" \
   -drive "if=virtio,format=qcow2,file=$vm/disk.img" \
   -drive "media=cdrom,format=raw,file=$vm/seed.img,readonly=on" \
@@ -198,11 +199,12 @@ ssh "${options[@]}" -p 22133 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:
 tunnel_pid=$!
 verify_browser() {
   curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:18000/health >/dev/null
+  curl -fsS http://127.0.0.1:18000/api/v1/admin/setup | python3 -c 'import json, sys; assert json.load(sys.stdin) == {"required": True}'
   google-chrome --headless --no-sandbox --no-first-run --disable-dev-shm-usage \
     --user-data-dir="$(mktemp -d "$vm/chrome.XXXXXX")" --virtual-time-budget=12000 --dump-dom \
     http://127.0.0.1:18000/admin/ > "$vm/admin.html" 2>"$vm/chrome.log"
-  if ! grep -qE '首次設定最高管理員|管理員登入' "$vm/admin.html"; then
-    echo 'Admin screen did not render the initial or login form' >&2
+  if ! grep -q 'id="setup-username"' "$vm/admin.html" || ! grep -q '建立最高管理員</button>' "$vm/admin.html"; then
+    echo 'Admin screen did not render the first-admin form' >&2
     return 1
   fi
 }

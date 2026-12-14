@@ -69,6 +69,9 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "UI_HEALTH_URL=http://127.0.0.1:8000/admin/\n" in worker_env
     assert "DB_" not in worker_env and "TOTP" not in worker_env and "HMAC" not in worker_env
     assert all(value.decode() not in worker_env for value in secret_values.values())
+    for unit in ("union-app", "union-worker", "union-reg-intake", "union-reg-verifier"):
+        contents = (target / "etc/systemd/system" / f"{unit}.service").read_text()
+        assert "ConditionFileIsExecutable=/opt/union/current/runtime/bin/python3" in contents
 
 
 
@@ -191,6 +194,24 @@ def test_prepare_refuses_symlink_and_existing_config_conflict(tmp_path):
     assert run_installer("--prepare-only", "--root", area).returncode == 1
     assert "ENABLE_ADMIN_AUTH=false" in env.read_text()  # no rewrites even if the operator edited badly
     assert (area / "etc/union/secrets/totp-key").read_bytes() == secret
+
+
+def test_packaged_runtime_rejects_incompatible_cpu_before_install(tmp_path):
+    runtime = tmp_path / "runtime/bin"
+    runtime.mkdir(parents=True)
+    python = runtime / "python3"
+    python.write_text("#!/bin/sh\nprintf 'synthetic loader detail\n' >&2\nexit 1\n")
+    python.chmod(0o700)
+
+    with pytest.raises(installer.InstallBlocked, match="x86-64-v2") as error:
+        installer.verify_release_runtime(tmp_path)
+    assert "未建立資料庫或啟動服務" in str(error.value)
+    assert "synthetic loader detail" not in str(error.value)
+
+    python.write_text(
+        '#!/bin/sh\ntest "$1" = -c && test "$2" = "import numpy, pandas"\n'
+    )
+    installer.verify_release_runtime(tmp_path)
 
 
 def test_one_bundle_cannot_apply_and_schema_commands_are_scoped(tmp_path, monkeypatch):

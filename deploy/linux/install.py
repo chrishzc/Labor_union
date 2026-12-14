@@ -375,6 +375,21 @@ def probe_core() -> None:
             raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
 
 
+def verify_release_runtime(release: Path) -> None:
+    # Both staged versions must load their compiled dependencies on this CPU.
+    python = release / "runtime/bin/python3"
+    try:
+        run(
+            "portable runtime dependency gate", [str(python), "-c", "import numpy, pandas"],
+            cwd=release, env={"PYTHONPATH": str(release / "vendor"), "PYTHONDONTWRITEBYTECODE": "1"},
+            capture=True,
+        )
+    except InstallBlocked:
+        raise InstallBlocked(
+            "套件相容性：無法載入隨附 Python 依賴；請確認 x86-64-v2 CPU 與套件相容。未建立資料庫或啟動服務。"
+        ) from None
+
+
 def apply(arguments, values) -> None:
     if not arguments.release or not arguments.previous_release or not arguments.public_key:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
@@ -392,6 +407,8 @@ def apply(arguments, values) -> None:
         pv, previous = stage_release(arguments.previous_release, arguments.public_key, folder)
         if cv == pv or any((opt / "releases" / v).exists() for v in (cv, pv)):
             raise InstallBlocked("release：兩版本必須不同，且不覆寫已存在的版本。")
+        for verified in (package, previous):
+            verify_release_runtime(verified)
         test_env = {
             "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
             "REACT_ADMIN_ACTIVE_SELECTOR": "current", "PYTHONPATH": f"{package}:{package}/vendor",
