@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from threading import BoundedSemaphore
 from urllib.parse import quote
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -25,6 +26,9 @@ from subsystems.line.delivery_contracts import (
 
 _PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
 _REPLY_ENDPOINT = "https://api.line.me/v2/bot/message/reply"
+_PROFILE_MAX_WORKERS = 4
+_PROFILE_EXECUTOR = ThreadPoolExecutor(max_workers=_PROFILE_MAX_WORKERS)
+_PROFILE_SLOTS = BoundedSemaphore(_PROFILE_MAX_WORKERS)
 
 
 class LineMessagingApiAdapter:
@@ -43,8 +47,9 @@ class LineMessagingApiAdapter:
         self._timeout_seconds = timeout_seconds
 
     def display_names(self, user_ids: tuple[str, ...]) -> dict[str, str | None]:
-        """Bounded read-only profiles; never send messages or persist credentials."""
+        """Read-only profiles; omit lookups that cannot finish within the shared budget."""
         deadline = time.monotonic() + self._timeout_seconds
+
         def read(user_id: str) -> tuple[str, str | None]:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -62,8 +67,56 @@ class LineMessagingApiAdapter:
                 return user_id, name.strip() if isinstance(name, str) and name.strip() else None
             except (requests.RequestException, ValueError):
                 return user_id, None
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            return dict(executor.map(read, dict.fromkeys(user_ids)))
+
+        def read_and_release(user_id: str) -> tuple[str, str | None]:
+            try:
+                return read(user_id)
+            finally:
+                _PROFILE_SLOTS.release()
+
+        remaining_ids = iter(dict.fromkeys(user_ids))
+        pending: set[Future[tuple[str, str | None]]] = set()
+        values: dict[str, str | None] = {}
+
+        def submit_next() -> bool:
+            # No unbounded queue when requests arrive faster than LINE can respond.
+            if not _PROFILE_SLOTS.acquire(blocking=False):
+                return False
+            user_id = next(remaining_ids, None)
+            if user_id is None:
+                _PROFILE_SLOTS.release()
+                return False
+            try:
+                future = _PROFILE_EXECUTOR.submit(read_and_release, user_id)
+            except RuntimeError:
+                _PROFILE_SLOTS.release()
+                return False
+
+            def release_if_cancelled(completed: Future[tuple[str, str | None]]) -> None:
+                if completed.cancelled():
+                    _PROFILE_SLOTS.release()
+
+            future.add_done_callback(release_if_cancelled)
+            pending.add(future)
+            return True
+
+        for _ in range(_PROFILE_MAX_WORKERS):
+            if not submit_next():
+                break
+        wait_budget = self._timeout_seconds
+        while pending and wait_budget > 0:
+            done, pending = wait(pending, timeout=wait_budget, return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            values.update(future.result() for future in done)
+            for _ in done:
+                if not submit_next():
+                    break
+            if pending:
+                wait_budget = deadline - time.monotonic()
+        for future in pending:
+            future.cancel()
+        return values
 
     def send(self, request: LineDeliveryRequest) -> LineProviderOutcome:
         try:
