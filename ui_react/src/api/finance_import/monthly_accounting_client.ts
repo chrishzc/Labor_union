@@ -39,6 +39,12 @@ export const OpenAccountingRefreshSchema = z.strictObject({
   retired_subsidy_installments: amount.nonnegative().optional(),
   created_subsidy_coverage_receipts: amount.nonnegative().optional(),
   blocked_settlement_cases: z.array(z.string()),
+  settlement_states: z.array(z.strictObject({
+    case_no: z.string(),
+    ongoing_completed: z.boolean().nullable(),
+    ongoing_blocking_reasons: z.array(z.string()),
+  })).optional(),
+  settlement_states_omitted: amount.nonnegative().optional(),
 });
 export const monthlyAccountingClient = {
   async refreshOpenAccounting(signal?: AbortSignal) {

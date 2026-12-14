@@ -38,7 +38,7 @@ import { AccountingParametersCard } from './AccountingParametersCard';
 import { UnsettledAccountingAdjustment, type AdjustmentStatus } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, casePricingReadError, type CasePricing } from '../api/client_finance/accounting_pricing_client';
-import {formatAccountingReasonForUser,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {formatAccountingReasonForUser,isStaffSettlementReason,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
@@ -785,9 +785,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const noSubsidy = data?.subsidy_ntd === 0 && !fullSubsidy
   && !data.scheme_conflict && !data.scheme_pending_reason && !data.subsidy_pending_reason
   && noSubsidyRequired(data.collection_progress);
- const confirmationEvidenceChanged = Boolean(planEvent && (
-  data?.scheme_conflict || data?.scheme_pending_reason
- ));
+ const actionHints = data?.accounting_action_hints;
+ const confirmationEvidenceChanged = actionHints?.subsidy_confirmation_evidence_changed === true;
  const directArrangement = data ? isDirectSubsidyArrangement(data) : false;
  const planConfirmed = Boolean(planEvent) || directArrangement;
  const projection = data?.scheme;
@@ -857,10 +856,10 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const quotedStaffAmount = state.pricing?.case_no === initialCase ? state.pricing.impact.staff_total_amount : null;
  const staffEstimate = isEstablishedUnserved ? staffPayableTotal : data?.historical_stages ? null : quotedStaffAmount;
  const staffAvailability = data?.staff_accounting_availability ?? [];
+ const ongoingReasons = [...new Set(data?.ongoing_blocking_reasons ?? [])];
  const payrollMembersPending = staffAvailability.some(item => item.status === 'not_established');
- const payrollSourcePending = staffAvailability.some(item => item.status === 'needs_review');
  const payrollMismatch = payrollMismatchSource?.caseNo===initialCase && payrollMismatchSource.revision===revision;
- const payrollNeedsReview = !isEstablishedUnserved && (payrollMembersPending || payrollSourcePending || payrollMismatch);
+ const payrollNeedsReview = !isEstablishedUnserved && (actionHints?.payroll_review_required === true || payrollMismatch);
  const payrollCaseHistorical = data?.historical_stages === true;
  const currentAdjustment = adjustmentSource?.caseNo===initialCase && adjustmentSource.revision===revision
   ? adjustmentSource : null;
@@ -898,20 +897,9 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const subsidyPlanVersion = data?.subsidy_plan?.version ?? 0;
  const hasPositiveSubsidy = data?.subsidy_ntd != null && data.subsidy_ntd > 0;
  const orderStatus=state.order?.order_status;
- const subsidyRefundPending = !noSubsidy && (selected === 'advance' || planEvent?.scheme === 'advance') && !hasFormalSubsidyRefund;
- const serviceCompleted = orderStatus === '訂單完成' || orderStatus === '歷史訂單－服務完成'
-  || orderStatus === '歷史訂單－帳務完成';
- const allocatedSubsidy = staffSubsidyPortions.reduce((sum, {portion}) => sum + portion.amount_ntd, 0);
- const subsidyInstallmentsPending = planEvent?.scheme === 'split' && serviceCompleted
-  && hasPositiveSubsidy && allocatedSubsidy < (data?.subsidy_ntd ?? 0);
- const unpaidSubsidyRefund = subsidyRefundItems.length === 1 ? subsidyRefundItems[0] : undefined;
- const unpaidRefundAmount = planEvent?.scheme === 'advance' && serviceCompleted && !data?.historical_stages
-  && data?.subsidy_ntd != null && unpaidSubsidyRefund && !unpaidSubsidyRefund.isSettled
-  && BigInt(unpaidSubsidyRefund.row.actual_ntd) === 0n && unpaidSubsidyRefund.remaining != null
-  && unpaidSubsidyRefund.remaining === BigInt(unpaidSubsidyRefund.row.expected_ntd)
-  && BigInt(unpaidSubsidyRefund.row.expected_ntd) !== BigInt(data.subsidy_ntd) ? unpaidSubsidyRefund.row.expected_ntd : undefined;
- const reconfirmationRequired = confirmationEvidenceChanged || subsidyRefundPending || subsidyInstallmentsPending
-  || unpaidRefundAmount != null;
+ const subsidyRefundPending = actionHints?.subsidy_refund_pending === true;
+ const unpaidRefundAmount = actionHints?.unpaid_subsidy_refund_ntd;
+ const reconfirmationRequired = actionHints?.subsidy_reconfirmation_required === true;
  const subsidyRefundSummary = summarizeRefunds(subsidyRefundItems, subsidyRefundPending ? '尚無正式退款' : '目前無退款');
  const generalRefundSummary = summarizeRefunds(generalRefundItems, '目前無退款');
  const showUnassignedSubsidyEstimate = !selected && hasPositiveSubsidy;
@@ -1002,6 +990,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  </header>}
  {bankReconciliation&&!showFullCase&&<BankTransactionFacts row={freshBankRow??bankReconciliation.row} />}
  {state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
+ {data && !data.historical_marker && (data.ongoing_completed === true || ongoingReasons.length > 0) &&
+  <p role="status">{data.ongoing_completed ? '整案已結清' : '本案尚未結清'}</p>}
  {data&&!isSubsidyRefundReview&&<div className="finance-case-action-bar" aria-label="案件主要操作">
    <button type="button" className="finance-btn-primary" aria-expanded={editingOpen} disabled={accountingBusy} onClick={()=>editingOpen?requestLeave(()=>setEditingOpen(false)):setEditingOpen(true)}>調整服務與計價參數</button>
    {(!bankReconciliation||showFullCase)&&!settlementFocus&&<button type="button" className="finance-btn-secondary" aria-expanded={showDifferencePanel} onClick={()=>setShowDifferencePanel(open=>!open)}>{showDifferencePanel?'收合差額調整':'差額調整'}</button>}
@@ -1231,8 +1221,10 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    <span aria-hidden="true">＝</span>
    <div className="finance-staff-summary-card"><small>案件總金額</small><strong>{money(data.case_total_ntd)}</strong></div>
  </div>
- {data.accounting_pending_reasons?.filter(reason=>data.historical_stages||reason==='subsidy_coverage_stage_ambiguous')
-  .map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
+ {[...new Set([
+  ...(data.accounting_pending_reasons??[]).filter(reason=>data.historical_stages||reason==='subsidy_coverage_stage_ambiguous'),
+  ...ongoingReasons.filter(reason=>!isStaffSettlementReason(reason)),
+ ])].map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
  {data.historical_stages&&<>
   {data.full_subsidy&&!data.scheme_conflict&&<p>全額補助／免自備，客戶應付 {money(data.customer_amount_ntd)}</p>}
   {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><p>共 {data.pending_bank_row_identities.length} 筆待核對。</p></section>}
@@ -1320,6 +1312,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  </details>
  {data.unallocated_service_difference_ntd != null && <p className="finance-unallocated-service-difference">待人工對帳服務費差額 {money(data.unallocated_service_difference_ntd)}，負擔歸屬待確認。</p>}
  <details className="finance-case-block" aria-label="月嫂薪資" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
+  {ongoingReasons.filter(isStaffSettlementReason).map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
   {payrollNeedsReview && <section aria-label="月嫂薪資待核對">
     <p>{payrollMembersPending ? (staffItems.length
       ? '部分月嫂尚未建立正式應付，請核對排班與薪資來源。'
@@ -1371,7 +1364,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
   {selected === 'split' && staffSubsidyPortions.length === 0 && <section aria-label="補助款轉付月嫂">
     <SubsidyEstimateCard amountNtd={estimatedSubsidyNtd} estimate={subsidyEstimate}/>
     <p>尚無正式補助分期明細</p>
-    {(data.subsidy_ntd == null || hasPositiveSubsidy) &&
+    {actionHints?.subsidy_installments_missing &&
       <SubsidyPayablesPending key={`split:${initialCase}:${subsidyPlanVersion}`} caseNo={initialCase} version={subsidyPlanVersion} scheme="split"/>}
   </section>}
 

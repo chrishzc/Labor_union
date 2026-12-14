@@ -1,6 +1,7 @@
 """Parity and query-count coverage for the read-only accounting list adapter."""
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -211,6 +212,17 @@ class _CountingCursor:
         return rows
 
     def _rows_for(self, sql: str, parameters: tuple[object, ...], cases: list[_Case]) -> list[_Row]:
+        if sql.startswith("SELECT fact.case_no,'roster' AS staff_settlement_kind,"):
+            return [
+                {"case_no": case.number, "staff_settlement_kind": "roster",
+                 "payload": json.dumps({"status": case.status, "actual_start_date": str(_START),
+                                         "formal": case.generation_id is not None, "generation_valid": case.generation_id is not None})}
+                for case in cases if case.kind != "missing"
+            ] + [
+                {"case_no": case.number, "staff_settlement_kind": "formal",
+                 "payload": json.dumps({"id": day["assignment_id"], "staff_id": day["staff_id"]})}
+                for case in cases for day in case.schedule()
+            ]
         if "CASE WHEN LEFT(o.status,2)" in sql and "AS order_status" in sql:
             return [{"case_no": case.number, "order_status": case.status, "identity_status": case.identity}
                     for case in cases if case.kind != "missing"]

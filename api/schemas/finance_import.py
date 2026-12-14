@@ -372,6 +372,8 @@ class StaffAccountingAvailabilityView(_StrictModel):
 class FinanceCaseListAccountingView(_StrictModel):
     case_total_ntd: ExactNtd | None
     collection_progress: CollectionProgressView | None
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     ongoing_completed: bool
     accounting_pending_reasons: tuple[str, ...] = ()
     scheme_pending_reason: str | None = None
@@ -407,6 +409,16 @@ class CashByFlowView(_StrictModel):
     PT: int
     RS: int
     RT: int
+
+
+class CaseAccountingActionHintsView(_StrictModel):
+    subsidy_refund_pending: bool
+    subsidy_installments_pending: bool
+    subsidy_installments_missing: bool
+    subsidy_confirmation_evidence_changed: bool
+    subsidy_reconfirmation_required: bool
+    unpaid_subsidy_refund_ntd: ExactNtd | None
+    payroll_review_required: bool
 
 
 class CaseAccountingView(_StrictModel):
@@ -445,6 +457,7 @@ class CaseAccountingView(_StrictModel):
     collection_progress: CollectionProgressView | None = None
     subsidy_plan: CaseSubsidyPlanView | None = None
     bank_memos: list[CaseBankMemoView] = Field(default_factory=list)
+    accounting_action_hints: CaseAccountingActionHintsView | None = None
     subsidy_payments: list[SubsidyPaymentView] = Field(default_factory=list)
     estimated_subsidy_payment_date: str | None = None
     zero_stages: list[Literal["deposit", "first", "second"]] = Field(default_factory=list)
@@ -457,6 +470,8 @@ class CaseAccountingView(_StrictModel):
     accounting_pending_reasons: list[str] = Field(default_factory=list)
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: list[StaffAccountingAvailabilityView] = Field(default_factory=list)
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     ongoing_completed: bool = False
     cancellation_settlement: CaseCancellationSettlementView | None = None
 

@@ -2170,8 +2170,11 @@ def test_subsidy_coverage_written_by_last_original_entry(connection, tmp_path, m
     response = read_case_response()
     data = response.json()["data"]
     assert "subsidy_coverage_stage_ambiguous" not in data["accounting_pending_reasons"]
-    assert data['ongoing_completed'] is True
-    assert not _coverage_case_on_ongoing_list(connection, case)
+    # Only the 12,000 subsidy payout was posted. Customer collections are
+    # settled, but the separate 36,000 payroll portion still needs payment.
+    assert data['ongoing_completed'] is False
+    assert 'staff_payroll_pending' in data['ongoing_blocking_reasons']
+    assert _coverage_case_on_ongoing_list(connection, case)
     assert (data["case_total_ntd"], data["subsidy_ntd"], data["client_net_payable_ntd"]) == (48000, 12000, 36000)
     assert data["remaining_in_ntd"] == data["collection_progress"]["remaining_ntd"] == 0
     covered_items = {row["identity"]: row for row in response.json()["data"]["client_items"]

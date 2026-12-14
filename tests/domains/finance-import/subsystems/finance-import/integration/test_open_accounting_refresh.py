@@ -9,6 +9,8 @@ from api.routes.open_accounting_refresh import (
 from subsystems.finance_import.open_accounting_refresh import (
     CaseRefreshFailed,
     CaseRefreshResult,
+    CaseSettlementReadFailed,
+    RefreshedCaseSettlement,
     refresh_open_accounting,
 )
 
@@ -17,6 +19,7 @@ class Repository:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
         self.pages: list[str] = []
+        self.reported: list[tuple[str, ...]] = []
 
     def count_root_or_settled(self) -> int:
         return 3
@@ -24,6 +27,11 @@ class Repository:
     def candidates(self, after: str, limit: int) -> tuple[str, ...]:
         self.pages.append(after)
         return tuple(case for case in ("A", "B", "C", "D") if case > after)[:limit]
+
+    def read_settlement_states(self, case_nos: tuple[str, ...]) -> tuple[RefreshedCaseSettlement, ...]:
+        assert self.pages[-1] == "D"  # report after the final keyset page
+        self.reported.append(case_nos)
+        return tuple(RefreshedCaseSettlement(case_no, False, ("staff_payroll_pending",)) for case_no in case_nos)
 
     def refresh_case(self, case_no: str, *, actor: str) -> CaseRefreshResult:
         self.calls.append((case_no, actor))
@@ -47,6 +55,8 @@ def test_keyset_batch_continues_after_failed_case_and_counts_only_changes(caplog
     assert result.updated_order_due_dates == result.updated_refunds == 1
     assert result.updated_staff_obligations == result.updated_installments == 2
     assert "case_no=B" in caplog.text
+    assert repo.reported == [("D",)]
+    assert result.settlement_states == (RefreshedCaseSettlement("D", False, ("staff_payroll_pending",)),)
 
 
 def test_production_route_requires_finance_write_permission_and_returns_no_store_results():
@@ -74,6 +84,9 @@ def test_production_route_requires_finance_write_permission_and_returns_no_store
             "updated_refunds": 1, "failed_cases": 1,
             "rebalanced_installments": 0, "synced_projections": 0, "blocked_settlement_cases": [],
             "recomputed_principal_cases": 0, "created_subsidy_refunds": 0, "retired_subsidy_installments": 0, "created_subsidy_coverage_receipts": 0,
+            "settlement_states": [{"case_no": "D", "ongoing_completed": False,
+                                   "ongoing_blocking_reasons": ["staff_payroll_pending"]}],
+            "settlement_states_omitted": 0,
         }
         assert repo.calls == [(case, "planner") for case in "ABCD"]
 
@@ -98,6 +111,37 @@ def test_batch_reports_blocked_case_separately_from_failure_and_applied_repairs(
     assert result.recomputed_principal_cases == 1
     assert result.created_subsidy_refunds == 1
     assert result.retired_subsidy_installments == 2
+
+
+def test_post_refresh_read_failure_does_not_erase_a_committed_change():
+    class ReportUnavailable(Repository):
+        def read_settlement_states(self, case_nos):
+            raise CaseSettlementReadFailed()
+
+    result = refresh_open_accounting(ReportUnavailable(), actor="test-admin")
+    assert result.updated_cases == 1 and result.failed_cases == 1  # only original case B
+    assert result.settlement_states == (
+        RefreshedCaseSettlement("D", None, ("case_list_accounting_unavailable",)),
+    )
+
+
+def test_post_refresh_settlement_readback_is_a_bounded_single_batch():
+    class ManyCases(Repository):
+        def candidates(self, after, limit):
+            return tuple(case for case in (f"{i:03d}" for i in range(25)) if case > after)[:limit]
+
+        def read_settlement_states(self, case_nos):
+            assert len(self.calls) == 25
+            return tuple(RefreshedCaseSettlement(case, True) for case in case_nos)
+
+        def refresh_case(self, case_no, *, actor):
+            self.calls.append((case_no, actor))
+            return CaseRefreshResult(refunds=1)
+
+    result = refresh_open_accounting(ManyCases(), actor="test-admin", batch_size=3)
+    assert result.updated_cases == 25
+    assert len(result.settlement_states) == 20
+    assert result.settlement_states_omitted == 5
 
 
 def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():

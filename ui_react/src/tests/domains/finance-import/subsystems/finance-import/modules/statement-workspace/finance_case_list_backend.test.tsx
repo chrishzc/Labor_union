@@ -89,6 +89,42 @@ describe('original finance case list with the backend page', () => {
     expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
   });
 
+  it.each(['settled', 'scheme'] as const)('不以已收齊客戶款覆蓋後端尚未結清的退款狀態（%s）', async stage => {
+    const data = result(['OPEN-REFUND'], 1, null);
+    const accounting = data.items[0].accounting!;
+    accounting.ongoing_blocking_reasons = ['client_refund_pending'];
+    accounting.case_total_ntd = 36000;
+    accounting.customer_collection_and_plan_complete = true;
+    accounting.collection_progress = {
+      stage, sources_complete: true, expected_ntd: null,
+      received_ntd: null, remaining_ntd: 0, due_date: null,
+    };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    const row = within((await screen.findByRole('button', {name: 'OPEN-REFUND'})).closest('tr')!);
+    expect(row.getByText('待完成帳務')).toBeVisible();
+    expect(row.getByText('仍有客戶退款待出款。')).toBeVisible();
+    expect(row.queryByText('已結清')).not.toBeInTheDocument();
+    expect(row.queryByText('待設定補助方案')).not.toBeInTheDocument();
+  });
+
+  it('客戶收齊後仍呈現個別月嫂多付與未出款，不合併成結清', async () => {
+    const data = result(['STAFF-MIXED'], 1, null);
+    const accounting = data.items[0].accounting!;
+    accounting.case_total_ntd = 19200;
+    accounting.ongoing_blocking_reasons = ['staff_payroll_pending', 'staff_payroll_overpayment'];
+    accounting.collection_progress = {
+      stage: 'settled', sources_complete: true, expected_ntd: 19200,
+      received_ntd: 19200, remaining_ntd: 0, due_date: null,
+    };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    const row = within((await screen.findByRole('button', {name: 'STAFF-MIXED'})).closest('tr')!);
+    expect(row.getByText('待完成帳務')).toBeVisible();
+    expect(row.getByText(/仍有月嫂應付尚未結清.*月嫂已出款金額有差額/)).toBeVisible();
+    expect(row.queryByText('已結清')).not.toBeInTheDocument();
+  });
+
   it('顯示零補助案件結清與未繳期別，但仍呈現異常補助核對', async () => {
     const data = result(['ZERO-PAID', 'ZERO-UNPAID', 'ZERO-REVIEW'], 3, null);
     const [paid, unpaid, conflict] = data.items;

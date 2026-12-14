@@ -198,7 +198,3 @@ class CaseSubsidyPlan:
     @property
     def confirmation_source(self) -> str | None:
         return self.events[-1].source if self.events else None
-
-
-def ongoing_case_completed(fully_received: bool | None, plan: CaseSubsidyPlan | None) -> bool:
-    return fully_received is True and plan is not None and plan.selected_scheme in {"split", "advance", "direct"}

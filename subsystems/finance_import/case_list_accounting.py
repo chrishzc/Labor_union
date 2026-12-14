@@ -13,6 +13,10 @@ from domains.finance_import.statement_archive import (
     direct_arrangement_ready, proves_historical_full_customer_advance,
 )
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
+from subsystems.finance_import.staff_case_settlement import (
+    StaffSettlementFacts,
+    staff_settlement_blockers,
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,8 @@ class CaseCollectionAccounting:
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     client_net_payable_ntd: int | None = None
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
 
 
 def resolve_case_collection(
@@ -45,26 +51,24 @@ def resolve_case_collection(
     gross_total: int | None, evidence: ReconciledSubsidyEvidence,
     arrangement: CaseArrangement | None, plan: CaseSubsidyPlan | None,
     case_total_available: bool = True, subsidy_amount_manual: bool = False,
-    has_staff_subsidy_installments: bool = False,
+    has_staff_subsidy_installments: bool = False, staff_settlement: StaffSettlementFacts | None = None,
 ) -> CaseCollectionAccounting:
-    stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
-    customer_items = [item for item in client_items if item.direction == 'receivable'] if terms.historical_stages else stages
+    receivables = [item for item in client_items if item.direction == "receivable"]
+    stages = [item for item in receivables if item.payment_stage in {"deposit", "first", "second"}]
+    customer_items = receivables if terms.historical_stages else stages
     recorded_stages = {item.payment_stage for item in stages}
     collection_sources = (
         *(CollectionStageSource(item.payment_stage, item.expected_ntd, item.actual_ntd, item.due_date,
-                                item.subsidy_covered_ntd) for item in stages if item.payment_stage is not None),
+                                item.subsidy_covered_ntd, item.remaining_ntd)
+          for item in stages if item.payment_stage is not None),
         *(CollectionStageSource(stage.value, 0, 0, None) for stage in terms.zero_stages if stage not in recorded_stages),
     )
     complete_terms = bool(customer_items) if terms.historical_stages else (
         len(collection_sources) == 3 and {item.stage for item in collection_sources} == {"deposit", "first", "second"})
-    if terms.historical_stages:
-        customer_amount = sum(item.expected_ntd for item in customer_items) if complete_terms else None
-        customer_paid = sum(item.actual_ntd for item in customer_items) if complete_terms else None
-        fully_received = all(item.remaining_ntd == 0 for item in customer_items) if complete_terms else None
-    else:
-        customer_amount = sum(item.expected_ntd for item in collection_sources) if complete_terms else None
-        customer_paid = sum(item.received_ntd for item in collection_sources) if complete_terms else None
-        fully_received = all(item.received_ntd >= item.expected_ntd for item in collection_sources) if complete_terms else None
+    # Placeholders affect source completeness only, never the financial totals.
+    customer_amount = sum(item.expected_ntd for item in customer_items) if complete_terms else None
+    customer_paid = sum(item.actual_ntd for item in customer_items) if complete_terms else None
+    fully_received = all(item.remaining_ntd == 0 for item in customer_items) if complete_terms else None
     funding = terms.funding
     eligibility = terms.full_subsidy_eligibility
     contract_total = gross_total if gross_total is not None else funding.total_ntd if funding else None
@@ -103,7 +107,6 @@ def resolve_case_collection(
     if full_subsidy and gross_total is not None and subsidy is not None:
         service_difference = max(0, gross_total - (customer_amount or 0) - subsidy)
     if full_subsidy and funding is not None:
-        receivables = tuple(item for item in client_items if item.direction == 'receivable')
         general_refunds = tuple(item for item in client_items
                                 if item.direction == 'payable' and item.obligation_type == 'refund')
         cash = terms.full_subsidy_client_cash or FullSubsidyClientCash(
@@ -267,19 +270,48 @@ def resolve_case_collection(
             pending_reasons.append("historical_client_period_evidence_missing")
         elif terms.historical_stages or stages or terms.zero_stages:
             pending_reasons.append("client_payment_stages_incomplete")
+    scheme_resolved = (
+        (no_subsidy_required and progress.stage == "settled")
+        or (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
+    )
+    blockers = resolve_ongoing_blockers(
+        client_items, scheme=scheme, subsidy=subsidy, scheme_resolved=scheme_resolved,
+        customer_clear=ongoing_customer_clear, scheme_reason=scheme_reason,
+    ) + (staff_settlement_blockers(staff_settlement) if staff_settlement is not None else ())
     return CaseCollectionAccounting(
         customer_amount, customer_paid, fully_received, staff_total, subsidy,
         eligibility, full_subsidy, service_difference,
         scheme_total, scheme, scheme_reason, scheme_sources, conflict, direct_ready,
-        tuple(pending_reasons),
-        progress,
-        ongoing_customer_clear and (
-            (no_subsidy_required and progress.stage == "settled")
-            or (direct and scheme == "direct") or (saved_scheme is not None and scheme == saved_scheme)
-        ),
-        cash, net_payable, projection,
+        tuple(pending_reasons), progress, not blockers,
+        cash, net_payable, projection, blockers,
+        customer_collection_and_plan_complete=ongoing_customer_clear and scheme_resolved,
     )
 
+
+def resolve_ongoing_blockers(
+    items: tuple[ClientAccountingItem, ...], *, scheme: str, subsidy: int | None,
+    scheme_resolved: bool, customer_clear: bool, scheme_reason: str | None,
+) -> tuple[str, ...]:
+    """Explain why collection or an independent client refund is still open."""
+    reasons = []
+    if not customer_clear:
+        reasons.append("subsidy_coverage_pending" if scheme == "split" else "client_collection_pending")
+    if not scheme_resolved:
+        reasons.append(scheme_reason or "subsidy_scheme_pending")
+    refunds = tuple(item for item in items if item.direction == "payable")
+    if any(item.remaining_ntd > 0 for item in refunds):
+        reasons.append("client_refund_pending")
+    if scheme == "advance" and subsidy and not any(item.obligation_type == "subsidy_return" for item in refunds):
+        reasons.append("subsidy_refund_not_established")
+    return tuple(reasons)
+
+
+def apply_case_review_blockers(
+    collection: CaseCollectionAccounting, reasons: tuple[str, ...], *, root_closed: bool = False,
+) -> CaseCollectionAccounting:
+    """Both read surfaces display the same explicit Root closure or open blockers."""
+    blockers = () if root_closed else tuple(dict.fromkeys((*collection.ongoing_blocking_reasons, *reasons)))
+    return replace(collection, ongoing_completed=not blockers, ongoing_blocking_reasons=blockers)
 
 
 def _split_is_settled(
