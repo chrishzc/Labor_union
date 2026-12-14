@@ -326,7 +326,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
       <button type="button" className="identity-button" disabled={rowBusy} onClick={() => void runRowAction(item, 'read')}>重新查詢綁定狀態</button>
     </div>)}
     {loading && <p className="identity-message" role="status">正在載入身分綁定…</p>}{listError && <p className="identity-message identity-error" role="alert">{listError}</p>}
-    {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th>對象</th><th>角色</th><th>狀態</th><th>更新時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small></td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
+    {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th>對象</th><th>角色</th><th>狀態</th><th>更新時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small>{item.line_display_name && <small className="identity-secondary">LINE：{item.line_display_name}</small>}</td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
         {item.status === 'bound' && client.resyncMenu && <button type="button" className="identity-button"
           disabled={rowBusy || !!unverified[bindingKey(item)] || item.rich_menu_sync_status === 'pending'}
           onClick={() => void runRowAction(item, 'resync')}>重新同步選單</button>}
@@ -347,6 +347,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
       <h2 id="identity-confirmation-title">{confirmDelete ? '永久刪除停用綁定資料？' : '是否確認解除綁定？'}</h2>
       <dl className="identity-facts">
         <dt>姓名</dt><dd>{subjectLabel(confirmation)}</dd>
+        {confirmation.line_display_name && <><dt>LINE 名稱</dt><dd>{confirmation.line_display_name}</dd></>}
         <dt>綁定身分</dt><dd>{roles[confirmation.subject_type]}</dd>
       </dl>
       {confirmDelete && <p>這會永久刪除這個身分的綁定與解除紀錄。若訪客選單尚未回復，會取消後續回復工作。</p>}
@@ -436,6 +437,7 @@ function ReplacementDialog({ item, client, onClose, onChanged }: {
   return <dialog ref={dialog} className="identity-confirmation identity-replacement" aria-labelledby="identity-replacement-title" onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
     <h2 id="identity-replacement-title">更正綁定對象</h2>
     <p>目前綁定：{item.subject_name} · {reference(item)}</p>
+    {item.line_display_name && <p className="identity-secondary">LINE：{item.line_display_name}</p>}
     {error && <p className="identity-error" role="alert">{error}</p>}
     {!selection ? <>
       <SearchField value={search} onChange={value => { setSearch(value); setPage(1); }} label="搜尋目標客戶姓名或案件編號" />

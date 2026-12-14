@@ -52,6 +52,7 @@ const NullableDateTimeSchema = z
 export const LineIdentityBindingViewSchema = z
   .object({
     line_user_id: z.string(),
+    line_display_name: z.string().nullable().optional(),
     status: LineIdentityBindingStatusSchema,
     version: z.number().int(),
     subject_type: LineBindingSubjectTypeSchema,

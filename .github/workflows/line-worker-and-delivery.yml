@@ -9,6 +9,11 @@ on:
       - 'tests/test_line_ai_qa_catalog_mutations.py'
       - 'tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_api_rehearsal_runtime_guard.py'
       - 'api/routes/line_*.py'
+      - 'api/schemas/line_identity_management.py'
+      - 'infrastructure/mysql/order_information_repository.py'
+      - 'subsystems/scheduling/candidate_contact_pool_workflow.py'
+      - 'tests/domains/orders/subsystems/orders/modules/order-information/contract/**'
+      - 'tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_shared_weekly_information.py'
       - 'line/static/mobile_admin.html'
       - 'domains/line/**'
       - 'subsystems/line/**'
@@ -48,6 +53,11 @@ jobs:
           python -m pytest -vv
           tests/domains/external-integration/subsystems/line/integration/test_deposit_notifications.py::test_effective_subsidy_uses_shared_stage_balance_before_listing_or_preparing_a_reminder
           tests/domains/external-integration/subsystems/line/integration/test_deposit_notifications.py::test_all_overdue_stages_require_both_parties_signed_at_query_send_and_provider
+      - name: Verify saved service dates and optional LINE binding names
+        run: >-
+          python -m pytest -vv
+          tests/domains/orders/subsystems/orders/modules/order-information/contract
+          tests/domains/external-integration/subsystems/line/modules/line-identity-management/contract/test_binding_display_names.py
       - name: Verify mobile admin work surfaces
         run: >-
           python -m pytest -q

@@ -36,6 +36,22 @@ async function confirmReason(label: string, reason: string) { fireEvent.change(s
 afterEach(() => { vi.restoreAllMocks(); window.history.replaceState(null, '', '/'); });
 
 describe('身分與授權精簡工作區', () => {
+  it('LINE 名稱顯示於綁定清單與詳情，取不到時不顯示錯誤', async () => {
+    const named = { ...binding, line_display_name: '客戶 LINE 暱稱' };
+    const missing = { ...staff, line_display_name: null };
+    render(<LineIdentityWorkbench client={client([named, missing])} />);
+
+    const namedRow = await screen.findByRole('row', { name: /客戶 LINE 暱稱/ });
+    expect(within(namedRow).getByText('LINE：客戶 LINE 暱稱')).toBeInTheDocument();
+    const missingRow = screen.getByRole('row', { name: /同帳號月嫂/ });
+    expect(within(missingRow).queryByText(/LINE：/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    fireEvent.click(within(namedRow).getByRole('button', { name: '解除綁定' }));
+    const detail = await screen.findByRole('dialog', { name: '是否確認解除綁定？' });
+    expect(within(detail).getByText('LINE 名稱')).toBeInTheDocument();
+    expect(within(detail).getByText('客戶 LINE 暱稱')).toBeInTheDocument();
+  });
+
   it('把同步操作放在狀態欄，解除中與已停用列都可永久刪除', async () => {
     const revoked = { ...staff, status: 'revoked' as const };
     const pending = { ...staff, line_user_id: 'U-pending', subject_name: '解除中月嫂', status: 'revocation_pending' as const };
