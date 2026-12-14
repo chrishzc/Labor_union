@@ -196,8 +196,13 @@ const adjustmentRow = {
   remaining_before_ntd: amount.nullable(),
   remaining_after_ntd: amount.nullable(),
 };
+export const UnsettledClientAdjustmentRowSchema = z.strictObject({
+  ...adjustmentRow,
+  payment_stage: z.string().min(1),
+  action: z.enum(['unchanged', 'adjust_unpaid', 'protected']).optional(),
+});
 const adjustmentAmounts = {
-  client_rows: z.array(z.strictObject({ ...adjustmentRow, payment_stage: z.string().min(1) })),
+  client_rows: z.array(UnsettledClientAdjustmentRowSchema),
   payroll_rows: z.array(z.strictObject({
     ...adjustmentRow,
     staff_id: z.number().int().positive(),
