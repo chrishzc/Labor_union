@@ -40,7 +40,7 @@ def project_case_obligation_balances(
         return BalanceReconciliationNeeded(ReconciliationReason.INVALID_COVERAGE_LINEAGE)
     return project_obligation_balances(case_no, obligations, tuple(VerifiedCoverageReceipt(
         receipt.payload.case_no, receipt.id, receipt.payload.payout_allocation_id,
-        receipt.payload.government_period_receipt_id,
         tuple((target.obligation_identity, MoneyNTD(target.amount_ntd)) for target in receipt.payload.targets),
         receipt.payload.reversal.original_receipt_id if receipt.payload.reversal else None,
+        government_receipt_id=receipt.payload.government_period_receipt_id,
     ) for receipt in receipts))

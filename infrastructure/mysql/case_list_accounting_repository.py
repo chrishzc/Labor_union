@@ -101,6 +101,9 @@ class _EvidenceEntry(BaseModel):
 
 class _StaffEvidence(BaseModel):
     finance_import_row_id: int
+    allocated_amount_ntd: int | None = None
+    has_subsidy_installment: bool = True
+    reconciliation_status: str | None = None
 
 
 _ALLOCATION_KINDS = f"""(
@@ -233,13 +236,15 @@ _LEDGER_EVIDENCE_SQL = (
 )
 
 _STAFF_EVIDENCE_SQL = (
-    "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id FROM staff_obligations o "
+    "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id,l.id AS allocation_id,l.allocated_amount_ntd,"
+    "b.reconciliation_status, EXISTS (SELECT 1 FROM staff_obligation_installments i "
+    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') AS has_subsidy_installment "
+    "FROM staff_obligations o "
     "JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
     "JOIN staff_payout_events e ON e.id=l.payout_event_id AND e.staff_id=o.staff_id "
     "JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
     "WHERE o.case_no{case_filter} AND e.event_type='payout' AND b.format_id='taishin' AND b.direction='outgoing' "
-    "AND COALESCE(b.summary,'')<>'人工補登' AND EXISTS(SELECT 1 FROM staff_obligation_installments i "
-    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') "
+    "AND COALESCE(b.summary,'')<>'人工補登' "
     "AND NOT EXISTS(SELECT 1 FROM staff_payout_events r WHERE r.reversal_of_event_id=e.id "
     "AND r.event_type IN ('return','reversal')) ORDER BY e.id"
 )
@@ -443,12 +448,15 @@ def _assemble_evidence(
     government_received: bool, cross_case: bool,
 ) -> ReconciledSubsidyEvidence:
     receipts = tuple((f"client:{row.id}", row.net_ntd) for row in ledger if row.entry_type == "receipt" and row.net_ntd > 0)
-    payouts = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in staff))
+    payouts = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in staff if row.has_subsidy_installment))
     refunds = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in ledger if row.entry_type in {"subsidy_return", "subsidy_advance"}
         and row.finance_import_row_id is not None and row.net_ntd > 0))
     ambiguous = any(row.net_ntd < 0 or (row.net_ntd > 0 and row.entry_type == "receipt"
                     and row.finance_import_row_id is not None and row.direction != "incoming") for row in ledger)
-    return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous or cross_case)
+    allocated = tuple(row.allocated_amount_ntd for row in staff if row.reconciliation_status != "excluded")
+    paid = (sum(amount for amount in allocated if amount is not None)
+            if allocated and all(amount is not None and amount > 0 for amount in allocated) else None)
+    return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous or cross_case, paid)
 
 
 def _has_other_bank_case(connection: _CursorConnection, case_no: str, bank_ids: tuple[int, ...]) -> bool:

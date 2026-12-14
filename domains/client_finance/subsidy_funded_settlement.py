@@ -48,10 +48,10 @@ class ReceivableCoverageProof:
 class AppliedCoverage:
     case_no: str
     payout_allocation_id: str
-    government_member_id: str
     customer_receipt_ids: tuple[str, ...]
     targets: tuple[ReceivableCoverageProof, ...]
     settled_general_refund: SettledGeneralRefund | None = None
+    government_member_id: str | None = None
 
     @property
     def source_key(self) -> str:
@@ -103,7 +103,7 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
     if (cash is None or cash.case_no != facts.case_no or cash.amount_ntd <= 0 or not cash.receipt_ids
             or not all(cash.receipt_ids) or len(set(cash.receipt_ids)) != len(cash.receipt_ids)):
         return _pending("customer_cash_unverified")
-    if (government is None or government.case_no != facts.case_no
+    if government is not None and (government.case_no != facts.case_no
             or not government.member_id or government.amount_ntd != subsidy):
         return _pending("government_funding_unverified")
 
@@ -137,7 +137,7 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
         return _pending("receivable_basis_unverified")
 
     if any(a.case_no != facts.case_no or a.payout_allocation_id not in payout_ids
-           or a.government_member_id != government.member_id
+           or (government is not None and a.government_member_id != government.member_id)
            or not set(a.customer_receipt_ids).issubset(cash.receipt_ids)
            or a.settled_general_refund != general_refund for a in facts.applied):
         return _pending("subsidy_evidence_conflict")
@@ -173,8 +173,9 @@ def plan_subsidy_funded_settlement(facts: CoverageFacts) -> CoveragePlan:
                 return _pending("receivable_coverage_conflict")
             reserved[target.obligation_id] = (used + target.covered_ntd, remaining)
         credits.append(AppliedCoverage(
-            facts.case_no, payout.allocation_id, government.member_id,
+            facts.case_no, payout.allocation_id,
             tuple(sorted(cash.receipt_ids)), tuple(per_payout[k] for k in sorted(per_payout)), general_refund,
+            government_member_id=government.member_id if government is not None else None,
         ))
     return CoveragePlan(CoverageStatus.READY, credits=tuple(credits))
 

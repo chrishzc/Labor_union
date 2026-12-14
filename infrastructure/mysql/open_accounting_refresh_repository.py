@@ -9,6 +9,12 @@ from pymysql.cursors import DictCursor
 from domains.client_finance.difference_resolution import ClientDifferenceConflict
 from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
 from infrastructure.mysql.accounting_freeze import has_only_verified_self_pay_funding
+from infrastructure.mysql.client_subsidy_obligation_writer import (
+    SubsidyCoverageLockContention,
+    attempt_subsidy_coverage,
+    lock_subsidy_coverage_account,
+    subsidy_coverage_is_ready,
+)
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
 from shared_kernel.errors import ErrorCategory
@@ -138,15 +144,18 @@ class MySqlOpenAccountingRefreshRepository:
                     return CaseRefreshResult(root_settled=root_accounting_is_closed(self.connection, case_no))
                 cursor.execute(
                     f"SELECT {_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
-                    f"{_STALE_FUNDING} AS stale_at_start "
+                    f"{_STALE_FUNDING} AS stale_at_start,{_LAST_SCHEME} AS saved_scheme "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
                 if facts is None:
                     return CaseRefreshResult()
                 _require_early_end_refund_covered(self.connection, cursor, case_no)
+                coverage_eligible = facts.get("saved_scheme") == "split" and lock_subsidy_coverage_account(cursor, case_no)
                 recomputed = False
-                if facts["client_open"] or facts["staff_open"]:
+                if (facts["client_open"] or facts["staff_open"]) and not (
+                    coverage_eligible and subsidy_coverage_is_ready(self.connection, case_no=case_no)
+                ):
                     recomputed = MySqlUnsettledAccountingAdjustment(self.connection).refresh_in_transaction(
                         cursor, case_no, actor=actor, refresh_client=bool(facts["client_open"]),
                     )
@@ -161,6 +170,10 @@ class MySqlOpenAccountingRefreshRepository:
                     )
                     if cursor.fetchone() is not None:
                         raise SettlementReviewRequired("staff_subsidy_split_schedule_changed")
+                coverage = (
+                    attempt_subsidy_coverage(self.connection, case_no=case_no, actor=actor, reason="open_accounting_refresh")
+                    if coverage_eligible else ()
+                )
                 result = CaseRefreshResult(
                     orders=change.orders, staff_obligations=change.staff_obligations,
                     installments=change.installments, refunds=change.refunds,
@@ -168,11 +181,13 @@ class MySqlOpenAccountingRefreshRepository:
                     synced_projections=change.synced_projections, recomputed_principal=int(recomputed),
                     created_subsidy_refunds=funding.created_refunds,
                     retired_subsidy_installments=funding.retired_installments,
+                    created_subsidy_coverage_receipts=len(coverage),
                 )
                 if result.changed:
                     uow.commit()
                 return result
-        except (SettlementReviewRequired, PricingConflict, AccountingConflict, ClientDifferenceConflict):
+        except (SettlementReviewRequired, PricingConflict, AccountingConflict,
+                ClientDifferenceConflict, SubsidyCoverageLockContention):
             return CaseRefreshResult(settlement_blocked=True)
         except PayrollRebuildError as error:
             if error.error.category in {

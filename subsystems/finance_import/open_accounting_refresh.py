@@ -25,12 +25,14 @@ class CaseRefreshResult:
     recomputed_principal: int = 0
     created_subsidy_refunds: int = 0
     retired_subsidy_installments: int = 0
+    created_subsidy_coverage_receipts: int = 0
 
     @property
     def changed(self) -> bool:
         return any((self.orders, self.staff_obligations, self.installments, self.refunds,
                     self.rebalanced_installments, self.synced_projections, self.recomputed_principal,
-                    self.created_subsidy_refunds, self.retired_subsidy_installments))
+                    self.created_subsidy_refunds, self.retired_subsidy_installments,
+                    self.created_subsidy_coverage_receipts))
 
 
 class CaseRefreshFailed(Exception):
@@ -61,6 +63,7 @@ class OpenAccountingRefreshResult:
     recomputed_principal_cases: int = 0
     created_subsidy_refunds: int = 0
     retired_subsidy_installments: int = 0
+    created_subsidy_coverage_receipts: int = 0
 
 
 def refresh_open_accounting(
@@ -72,6 +75,7 @@ def refresh_open_accounting(
     skipped_at_start = repository.count_root_or_settled()
     scanned = updated = skipped = orders = obligations = installments = refunds = failed = 0
     rebalanced = projections = recomputed = new_refunds = retired = 0
+    coverage_receipts = 0
     blocked: list[str] = []
     after = ""
     while candidates := repository.candidates(after, batch_size):
@@ -91,6 +95,7 @@ def refresh_open_accounting(
             recomputed += result.recomputed_principal
             new_refunds += result.created_subsidy_refunds
             retired += result.retired_subsidy_installments
+            coverage_receipts += result.created_subsidy_coverage_receipts
             rebalanced += result.rebalanced_installments
             projections += result.synced_projections
             orders += result.orders
@@ -102,4 +107,5 @@ def refresh_open_accounting(
         scanned, updated, skipped, orders, obligations, installments, refunds, failed,
         rebalanced, projections, tuple(blocked), skipped_at_start, as_of,
         recomputed_principal_cases=recomputed, created_subsidy_refunds=new_refunds, retired_subsidy_installments=retired,
+        created_subsidy_coverage_receipts=coverage_receipts,
     )

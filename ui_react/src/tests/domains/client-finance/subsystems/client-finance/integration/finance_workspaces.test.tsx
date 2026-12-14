@@ -525,6 +525,7 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
         updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
         failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
         recomputed_principal_cases: 1, created_subsidy_refunds: 1, retired_subsidy_installments: 1,
+        created_subsidy_coverage_receipts: 2,
       });
     });
     const drawer = await caseListDrawer(await filteredCaseList(), fixture.selected);
@@ -540,7 +541,7 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     expect(pricing).toHaveBeenCalledTimes(priceReads + 1);
     expect(pricing).toHaveBeenLastCalledWith(fixture.selected);
     expect(parameters.getAllByText('$450').length).toBeGreaterThan(0);
-    expect(drawer.getByText(/已重算 1 筆案件本金。已建立 1 筆補助退款。已清理 1 筆舊補助分期。/)).toHaveAttribute('role', 'status');
+    expect(drawer.getByText(/已重算 1 筆案件本金。已建立 1 筆補助退款。已清理 1 筆舊補助分期。已補記 2 筆補助抵充。/)).toHaveAttribute('role', 'status');
   });
 
   it('keeps the draft and defers rereading until pricing changes are reverted', async () => {

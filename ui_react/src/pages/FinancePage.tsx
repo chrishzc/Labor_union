@@ -229,6 +229,7 @@ export const FinancePage: React.FC = () => {
           + (result.recomputed_principal_cases ? `已重算 ${result.recomputed_principal_cases} 筆案件本金。` : '')
           + (result.created_subsidy_refunds ? `已建立 ${result.created_subsidy_refunds} 筆補助退款。` : '')
           + (result.retired_subsidy_installments ? `已清理 ${result.retired_subsidy_installments} 筆舊補助分期。` : '')
+          + (result.created_subsidy_coverage_receipts ? `已補記 ${result.created_subsidy_coverage_receipts} 筆補助抵充。` : '')
           + (blocked.length ? `待核對本金、退款、分期或追償：${blocked.join('、')}。` : '')
           + (result.failed_cases ? `另有 ${result.failed_cases} 筆未完成，請由管理員核對。` : ''),
         error: result.failed_cases > 0 || blocked.length > 0,
