@@ -78,10 +78,9 @@ def persist_payroll_terms_impact(cursor, command) -> None:
             installments = rebalanced[action.obligation_identity]
             effective = sum(portion.amount for portion in installments)
             if effective != action.amount.amount:
-                cursor.execute(
-                    "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
-                    (effective, action.obligation_identity),
-                )
+                from infrastructure.mysql.staff_payable_refresh_writer import set_unpaid_staff_projection_amount
+
+                set_unpaid_staff_projection_amount(cursor, action.obligation_identity, effective)
             carry_rebalanced_installments(cursor, action.obligation_identity, installments)
     _advance_payroll_version(cursor, command)
     _append_outbox(cursor, command)
@@ -401,40 +400,33 @@ def _persist_projection(cursor, command, action, event_id):
 
 
 def _close_projection(cursor, command, action, event_id):
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND payout_history_exists=0",
-        (
-            event_id,
-            command.candidate.resulting_payroll_version,
-            action.obligation_identity,
-            command.candidate.case_no,
-        ),
-    )
-    if cursor.rowcount != 1:
-        raise RuntimeError("staff_obligation_frozen")
+    from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired, close_unpaid_staff_projection
+
+    try:
+        close_unpaid_staff_projection(
+            cursor, action.obligation_identity, command.candidate.case_no,
+            event_id, command.candidate.resulting_payroll_version,
+        )
+    except SettlementReviewRequired as error:
+        raise RuntimeError("staff_obligation_frozen") from error
 
 
 def _insert_projection(cursor, command, action, event_id):
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
-        (
-            action.obligation_identity,
-            _event_assignment_id(command, action),
-            command.candidate.case_no,
-            action.staff_id,
-            action.obligation_kind.value,
-            action.direction.value,
-            action.source_obligation_identity,
-            action.amount.amount,
-            action.due_date,
-            "open",
-            event_id,
-            command.candidate.resulting_payroll_version,
-            0,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        action.obligation_identity,
+        _event_assignment_id(command, action),
+        command.candidate.case_no,
+        action.staff_id,
+        action.obligation_kind.value,
+        action.direction.value,
+        action.source_obligation_identity,
+        action.amount.amount,
+        action.due_date,
+        event_id,
+        command.candidate.resulting_payroll_version,
     )
 
 
@@ -525,12 +517,4 @@ _EVENT_INSERT_SQL = (
     "expected_payroll_version,resulting_payroll_version,idempotency_key,"
     "actor,reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
     "%s,%s,%s,%s)"
-)
-
-_PROJECTION_INSERT_SQL = (
-    "INSERT INTO staff_obligations "
-    "(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
 )

@@ -769,20 +769,27 @@ class MySqlHistoricalServiceAccountingRepository:
                 source_event_id, reuse_existing_assignments=True,
                 replace_unpaid_amount_controls=tuple(item[0] for item in preview.manual_amounts),
             ))
-            for staff_id, funding_kind, amount, _, due_date in preview.funding:
-                cursor.execute(
-                    "SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND assignment_id=%s "
-                    "AND obligation_kind='service_pay' AND status='open' FOR UPDATE",
-                    (facts.case_no, by_staff[staff_id]),
+            if preview.funding:
+                from domains.payroll.installments import PayrollInstallment
+                from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+                from infrastructure.mysql.staff_payable_refresh_writer import StaffObligationWriter
+
+                writer = StaffObligationWriter(
+                    cursor, classify_staff_obligation_mutability(cursor, facts.case_no, lock=True),
                 )
-                roots = tuple(cursor.fetchall())
-                if len(roots) != 1:
-                    raise ValueError("historical_attribution_funding_root_conflict")
-                cursor.execute(
-                    "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                    "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
-                    (roots[0]["obligation_identity"], funding_kind, amount, due_date),
-                )
+                by_staff_funding: dict[int, list[PayrollInstallment]] = {}
+                for staff_id, kind, amount, _, due in preview.funding:
+                    by_staff_funding.setdefault(staff_id, []).append(PayrollInstallment(kind, amount, due))
+                for staff_id, portions in by_staff_funding.items():
+                    cursor.execute(
+                        "SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND assignment_id=%s "
+                        "AND obligation_kind='service_pay' AND status='open' FOR UPDATE",
+                        (facts.case_no, by_staff[staff_id]),
+                    )
+                    roots = tuple(cursor.fetchall())
+                    if len(roots) != 1:
+                        raise ValueError("historical_attribution_funding_root_conflict")
+                    writer.apply_funding(roots[0]["obligation_identity"], portions)
         return receipt
 
     def _persist_formal_schedule(self, cursor, preview, historical_assignments_by_staff,

@@ -14,12 +14,9 @@ from domains.payroll.calculation import build_case_payroll_candidate
 from domains.payroll.installments import (
     PayrollInstallment, allocate_primary_staff_subsidy, confirmed_subsidy_installments, payroll_installments,
 )
-from infrastructure.mysql.accounting_freeze import (
-    StaffDetailMutability, classify_staff_obligation_mutability, has_client_manual_override,
-    has_settled_subsidy_return,
-)
-from infrastructure.mysql.client_difference_repository import _has_separate_correction
+from infrastructure.mysql.accounting_freeze import StaffDetailMutability, classify_staff_obligation_mutability
 from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
+from infrastructure.mysql.client_obligation_writer import classify_client_obligation_mutability
 from infrastructure.mysql.client_payments_query_repository import (
     ClientCoverageReconciliationRequired, query_case_accounting,
 )
@@ -174,10 +171,7 @@ class MySqlUnsettledAccountingAdjustment:
         ):
             return False
         if (plan.view.status != "ready" or plan.holiday_default_facts
-                or (plan.client is not None and (
-                    load_frozen_holiday_case_total(cursor, case_no) is not None
-                    or has_client_manual_override(cursor, case_no, lock=True)
-                    or has_settled_subsidy_return(cursor, case_no, lock=True)))):
+                or (plan.client is not None and load_frozen_holiday_case_total(cursor, case_no) is not None)):
             raise SettlementReviewRequired(plan.view.reason_code or "protected_principal_requires_review")
         # The current source version/fingerprint identifies the operation, including
         # repeat runs by a different administrator. Updating the facts consumes it.
@@ -231,6 +225,11 @@ class MySqlUnsettledAccountingAdjustment:
             )
             if observed != plan.historical_preview:
                 raise PricingConflict("unsettled_adjustment_stale")
+        closing = {
+            action.obligation_identity for action in plan.payroll.actions
+            if action.action is StaffObligationActionKind.REPLACE_UNPAID and action.after_amount.is_zero
+        } & {identity for identity, _ in plan.installment_updates} if plan.payroll is not None else set()
+        before_close = classify_staff_obligation_mutability(cursor, case_no, lock=True) if closing else None
         if plan.payroll is not None:
             workflow = PayrollRebuildWorkflow(
                 MySqlPayrollRebuildRepository(self.connection, checked_detail_correction=True),
@@ -241,18 +240,19 @@ class MySqlUnsettledAccountingAdjustment:
                 correlation_id=correlation, synchronize_funding=False, synchronize_due_date=False, reason=reason,
             )
         if plan.installment_updates:
-            current = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+            from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired, StaffObligationWriter
+
+            writer = StaffObligationWriter(cursor, classify_staff_obligation_mutability(cursor, case_no, lock=True))
             for identity, portions in plan.installment_updates:
-                existing = {item.funding_kind: item for item in current.installments.get(identity, ())}
-                for portion in portions:
-                    prior = existing.get(portion.funding_kind)
-                    if not (prior.decision if prior is not None else current.decision(identity)).mutable:
-                        raise PricingConflict("unsettled_adjustment_stale")
-                    cursor.execute(
-                        "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                        "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
-                        (identity, portion.funding_kind, portion.amount, portion.due_date),
-                    )
+                try:
+                    if before_close is not None and identity in closing:
+                        StaffObligationWriter(cursor, before_close).apply_funding(
+                            identity, portions, closed_in_transaction=True,
+                        )
+                    else:
+                        writer.apply_funding(identity, portions)
+                except SettlementReviewRequired as error:
+                    raise PricingConflict("unsettled_adjustment_stale") from error
         result = replace(
             plan.view, status="not_needed",
             reason_code=plan.staff_review_reasons[0] if plan.staff_review_reasons else None, preview_fingerprint=None,
@@ -261,8 +261,11 @@ class MySqlUnsettledAccountingAdjustment:
                 row.before_ntd if row.action == "protected" or row.after_ntd is None else row.after_ntd
                 for row in plan.view.payroll_rows
             ) if plan.view.payroll_before_ntd is not None else None,
-            client_rows=tuple(replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
-                              for row in plan.view.client_rows),
+            client_rows=tuple(
+                replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
+                if row.remaining_after_ntd is not None else row
+                for row in plan.view.client_rows
+            ),
             payroll_rows=tuple(replace(
                 row, before_ntd=row.after_ntd if row.after_ntd is not None else row.before_ntd,
                 remaining_before_ntd=row.remaining_after_ntd, delta_ntd=0, action="unchanged",
@@ -391,13 +394,12 @@ class MySqlUnsettledAccountingAdjustment:
             stage_map = {item.payment_stage: item for item in finance.existing_obligations}
             stage_ids = {row.obligation_identity for row in finance.existing_obligations}
             stage_items = {item.identity: item for item in items if item.identity in stage_ids}
-            holiday_correction = holiday_baseline is not None and _only_deposit(
-                ledger, stage_map, payroll_facts.existing_obligations,
-            )
+            holiday_correction = holiday_baseline is not None and _only_deposit(ledger, stage_map)
             if (actual_shortening or holiday_correction or (refresh_client and holiday_baseline is None)) and not _full_subsidy(finance):
                 basis = (f"shortening:{actual_shortening.receipt_id}" if actual_shortening
                          else "holiday" if holiday_correction else "unpaid-refresh")
-                client, view = _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view)
+                client_mutability = classify_client_obligation_mutability(cursor, case_no, lock=lock)
+                client, view = _client_plan(finance, basis, stage_map, stage_items, ledger, view, client_mutability)
                 if view.status == "blocked":
                     return _Plan(view)
                 actions = client.actions if client is not None else ()
@@ -683,14 +685,14 @@ class MySqlUnsettledAccountingAdjustment:
                      staff_review_reasons=review)
 
 
-def _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view):
+def _client_plan(finance, basis, stage_map, stage_items, ledger, view, mutability):
     client = build_client_finance_terms_candidate(finance, basis)
     view = replace(
         view,
         client_before_ntd=sum(item.contracted_amount.amount for item in finance.existing_obligations),
         client_after_ntd=sum(stage.amount.amount for stage in client.stage_plans),
         client_paid_ntd=sum(item.actual_ntd for item in stage_items.values()),
-        client_rows=_client_preview_rows(client, stage_map, stage_items),
+        client_rows=_client_preview_rows(client, stage_map, stage_items, mutability),
     )
     if client.blockers:
         return None, replace(view, status="blocked", reason_code=client.blockers[0])
@@ -704,28 +706,42 @@ def _client_plan(cursor, finance, basis, stage_map, stage_items, ledger, view):
         return None, view
     if any(tx.item_identity == "unallocated" for tx in ledger):
         return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
-    actions = tuple(action for action in client.actions if action.payment_stage in changed_stages)
-    for action in actions:
-        source = stage_map.get(action.payment_stage)
-        item = stage_items.get(action.obligation_identity)
-        if not _client_action_allowed(action, source, item) or (
-            source is not None and _has_separate_correction(cursor, source.obligation_identity)
-        ):
-            return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
+    actions = tuple(
+        action for action in client.actions
+        if action.payment_stage in changed_stages and _client_action_allowed(
+            action, stage_map.get(action.payment_stage), stage_items.get(action.obligation_identity), mutability,
+        )
+    )
+    if not actions:
+        return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
+    selected_stages = {action.payment_stage for action in actions}
+    if selected_stages != changed_stages:
+        view = replace(view, client_after_ntd=sum(
+            stage.amount.amount if stage.payment_stage in selected_stages else
+            stage_map[stage.payment_stage].contracted_amount.amount if stage.payment_stage in stage_map else 0
+            for stage in client.stage_plans
+        ))
     # Existing due dates are authoritative; the Apply path opts out of term writes.
     return replace(
         client, payment_terms=None,
         actions=tuple(replace(action, after_due_date=stage_map[action.payment_stage].due_date)
                       for action in actions),
         stage_plans=tuple(replace(stage, due_date=stage_map[stage.payment_stage].due_date)
-                          for stage in client.stage_plans if stage.payment_stage in changed_stages),
+                          for stage in client.stage_plans if stage.payment_stage in selected_stages),
     ), view
 
 
-def _client_action_allowed(action, source, item):
+def _client_action_allowed(action, source, item, mutability):
     if action.action not in (ClientObligationActionKind.REPLACE_OPEN, ClientObligationActionKind.CANCEL_OPEN):
         return False
-    if source is None or source.manual_amount is not None or item is None:
+    if source is None or source.manual_amount is not None or item is None or mutability.root_closed:
+        return False
+    if source.obligation_identity not in mutability.reasons:
+        return False
+    reason = mutability.reasons[source.obligation_identity]
+    # The existing open-partial-receipt route changes only the unpaid balance.
+    # It never treats a fully returned receipt or historic link as unpaid.
+    if reason is not None and not (reason == "posted_cash_history" and item.actual_ntd > 0):
         return False
     if (item.subsidy_covered_ntd or item.recognized_ntd or item.settled or item.payment_evidence
             or item.actual_ntd < 0 or item.actual_ntd != source.net_settled_amount.amount):
@@ -736,16 +752,16 @@ def _client_action_allowed(action, source, item):
     return action.after_amount.amount >= item.actual_ntd
 
 
-def _only_deposit(ledger, stage_map, staff):
+def _only_deposit(ledger, stage_map):
     deposits = {row.obligation_identity for row in stage_map.values() if row.payment_stage.value == "deposit"}
     return bool(ledger) and all(
         tx.kind == "receipt" and tx.item_identity in deposits and tx.amount_ntd > 0 for tx in ledger
-    ) and not any(item.payout_history_exists for item in staff) and all(
+    ) and all(
         not row.formal_history_exists or row.obligation_identity in deposits for row in stage_map.values()
     )
 
 
-def _client_preview_rows(client, stage_map, stage_items):
+def _client_preview_rows(client, stage_map, stage_items, mutability):
     entries = []
     for stage, action in zip(client.stage_plans, client.actions, strict=True):
         source = stage_map.get(stage.payment_stage)
@@ -755,7 +771,7 @@ def _client_preview_rows(client, stage_map, stage_items):
         after = stage.amount.amount
         paid = item.actual_ntd if item is not None else 0
         remaining_before = item.remaining_ntd if item is not None else None
-        can_change = _client_action_allowed(action, source, item)
+        can_change = _client_action_allowed(action, source, item, mutability)
         remaining_after = remaining_before if before == after else max(0, after - paid) if can_change else None
         if before or after or paid:
             entries.append(ClientAdjustmentRow(

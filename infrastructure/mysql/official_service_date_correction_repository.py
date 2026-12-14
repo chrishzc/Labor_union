@@ -432,12 +432,14 @@ class MySqlOfficialServiceDateCorrectionRepository:
             ))
             recovery_owner = StaffOverpaymentRecoveryCreationApplication(
                 MySqlStaffOverpaymentRecoveryRepository(self._connection))
+            from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+            from infrastructure.mysql.staff_payable_refresh_writer import StaffObligationWriter
+
+            funding_writer = StaffObligationWriter(
+                cursor, classify_staff_obligation_mutability(cursor, facts.case_no, lock=True),
+            )
             for item in review.plan:
-                cursor.executemany(
-                    "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                    "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)",
-                    tuple((item.identity, part.funding_kind, part.amount, part.due_date) for part in item.installments),
-                )
+                funding_writer.apply_funding(item.identity, item.installments)
                 for kind, amount in item.recovery:
                     recovery_digest = fingerprint_payload({"case": facts.case_no,
                         "event": review.accounting.pending_event_id, "obligation": item.identity, "kind": kind}).value

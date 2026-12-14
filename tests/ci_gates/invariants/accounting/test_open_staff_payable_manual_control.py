@@ -3,139 +3,112 @@ from datetime import date
 import pytest
 
 from domains.payroll.tiered_rates import funding_due_date
-from infrastructure.mysql.open_staff_payable_refresh import refresh_open_staff_payables
-from infrastructure.mysql.staff_payable_refresh_writer import (
-    write_staff_payable_refresh,
-)
+from infrastructure.mysql import open_staff_payable_refresh as refresh
+from infrastructure.mysql.accounting_freeze import StaffDetailMutability, StaffInstallmentMutability, StaffObligationMutability
+from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired, StaffObligationWriter
+
+_OLD = date(2027, 1, 15)
+_END = date(2027, 1, 31)
+_TARGET = date(2027, 2, 15)
+_ORDER = {"case_no": "synthetic-case", "staff_payment_due_date": _TARGET}
+_MUTABLE = StaffDetailMutability()
+_MANUAL = StaffDetailMutability("payroll_amount_controlled")
+_PARTIAL = StaffDetailMutability("payroll_detail_reconciled", 5000)
 
 
-class RefreshCursor:
-    """In-memory cursor port for two open, unpaid, nonhistorical payables."""
-
+class RecordingCursor:
     def __init__(self):
-        self.rows = []
         self.writes = []
-        self.old_due = date(2027, 1, 15)
 
     def execute(self, sql, params):
-        if sql.startswith("SELECT o.obligation_identity,"):
-            self.rows = []
-            for key, manual in (("manual", True), ("automatic", False)):
-                row = {
-                    "obligation_identity": key, "due_date": self.old_due,
-                    "payout_history_exists": False, "effective_total": 12000,
-                    "funding_not_held": True, "projected_status": None, "settlement_base_locked": False,
-                    "net_paid_ntd": 0, "linked": False, "historical": False,
-                }
-                if " AS principal_controlled" in sql:
-                    row["principal_controlled"] = manual and "c.amount_mode='manual'" in sql
-                else:
-                    row["settlement_base_ntd"] = None
-                self.rows.append(row)
-        elif sql.startswith("SELECT 1 FROM staff_obligations evidence"):
-            self.rows = []
-        elif sql.startswith("SELECT funding_kind,"):
-            self.rows = [{"funding_kind": "client", "amount_ntd": 12000, "due_date": self.old_due}]
-        elif sql.startswith("UPDATE staff_"):
-            self.writes.append(params)
-        else:
-            raise AssertionError(f"Unexpected refresh SQL: {sql}")
-
-    def fetchall(self):
-        return self.rows
-
-    def fetchone(self):
-        return next(iter(self.rows), None)
+        assert sql.startswith("UPDATE staff_")
+        self.writes.append(params)
 
 
-def test_refresh_preserves_unpaid_manual_due_dates_without_freezing_peer():
-    """03_Payroll_Domain.md §3.2 PAYROLL-DETAIL-FREEZE-01 protects manual roots and legs."""
-    cursor = RefreshCursor()
-    target = date(2027, 2, 15)
-    order = {"case_no": "synthetic-case", "staff_payment_due_date": target}
-    assert refresh_open_staff_payables(cursor, order, date(2027, 1, 31), target, dry_run=True) == (
-        0, 1, 1, 0, 0,
-    )
+def _root(key, total=12000):
+    return {"obligation_identity": key, "due_date": _OLD, "effective_total": total,
+            "funding_not_held": True, "projected_status": None}
+
+
+def _funding(kind, amount, decision=_MUTABLE):
+    return StaffInstallmentMutability(kind, amount, _OLD, decision)
+
+
+def _facts(*rows):
+    return StaffObligationMutability(False, {key: decision for key, decision, _ in rows},
+                                     {key: parts for key, _, parts in rows}, {})
+
+
+@pytest.mark.parametrize("manual_amount", [12000, 12500])
+def test_refresh_reconciles_unpaid_manual_funding_to_effective_amount_and_keeps_explicit_dates(monkeypatch, manual_amount):
+    """Use the effective amount without replacing the manual decision or booked history."""
+    facts = _facts(("manual", _MANUAL, (_funding("client", 12000, _MANUAL),)),
+                   ("automatic", _MUTABLE, (_funding("client", 12000),)))
+    monkeypatch.setattr(refresh, "lock_staff_payable_refresh_roots",
+                        lambda *_: ((_root("manual", manual_amount), _root("automatic")), facts))
+    cursor = RecordingCursor()
+    expected = (0, 1, 1, int(manual_amount != 12000), 0)
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=True) == expected
     assert cursor.writes == []
-    assert refresh_open_staff_payables(cursor, order, date(2027, 1, 31), target, dry_run=False) == (
-        0, 1, 1, 0, 0,
-    )
-    assert cursor.writes == [(target, "automatic"), (12000, target, "automatic", "client")]
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == expected
+    manual_writes = [] if manual_amount == 12000 else [(manual_amount, _OLD, "manual", "client")]
+    assert cursor.writes == [*manual_writes, (_TARGET, "automatic"), (12000, _TARGET, "automatic", "client")]
 
 
-def test_writer_cannot_update_a_controlled_row_even_if_passed_a_plan():
-    """Payroll §3.2: an accidentally planned write cannot bypass principal control."""
-    cursor = RefreshCursor()
-    with pytest.raises(ValueError, match="^staff_obligation_frozen$"):
-        write_staff_payable_refresh(
-            cursor, {"obligation_identity": "manual", "principal_controlled": True, "settlement_base_locked": False,
-                     "historical": False, "projected_status": "payable"},
-            due_date=date(2027, 2, 15), installments=[(12000, date(2027, 2, 15), "client")], projection=None,
-            locked_funding=frozenset(),
-        )
+def test_writer_cannot_apply_a_controlled_plan():
+    facts = _facts(("manual", _MANUAL, (_funding("client", 12000, _MANUAL),)))
+    cursor = RecordingCursor()
+    writer = StaffObligationWriter(cursor, facts)
+    for due_date, installments in [(_TARGET, []), (None, [(12000, _TARGET, "client")])]:
+        with pytest.raises(SettlementReviewRequired, match="^staff_obligation_frozen$"):
+            writer.maintain(_root("manual"), due_date=due_date, installments=installments)
     assert cursor.writes == []
 
 
-def test_approved_manual_principal_allows_unpaid_amount_alignment_but_not_date_change():
-    """Payroll §3.2: a price decision is not posted funding for that installment."""
-    class StaleInstallment(RefreshCursor):
-        def execute(self, sql, params):
-            super().execute(sql, params)
-            if sql.startswith("SELECT o.obligation_identity,"):
-                self.rows[0]["effective_total"] = 12500
-
-    cursor = StaleInstallment()
-    target = date(2027, 2, 15)
-    order = {"case_no": "synthetic-case", "staff_payment_due_date": target}
-    assert refresh_open_staff_payables(cursor, order, date(2027, 1, 31), target, dry_run=False) == (
-        0, 1, 1, 1, 0,
-    )
-    assert cursor.writes == [
-        (12500, cursor.old_due, "manual", "client"),
-        (target, "automatic"), (12000, target, "automatic", "client"),
-    ]
-
-
-def test_writer_rejects_linked_funding_before_writing_any_row():
-    """A posted allocation locks its own funding kind, not an unpaid peer."""
-    cursor = RefreshCursor()
-    facts = {"obligation_identity": "partly-paid", "principal_controlled": False,
-             "settlement_base_locked": False, "historical": False, "projected_status": "partially_paid"}
-    with pytest.raises(ValueError, match="^staff_obligation_frozen$"):
-        write_staff_payable_refresh(
-            cursor, facts, due_date=None, installments=[(12000, cursor.old_due, "client")],
-            projection=None, locked_funding=frozenset({"client"}),
-        )
+def test_writer_rejects_a_plan_that_would_break_funding_conservation():
+    facts = _facts(("automatic", _MUTABLE, (_funding("client", 12000),)))
+    cursor = RecordingCursor()
+    writer = StaffObligationWriter(cursor, facts)
+    with pytest.raises(SettlementReviewRequired, match="^staff_installment_total_mismatch$"):
+        writer.maintain(_root("automatic"), due_date=_TARGET, installments=[(11999, _TARGET, "client")])
     assert cursor.writes == []
-    write_staff_payable_refresh(
-        cursor, facts, due_date=None, installments=[(4000, cursor.old_due, "subsidy")],
-        projection=None, locked_funding=frozenset({"client"}),
-    )
-    assert cursor.writes == [(4000, cursor.old_due, "partly-paid", "subsidy")]
 
 
 def test_partial_payout_locks_its_linked_leg_not_the_other_unpaid_leg(monkeypatch):
-    """An applied bank allocation protects its own leg's due date."""
-    from infrastructure.mysql import staff_payout_repository
+    """Payroll §3.2: a linked bank payment protects the allocated leg, not a different one."""
+    facts = _facts(("partial", _PARTIAL, (_funding("client", 8000, _PARTIAL), _funding("subsidy", 4000))))
+    monkeypatch.setattr(refresh, "lock_staff_payable_refresh_roots", lambda *_: ((_root("partial"),), facts))
+    cursor = RecordingCursor()
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == (0, 0, 1, 0, 0)
+    assert cursor.writes == [(4000, funding_due_date(_END, directly_subsidized=True), "partial", "subsidy")]
 
-    class PartialPayout(RefreshCursor):
+
+@pytest.mark.parametrize("principal", [11999, 12000])
+def test_complete_funding_writer_uses_the_locked_principal(principal):
+    """Payroll §2.1: reject a proposed split that doesn't conserve the stored principal."""
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql.staff_payable_refresh_writer import write_complete_staff_funding_projection
+
+    class FundingCursor:
+        writes = []
+
         def execute(self, sql, params):
-            if sql.startswith("SELECT funding_kind,"):
-                self.rows = [
-                    {"funding_kind": "client", "amount_ntd": 8000, "due_date": self.old_due},
-                    {"funding_kind": "subsidy", "amount_ntd": 4000, "due_date": self.old_due},
-                ]
-            elif sql.startswith("SELECT DISTINCT bank.format_id"):
-                self.rows = [{"format_id": "sinopac"}]
-            else:
-                super().execute(sql, params)
-                if sql.startswith("SELECT o.obligation_identity,"):
-                    self.rows = [{**self.rows[1], "linked": True, "payout_history_exists": True, "net_paid_ntd": 5000}]
+            assert "FROM staff_obligations" in sql and "FOR UPDATE" in sql
+            assert params == ("unpaid-root",)
 
-    monkeypatch.setattr(staff_payout_repository, "_funding_settlements", lambda *_: ({"client": 5000}, False))
-    cursor = PartialPayout()
-    end = date(2027, 1, 31)
-    root_due = funding_due_date(end, directly_subsidized=False)
-    order = {"case_no": "synthetic-case", "staff_payment_due_date": root_due}
-    assert refresh_open_staff_payables(cursor, order, end, root_due, dry_run=False) == (0, 0, 1, 0, 0)
-    assert cursor.writes == [(4000, funding_due_date(end, directly_subsidized=True), "automatic", "subsidy")]
+        def fetchone(self):
+            return {"effective_total": principal}
+
+        def executemany(self, sql, params):
+            assert sql.startswith("INSERT INTO staff_obligation_installments")
+            self.writes = list(params)
+
+    cursor = FundingCursor()
+    desired = [PayrollInstallment("client", 8000, _OLD), PayrollInstallment("subsidy", 4000, _TARGET)]
+    if principal == 11999:
+        with pytest.raises(SettlementReviewRequired, match="^staff_installment_total_mismatch$"):
+            write_complete_staff_funding_projection(cursor, "unpaid-root", desired, replace=True)
+        assert cursor.writes == []
+    else:
+        write_complete_staff_funding_projection(cursor, "unpaid-root", desired, replace=True)
+        assert cursor.writes == [("unpaid-root", "client", 8000, _OLD), ("unpaid-root", "subsidy", 4000, _TARGET)]

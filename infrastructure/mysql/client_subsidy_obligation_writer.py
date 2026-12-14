@@ -24,6 +24,7 @@ from domains.client_finance.subsidy_funded_settlement import (
     plan_subsidy_funded_settlement,
 )
 from domains.finance_import.statement_archive import CaseArrangement, ReconciledSubsidyEvidence
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import (
     CoverageReceiptLineage,
     CoverageReceiptPayload,
@@ -167,9 +168,7 @@ def apply_subsidy_obligation_balance(
             identity = balance.facts.identity
             if identity not in targets:
                 continue
-            cursor.execute(
-                "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,projection_version=%s "
-                "WHERE case_no=%s AND obligation_identity=%s AND projection_version=%s",
+            ClientObligationWriter(cursor).apply_verified_subsidy_coverage(
                 (balance.due.amount, "settled" if balance.settled else "open", resulting_version,
                  receipt.case_no, identity, rows[identity]["projection_version"]),
             )
@@ -710,7 +709,6 @@ def _coverage_staff_allocations(cursor: Any, case_no: str, *, lock: bool = True)
         _raise_coverage_lock_contention(error)
         raise
     return _positive_staff_allocations(cursor.fetchall())
-
 
 
 def _raise_coverage_lock_contention(error: Exception) -> None:
