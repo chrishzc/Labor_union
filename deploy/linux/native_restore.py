@@ -195,7 +195,13 @@ with ExitStack() as cleanup:
         with pinned.open("rb") as stream:
             assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"]) and hmac.compare_digest(
                 hashlib.file_digest(stream, "sha256").hexdigest(), source["sha256"])
-    with module["staged_restore"](pinned, module["read_key"](keypath)) as (m, sql, rdb, storage):
+    try:
+        m, sql, rdb, storage = cleanup.enter_context(
+            module["staged_restore"](pinned, module["read_key"](keypath))
+        )
+    except module.get("UnsupportedRedisRdb", ()) as error:
+        print(json.dumps({"unsupported_redis_rdb_version": error.version}))
+    else:
         (target / sql.parent.name).mkdir(mode=0o700)
         shutil.copy2(sql, target / sql.parent.name / sql.name)
         shutil.copy2(rdb, target / "registration.rdb")
@@ -224,6 +230,12 @@ with ExitStack() as cleanup:
         json.dumps(source),
     ], cwd=package, env=env, capture=True)
     sql = json.loads(raw)
+    version = sql.get("unsupported_redis_rdb_version")
+    if type(version) is int and 0 <= version <= 9999:
+        raise RestoreBlocked(
+            f"復原已停止：目前 Ubuntu 的 Redis 無法讀取備份的 RDB 格式 {version}。"
+            "請先準備能驗證並載入此格式的 Redis 版本；未匯入目標資料庫。"
+        )
     return destination / sql["month"] / sql["sql"]
 
 

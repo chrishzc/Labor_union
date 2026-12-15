@@ -166,3 +166,9 @@ sudo deploy/linux/install.sh --restore \
    不開公開 SSH 或停用主機驗證。原 backup.key、TOTP、HMAC、原最高管理員密碼檔與可信雜湊走分開的受控管道；到 Ubuntu 後由 root 持有，使用私有檔案權限。
 4. 跑 --wizard --restore，選 **2 本機檔案**，或用上文的 --backup-file 指令先跑驗證。來源可為 lu_nas…，目的固定 union_db；不改寫收據或全文取代 SQL。若舊庫相依或目標發版不相容便停止。確認後輸入 RESTORE union_db，本機核對原登入、案件與附件、登記 Redis，重開機後再切流量。
 5. 舊站停寫留作回復點，別雙邊接單。新站驗收後維持既有 unionctl backup run；本離線流程不設定 GCP、Workspace、Tunnel 或更新／備份排程。
+
+
+離線復原也要先核對 **Redis 持久檔格式**，不能只比主版本號。例如來源
+Redis 7.4 的 RDB 格式 12，Ubuntu 24.04 內建的 Redis 7.0 無法讀取。
+復原會在寫入目標前指出不相容格式；請準備相容的 Redis 套件，再用同一份
+備份重試。不要修改 RDB 檔頭，也不要為了通過檢查改用空快照。
