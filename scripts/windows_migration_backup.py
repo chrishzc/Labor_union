@@ -41,12 +41,12 @@ $a = Get-Acl -LiteralPath $env:UNION_MIGRATION_INSPECT
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $ok = @($me, 'S-1-5-18', 'S-1-5-32-544')
 $s = [System.Security.Principal.SecurityIdentifier]
-if ($ok -notcontains $a.GetOwner($s).Value) { exit 1 }
+if ($ok -notcontains ($a.GetOwner($s).Value)) { exit 11 }
 $d = [System.Security.AccessControl.RawSecurityDescriptor]::new(
     $a.GetSecurityDescriptorBinaryForm(), 0)
-if ($null -eq $d.DiscretionaryAcl) { exit 1 }
+if ($null -eq $d.DiscretionaryAcl) { exit 12 }
 foreach ($r in $a.GetAccessRules($true, $true, $s)) {
-    if ($r.AccessControlType -eq 'Allow' -and $ok -notcontains $r.IdentityReference.Value) { exit 1 }
+    if ($r.AccessControlType -eq 'Allow' -and $ok -notcontains ($r.IdentityReference.Value)) { exit 13 }
 }
 'PRIVATE_OK'
 """
@@ -84,11 +84,13 @@ def private(path, *, directory=False):
     path = checked(path, directory=directory)
     if os.name == "nt":
         shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        process = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", "-"],
-                                 input=ACL, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        encoded = base64.b64encode(ACL.encode("utf-16-le")).decode("ascii")
+        process = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  env={**os.environ, "UNION_MIGRATION_INSPECT": str(path)}, timeout=15, check=False)
-        require(process.returncode == 0 and process.stdout.strip() == "PRIVATE_OK",
-                "Windows 必須使用本人、SYSTEM、Administrators 以外無存取權的 NTFS 路徑")
+        status = {11: "owner", 12: "missing-dacl", 13: "extra-principal"}.get(process.returncode, "acl-check")
+        require(process.returncode == 0 and process.stdout.strip() == b"PRIVATE_OK",
+                f"Windows NTFS 私有權限未通過（{status}）；只允許本人、SYSTEM 和 Administrators")
     else:
         info = path.lstat()
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o077, "請使用本人持有的 0600 檔案／0700 目錄")

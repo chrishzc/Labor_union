@@ -107,4 +107,23 @@ def test_bad_input_leaves_output_empty(given, fault, capsys):
         old.write_text(old.read_text().replace("=v1\n", "=v2\n"))
     assert migration.main(args if fault == "unconfirmed" else [*args, "--quiesced"]) == 1
     assert not list(out.iterdir())
-    assert "do not package" not in capsys.readouterr().err
+    diagnostic = capsys.readouterr().err
+    expected = {
+        "unconfirmed": "--quiesced",
+        "hidden-file": "隱藏",
+        "legacy-key-version": "單一 v1",
+    }
+    assert expected[fault] in diagnostic and "do not package" not in diagnostic
+
+
+def test_shared_handoff_denied_even_for_dry_run(given, capsys):
+    args, out, _, _, _ = given
+    if os.name == "nt":
+        subprocess.run(["icacls", str(out), "/grant", "*S-1-1-0:(R)"], check=True, stdout=subprocess.DEVNULL)
+        reason = "extra-principal"
+    else:
+        out.chmod(0o755)
+        reason = "0700"
+    assert migration.main([*args, "--dry-run"]) == 1
+    assert reason in capsys.readouterr().err
+    assert not list(out.iterdir())
