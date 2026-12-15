@@ -161,7 +161,6 @@ test "$(readlink /opt/union/previous)" = releases/v1.0.0
 PROBE
 bash verify-runtime
 sudo bash ubuntu_remote_backup_acceptance.sh
-sudo bash ubuntu_native_snapshot_acceptance.sh
 bash verify-runtime
 sudo bash ubuntu_tunnel_acceptance.sh before-reboot
 cat > read-installed-state <<'STATE'
@@ -245,5 +244,14 @@ tunnel_pid=$!
 verify_browser
 guest "cd acceptance; sudo bash ubuntu_tunnel_acceptance.sh after-reboot"
 printf 'Native Ubuntu wizard, service readiness, safe rerun, browser, and reboot passed.\n'
+
+# The provider matrix has four intentional writer stop/start cycles. Keep it
+# after the existing reboot, separate from the Tunnel unhealthy-worker case,
+# so the combined acceptance does not consume a sixth start in the initial
+# systemd StartLimitIntervalSec. Keep every check and the real unit limits.
+guest 'cd acceptance; sudo bash ubuntu_native_snapshot_acceptance.sh; bash verify-runtime' || {
+  guest 'sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p NRestarts union-app.service union-worker.service union-backup.service'
+  exit 1
+}
 
 source tests/deployment/ubuntu_restore_acceptance.sh
