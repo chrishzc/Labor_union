@@ -20,7 +20,7 @@ vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQue
   getOrderDetail: linkedOrderQuery,
 } }));
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), filterOptions: vi.fn(), downloadOrderAccounting: vi.fn(), downloadCaseInspection: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), filterOptions: vi.fn(), downloadClientRoster: vi.fn() }));
 const bootstrapMocks = vi.hoisted(() => ({ status: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
 const intakeMocks = vi.hoisted(() => ({ previewCompletion: vi.fn(), previewTerms: vi.fn(), applyTerms: vi.fn() }));
 const accountMocks = vi.hoisted(() => ({ query: vi.fn(), apply: vi.fn() }));
@@ -75,8 +75,7 @@ describe('ClientRosterPage', () => {
     mocks.query.mockReset();
     mocks.history.mockReset().mockResolvedValue([]);
     mocks.filterOptions.mockReset();
-    mocks.downloadOrderAccounting.mockReset();
-    mocks.downloadCaseInspection.mockReset();
+    mocks.downloadClientRoster.mockReset();
     Object.values(bootstrapMocks).forEach((mock) => mock.mockReset());
     Object.values(intakeMocks).forEach((mock) => mock.mockReset());
     Object.values(accountMocks).forEach((mock) => mock.mockReset());
@@ -91,8 +90,7 @@ describe('ClientRosterPage', () => {
       finance: { status: 'ready', code: null, values: { virtual_account: '99781699115001', service_unit_price_ntd: 450, service_hours: 208, customer_payable_total_ntd: 93600, deposit_amount_ntd: 18000, first_payment_amount_ntd: 75600, second_payment_amount_ntd: 0, received_total_ntd: 18000, customer_balance_ntd: 75600, subsidy_return_amount_ntd: null, subsidy_return_due_date: null, subsidy_return_status: null } },
       order_terms: { status: 'ready', code: null, data: orderTerms, field_capabilities: {} },
     });
-    mocks.downloadOrderAccounting.mockResolvedValue({ blob: new Blob(['xlsx']), filename: 'client-order-accounting.xlsx' });
-    mocks.downloadCaseInspection.mockResolvedValue({ blob: new Blob(['xlsx']), filename: 'client-case-inspection.xlsx' });
+    mocks.downloadClientRoster.mockResolvedValue({ blob: new Blob(['xlsx']), filename: 'client-roster.xlsx' });
     bootstrapMocks.status.mockResolvedValue({
       case_no: 'CASE-001', ready: false, scheduling_version: 0,
       scheduling_generation: 0, service_time_complete: true, domain_blockers: [],
@@ -684,39 +682,54 @@ describe('ClientRosterPage', () => {
     expect(await screen.findByText('CASE-001')).toBeInTheDocument();
   });
 
-  it.each([
-    ['匯出訂單帳務', 'downloadOrderAccounting', '訂單帳務'],
-    ['案件資料檢查匯出', 'downloadCaseInspection', '案件資料檢查'],
-  ] as const)('downloads %s with the currently applied roster filters', async (button, method, label) => {
+  it('renders only 匯出客戶名冊, calls downloadClientRoster without filters, prevents reentry and shows errors', async () => {
     mocks.filterOptions.mockResolvedValue({ values: ['一般市民', '補助市民', null], next_offset: null });
-    const createObjectURL = vi.fn().mockReturnValue('blob:order-accounting');
+    const createObjectURL = vi.fn().mockReturnValue('blob:client-roster');
     const revokeObjectURL = vi.fn();
     vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    let resolveExport!: (value: { blob: Blob; filename: string }) => void;
+    mocks.downloadClientRoster.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveExport = resolve; }),
+    );
+
     render(<ClientRosterPage />);
     await screen.findByText('CASE-001');
+
+    expect(screen.queryByRole('button', { name: '匯出訂單帳務' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '案件資料檢查匯出' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '匯出客戶名冊' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '補助身分篩選' }));
     const dialog = screen.getByRole('dialog', { name: '補助身分篩選選項' });
     await within(dialog).findByRole('checkbox', { name: '補助市民' });
-    expect(mocks.filterOptions).toHaveBeenCalledWith('identity_status', '');
     fireEvent.click(within(dialog).getByRole('button', { name: '取消全選' }));
     fireEvent.click(within(dialog).getByRole('checkbox', { name: '補助市民' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '確定' }));
-    const columnFilters = [{ field: 'identity_status', operator: 'in', values: ['補助市民'] }];
-    await waitFor(() => expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({ columnFilters })));
-    await waitFor(() => expect(screen.getByRole('button', { name: '匯出訂單帳務' })).toBeEnabled());
-    fireEvent.change(screen.getByLabelText('搜尋客戶名冊清單'), { target: { value: '尚未套用的搜尋' } });
-    fireEvent.click(screen.getByRole('button', { name: button }));
+    await waitFor(() => expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({
+      columnFilters: [{ field: 'identity_status', operator: 'in', values: ['補助市民'] }],
+    })));
+    await waitFor(() => expect(screen.getByRole('button', { name: '匯出客戶名冊' })).toBeEnabled());
 
-    await waitFor(() => expect(mocks[method]).toHaveBeenCalledWith({
-      query: '', columnFilters,
-      sortBy: 'case_no', sortOrder: 'asc', limit: 100,
-    }));
+    fireEvent.change(screen.getByLabelText('搜尋客戶名冊清單'), { target: { value: '尚未套用的搜尋' } });
+    fireEvent.click(screen.getByRole('button', { name: '匯出客戶名冊' }));
+
+    const busyBtn = await screen.findByRole('button', { name: '匯出中…' });
+    expect(busyBtn).toBeDisabled();
+    fireEvent.click(busyBtn);
+    expect(mocks.downloadClientRoster).toHaveBeenCalledTimes(1);
+    expect(mocks.downloadClientRoster).toHaveBeenCalledWith();
+
+    resolveExport({ blob: new Blob(['xlsx']), filename: 'client-roster.xlsx' });
+    expect(await screen.findByText('客戶名冊 Excel 已下載。')).toBeInTheDocument();
     expect(click).toHaveBeenCalledTimes(1);
     expect(createObjectURL).toHaveBeenCalledTimes(1);
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:order-accounting');
-    expect(await screen.findByText(`${label} Excel 已下載。`)).toBeInTheDocument();
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:client-roster');
+
+    mocks.downloadClientRoster.mockRejectedValueOnce(new Error('客戶名冊匯出失敗（HTTP 500）。'));
+    fireEvent.click(screen.getByRole('button', { name: '匯出客戶名冊' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('客戶名冊匯出失敗（HTTP 500）。');
   });
 
   it('combines multi-select statuses with blank cooking and keeps them across pagination', async () => {

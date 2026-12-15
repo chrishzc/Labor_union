@@ -42,18 +42,7 @@ const decode = <T>(schema: { safeParse(value: unknown): { success: true; data: {
   return parsed.data.data;
 };
 const key = (scope: string) => `${scope}-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
-const exportParams = (request: ClientRegistryListQuery) => {
-  const params = new URLSearchParams();
-  if (request.query?.trim()) params.set('query', request.query.trim());
-  if (request.multiBirthCount) params.set('multi_birth_count', request.multiBirthCount);
-  if (request.orderStatus?.trim()) params.set('order_status', request.orderStatus.trim());
-  if (request.requiresCooking !== undefined) params.set('requires_cooking', String(request.requiresCooking));
-  if (request.sortBy) params.set('sort_by', request.sortBy);
-  if (request.sortOrder) params.set('sort_order', request.sortOrder);
-  if (request.columnFilters?.length) params.set('column_filters', JSON.stringify(request.columnFilters));
-  return params;
-};
-const exportFilename = (value: string | null, fallback = 'client-order-accounting.xlsx') => {
+const exportFilename = (value: string | null, fallback = 'client-roster.xlsx') => {
   const match = value?.match(/filename="?([^";]+)"?/i);
   const candidate = match?.[1]?.trim();
   return candidate?.toLowerCase().endsWith('.xlsx') ? candidate : fallback;
@@ -94,34 +83,19 @@ export const clientRegistryClient = {
     const raw = await transport.get(`/api/v1/admin/registries/clients/${encodeURIComponent(caseNo)}/change-history`, { token: token() });
     return decode(ClientRegistryChangeHistoryResponseSchema, raw, '案件變更歷程回應結構異常');
   },
-  async downloadOrderAccounting(request: ClientRegistryListQuery = {}): Promise<ClientRegistryExportArtifact> {
-    const params = exportParams(request);
-    const suffix = params.size ? `?${params.toString()}` : '';
-    const response = await applicationFetch(`/api/v1/admin/registries/clients/export/order-accounting${suffix}`, {
-      method: 'GET', headers: { Authorization: `Bearer ${token()}` },
+  async downloadClientRoster(): Promise<ClientRegistryExportArtifact> {
+    const response = await applicationFetch('/api/v1/admin/registries/clients/export/roster', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token()}` },
     });
-    if (!response.ok) throw new Error(`訂單帳務匯出失敗（HTTP ${response.status}）。`);
+    if (!response.ok) throw new Error(`客戶名冊匯出失敗（HTTP ${response.status}）。`);
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
     if (!contentType.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
-      throw new Error('訂單帳務匯出回應不是 Excel 檔案。');
+      throw new Error('客戶名冊匯出回應不是 Excel 檔案。');
     }
     const blob = await response.blob();
-    if (blob.size === 0) throw new Error('訂單帳務匯出檔案為空。');
-    return { blob, filename: exportFilename(response.headers.get('content-disposition')) };
-  },
-  async downloadCaseInspection(request: ClientRegistryListQuery = {}): Promise<ClientRegistryExportArtifact> {
-    const params = exportParams(request);
-    const suffix = params.size ? `?${params.toString()}` : '';
-    const response = await applicationFetch(`/api/v1/admin/registries/clients/export/case-inspection${suffix}`, {
-      method: 'GET', headers: { Authorization: `Bearer ${token()}` },
-    });
-    if (!response.ok) throw new Error(`案件資料檢查匯出失敗（HTTP ${response.status}）。`);
-    if (!response.headers.get('content-type')?.toLowerCase().includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
-      throw new Error('案件資料檢查匯出回應不是 Excel 檔案。');
-    }
-    const blob = await response.blob();
-    if (blob.size === 0) throw new Error('案件資料檢查匯出檔案為空。');
-    return { blob, filename: exportFilename(response.headers.get('content-disposition'), 'client-case-inspection.xlsx') };
+    if (blob.size === 0) throw new Error('客戶名冊匯出檔案為空。');
+    return { blob, filename: exportFilename(response.headers.get('content-disposition'), 'client-roster.xlsx') };
   },
   async preview(caseNo: string, owner: Owner, changes: ClientProfileChanges | BeClassChanges, expectedVersion: number): Promise<RegistryMutationPreview> {
     const raw = await transport.post(`/api/v1/admin/registries/clients/${encodeURIComponent(caseNo)}/${owner}/preview`, { changes, expected_version: expectedVersion }, { token: token() });

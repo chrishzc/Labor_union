@@ -2,6 +2,7 @@
  * File: staff_directory_client.ts
  * Description: 以最新記憶體 Session 執行 Staff 摘要唯讀 GET，並防止 cursor 與 identity 漂移。
  */
+import { applicationFetch } from '../shared/application_fetch';
 import { sessionClient } from '../auth/session_client';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiDecodeError } from '../shared/typed_errors';
@@ -28,10 +29,19 @@ export interface StaffDirectoryQueryOptions {
   baseUrl?: string;
 }
 
+export interface StaffRosterExportArtifact { blob: Blob; filename: string }
+
 export interface StaffDirectoryClient {
   queryPage(params?: StaffDirectoryQueryParams, options?: StaffDirectoryQueryOptions): Promise<StaffDirectoryPage>;
   resetPagination(): void;
+  downloadStaffRoster?(): Promise<StaffRosterExportArtifact>;
 }
+
+const exportFilename = (value: string | null, fallback = 'staff-roster.xlsx') => {
+  const match = value?.match(/filename="?([^";]+)"?/i);
+  const candidate = match?.[1]?.trim();
+  return candidate?.toLowerCase().endsWith('.xlsx') ? candidate : fallback;
+};
 
 export async function loadAllStaffDirectoryPages(
   query: (params?: StaffDirectoryQueryParams, options?: StaffDirectoryQueryOptions) => Promise<StaffDirectoryPage>,
@@ -190,6 +200,23 @@ class DefaultStaffDirectoryClient implements StaffDirectoryClient {
       throw mapStaffDirectoryError(error);
     }
   }
+
+  public async downloadStaffRoster(): Promise<StaffRosterExportArtifact> {
+    const token = sessionClient.getToken();
+    if (!token) throw new StaffDirectoryUnauthenticatedError();
+    const response = await applicationFetch('/api/v1/staff/export/roster', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) throw new Error(`月嫂名冊匯出失敗（HTTP ${response.status}）。`);
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (!contentType.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
+      throw new Error('月嫂名冊匯出回應不是 Excel 檔案。');
+    }
+    const blob = await response.blob();
+    if (blob.size === 0) throw new Error('月嫂名冊匯出檔案為空。');
+    return { blob, filename: exportFilename(response.headers.get('content-disposition'), 'staff-roster.xlsx') };
+  }
 }
 
 export function createStaffDirectoryClient(): StaffDirectoryClient {
@@ -202,4 +229,6 @@ export async function loadActiveStaffIds(options?: StaffDirectoryQueryOptions): 
   return new Set(page.items.map((person) => person.id));
 }
 
-export const staffDirectoryClient: StaffDirectoryClient = createStaffDirectoryClient();
+export const staffDirectoryClient: StaffDirectoryClient & {
+  downloadStaffRoster(): Promise<StaffRosterExportArtifact>;
+} = new DefaultStaffDirectoryClient();

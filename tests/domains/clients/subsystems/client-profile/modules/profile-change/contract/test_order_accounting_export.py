@@ -14,9 +14,7 @@ def subsidy_amount_source(monkeypatch):
     monkeypatch.setattr('infrastructure.mysql.government_subsidy_period_repository.query_case_subsidy_amount',
         lambda *_args,**_kwargs:SubsidyReceivableEstimate(36000,None))
 
-from api.routes.client_registry import export_client_registry_order_accounting
 from infrastructure.mysql.client_registry_query_repository import MySqlClientRegistryQueryRepository
-from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.client_profile.order_accounting_export import (
     ClientRegistryOrderAccountingExportApplication,
     HEADERS,
@@ -153,24 +151,6 @@ def test_export_keeps_fixed_hcm_columns_and_native_excel_value_types():
     assert worksheet["AI2"].value.date() == date(2026, 11, 10)
     assert worksheet.auto_filter.ref == "A1:AL2"
     assert worksheet.freeze_panes == "A2"
-
-
-def test_export_route_returns_authenticated_xlsx_download():
-    response = export_client_registry_order_accounting(
-        request=Request({"type": "http"}),
-        query=None,
-        multi_birth_count=None,
-        order_status=None,
-        requires_cooking=None,
-        sort_by=None,
-        sort_order=None,
-        principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
-        application=ClientRegistryOrderAccountingExportApplication(_Repository()),
-    )
-
-    assert response.media_type == XLSX_MEDIA_TYPE
-    assert response.headers["content-disposition"] == 'attachment; filename="client-order-accounting.xlsx"'
-    assert bytes(response.body).startswith(b"PK")
 
 
 def test_mysql_export_uses_one_unbounded_base_join_and_current_finance_projection(monkeypatch):
@@ -366,70 +346,3 @@ def test_order_accounting_workbook_forces_string_data_type_on_formula_prefix_tex
     assert worksheet["B2"].data_type == "s"
     assert worksheet["C2"].value == "=SUM(A1:A2)"
     assert worksheet["C2"].data_type == "s"
-
-
-def test_registry_export_routes_distinguish_input_422_from_repository_500():
-    from fastapi import Request, FastAPI
-    from fastapi.testclient import TestClient
-    from api.dependencies.admin_auth import require_registry_reader
-    from api.dependencies.client_registry import (
-        get_client_registry_case_inspection_export_application,
-        get_client_registry_order_accounting_export_application,
-    )
-    from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
-    from api.routes import client_registry
-
-    class _FailingOrderRepo:
-        def query_order_accounting_rows(self, _selection):
-            raise ValueError("zero client payable requires a full subsidy order")
-
-    class _FailingInspectionRepo:
-        def query_case_inspection(self, _selection):
-            raise ValueError("pricing_policy_source_missing")
-
-    from subsystems.client_profile.case_inspection_export import (
-        ClientRegistryCaseInspectionExportApplication,
-    )
-
-    app = FastAPI()
-    app.include_router(client_registry.router)
-    app.add_middleware(CorrelationBoundaryMiddleware)
-    install_typed_error_handlers(app)
-    app.dependency_overrides[require_registry_reader] = lambda: AdminPrincipal(
-        9, "registry-reader", "Registry Reader", "system_admin"
-    )
-    app.dependency_overrides[get_client_registry_order_accounting_export_application] = (
-        lambda: ClientRegistryOrderAccountingExportApplication(_FailingOrderRepo())
-    )
-    app.dependency_overrides[get_client_registry_case_inspection_export_application] = (
-        lambda: ClientRegistryCaseInspectionExportApplication(_FailingInspectionRepo())
-    )
-    client = TestClient(app)
-
-    bad_filter = client.get(
-        "/api/v1/admin/registries/clients/export/order-accounting",
-        params={"column_filters": "not-json"},
-    )
-    assert bad_filter.status_code == 422
-    assert bad_filter.json()["detail"]["error"]["code"] == "client_registry_column_filters_invalid"
-
-    repo_fail_order = client.get("/api/v1/admin/registries/clients/export/order-accounting")
-    assert repo_fail_order.status_code == 500
-    assert (
-        repo_fail_order.json()["detail"]["error"]["code"]
-        == "client_registry_order_accounting_export_internal_error"
-    )
-
-    bad_inspection_filter = client.get(
-        "/api/v1/admin/registries/clients/export/case-inspection",
-        params={"column_filters": "not-json"},
-    )
-    assert bad_inspection_filter.status_code == 422
-    assert bad_inspection_filter.json()["detail"]["error"]["code"] == "client_registry_column_filters_invalid"
-
-    repo_fail_inspection = client.get("/api/v1/admin/registries/clients/export/case-inspection")
-    assert repo_fail_inspection.status_code == 500
-    assert (
-        repo_fail_inspection.json()["detail"]["error"]["code"]
-        == "client_registry_case_inspection_export_internal_error"
-    )

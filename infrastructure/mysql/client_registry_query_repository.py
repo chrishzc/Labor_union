@@ -46,6 +46,10 @@ from infrastructure.mysql.order_terms_read_model import (
     load_contract_client_finance_facts,
     select_order,
 )
+from subsystems.client_profile.client_roster_export import (
+    ClientPersonalInfoExportRow,
+    ClientRosterExportData,
+)
 from subsystems.client_profile.order_accounting_export import (
     OrderAccountingExportQuery,
     OrderAccountingExportRow,
@@ -300,6 +304,182 @@ class MySqlClientRegistryQueryRepository:
             estimated_staff_payment_due_date=estimated_staff_payment_due_date,
             claim_application_year=claim["claim_application_year"],
             claim_application_month=claim["claim_application_month"],
+        )
+
+    def query_client_roster_export(self) -> ClientRosterExportData:
+        """Read full-database client personal info + order accounting in identical case_no order."""
+        order_rows = self.query_order_accounting_rows(OrderAccountingExportQuery())
+        if not order_rows:
+            return ClientRosterExportData(personal_rows=(), order_accounting_rows=())
+        case_nos = tuple(row.case_no for row in order_rows)
+        client_rows_by_case: dict[str, Mapping[str, Any]] = {}
+        staff_names_by_case: dict[str, list[str]] = {case_no: [] for case_no in case_nos}
+        beclass_groups: dict[str, list[Mapping[str, Any]]] = {}
+
+        with self._connection.cursor() as cursor:
+            for chunk in _chunk_values(case_nos, 500):
+                placeholders = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    "SELECT o.case_no,o.status AS order_status,o.service_days AS order_service_days,"
+                    "o.requires_cooking,c.name,c.gender,c.phone,c.email,c.city,c.district,c.address,"
+                    "c.identity_status,c.residence_type,c.delivery_type,c.baby_info,c.due_month,"
+                    "c.service_start_date,c.service_days AS client_service_days,c.service_time,"
+                    "c.service_type,c.created_at,c.notes,c.admin_notes "
+                    f"FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no IN ({placeholders})",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    client_rows_by_case[str(row["case_no"])] = row
+
+                cursor.execute(
+                    "SELECT a.case_no,s.name FROM case_staff_assignments a "
+                    "JOIN staff s ON s.id=a.staff_id "
+                    "LEFT JOIN scheduling_aggregates g ON g.case_no=a.case_no "
+                    f"WHERE a.case_no IN ({placeholders}) AND a.status NOT IN ('cancelled','replaced') "
+                    "AND ((a.generation_id IS NULL AND g.effective_generation_id IS NULL) "
+                    "OR a.generation_id=g.effective_generation_id) "
+                    "ORDER BY a.case_no,a.assignment_sequence,a.id",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    case_no = str(row["case_no"])
+                    staff_name = _clean_text(row.get("name"))
+                    if staff_name and staff_name not in staff_names_by_case[case_no]:
+                        staff_names_by_case[case_no].append(staff_name)
+
+                cursor.execute(
+                    "SELECT id,bound_case_no,name,email,birth_date,phone,tel,ext,city,zip_code,"
+                    "address,refund_bank_code,refund_account_no,survey_details,admin_notes "
+                    f"FROM beclass_records WHERE bound_case_no IN ({placeholders}) ORDER BY bound_case_no,id",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    bound_case_no = str(row["bound_case_no"])
+                    beclass_groups.setdefault(bound_case_no, []).append(row)
+
+            historical_statuses = {
+                "歷史訂單－未服務",
+                "歷史訂單－服務中",
+                "歷史訂單－服務完成",
+                "歷史訂單－帳務完成",
+            }
+            historical_fallback_cases = tuple(
+                order_row.case_no
+                for order_row in order_rows
+                if not staff_names_by_case[order_row.case_no]
+                and _first_text(
+                    client_rows_by_case.get(order_row.case_no, {}).get("order_status"),
+                    order_row.order_status,
+                ) in historical_statuses
+            )
+            for chunk in _chunk_values(historical_fallback_cases, 500):
+                placeholders = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    "SELECT r.case_no,s.name "
+                    "FROM historical_order_adoption_receipts r "
+                    "JOIN historical_order_pairing_evidence p ON p.receipt_id=r.id "
+                    "JOIN staff s ON s.id=p.staff_id "
+                    f"WHERE r.case_no IN ({placeholders}) "
+                    "AND r.id=("
+                    "SELECT MAX(lr.id) FROM historical_order_adoption_receipts lr "
+                    "WHERE lr.case_no=r.case_no AND lr.outcome='adopted'"
+                    ") "
+                    "AND p.staff_id IS NOT NULL "
+                    "AND p.resolution IN ('evidence_only','assignment_candidate','assignment_reused') "
+                    "ORDER BY r.case_no,p.caregiver_ordinal,p.id",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    case_no = str(row["case_no"])
+                    staff_name = _clean_text(row.get("name"))
+                    if staff_name and staff_name not in staff_names_by_case[case_no]:
+                        staff_names_by_case[case_no].append(staff_name)
+
+            single_bound_records = {
+                case_no: records[0]
+                for case_no, records in beclass_groups.items()
+                if len(records) == 1
+            }
+            correction_states_by_record_id: dict[int, dict[str, Any]] = {}
+            record_ids = tuple(int(record["id"]) for record in single_bound_records.values())
+            for chunk in _chunk_values(record_ids, 500):
+                placeholders = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    "SELECT beclass_record_id,effective_values_json "
+                    f"FROM beclass_record_correction_states WHERE beclass_record_id IN ({placeholders})",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    correction_states_by_record_id[int(row["beclass_record_id"])] = _decode(
+                        row.get("effective_values_json")
+                    )
+
+        personal_rows: list[ClientPersonalInfoExportRow] = []
+        for order_row in order_rows:
+            case_no = order_row.case_no
+            client_row = client_rows_by_case.get(case_no, {})
+            beclass_record = single_bound_records.get(case_no)
+            effective_values = (
+                correction_states_by_record_id.get(int(beclass_record["id"]), {})
+                if beclass_record is not None
+                else {}
+            )
+            beclass_values: dict[str, Any] = {}
+            multi_birth_count: str | None = None
+            if beclass_record is not None:
+                beclass_values = {field: beclass_record.get(field) for field in _BECLASS_FIELDS}
+                beclass_values.update({
+                    field: effective_values[field]
+                    for field in _BECLASS_FIELDS
+                    if field in effective_values and field != "birth_date"
+                })
+                projected = project_order_information(
+                    beclass_record.get("survey_details"),
+                    effective_values,
+                )
+                raw_birth_count = projected.values.get("multi_birth_count")
+                multi_birth_count = _clean_text(raw_birth_count)
+
+            desired_service_days = client_row.get("client_service_days")
+            if desired_service_days is None:
+                desired_service_days = client_row.get("order_service_days")
+
+            personal_rows.append(ClientPersonalInfoExportRow(
+                case_no=case_no,
+                name=_first_text(client_row.get("name"), beclass_values.get("name"), order_row.name),
+                order_status=_first_text(client_row.get("order_status"), order_row.order_status),
+                assigned_staff_names=tuple(staff_names_by_case.get(case_no, ())),
+                gender=_clean_text(client_row.get("gender")),
+                birth_date=beclass_values.get("birth_date"),
+                phone=_first_text(client_row.get("phone"), beclass_values.get("phone")),
+                tel=_clean_text(beclass_values.get("tel")),
+                ext=_clean_text(beclass_values.get("ext")),
+                email=_first_text(client_row.get("email"), beclass_values.get("email")),
+                zip_code=_clean_text(beclass_values.get("zip_code")),
+                city=_first_text(client_row.get("city"), beclass_values.get("city")),
+                district=_clean_text(client_row.get("district")),
+                address=_first_text(client_row.get("address"), beclass_values.get("address")),
+                identity_status=_first_text(client_row.get("identity_status"), order_row.identity_status),
+                residence_type=_clean_text(client_row.get("residence_type")),
+                delivery_type=_clean_text(client_row.get("delivery_type")),
+                multi_birth_count=multi_birth_count,
+                baby_info=_clean_text(client_row.get("baby_info")),
+                due_month=_first_text(client_row.get("due_month"), order_row.due_month),
+                service_start_date=_first_text(client_row.get("service_start_date"), order_row.hcm_service_start_date),
+                desired_service_days=desired_service_days,
+                service_time=_first_text(client_row.get("service_time"), order_row.service_time),
+                service_type=_clean_text(client_row.get("service_type")),
+                requires_cooking=client_row.get("requires_cooking"),
+                refund_bank_code=_clean_text(beclass_values.get("refund_bank_code")),
+                refund_account_no=_clean_text(beclass_values.get("refund_account_no")),
+                created_at=client_row.get("created_at"),
+                notes=_clean_text(client_row.get("notes")),
+                admin_notes=_merge_notes(client_row.get("admin_notes"), beclass_values.get("admin_notes")),
+            ))
+
+        return ClientRosterExportData(
+            personal_rows=tuple(personal_rows),
+            order_accounting_rows=order_rows,
         )
 
     def load_detail(self, case_no: str, *, include_refund_account: bool = False) -> Mapping[str, Any] | None:
@@ -896,6 +1076,33 @@ def _client_service_received_total(cursor, case_no: str) -> int:
     )
     row = cursor.fetchone()
     return int(row["received_total_ntd"] or 0) if row is not None else 0
+
+
+def _chunk_values(values: tuple[Any, ...], size: int) -> list[tuple[Any, ...]]:
+    return [values[idx:idx + size] for idx in range(0, len(values), size)]
+
+
+def _clean_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _first_text(*values: object) -> str | None:
+    for value in values:
+        cleaned = _clean_text(value)
+        if cleaned is not None:
+            return cleaned
+    return None
+
+
+def _merge_notes(client_notes: object, beclass_notes: object) -> str | None:
+    left = _clean_text(client_notes)
+    right = _clean_text(beclass_notes)
+    if left and right:
+        return left if left == right else f"{left}\n{right}"
+    return left or right
 
 
 __all__ = ["MySqlClientRegistryQueryRepository"]

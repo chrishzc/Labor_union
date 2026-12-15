@@ -22,6 +22,10 @@ describe('StaffPage directory presentation', () => {
       Promise.resolve(params?.afterId ? STAFF_PAGE_TWO : STAFF_PAGE_ONE)
     ));
     vi.spyOn(staffDirectoryClient, 'resetPagination').mockImplementation(() => undefined);
+    vi.spyOn(staffDirectoryClient, 'downloadStaffRoster').mockResolvedValue({
+      blob: new Blob(['xlsx']),
+      filename: 'staff-roster.xlsx',
+    });
     vi.spyOn(staffLifecycleClient, 'query').mockResolvedValue(STAFF_LIFECYCLE_VIEW);
     vi.spyOn(staffQualificationMasterClient, 'query').mockResolvedValue(STAFF_QUALIFICATION_MASTER);
   });
@@ -168,5 +172,46 @@ describe('StaffPage directory presentation', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('typed failure'));
     fireEvent.click(screen.getByRole('button', { name: '重試名冊查詢' }));
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
+  });
+
+  it('exports full staff roster on both active and retired tabs, prevents reentry and surfaces errors', async () => {
+    const createObjectURL = vi.fn().mockReturnValue('blob:staff-roster');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    let resolveExport!: (value: { blob: Blob; filename: string }) => void;
+    vi.mocked(staffDirectoryClient.downloadStaffRoster).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveExport = resolve; }),
+    );
+
+    render(<StaffPage />);
+    await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
+
+    const exportButton = screen.getByRole('button', { name: '匯出月嫂名冊' });
+    fireEvent.click(exportButton);
+
+    const busyBtn = await screen.findByRole('button', { name: '匯出中…' });
+    expect(busyBtn).toBeDisabled();
+    fireEvent.click(busyBtn);
+    expect(staffDirectoryClient.downloadStaffRoster).toHaveBeenCalledTimes(1);
+
+    resolveExport({ blob: new Blob(['xlsx']), filename: 'staff-roster.xlsx' });
+    expect(await screen.findByText('月嫂名冊 Excel 已下載。')).toBeInTheDocument();
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:staff-roster');
+
+    // Switch to retired tab and trigger export again (error case)
+    fireEvent.click(screen.getByRole('tab', { name: '已退役月嫂' }));
+    await waitFor(() => expect(staffDirectoryClient.queryPage).toHaveBeenCalledWith(
+      { pageSize: 200, includeProfile: true, lifecycleState: 'retired' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    ));
+
+    vi.mocked(staffDirectoryClient.downloadStaffRoster).mockRejectedValueOnce(new Error('月嫂名冊匯出失敗（HTTP 500）。'));
+    fireEvent.click(screen.getByRole('button', { name: '匯出月嫂名冊' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('月嫂名冊匯出失敗（HTTP 500）。');
+    expect(staffDirectoryClient.downloadStaffRoster).toHaveBeenCalledTimes(2);
   });
 });
