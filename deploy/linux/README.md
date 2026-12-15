@@ -37,3 +37,10 @@
   `unionctl backup fetch <upload-receipt.json> --remote-config <remote.json> --token-file <read-token> --key-file <offline-key>`。
   取回收據的固定 generation，不猜「最新」、不跟轉址；比對大小、SHA-256 和加密備份內部清單後才寫入本機備份目錄，不覆寫同名檔案。
 - 這一步只取回備份，**不會還原 MySQL、附件、Redis 或認證密鑰**。一鍵復原的驗收須在第二台乾淨 Ubuntu 按同一份備份復原 MySQL、附件及登記 Redis，使用獨立保管的原 TOTP／回執金鑰，驗管理頁登入與可讀資料；目標不是空庫時須在寫入前拒絕。只在還原及本機驗證通過後啟用核心服務開機自啟，並實際重開新主機，確認管理頁與資料仍可用。公開 Tunnel、開始排程和客戶通知都不是復原的一部分。
+
+## 安裝設定與選用公開登記入口
+
+- 將選填的管理 HTTPS origin、LINE origin 和憑證放入私有的 `KEY=VALUE` 檔，檔案權限 0600。可執行 `./deploy/linux/install.sh --wizard --plan-config --config ./operator.env` 檢視，管理和 LINE origin 提示若留空就保留檔案設定；LINE 密鑰、token 與 Google Maps API key 只標示已設定，不顯示值。確認後用相同設定文件執行首裝。安裝器保留固定的本機綁定、認證與資料庫邊界，不接受自訂覆寫。
+- 安裝不接觸 Cloudflare。設定 LINE HTTPS origin 時只產生唯讀的登記路徑預覽。`sudo unionctl tunnel plan` 列出同一 hostname、四個既有登記路徑和本機 8080 目標；管理員頁面、其他 API、健康端點、資料庫和 SSH 均未公開，未匹配一律 404。
+- 如已另外取得專用的 locally-managed Tunnel、已核可 hostname/DNS、root 持有的 0600 Tunnel JSON 憑證及信任來源安裝的 `/usr/bin/cloudflared`，可在本機健康通過後執行 `sudo unionctl tunnel enable --credentials /path/to/tunnel.json --confirm 'ENABLE TUNNEL line.example.test'`。此命令只管理專用的 `union-cloudflared.service`，不修改 Cloudflare 帳戶、DNS 或其他既有連接器。程序成功啟動不代表外部已可達，請獨立驗證所核可的登記路徑。
+- `sudo unionctl tunnel disable` 僅停用該專用連接器及其開機自啟，保留本機設定與其他服務，也不刪除 Cloudflare 資源或 DNS。工具不替換既有不同的憑證或服務設定；換憑證須另行安排。
