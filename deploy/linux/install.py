@@ -366,8 +366,26 @@ def set_runtime_ownership() -> None:
     redis = pwd.getpwnam("redis")
     for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
         os.chown(path, app.pw_uid, app.pw_gid)
-    for path in ("/var/lib/redis-main", "/var/lib/redis-registration", "/etc/redis/union-registration-users.acl"):
-        os.chown(path, redis.pw_uid if path.startswith("/var") else 0, redis.pw_gid)
+    for path in ("/var/lib/redis-main", "/var/lib/redis-registration"):
+        os.chown(path, redis.pw_uid, redis.pw_gid)
+    set_registration_acl_group(Path("/etc/redis/union-registration-users.acl"), redis.pw_gid)
+
+
+def set_registration_acl_group(path: Path, group: int) -> None:
+    # /etc/redis may be Redis-owned on Ubuntu. Never follow a replaceable
+    # name for privileged ownership changes, and keep publisher mode checks.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o640):
+                raise InstallBlocked("filesystem：Redis ACL 權限不符，未啟動服務。")
+            os.fchown(fd, 0, group)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise InstallBlocked("filesystem：無法安全核對 Redis ACL，未啟動服務。") from None
 
 
 def install_database(release: Path, values: dict[str, str]) -> None:

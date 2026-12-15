@@ -151,6 +151,9 @@ mysql_local -e 'DROP DATABASE lu_test_ubuntu_existing;'
 sudo ./linux/install.sh --check-host | grep -F '主機前置檢查通過'
 [[ ! -e /etc/union && ! -e /opt/union ]]
 test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');")" = 0
+package_redis_directory=$(sudo stat -c '%U:%G %a' /etc/redis)
+package_redis_config=$(sudo sha256sum /etc/redis/redis.conf)
+printf 'Native Redis package configuration directory: %s\n' "$package_redis_directory"
 if ! wizard; then
   sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
     mysql.service redis-server@main.service redis-server@registration.service \
@@ -179,6 +182,9 @@ for unit in units:
 DIAGNOSTICS
   exit 1
 fi
+test "$(sudo stat -c '%U:%G %a' /etc/redis)" = "$package_redis_directory"
+test "$(sudo sha256sum /etc/redis/redis.conf)" = "$package_redis_config"
+printf 'Preserved Ubuntu Redis package directory permissions and redis.conf.\n'
 /opt/union/current/runtime/bin/python3 -V
 test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0

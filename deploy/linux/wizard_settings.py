@@ -4,6 +4,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import runpy
 import secrets
@@ -118,8 +119,9 @@ def preflight(root, plan, installer):
             raise installer.InstallBlocked(f"wizard：已有 {Path(name).name}，不覆寫設定。")
 
 
-def publish_file(target, data, mode):
-    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".wizard-", delete=False) as stream:
+def publish_file(target, data, mode, staging_directory=None):
+    with tempfile.NamedTemporaryFile(dir=staging_directory or target.parent,
+                                     prefix=".wizard-", delete=False) as stream:
         path = Path(stream.name)
         try:
             stream.write(data)
@@ -129,6 +131,21 @@ def publish_file(target, data, mode):
             os.link(path, target, follow_symlinks=False)
         finally:
             path.unlink()
+
+
+def packaged_redis_directory(name, info, *, native_host):
+    # Ubuntu's Redis maintainer configures /etc/redis as redis:redis 2770.
+    # Only this FHS directory and this exact package identity qualify.
+    if not native_host or name != "etc/redis" or os.geteuid() != 0:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o2770:
+        return False
+    try:
+        redis = pwd.getpwnam("redis")
+    except KeyError:
+        return False
+    return (redis.pw_uid > 0 and redis.pw_gid > 0
+            and (info.st_uid, info.st_gid) == (redis.pw_uid, redis.pw_gid))
 
 
 def publish(root, values, plan, installer):
@@ -158,10 +175,14 @@ def publish(root, values, plan, installer):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != mode or target.read_bytes() != data):
             raise installer.InstallBlocked(f"wizard：已有不同的 {target.name}，不覆寫設定。")
+    redis_package_directory = False
     for name in directories:
         path = installer.local_path(root, name)
         if path.exists():
             info = path.stat()
+            if packaged_redis_directory(name, info, native_host=root == Path("/")):
+                redis_package_directory = True
+                continue
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 raise installer.InstallBlocked(
                     f"wizard：部署目錄 /{name} 權限不符（uid={info.st_uid}，mode={stat.S_IMODE(info.st_mode):04o}）；未寫入設定。"
@@ -177,7 +198,12 @@ def publish(root, values, plan, installer):
                 path.chmod(mode)
         for name, (data, mode) in updates.items():
             target = installer.local_path(root, name)
-            publish_file(target, data, mode)
+            if redis_package_directory and Path(name).parent == Path("etc/redis"):
+                # Do not keep the source hard-link name in Redis-writable
+                # space. The final link is atomic and refuses existing names.
+                publish_file(target, data, mode, installer.local_path(root, "etc/union/secrets"))
+            else:
+                publish_file(target, data, mode)
             created.append(target)
     except BaseException as error:
         for path in reversed(created):

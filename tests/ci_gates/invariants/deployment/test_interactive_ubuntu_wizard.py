@@ -236,3 +236,34 @@ def test_rejects_insecure_configuration_directory_with_safe_diagnostic(tmp_path,
     diagnostic = capsys.readouterr().err
     assert "/etc/redis" in diagnostic and "mode=0777" in diagnostic
     assert str(tmp_path) not in diagnostic
+
+
+def test_only_native_ubuntu_package_redis_directory_has_owner_exception(monkeypatch):
+    from types import SimpleNamespace
+
+    package = SimpleNamespace(st_mode=0o42770, st_uid=110, st_gid=111)
+    monkeypatch.setattr(wizard_settings.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=110, pw_gid=111))
+    monkeypatch.setattr(wizard_settings.os, "geteuid", lambda: 0)
+    assert wizard_settings.packaged_redis_directory("etc/redis", package, native_host=True)
+    assert not wizard_settings.packaged_redis_directory("etc/redis", package, native_host=False)
+    assert not wizard_settings.packaged_redis_directory("etc/mysql", package, native_host=True)
+    for overrides in ({"st_mode": 0o40777}, {"st_mode": 0o120777}, {"st_uid": 123}, {"st_gid": 123}):
+        altered = SimpleNamespace(**{**vars(package), **overrides})
+        assert not wizard_settings.packaged_redis_directory("etc/redis", altered, native_host=True)
+
+
+def test_redis_acl_group_never_follows_untrusted_final_name(tmp_path, monkeypatch):
+    original = tmp_path / "protected"
+    original.write_text("unchanged")
+    original.chmod(0o640)
+    alias = tmp_path / "union-registration-users.acl"
+    alias.symlink_to(original)
+    observed = []
+    monkeypatch.setattr(install.os, "fchown", lambda fd, uid, gid: observed.append((os.fstat(fd).st_ino, uid, gid)))
+    with pytest.raises(install.InstallBlocked, match="Redis ACL"):
+        install.set_registration_acl_group(alias, 111)
+    assert not observed
+    alias.unlink()
+    original.rename(alias)
+    install.set_registration_acl_group(alias, 111)
+    assert observed == [(alias.stat().st_ino, 0, 111)]
