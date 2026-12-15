@@ -9,7 +9,7 @@ from domains.finance_import.statement_archive import ArrangementEvent, CaseArran
 from domains.orders.lifecycle import OrderLifecycleStatus
 
 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
-from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_ENTRY_TYPES_SQL, ALLOCATION_REVERSAL_TYPES_SQL
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL, valid_allocation_entry_sql
 from shared_kernel.fingerprints import fingerprint_payload
 from subsystems.finance_import.accounting_workspace import CaseBankMemo, HistoricalAccountingMarker, HistoricalAccountingAmount, AccountingConflict, StoredSubsidyPlanCommand, SubsidyPlanPreview
 from domains.finance_import.cancellation_code import extract_sinopac_memo_case_suffix
@@ -582,10 +582,11 @@ def _load_existing_advance_correction(connection, case_no):
             f"(SELECT COALESCE(SUM(CASE WHEN l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) "
             "THEN -a.amount_ntd ELSE a.amount_ntd END),0) FROM client_ledger_obligation_allocations a "
             "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+            "LEFT JOIN client_ledger_entries base ON base.id=l.reversal_of_entry_id "
             "JOIN client_obligations b ON b.obligation_identity=a.obligation_identity "
             "WHERE b.case_no=o.case_no AND b.obligation_type='subsidy_return' "
             "AND b.direction='payable_to_client' AND b.status='open' "
-            f"AND l.entry_type IN ({ALLOCATION_ENTRY_TYPES_SQL})) AS open_subsidy_return_paid,"
+            f"AND l.case_no=b.case_no AND {valid_allocation_entry_sql('l', 'base')}) AS open_subsidy_return_paid,"
             "(SELECT COALESCE(SUM(n.amount_ntd),0) FROM client_finance_noncash_events n "
             "JOIN client_obligations b ON b.obligation_identity=n.target_identity "
             "WHERE b.case_no=o.case_no AND b.obligation_type='subsidy_return' "

@@ -33,13 +33,13 @@ def first():
       CREATE TABLE client_obligations(obligation_identity TEXT,case_no TEXT,obligation_type TEXT,direction TEXT,status TEXT,amount_due_ntd INTEGER,current_event_id INTEGER);
       CREATE TABLE client_obligation_events(id INTEGER,after_amount_ntd INTEGER);
       CREATE TABLE client_finance_outbox(case_no TEXT,intent_type TEXT,payload_snapshot TEXT);
-      CREATE TABLE client_ledger_entries(id INTEGER,entry_type TEXT,reconciliation_reference TEXT,reversal_of_entry_id INTEGER);
+      CREATE TABLE client_ledger_entries(id INTEGER,case_no TEXT,entry_type TEXT,reconciliation_reference TEXT,reversal_of_entry_id INTEGER);
       CREATE TABLE client_ledger_obligation_allocations(ledger_entry_id INTEGER,obligation_identity TEXT,amount_ntd INTEGER);
       INSERT INTO client_finance_accounts VALUES ('CASE-FIRST',2);
       INSERT INTO client_payment_terms VALUES ('CASE-FIRST','2026-11-05');
       INSERT INTO client_obligations VALUES ('first-one','CASE-FIRST','first','receivable_from_client','settled',0,1);
       INSERT INTO client_obligation_events VALUES (1,12000);
-      INSERT INTO client_ledger_entries VALUES (1,'receipt','receipt-one',NULL);
+      INSERT INTO client_ledger_entries VALUES (1,'CASE-FIRST','receipt','receipt-one',NULL);
       INSERT INTO client_ledger_obligation_allocations VALUES (1,'first-one',12000);
     """)
     payload={'line_first_payment_notification':True,'settlement_identity':'receipt-one','obligation_identities':['first-one'],'amount_ntd':12000}
@@ -63,7 +63,7 @@ def test_first_receipt_requires_exact_settlement_and_queries_are_readonly(first)
     "DELETE FROM client_finance_outbox",
     "UPDATE client_ledger_obligation_allocations SET amount_ntd=11000",
     "UPDATE client_ledger_entries SET reconciliation_reference='foreign'",
-    "INSERT INTO client_ledger_entries VALUES (2,'reversal','reversed',1)",
+    "INSERT INTO client_ledger_entries VALUES (2,'CASE-FIRST','reversal','reversed',1)",
     "INSERT INTO client_obligations VALUES ('ambiguous','CASE-FIRST','first','receivable_from_client','settled',0,1)",
 ])
 def test_partial_ambiguous_unmarked_or_reversed_first_receipt_is_not_eligible(first,change):
