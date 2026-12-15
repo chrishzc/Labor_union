@@ -141,3 +141,12 @@ sudo deploy/linux/install.sh --restore \
 老主機不可只換應用程式版本；若尚無更新的本機 `unionctl`、systemd 單元、
 簽章版 Redis ACL 與獨立 `registration-backup` 憑證，快照不得啟用。
 不得用 `registration-admin` 代替；請先透過受控主機維護完成原生配置同步。
+
+
+## 完整互動安裝與復原
+
+- 先執行 `install.sh --wizard --plan-config`。可帶私有 `--config ./operator.env`，精靈只補缺漏。不選整合即可完成本機安裝。LINE／Maps 密鑰不回顯；預覽不寫資料、不連線。
+- 要驗證設定而不啟服務，使用 `--wizard --prepare-only --root <隔離目錄>`。正式首裝以 `--wizard --apply --release <目前套件> --previous-release <上一版套件> --public-key <信任公鑰>` 執行，確認設定後輸入 `INSTALL union_db`。
+- Workspace 自動備份使用專用 Contributor 帳號及私人資料夾；可匯入既有備份金鑰或自動產生。備份排程預設停用，只有明確選擇且通過檢查才啟用。更新來源支援 `stable` 和選填 `download_key_file`（將 root 持有的 `0600` 憑證檔複製到 `/etc/union/secrets/`，不輸出值）；須通過 `unionctl update --check` 才另行開啟更新。Cloudflare Tunnel 只預覽四條登記路徑，不公開管理端、MySQL 或 SSH。
+- `install.sh --wizard --restore --release <目前套件> --previous-release <上一版套件> --public-key <信任公鑰>` 可選本機或 Workspace 共用雲端硬碟。Workspace 使用獨立 Viewer 短效 token，以收據固定檔案 ID、大小與 SHA-256。先看唯讀計畫，只有確認 `RESTORE union_db` 才下載、驗證及復原；保留原最高管理員本機登入驗證。既有 GCS 非互動參數不變。
+- 離線備份 `backup.key`、`totp-key`、`account-receipt-hmac-key`、金鑰指紋及上傳收據；安裝後先以 `unionctl status` 確認服務，再驗證本機登入。
