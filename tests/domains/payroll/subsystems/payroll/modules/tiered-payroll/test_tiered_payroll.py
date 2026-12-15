@@ -38,7 +38,12 @@ def test_first_assignment_installment_uses_saved_schedule_before_order_projectio
             self.sql = sql
             if sql.startswith('INSERT INTO staff_obligation_installments'):
                 self.installments.append(params)
+        def executemany(self, sql, rows):
+            for row in rows:
+                self.execute(sql, row)
         def fetchone(self):
+            if 'AS effective_total' in self.sql:
+                return {'effective_total': 17500}
             if 'AS effective_end_date' in self.sql:
                 return {'effective_end_date': service_dates[-1] if 'staff_schedule' in self.sql else None}
             return None

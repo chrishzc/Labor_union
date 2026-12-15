@@ -1,7 +1,8 @@
 """Orders cancellation Preview/Apply cross-owner persistence contract."""
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from dataclasses import replace
+from decimal import Decimal
 import json
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from domains.client_finance.obligation_planning import (
     ExistingClientStageObligation,
     PriorClientCancellationBalance,
 )
+from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
 from domains.client_finance.reconciliation import PaymentStage
 from domains.orders.cancellation import CancellationAssignmentFacts, CancellationOrderFacts, CancellationSchedulingFacts, ConfirmedServiceDay
 from domains.orders.historical_unserved_correction import (
@@ -253,8 +255,47 @@ def test_historical_four_day_twins_remediation_preserves_posted_receipt_accounti
     assert sum(item.direction_amount_ntd for item in refunds) == 57_600
     assert preview.payroll_impact.payroll.total_payable.amount == 4 * 8 * 450
     assert preview.client_finance_impact.subsidy_return_plan is not None
-    assert preview.client_finance_impact.subsidy_return_plan.amount == MoneyNTD(14_400)
+    assert preview.client_finance_impact.subsidy_return_plan.amount == MoneyNTD(7_200)
     assert preview.client_finance_impact.subsidy_return_plan.due_date == date(2026, 10, 15)
+
+
+@pytest.mark.parametrize("has_pricing,has_return,expected_ntd", [
+    (True, True, 7_200),
+    (False, True, 7_200),
+    (True, False, None),
+])
+def test_historical_cancellation_capped_refund_uses_confirmed_service_days(has_pricing, has_return, expected_ntd):
+    facts = _facts()
+    start = date(2026, 7, 28)
+    service_dates = tuple(start + timedelta(days=index) for index in range(6))
+    rates = HourlyRates(300, 300)
+    pricing = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rates, rates) if has_pricing else None
+    repository = _Repository(replace(
+        facts,
+        order=replace(facts.order, contracted_service_days=10, service_started=False, actual_start_date=None),
+        order_terms=replace(facts.order_terms, planned_start_date=start, service_days=10),
+        scheduling=replace(facts.scheduling, assignments=(CancellationAssignmentFacts(1, 7, 1, service_dates),)),
+        client_finance=replace(
+            facts.client_finance, identity_status="一般市民", pricing=pricing,
+            payment_terms=replace(facts.client_finance.payment_terms, client_hourly_rate=MoneyNTD(300)),
+            existing_subsidy_return_count=int(has_return),
+        ),
+        lifecycle=replace(facts.lifecycle, current_status=OrderLifecycleStatus.CANCELLED, cancellation_effective=True),
+        historical_cancellation_origin=True,
+    ))
+    preview = _workflow(repository).preview("CASE-1", tuple(ConfirmedServiceDay(day, 7) for day in service_dates))
+    plan = preview.client_finance_impact.subsidy_return_plan
+    assert (plan.amount.amount if plan else None) == expected_ntd
+    assert not repository.persisted
+
+
+def test_cancellation_with_actual_service_keeps_the_ordinary_order_gate():
+    facts = _facts()
+    repository = _Repository(facts)
+    with pytest.raises(CancellationWorkflowError) as exc:
+        _workflow(repository).preview("CASE-1", (ConfirmedServiceDay(facts.order.actual_start_date, 7),))
+    assert exc.value.error.code == "order_cancellation_has_actual_service"
+    assert not repository.persisted
 
 
 @pytest.mark.parametrize("hours", [0, 0.0, 8, 16.0, 7.5])
@@ -450,10 +491,10 @@ def test_cancellation_posts_one_cash_difference_for_partial_receipt(monkeypatch,
     monkeypatch.setattr(receipts, "_insert_refund_recipient_snapshot", lambda *_, **__: True)
     monkeypatch.setattr(government, "synchronize_government_case_amount", lambda *_: None)
     writer.persist_client_finance_terms_impact(cursor, command)
-    closed, = [params for sql, params in statements if sql == writer._PROJECTION_UPDATE_SQL]
+    closed, = [params for sql, params in statements if sql.startswith("UPDATE client_obligations SET amount_due_ntd")]
     assert closed[:3] == (0, date(2026, 8, 1), "settled")
     assert closed[-2] == "old:first"
-    inserted, = [params for sql, params in statements if sql == writer._PROJECTION_INSERT_SQL]
+    inserted, = [params for sql, params in statements if sql.startswith("INSERT INTO client_obligations ")]
     assert inserted[2:6] == (kind, direction, "old:first", amount)
 
 

@@ -15,7 +15,7 @@ describe('current bank review reasons',()=>{
     ['due_date_missing','缺少正式預計退款日'],
     ['client_subsidy_memo_case_mismatch','定位的案件與所選案件不同'],
     ['client_subsidy_memo_staff_matched','先命中月嫂姓名'],
-    ['subsidy_advance_not_due','早於本筆正式到期日'],
+    ['subsidy_advance_not_due','出款日在正式預計退款月份之前'],
     ['subsidy_advance_settlement_ambiguous','正式款項或政府整期資金來源'],
   ])('shows the actual Taishin customer subsidy cause: %s',(code,text)=>{
     const result=financeImportReviewReason({...source,available_actions:[],bank:'taishin',classification_type:'client_subsidy_return',direction:'outgoing',recorded_pending_reason:code});

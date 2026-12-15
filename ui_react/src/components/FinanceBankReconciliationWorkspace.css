@@ -277,6 +277,12 @@
 }
 
 /* 8. WF-04 原始交易事實卡片 */
+.bank-correction-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .bank-fact-card {
   background: #fff5ed;
   border: 1px solid var(--md-sys-color-secondary-container, #fed9b8);

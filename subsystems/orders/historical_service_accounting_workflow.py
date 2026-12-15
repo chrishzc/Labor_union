@@ -443,6 +443,18 @@ class HistoricalServiceAccountingWorkflow:
                 "prior_actual_end": facts.completed_on.isoformat() if facts.completed_on else None,
                 "dates": [item.payload() for item in _canonical_schedule_dates(intent.service_dates_by_staff)],
             }}
+        formal_payroll = getattr(self._repository, "preview_formal_schedule_payroll", None)
+        if (schedule is not None and facts.lifecycle_status is OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+                and formal_payroll is not None):
+            comparison, protected_differences, detail_fingerprint = formal_payroll(comparison, schedule, for_update=lock)
+            return HistoricalAttributionPreview(
+                comparison, None, fingerprint_payload({
+                    "comparison": comparison.fingerprint.value, "staff_payables": payable_versions,
+                    "payroll_version": source.payroll_version, "detail_payroll": detail_fingerprint,
+                    "pending": protected_differences, "evidence": intent.evidence, **schedule_payload,
+                }), False, accounting_pending=protected_differences,
+                formal_schedule=schedule, order_actual_start_date_change=start_date_change,
+            )
         initial_funding_rows: list[tuple[int, str, int, int, date | None]] = []
         initial_accounting_payload: dict[str, object] = {}
         if not pending and (not source.existing_obligations or replacement_split is not None):

@@ -1,3 +1,4 @@
+import { financeMoney as money } from '../shared/finance_presentation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import {useEffect,useRef,useState} from 'react';
 import {differenceResolutionClient,type ClientDifferenceView,type PayrollAmountView,type StaffRecoveryView,type DifferenceCommand} from '../api/client_finance/difference_resolution_client';
@@ -6,7 +7,6 @@ import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ClientOverRefundRecoveryWorkbench} from './ClientOverRefundRecoveryWorkbench';
 import {StaffOverpaymentRecoveryActions} from './StaffOverpaymentRecoveryActions';
 
-const money=(n:number)=>`NT$ ${n.toLocaleString('zh-TW')}`;
 const statusLabels:Record<string,string>={open:'待處理',pending:'待處理',unsettled:'尚未結清',partial:'部分處理',partially_paid:'部分收付',settled:'已結清',recovered:'已追回',adjusted:'已調整',closed:'已結案',completed:'已完成'};
 const statusText=(s:string)=>statusLabels[s]??s;
 const labels:Record<string,string>={loss:'確認收不回，記錄損失',reduce_service_fee:'同意減收服務費',union_bank_fee:'由工會負擔手續費',absorb_overpayment:'工會承擔超付款，不再追回',close_refund:'確認不用再補付／退款',manual_amount:'人工更正系統金額',adopt_calculation:'採用最新計算，恢復自動更新',source_update:'來源重新計算'};

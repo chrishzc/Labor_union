@@ -7,7 +7,6 @@ import os
 import pymysql
 import pytest
 
-import infrastructure.mysql.historical_service_accounting_repository as repository_module
 from domains.orders.historical_adoption import HistoricalOrderOutcome, HistoricalOrderSourceStatus
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.assignment_plan_repository import MySqlAssignmentPlanRepository
@@ -153,11 +152,12 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
             workflow.apply_attribution(switched, preview.fingerprint, **command)
         assert _snapshot(connection, case.case_no) == before
 
-        # Fail at the real payroll write after the other owners have staged their data.
-        persist_payroll = repository_module.persist_payroll_terms_impact
+        # Fail after schedule, payroll and the historical receipt have staged
+        # their real writes under the same outer transaction.
+        persist_attribution = MySqlHistoricalServiceAccountingRepository.persist
 
-        def fail_after_payroll_write(cursor, payroll_command):
-            persist_payroll(cursor, payroll_command)
+        def fail_after_payroll_write(repository, *args, **kwargs):
+            persist_attribution(repository, *args, **kwargs)
             staged = _snapshot(connection, case.case_no)
             assert len(staged[0]) == len(staged[1]) == 1
             assert len(staged[2]) == 30
@@ -165,7 +165,7 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
             raise RuntimeError("synthetic failure after all historical schedule writes")
 
         with monkeypatch.context() as patch:
-            patch.setattr(repository_module, "persist_payroll_terms_impact", fail_after_payroll_write)
+            patch.setattr(MySqlHistoricalServiceAccountingRepository, "persist", fail_after_payroll_write)
             with pytest.raises(RuntimeError, match="^synthetic failure after all historical schedule writes$"):
                 workflow.apply_attribution(intent, preview.fingerprint, **command)
         with pymysql.connect(**(_database_config_from_environment() | {
@@ -207,8 +207,10 @@ def test_completed_historical_attribution_persists_formal_schedule_and_accountin
         assert len(schedules) == 1
         assert revisions == ({"revision": 1, "service_days": 30},)
         assert len(days) == 30 and all(not row["is_double_pay"] for row in days)
-        assert {row["staff_id"]: (f"assignment:{row['assignment_id']}", row["amount_due_ntd"]) for row in payables} == {
-            staff_id: (legacy_id, 36000) for staff_id, legacy_id in legacy_ids.items()
+        assert len(payables) == 2
+        assert {row["staff_id"]: (row["assignment_id"], row["amount_due_ntd"]) for row in payables} == {
+            case.staff_id: (case.assignment_id, 36000),
+            second_staff: (formal_ids[second_staff], 36000),
         }
         assert notifications == ()
         with connection.cursor() as cursor:

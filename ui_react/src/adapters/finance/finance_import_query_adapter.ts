@@ -65,6 +65,8 @@ const REVIEW_REASON_LABELS: Readonly<Record<string, string>> = {
   staff_bank_account_ambiguous: '帳戶驗證未通過。交易收款帳號缺少，或無法對應唯一有效的月嫂主要帳戶。',
   staff_subsidy_multiple_same_month_cases: '同一月嫂有多個同月補助案件，請選擇本筆付款的案件。',
   staff_subsidy_case_selection_invalid: '所選案件已不符合本筆補助付款，請重新核對。',
+  subsidy_direct_arrangement_active: '案件已確認政府直接給付（方案三），請回案件帳務核對方案。',
+  subsidy_amount_not_positive: '本案沒有可核銷的正額補助，請核對正式補助金額。',
   subsidy_confirmation_plan_conflict: '補助明細與同案其他補助明細或已確認方案的受款對象衝突，請核對原始明細及案件方案。',
   staff_memo_recipient_unconfirmed: '備註姓名驗證未通過。無法唯一確認收款月嫂，請核對原始銀行備註與人員姓名。',
   cross_staff_allocation_forbidden: '帳戶或對象驗證未通過。交易、收款帳戶與待付款項的月嫂歸屬不一致。',
@@ -182,7 +184,7 @@ function resolveFinanceImportReview(
     if ((row.bank === 'taishin' || row.bank === undefined) && row.classification_type === 'client_subsidy_return') {
       if (code === 'bank_fact_not_eligible') return MISSING_REVIEW_REASON;
       if (['refund_requires_exact_settlement','allocation_exceeds_obligation'].includes(code)) return TAISHIN_SUBSIDY_REFUND_BLOCKERS.outgoing_client_refund_amount_mismatch;
-      return TAISHIN_SUBSIDY_REFUND_BLOCKERS[code] ?? MISSING_REVIEW_REASON;
+      return TAISHIN_SUBSIDY_REFUND_BLOCKERS[code] ?? REVIEW_REASON_LABELS[code] ?? MISSING_REVIEW_REASON;
     }
     if (row.bank === 'sinopac' && row.classification_type === 'client_refund') {
       if (code === 'counterparty_identity_type_conflict') return MISSING_REVIEW_REASON;
@@ -267,6 +269,24 @@ export function financeImportReviewReason(
   postingStopped?: 'preview_blocked' | 'apply_failed',
 ): string {
   return resolveFinanceImportReview(row, preview, postingStopped).message;
+}
+
+export function financeSubsidyPreflightBlocker(row: ReviewRow, blocker: string): string {
+  if (/[\u3400-\u9fff]/.test(blocker)) return blocker;
+  if (row.classification_type === 'client_subsidy_return' && Object.hasOwn(TAISHIN_SUBSIDY_REFUND_BLOCKERS, blocker)) {
+    return TAISHIN_SUBSIDY_REFUND_BLOCKERS[blocker];
+  }
+  const review = resolveFinanceImportReview({
+    ...row, recorded_pending_reason: blocker, dispatch_reason: null,
+    review_reason: null, recorded_client_receipt_review: null,
+  });
+  if (review.reasonCode === blocker) return review.message;
+  if (['staff_payout', 'staff_salary'].includes(row.classification_type)) {
+    const message = staffPayoutBlockerMessage(blocker, row.bank);
+    if (typeof message === 'string') return message;
+  }
+  const code = /^[a-z][a-z0-9_]*$/.test(blocker) ? `（${blocker}）` : '';
+  return `本次補助出款未通過預檢${code}，請重新查核本筆交易與案件帳務。`;
 }
 
 export function financeBankReviewPresentation(

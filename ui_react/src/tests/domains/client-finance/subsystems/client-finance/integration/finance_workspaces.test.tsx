@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinancePage } from '../../../../../../pages/FinancePage';
-import { monthlyAccountingClient, type AccountingRange, type MonthlyAccountingReport } from '../../../../../../api/finance_import/monthly_accounting_client';
+import { monthlyAccountingClient, OpenAccountingRefreshSchema, type AccountingRange, type MonthlyAccountingReport } from '../../../../../../api/finance_import/monthly_accounting_client';
+import { accountingPricingClient } from '../../../../../../api/client_finance/accounting_pricing_client';
 import { financeAccountingClient, type CaseAccounting } from '../../../../../../api/finance_import/finance_accounting_client';
 import { financeImportQueryClient } from '../../../../../../api/finance_import/finance_import_query_client';
 import type { FinanceBankTransaction } from '../../../../../../api/finance_import/finance_import_query_schemas';
@@ -500,7 +501,107 @@ describe('current finance workspaces', () => {
   });
 });
 
+function casePricing(case_no: string, rate: number) {
+  return {
+    case_no, revision: 1, source: 'policy' as const,
+    terms: { identity_name: '一般市民', rule: 'citizen' as const, subsidy_hours: 40,
+      client: { covered: rate, excess: rate }, payroll: { covered: rate, excess: rate } },
+    impact: { covered_hours: 8, excess_hours: 0, case_total_amount: 19_200, union_income_amount: 0,
+      client_amount: 19_200, staff_covered_amount: 19_200, staff_excess_amount: 0, staff_total_amount: 19_200,
+      subsidy_amount: 0, subsidy_return_amount: 0 },
+  };
+}
+
 describe('FLS-H02 · 重新整理未結清帳務', () => {
+  it('reads latest accounting and pricing in an already open standard case drawer', async () => {
+    const fixture = caseListFixture();
+    const pricing = vi.spyOn(accountingPricingClient, 'queryCase')
+      .mockResolvedValueOnce(casePricing(fixture.selected, 300)).mockResolvedValue(casePricing(fixture.selected, 450));
+    vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting').mockImplementation(async () => {
+      fixture.update({ client_name: '重算後合成客戶', case_total_ntd: 19_200 });
+      return OpenAccountingRefreshSchema.parse({
+        as_of: '2026-11-01T00:00:00Z', scanned_cases: 1, scanned_open_cases: 1,
+        updated_cases: 1, skipped_root_or_settled_cases: 0, skipped_root_settled_cases: 0,
+        updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
+        failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
+        recomputed_principal_cases: 1, created_subsidy_refunds: 1, retired_subsidy_installments: 1,
+        created_subsidy_coverage_receipts: 2,
+      });
+    });
+    const drawer = await caseListDrawer(await filteredCaseList(), fixture.selected);
+    const parameters = within(drawer.getByLabelText('帳務計價依據與核心參數'));
+    expect(parameters.getAllByText('$300').length).toBeGreaterThan(0);
+    const reads = vi.mocked(financeAccountingClient.query).mock.calls.length;
+    const priceReads = pricing.mock.calls.length;
+    fireEvent.click(drawer.getByRole('button', { name: /重新整理未結清帳務/ }));
+
+    expect(await screen.findByRole('heading', { name: `${fixture.selected} · 重算後合成客戶` })).toBeVisible();
+    expect(financeAccountingClient.query).toHaveBeenCalledTimes(reads + 1);
+    expect(financeAccountingClient.query).toHaveBeenLastCalledWith(fixture.selected, expect.any(AbortSignal));
+    expect(pricing).toHaveBeenCalledTimes(priceReads + 1);
+    expect(pricing).toHaveBeenLastCalledWith(fixture.selected);
+    expect(parameters.getAllByText('$450').length).toBeGreaterThan(0);
+    expect(drawer.getByText(/已重算 1 筆案件本金。已建立 1 筆補助退款。已清理 1 筆舊補助分期。已補記 2 筆補助抵充。/)).toBeVisible();
+  });
+
+  it('keeps the draft and defers rereading until pricing changes are reverted', async () => {
+    const fixture = caseListFixture();
+    vi.spyOn(accountingPricingClient, 'queryCase').mockResolvedValue(casePricing(fixture.selected, 300));
+    vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting').mockImplementation(async () => {
+      fixture.update({ client_name: '重新讀取後客戶' });
+      return {
+        as_of: '2026-11-01T00:00:00Z', scanned_cases: 1, scanned_open_cases: 1,
+        updated_cases: 1, skipped_root_or_settled_cases: 0, skipped_root_settled_cases: 0,
+        updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
+        failed_cases: 0, rebalanced_installments: 0, synced_projections: 0, blocked_settlement_cases: [],
+      };
+    });
+    const drawer = await caseListDrawer(await filteredCaseList(), fixture.selected);
+    fireEvent.click(drawer.getByRole('button', { name: '調整服務與計價參數' }));
+    const hourlyRate = await drawer.findByRole('spinbutton', { name: '補助用盡後客戶時薪' });
+    fireEvent.change(hourlyRate, { target: { value: '420' } });
+    const reads = vi.mocked(financeAccountingClient.query).mock.calls.length;
+    fireEvent.click(drawer.getByRole('button', { name: /重新整理未結清帳務/ }));
+
+    expect(await drawer.findByText(/已掃描 1 筆，更新 1 筆/)).toBeVisible();
+    expect(hourlyRate).toHaveValue(420);
+    expect(financeAccountingClient.query).toHaveBeenCalledTimes(reads);
+
+    fireEvent.change(hourlyRate, { target: { value: '300' } });
+    expect(await drawer.findByRole('heading', { name: `${fixture.selected} · 重新讀取後客戶` })).toBeVisible();
+    expect(financeAccountingClient.query).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it.each([0, 1])('separates manual review from %s actual refresh failures and lets staff expand or dismiss the result', async failedCases => {
+    vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting').mockResolvedValue({
+      as_of: '2026-11-01T00:00:00Z', scanned_cases: 6, scanned_open_cases: 4,
+      updated_cases: 1, skipped_root_or_settled_cases: 2, skipped_root_settled_cases: 2,
+      updated_order_due_dates: 0, updated_staff_obligations: 0, updated_installments: 0, updated_refunds: 0,
+      failed_cases: failedCases, rebalanced_installments: 0, synced_projections: 0,
+      blocked_settlement_cases: ['REVIEW-101', 'REVIEW-102'],
+    });
+    openFinance();
+    fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
+
+    const result = await screen.findByText(/另有 2 筆需人工核對/);
+    expect(result).toHaveAttribute('role', failedCases ? 'alert' : 'status');
+    if (!failedCases) expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(result).toHaveTextContent('已掃描 6 筆，更新 1 筆（略過 2 筆 Root 核銷或已結清）');
+    expect(result).not.toHaveTextContent('REVIEW-101');
+
+    const toggle = screen.getByText('查看 2 筆待核對案號');
+    const details = toggle.closest('details');
+    expect(details).not.toHaveAttribute('open');
+    fireEvent.click(toggle);
+    expect(details).toHaveAttribute('open');
+    expect(screen.getByText('REVIEW-101')).toBeVisible();
+    expect(screen.getByText('REVIEW-102')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: '關閉帳務重整提示' }));
+    expect(result).not.toBeInTheDocument();
+    expect(toggle).not.toBeInTheDocument();
+  });
+
   it.each([500, 503])('keeps a %s response pending without exposing its original text', async status => {
     const refresh = vi.spyOn(monthlyAccountingClient, 'refreshOpenAccounting')
       .mockRejectedValue(new ApiHttpError(status, 'synthetic_failure', 'SYNTHETIC_INTERNAL_DETAIL'));
@@ -530,7 +631,7 @@ describe('FLS-H02 · 重新整理未結清帳務', () => {
     fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
     expect(await screen.findByText('已有帳務作業正在進行。')).toHaveAttribute('role', 'alert');
     fireEvent.click(screen.getByRole('button', { name: /重新整理未結清帳務/ }));
-    expect(await screen.findByText(/已掃描 3 筆案件，更新 1 筆/)).toHaveAttribute('role', 'status');
+    expect(await screen.findByText(/已掃描 3 筆，更新 1 筆/)).toHaveAttribute('role', 'status');
     expect(screen.queryByText('已有帳務作業正在進行。')).not.toBeInTheDocument();
     expect(refresh).toHaveBeenCalledTimes(2);
   });

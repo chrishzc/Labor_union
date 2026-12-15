@@ -29,6 +29,7 @@ from domains.finance_import.transaction_classifier import (
 )
 from subsystems.client_finance.virtual_account_resolution import resolve_client_virtual_account_suffix
 from subsystems.finance_import.identity_maps import load_client_name_identities, resolve_client_memo_case
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
@@ -526,7 +527,7 @@ def _load_refund_return_bank_rows(cursor, identities, lock):
 def _load_subsidy_payout_funding(cursor, selection, bank_rows, lock, *, proposed_rows=None):
     suffix = ' FOR UPDATE' if lock else ''
     cursor.execute(
-        'SELECT obligation.obligation_identity,obligation.amount_due_ntd,obligation.due_date,'
+        'SELECT obligation.obligation_identity,obligation.amount_due_ntd,obligation.due_date,obligation.status,'
         'COALESCE(orders.actual_end_date,orders.end_date) service_end_date '
         'FROM client_obligations obligation JOIN orders ON orders.case_no=obligation.case_no '
         f"WHERE obligation.obligation_identity IN ({_placeholders(selection.obligation_identities)}) "
@@ -535,7 +536,8 @@ def _load_subsidy_payout_funding(cursor, selection, bank_rows, lock, *, proposed
         (*selection.obligation_identities, selection.case_no))
     obligations = tuple(cursor.fetchall())
     if proposed_rows is not None:
-        if obligations:
+        if obligations and (len(obligations) != 1 or obligations[0].get('status') != 'cancelled'
+                            or obligations[0]['amount_due_ntd'] != 0):
             raise ValueError('subsidy_proposed_target_conflict')
         obligations = proposed_rows
     if tuple(row['obligation_identity'] for row in obligations) != selection.obligation_identities or not bank_rows:
@@ -910,13 +912,7 @@ def _persisted_allocation_totals(cursor, candidate):
 def _settle_refund_obligations(cursor, candidate, totals, version):
     for identity in candidate.affected_obligations:
         amount = totals.get(identity, 0)
-        cursor.execute(
-            "UPDATE client_obligations SET "
-            "status=CASE WHEN amount_due_ntd-%s=0 THEN 'settled' ELSE 'open' END,"
-            "amount_due_ntd=amount_due_ntd-%s,"
-            "projection_version=%s WHERE obligation_identity=%s AND case_no=%s "
-            "AND direction='payable_to_client' AND status='open' "
-            "AND amount_due_ntd>=%s",
+        ClientObligationWriter(cursor).apply_refund_payment(
             (amount, amount, version, identity, candidate.case_no, amount),
         )
         if int(cursor.rowcount) != 1:
@@ -955,11 +951,7 @@ def _refund_remaining_total(cursor, candidate):
 def _reopen_receivable_obligations(cursor, candidate, totals, version):
     for identity in candidate.affected_obligations:
         amount = totals.get(identity, 0)
-        cursor.execute(
-            "UPDATE client_obligations SET amount_due_ntd=amount_due_ntd+%s,status='open',"
-            "projection_version=%s WHERE obligation_identity=%s AND case_no=%s "
-            "AND direction='receivable_from_client' "
-            "AND ((status='settled' AND amount_due_ntd=0) OR (status='open' AND amount_due_ntd>0))",
+        ClientObligationWriter(cursor).reopen_receivable_after_reversal(
             (amount, version, identity, candidate.case_no),
         )
         if int(cursor.rowcount) != 1:
@@ -969,11 +961,7 @@ def _reopen_receivable_obligations(cursor, candidate, totals, version):
 def _reopen_payable_obligations(cursor, candidate, totals, version):
     for identity in candidate.affected_obligations:
         amount = totals.get(identity, 0)
-        cursor.execute(
-            "UPDATE client_obligations SET amount_due_ntd=amount_due_ntd+%s,"
-            "status='open',projection_version=%s WHERE obligation_identity=%s "
-            "AND case_no=%s AND direction='payable_to_client' "
-            "AND status IN ('open','settled')",
+        ClientObligationWriter(cursor).reopen_refund_after_reversal(
             (amount, version, identity, candidate.case_no),
         )
         if int(cursor.rowcount) != 1:

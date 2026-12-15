@@ -1690,8 +1690,10 @@ def _upsert_projection(cursor, row, version) -> None:
     obligation = int(row["obligation_amount_ntd"])
     net_paid = int(row["net_paid_ntd"])
     status = _projection_status(row)
-    cursor.execute(
-        _PROJECTION_UPSERT_SQL,
+    from infrastructure.mysql.staff_payable_refresh_writer import write_posted_staff_payable_projection
+
+    write_posted_staff_payable_projection(
+        cursor,
         (
             str(row["obligation_identity"]),
             int(row["staff_id"]),
@@ -1806,15 +1808,19 @@ def _stored_receipt(row) -> StoredStaffPayoutReceipt:
 
 
 def _funding_settlements(cursor, identity):
+    return project_staff_funding_settlements(_funding_settlement_rows(cursor, identity))
+
+
+def _funding_settlement_rows(cursor, identity):
     cursor.execute(
-        'SELECT COALESCE(b.format_id,original_bank.format_id) AS format_id,'
+        'SELECT COALESCE(b.format_id,original_bank.format_id) AS format_id,COUNT(*) AS link_count,'
         "SUM(CASE WHEN e.event_type='payout' THEN l.allocated_amount_ntd ELSE -l.allocated_amount_ntd END) AS settled_ntd "
         'FROM staff_payout_obligation_links l JOIN staff_payout_events e ON e.id=l.payout_event_id '
         'LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
         'LEFT JOIN staff_payout_events original ON original.id=e.reversal_of_event_id '
         'LEFT JOIN finance_import_rows original_bank ON original_bank.id=original.finance_import_row_id '
         'WHERE l.obligation_identity=%s GROUP BY COALESCE(b.format_id,original_bank.format_id)', (identity,))
-    return project_staff_funding_settlements(cursor.fetchall())
+    return cursor.fetchall()
 
 
 def staff_funding_kind_for_bank(format_id: str | None) -> Literal["client", "subsidy"] | None:
@@ -2005,19 +2011,6 @@ _LINK_INSERT_SQL = (
     "INSERT INTO staff_payout_obligation_links "
     "(payout_event_id,obligation_identity,allocated_amount_ntd,"
     "allocation_ordinal) VALUES (%s,%s,%s,%s)"
-)
-_PROJECTION_UPSERT_SQL = (
-    "INSERT INTO staff_payable_projections "
-    "(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
-    "balance_ntd,status,aggregate_version,current_event_id) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
-    "ON DUPLICATE KEY UPDATE "
-    "staff_id=VALUES(staff_id),"
-    "obligation_amount_ntd=VALUES(obligation_amount_ntd),"
-    "net_paid_ntd=VALUES(net_paid_ntd),"
-    "balance_ntd=VALUES(balance_ntd),status=VALUES(status),"
-    "aggregate_version=VALUES(aggregate_version),"
-    "current_event_id=VALUES(current_event_id)"
 )
 _OUTBOX_INSERT_SQL = (
     "INSERT INTO staff_payables_outbox "

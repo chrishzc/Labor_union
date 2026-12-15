@@ -16,6 +16,7 @@ from domains.orders.lifecycle import OrderLifecycleStatus
 from subsystems.scheduling.occupancy_mutex import lock_staff_occupancy_mutex
 from subsystems.orders.cancellation_workflow import CancellationWorkflowFacts
 from shared_kernel.money import MoneyNTD
+from .client_ledger_allocation_sql import SUBSIDY_PAYOUT_TYPES_SQL
 from .client_payments_query_repository import query_case_net_cash
 from .original_deposit_read_model import confirm_zero_deposit_before_cancellation
 
@@ -212,6 +213,10 @@ def _assemble_cancellation_facts(
         _lock_dated_occupancy(cursor, generation)
     if historical_origin is None:
         historical_origin = _historical_cancellation_origin(cursor, case_no)
+    if historical_origin and finance is not None and finance.existing_subsidy_return_count:
+        if _historical_subsidy_return_needs_preservation(cursor, case_no, lock=lock):
+            # Retain the posted payable verbatim. A correction must not create a recovery here.
+            finance = replace(finance, existing_subsidy_return_count=0)
     return CancellationWorkflowFacts(
         CancellationOrderFacts(
             case_no, order.version, order.terms.service_days,
@@ -231,6 +236,20 @@ def _assemble_cancellation_facts(
         historical_unserved_evidence,
         finance_present and confirm_zero_deposit_before_cancellation(cursor, order_row, lock=lock),
     )
+
+
+def _historical_subsidy_return_needs_preservation(cursor, case_no, *, lock):
+    cursor.execute(
+        "SELECT o.status,EXISTS(SELECT 1 FROM client_ledger_obligation_allocations allocation "
+        "JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id "
+        "WHERE allocation.obligation_identity=o.obligation_identity "
+        f"AND ledger.entry_type IN ({SUBSIDY_PAYOUT_TYPES_SQL})) AS payout_issued "
+        "FROM client_obligations o WHERE o.case_no=%s AND o.obligation_type='subsidy_return' "
+        "AND o.direction='payable_to_client' AND o.status<>'cancelled' "
+        "ORDER BY o.obligation_identity" + _lock_clause(lock),
+        (case_no,),
+    )
+    return any(row["status"] != "open" or row["payout_issued"] for row in cursor.fetchall())
 
 
 def _initial_cancellation_client_terms(cursor, order, lock):

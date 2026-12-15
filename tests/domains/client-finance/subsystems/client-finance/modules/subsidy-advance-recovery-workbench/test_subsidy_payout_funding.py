@@ -56,9 +56,14 @@ def test_partial_legacy_allocation_requires_review_instead_of_splitting_the_payo
         subsidy_payout_is_advance(replace(_funding(), allocated_at_payment_ntd=5000), 6000)
 
 
-def test_advance_before_fixed_due_date_is_blocked():
+@pytest.mark.parametrize("day", [1, 10, 14, 15, 31])
+def test_r_taishin_advance_accepts_any_day_in_the_official_refund_month(day):
+    assert subsidy_payout_is_advance(_funding(paid_on=date(2026, 3, day)), 6000) is True
+
+
+def test_advance_before_the_official_refund_month_is_blocked():
     with pytest.raises(ValueError, match="subsidy_advance_not_due"):
-        subsidy_payout_is_advance(_funding(paid_on=date(2026, 3, 14)), 6000)
+        subsidy_payout_is_advance(_funding(paid_on=date(2026, 2, 28)), 6000)
 
 
 @pytest.mark.parametrize('completed',[None,date(2026,2,28),date(2027,1,1)])
@@ -67,7 +72,7 @@ def test_saved_official_due_date_is_not_recomputed_from_changed_service_dates(co
     facts=replace(_funding(),completed_on=completed)
     assert subsidy_payout_is_advance(facts,6000) is True
     with pytest.raises(ValueError,match='subsidy_advance_not_due'):
-        subsidy_payout_is_advance(replace(facts,paid_on=date(2026,3,14)),6000)
+        subsidy_payout_is_advance(replace(facts,paid_on=date(2026,2,28)),6000)
 
 
 def test_missing_official_due_date_uses_date_reason_without_a_completion_fallback():

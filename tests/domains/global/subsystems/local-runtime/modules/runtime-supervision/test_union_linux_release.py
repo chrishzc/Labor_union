@@ -1,5 +1,6 @@
 """Exercise the release client with an ephemeral signing key and local fixtures."""
 
+from argparse import Namespace
 from hashlib import sha256
 import io
 import json
@@ -124,6 +125,17 @@ class TestSignedLinuxRelease(unittest.TestCase):
         self.assertFalse(self.hook_log.exists())
         self.assertFalse((self.root / ".update.lock").exists())
         self.check_old_untouched()
+
+    def test_native_acl_preflight_blocks_signed_update_before_hooks_and_switch(self):
+        self.sign()
+        execute = runpy.run_path(str(UPDATER))["execute"]
+        args = Namespace(root=str(self.root), action="update", check=False, auto=False, version=None)
+        with patch.dict(execute.__globals__, {"NATIVE_ROOT": self.root}):
+            with self.assertRaisesRegex(execute.__globals__["UpdateError"], "ACL inputs unavailable; no release switched"):
+                execute(args, self.config)
+        self.check_old_untouched()
+        self.assertFalse(self.hook_log.exists())
+        self.assertFalse((self.root / "releases/v1.1.0").exists())
 
     def test_signed_success_then_same_version_is_noop_and_manual_rollback_reads_back(self):
         self.sign()

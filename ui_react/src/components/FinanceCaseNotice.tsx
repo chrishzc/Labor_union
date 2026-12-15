@@ -2,10 +2,11 @@ import {useEffect,useEffectEvent,useState} from 'react';
 import {paymentOverdueReminderClient,type CasePaymentReminder} from '../api/line_order_groups/payment_overdue_reminder_client';
 import { LineNotificationTaskAlert, LineNotificationWorkAlert, LineScopedNotificationStatus } from './LineNotificationWorkStatus';
 
+import { collectionStageLabels } from '../shared/finance_presentation';
+
 const statuses:Record<string,string>={pending:'排隊中',processing:'發送中',retryable_failed:'等待重試',sent:'已發送',failed:'發送失敗',permanent_failed:'發送失敗',cancelled:'已取消'};
 const pendingStatuses = new Set(['pending', 'processing', 'retryable_failed']);
 const readbackDelayMs = 2000;
-const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期' };
 export const notificationTime=(value:string)=>new Date(value).toLocaleString('sv-SE',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 export function lastNotification(item:CasePaymentReminder|undefined){return item?.last_sent_at??null;}
 function latestNotification(item: CasePaymentReminder) {
@@ -75,7 +76,7 @@ export function FinanceCaseNotice({item,onBack,onChanged,onReadback,submittedTas
   setReadbackError('');
   setReadbackRequested(true);
  }
- const title = `${stageLabels[item.payment_stage]}繳款通知`;
+ const title = `${collectionStageLabels[item.payment_stage]}繳款通知`;
  return <section className="finance-case-subview" aria-label="本期繳款通知">
    <h3 tabIndex={-1}>{title}</h3>
    <LineScopedNotificationStatus caseNo={item.case_no} revision={`${item.payment_stage}:${latest?.task_id ?? ''}:${latest?.status ?? ''}`}

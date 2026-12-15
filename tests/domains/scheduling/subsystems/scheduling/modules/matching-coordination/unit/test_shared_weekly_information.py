@@ -219,6 +219,8 @@ def package_send(monkeypatch):
                 self.row = next((event for event in events if event["event_key"] == params[0]), None)
             elif sql.startswith("SELECT id FROM caregiver_candidate_contact_events"):
                 self.row = next((event for event in events if event["payload"].get("information_package")), None)
+            elif "FROM confirmed_service_date_versions" in sql:
+                self.rows = [{"service_date": day} for day in (start, end)] if facts["dates_saved"] else []
             elif sql.startswith("INSERT INTO caregiver_candidate_contact_events"):
                 pool_id, candidate_id, event_type, event_key, actor, payload = params
                 self.lastrowid = 31 + len(events)
@@ -229,6 +231,9 @@ def package_send(monkeypatch):
 
         def fetchone(self):
             return self.row
+
+        def fetchall(self):
+            return self.rows
 
     class Repository:
         def preview_candidate_information(self, case_no, candidate_id, kind, **_options):

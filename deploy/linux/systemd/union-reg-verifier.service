@@ -2,7 +2,7 @@
 Description=Labor Union LINE registration token verifier
 After=network-online.target
 Wants=network-online.target
-ConditionPathIsExecutable=/opt/union/current/runtime/bin/python3
+ConditionFileIsExecutable=/opt/union/current/runtime/bin/python3
 
 [Service]
 Type=simple

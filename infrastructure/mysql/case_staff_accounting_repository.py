@@ -8,6 +8,7 @@ from pymysql.connections import Connection
 
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.payroll.tiered_rates import funding_due_date
+from infrastructure.mysql.formal_payroll_schedule import formal_payroll_generation_sql
 from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount, selectable_staff_obligation
 from subsystems.orders.historical_service_accounting_workflow import HISTORICAL_COMPLETED_SCHEDULE_FAMILY
 from subsystems.staff_payables.case_accounting_query import (
@@ -18,16 +19,18 @@ from subsystems.staff_payables.case_accounting_query import (
 def query_case_staff_accounting_availability(
     connection: Connection, case_no: str,
 ) -> tuple[StaffAccountingAvailability, ...]:
-    """Read each person's historical basis without running Payroll synchronization."""
+    """Read effective scheduling, or the historical basis when no formal scheduling exists."""
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT o.status,"
             "o.staff_payment_due_date,p.current_event_id AS day_event_id,"
+            f"{formal_payroll_generation_sql()},"
             "JSON_EXTRACT(day_event.result_snapshot,'$.accounting_pending') AS attribution_accounting_pending,"
             "(SELECT receipt.id FROM historical_order_adoption_receipts receipt "
             "WHERE receipt.case_no=o.case_no AND receipt.outcome='adopted' "
             "ORDER BY receipt.id DESC LIMIT 1) AS adoption_receipt_id "
-            "FROM orders o LEFT JOIN historical_service_day_projections p ON p.case_no=o.case_no "
+            "FROM orders o LEFT JOIN scheduling_aggregates agg ON agg.case_no=o.case_no "
+            "LEFT JOIN historical_service_day_projections p ON p.case_no=o.case_no "
             "LEFT JOIN historical_service_day_events day_event ON day_event.id=p.current_event_id "
             "AND day_event.case_no=o.case_no WHERE o.case_no=%s", (case_no,),
         )
@@ -35,7 +38,25 @@ def query_case_staff_accounting_availability(
         if root is None or (root["adoption_receipt_id"] is None and root["day_event_id"] is None
                             and not str(root["status"]).startswith("歷史")):
             return ()
-        if root["day_event_id"] is not None:
+        formal_generation_id = root.get("effective_generation_id")
+        if formal_generation_id is not None:
+            cursor.execute(
+                "SELECT a.id AS assignment_id,a.staff_id,s.name AS staff_name,s.union_no AS staff_union_no,"
+                "COUNT(DISTINCT day.work_date) AS service_days,MAX(day.work_date) AS official_end_date,"
+                "1 AS assignment_valid,0 AS pairing_evidence_count,NULL AS source_end_date "
+                "FROM scheduling_generations g "
+                "JOIN case_staff_assignments a ON a.generation_id=g.id AND a.case_no=g.case_no "
+                "JOIN staff s ON s.id=a.staff_id "
+                "LEFT JOIN staff_schedule day ON day.case_no=g.case_no AND day.generation_id=g.id "
+                "AND day.assignment_id=a.id AND day.staff_id=a.staff_id "
+                "AND day.effective_marker=1 AND day.is_work_day=1 "
+                "WHERE g.case_no=%s AND g.id=%s AND g.status='effective' "
+                "AND a.status IN ('planned','active','completed') "
+                "GROUP BY a.id,a.staff_id,a.assignment_sequence,s.name,s.union_no "
+                "ORDER BY a.assignment_sequence,a.id",
+                (case_no, formal_generation_id),
+            )
+        elif root["day_event_id"] is not None:
             cursor.execute(
                 "SELECT item.assignment_id,item.staff_id,item.actual_service_days AS service_days,s.name AS staff_name,s.union_no AS staff_union_no,"
                 "a.id IS NOT NULL AS assignment_valid,"
@@ -103,6 +124,8 @@ def query_case_staff_accounting_availability(
             "AND " + selectable_staff_obligation("o") + " ORDER BY o.obligation_identity", (case_no,),
         )
         obligations = tuple(cursor.fetchall())
+        if formal_generation_id is not None and sources:
+            obligations = _bind_formal_payables_to_schedule(cursor, case_no, sources, obligations)
 
     raw_pending = root.get("attribution_accounting_pending")
     if isinstance(raw_pending, str):
@@ -130,7 +153,7 @@ def query_case_staff_accounting_availability(
         pairing_evidence_count = int(source["pairing_evidence_count"]) if source is not None else 0
         official_end_date = _availability_date(source.get("official_end_date")) if source is not None else None
         source_is_unique = source is not None and bool(source["assignment_valid"]) and (
-            pairing_evidence_count == 1 or official_end_date is not None
+            formal_generation_id is not None or pairing_evidence_count == 1 or official_end_date is not None
         )
         end_date = (official_end_date or _availability_date(source["source_end_date"])
                     if source is not None and source_is_unique else None)
@@ -139,7 +162,7 @@ def query_case_staff_accounting_availability(
             reasons.append("historical_payroll_assignment_source_ambiguous")
         estimated_self_pay = estimated_subsidy = None
         if formal:
-            if not person_sources or (source is not None and not source_is_unique):
+            if formal_generation_id is None and (not person_sources or (source is not None and not source_is_unique)):
                 reasons.append("historical_payroll_assignment_source_missing")
             if any(row["missing_installment_date"] for row in formal):
                 reasons.append("historical_payroll_installment_date_pending")
@@ -196,7 +219,11 @@ def query_case_staff_accounting_availability(
                 staff_union_no=staff_union_no,
             ))
             continue
-        if not person_sources or (source is not None and not source_is_unique):
+        if formal_generation_id is not None:
+            # A missing payable on a current formal assignment is not missing
+            # historical pairing evidence. The formal correction owns creation.
+            reasons.append("historical_payroll_obligation_not_established")
+        elif not person_sources or (source is not None and not source_is_unique):
             reasons.append("historical_payroll_assignment_source_missing")
         estimated_amount = None
         if not reasons and official_end_date is not None:
@@ -230,6 +257,27 @@ def query_case_staff_accounting_availability(
         ))
     return tuple(result)
 
+
+
+def _bind_formal_payables_to_schedule(cursor, case_no, sources, obligations):
+    from infrastructure.mysql.order_terms_read_model import _select_payroll_assignment_ancestry
+
+    # The payoff identity stays historical. A unique same-staff successor
+    # can present it, but two successors cannot claim the same payable.
+    ancestry = _select_payroll_assignment_ancestry(
+        cursor, case_no, tuple({"id": row["assignment_id"], "staff_id": row["staff_id"]} for row in sources), False,
+    )
+    current = set(ancestry)
+    successors = {}
+    for identity, ancestors in ancestry.items():
+        for ancestor in ancestors:
+            successors.setdefault(ancestor, []).append(identity)
+    return tuple(
+        {**item, "assignment_id": matched[0]}
+        if item["assignment_id"] not in current and len(matched := successors.get(item["assignment_id"], ())) == 1
+        else item
+        for item in obligations
+    )
 
 def _availability_date(value: object) -> date | None:
     if isinstance(value, datetime):

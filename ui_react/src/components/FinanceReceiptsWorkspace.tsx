@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useUnsavedNavigation } from './UnsavedChanges';
 import { SubsidyPeriodWorkbench } from './SubsidyPeriodWorkbench';
 import { FinanceReceivableItems, type ReceivableFilters } from './FinanceReceivableItems';
-export const financeMoney = (value: number | bigint | null) => value === null ? '待確認' : `NT$ ${value.toLocaleString('zh-TW')}`;
+export { financeMoney } from '../shared/finance_presentation';
 type Props = { revision: number; initialSource?: 'client' | 'government'; initialRecovery?: boolean; initialFilters?:ReceivableFilters; onFiltersChange?:(filters:ReceivableFilters)=>void; onOpenCase: (caseNo: string) => void; onOpenSubsidy: (caseNo: string) => void };
 export function FinanceReceiptsWorkspace({revision,initialSource='client',initialFilters,onFiltersChange,onOpenCase,onOpenSubsidy}:Props) {
   const {requestLeave}=useUnsavedNavigation();

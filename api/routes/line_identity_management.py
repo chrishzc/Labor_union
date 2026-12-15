@@ -33,6 +33,7 @@ from api.schemas.line_identity_management import (
 )
 from domains.line.identities import LineUserId
 from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
+from infrastructure.line.binding_display_names import binding_display_names
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from shared_kernel.identities import CorrelationId, ExpectedVersion, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
@@ -70,7 +71,14 @@ def list_bindings(
     _: AdminPrincipal = Depends(require_line_identity_binding_reader),
 ):
     query = LineIdentityBindingListQuery(status, subject_type, search, page, page_size)
-    return BaseResponse(data=_application().list(query))
+    result = LineIdentityBindingPageView.model_validate(_application().list(query))
+    names = binding_display_names(tuple(item.line_user_id for item in result.items))
+    return BaseResponse(data=result.model_copy(update={
+        "items": [
+            item.model_copy(update={"line_display_name": names.get(item.line_user_id)})
+            for item in result.items
+        ],
+    }))
 
 
 @router.get("/replacement-candidates", response_model=BaseResponse[LineIdentityCandidatePageView])
@@ -142,7 +150,13 @@ def binding_detail(
     subject_type: LineBindingSubjectType | None = None,
     _: AdminPrincipal = Depends(require_line_identity_binding_reader),
 ):
-    return BaseResponse(data=_call(_application().detail, LineUserId(line_user_id), **({"subject_type": subject_type} if subject_type is not None else {})))
+    result = _call(
+        _application().detail, LineUserId(line_user_id),
+        **({"subject_type": subject_type} if subject_type is not None else {}),
+    )
+    binding = LineIdentityBindingView.model_validate(result)
+    names = binding_display_names((binding.line_user_id,))
+    return BaseResponse(data=binding.model_copy(update={"line_display_name": names.get(binding.line_user_id)}))
 
 
 @router.get(

@@ -9,6 +9,7 @@ on:
       - 'api/schemas/notification_tasks.py'
       - 'line/static/mobile_admin.html'
       - 'subsystems/case_import/registration_staging.py'
+      - 'infrastructure/redis/staff_application_staging_repository.py'
       - 'ui_react/src/**/NotificationTask*.tsx'
       - 'ui_react/src/api/line_notifications/notification_tasks_client.ts'
       - 'ui_react/src/tests/**/notification_tasks_*.test.tsx'

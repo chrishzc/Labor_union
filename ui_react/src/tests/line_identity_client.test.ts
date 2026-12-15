@@ -120,6 +120,22 @@ describe('LINE Identity Client（Phase 3A Lane D）', () => {
     expect(headers?.Authorization).toBe('Bearer line-memory-token-a');
   });
 
+  it('list 與 detail 接受 LINE 名稱有值、null 或省略', async () => {
+    const named = { ...BOUND_IDENTITY_FIXTURE, line_display_name: 'LINE 暱稱' };
+    const empty = { ...BOUND_IDENTITY_FIXTURE, line_display_name: null };
+    const page = { ...BINDING_PAGE_FIXTURE, items: [named, empty, BOUND_IDENTITY_FIXTURE] };
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(envelope(page)))
+      .mockResolvedValueOnce(jsonResponse(envelope(named)))
+      .mockResolvedValueOnce(jsonResponse(envelope(empty)))
+      .mockResolvedValueOnce(jsonResponse(envelope(BOUND_IDENTITY_FIXTURE)));
+
+    expect(await listLineIdentityBindings({})).toEqual(page);
+    for (const item of page.items) {
+      expect(await getLineIdentityBinding(item.line_user_id)).toEqual(item);
+    }
+  });
+
   it('detail URL 安全編碼且一次動作只有一個 GET', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse(envelope(BOUND_IDENTITY_FIXTURE)));
 

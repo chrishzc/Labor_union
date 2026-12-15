@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.beclass_refund_account import load_effective_refund_account
 
@@ -272,8 +273,7 @@ class MySqlClientReceiptReconciliationRepository:
             event_id = int(cursor.lastrowid or 0)
             if event_id <= 0:
                 raise RuntimeError("client_receipt_overage_event_missing")
-            cursor.execute(
-                _OVERAGE_REFUND_PROJECTION_INSERT_SQL,
+            ClientObligationWriter(cursor).establish_overage_refund(
                 (
                     refund_identity,
                     request.selection.case_no,
@@ -816,9 +816,7 @@ def _apply_partial_allocations(cursor, selection, obligation_amounts, allocated_
         if not 0 <= allocated <= before:
             raise RuntimeError("client_receipt_partial_allocation_invalid")
         remaining = before - allocated
-        cursor.execute(
-            "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,projection_version=%s "
-            "WHERE obligation_identity=%s AND case_no=%s AND status='open' AND amount_due_ntd=%s",
+        ClientObligationWriter(cursor).apply_partial_receipt(
             (remaining, 'open' if remaining else 'settled', resulting_version, identity, selection.case_no, before))
         if cursor.rowcount != 1:
             raise RuntimeError("client_finance_candidate_stale")
@@ -837,11 +835,7 @@ def _settle_selected_obligations(
     resulting_version,
 ):
     for identity in selection.obligation_identities:
-        cursor.execute(
-            "UPDATE client_obligations SET amount_due_ntd=0,status='settled',"
-            "projection_version=%s "
-            "WHERE obligation_identity=%s AND case_no=%s "
-            "AND status='open' AND amount_due_ntd=%s",
+        ClientObligationWriter(cursor).apply_full_receipt(
             (
                 resulting_version,
                 identity,
@@ -1131,12 +1125,6 @@ _OVERAGE_REFUND_EVENT_INSERT_SQL = (
     "idempotency_key,actor,reason) "
     "VALUES (%s,%s,'refund','payable_to_client','established',0,%s,NULL,NULL,"
     "%s,%s,%s,%s,%s,%s)"
-)
-_OVERAGE_REFUND_PROJECTION_INSERT_SQL = (
-    "INSERT INTO client_obligations "
-    "(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,"
-    "amount_due_ntd,due_date,status,current_event_id,projection_version) "
-    "VALUES (%s,%s,'refund','payable_to_client',%s,%s,NULL,'open',%s,%s)"
 )
 _OVERAGE_DISPOSITION_INSERT_SQL = (
     "INSERT INTO client_receipt_overage_dispositions "

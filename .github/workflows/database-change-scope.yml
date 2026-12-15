@@ -1,0 +1,35 @@
+name: Database change scope
+
+on:
+  workflow_call:
+    outputs:
+      database:
+        description: Whether the revision range needs database verification
+        value: ${{ jobs.scope.outputs.database }}
+      mysql_contracts:
+        description: Whether the drop-in MySQL suite has any files
+        value: ${{ jobs.scope.outputs.mysql_contracts }}
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      database: ${{ steps.changed.outputs.database }}
+      mysql_contracts: ${{ steps.changed.outputs.mysql_contracts }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select database jobs from the complete revision diff
+        id: changed
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 scripts/ci_database_changes.py --event "$CI_EVENT" --base "$CI_BASE" --head "$CI_HEAD" --output "$GITHUB_OUTPUT"

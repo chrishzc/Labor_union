@@ -22,6 +22,8 @@ const LIFF_ASSETS = [
   ['gateway.html', '服務申請入口'], ['register.html', '需求調查'],
   ['非市民服務申請', '非市民服務申請'],
   ['bind.html', '連結客戶資料'],
+  ['staff_gateway.html', '月嫂服務入口'], ['staff_application.html', '新月嫂申請'],
+  ['deposit_payment.html', '訂金繳費'], ['staff_web_profile.html', '月嫂個人網頁'],
   ['staff_order_search.html', '我的案件'],
   ['staff_schedule.html', '我的排班'],
   ['staff_profile_update.html', '更新個人資料'],
@@ -107,7 +109,7 @@ describe('React entrypoint registry', () => {
 
 
 
-  it('LIFF 視覺頁保留 12 個正式表單，且只產生 canonical 測試連結', async () => {
+  it('LIFF 視覺頁保留 16 個正式表單，且只產生 canonical 測試連結', async () => {
     const runtimeConfigClient = {
       get: vi.fn(async () => ({
         liff_id: 'test-liff-id',
@@ -124,6 +126,10 @@ describe('React entrypoint registry', () => {
         'register.html',
         '非市民服務申請',
         'bind.html',
+        'staff_gateway.html',
+        'staff_application.html',
+        'deposit_payment.html',
+        'staff_web_profile.html',
         'staff_order_search.html',
         'staff_schedule.html',
         'staff_profile_update.html',
@@ -226,18 +232,45 @@ describe('React entrypoint registry', () => {
 
     fireEvent.change(roleFilter, { target: { value: 'visitor' } });
     await waitFor(() => expect(visibleLiffNames()).toEqual([
-      'gateway.html', 'register.html', 'bind.html', 'identity.html', '非市民服務申請',
+      'gateway.html', 'register.html', 'bind.html', 'identity.html', '非市民服務申請', 'staff_gateway.html', 'staff_application.html',
     ].sort()));
 
     fireEvent.change(roleFilter, { target: { value: 'customer' } });
     await waitFor(() => expect(visibleLiffNames()).toEqual([
-      'identity.html', '非市民服務申請',
+      'identity.html', '非市民服務申請', 'deposit_payment.html', 'staff_web_profile.html',
     ].sort()));
 
     fireEvent.change(roleFilter, { target: { value: 'staff' } });
     await waitFor(() => expect(visibleLiffNames()).toEqual([
-      'staff_order_search.html', 'staff_schedule.html', 'staff_profile_update.html', 'staff_payout.html', 'identity.html',
+      'staff_order_search.html', 'staff_schedule.html', 'staff_profile_update.html', 'staff_payout.html', 'identity.html', 'staff_gateway.html',
     ].sort()));
+  });
+
+  it('新版 LIFF 卡片提供獨立入口或有上下文的操作指引', async () => {
+    const runtimeConfigClient = { get: vi.fn(async () => ({
+      liff_id: 'test-liff-id', public_base_url: 'https://line-test.example.dev',
+    })) };
+    render(React.createElement(LiffCardStudio, { runtimeConfigClient }));
+
+    for (const [asset, path, preview] of [
+      ['staff_gateway.html', '/line-staff-gateway', /^連結既有月嫂身分$/],
+      ['staff_application.html', '/line-staff-application', /基本身分與聯絡資料/],
+    ] as const) {
+      fireEvent.click(liffAsset(asset));
+      expect(screen.getByText(preview)).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('link', { name: '在預覽中開啟正式 LIFF 入口' }))
+        .toHaveAttribute('href', 'https://line-test.example.dev' + path));
+    }
+
+    for (const [asset, note, preview] of [
+      ['deposit_payment.html', /繳費提醒.*case_no/, /銀行代碼｜虛擬帳號/],
+      ['staff_web_profile.html', /推薦訊息.*授權參數/, /月嫂簡介與服務經歷/],
+    ] as const) {
+      fireEvent.click(liffAsset(asset));
+      expect(screen.getByText(note)).toBeInTheDocument();
+      expect(screen.getByText(preview)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: '在預覽中開啟正式 LIFF 入口' })).not.toBeInTheDocument();
+    }
   });
 
   it('LIFF 視覺頁使用後端核定的公開測試網址', async () => {

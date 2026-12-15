@@ -650,3 +650,101 @@ def test_order_information_applies_care_corrections_and_omits_retired_bonus_text
     assert facts["parking_space_provided"] is False
     assert "dietary_habits" not in issues
     assert "holiday_pricing_terms" not in issues
+
+
+class _SavedPreviewDatesCursor(_Cursor):
+    # Four actual service days in each of the first seven weeks, then two.
+    saved = tuple(
+        date(2027, 1, 25) + timedelta(weeks=week, days=day)
+        for week in range(8)
+        for day in (range(4) if week < 7 else (0, 3))
+    )
+
+    def __init__(self, *, confirmed=True, assigned=False):
+        super().__init__()
+        self.confirmed = confirmed
+        self.assigned = assigned
+
+    def execute(self, statement, params):
+        super().execute(statement, params)
+        if statement.startswith("SELECT start_date FROM orders"):
+            self.rows = [{"start_date": date(2027, 1, 24)}]
+        elif "FROM orders" in statement:
+            self.rows[0].update(
+                planned_start_date=date(2027, 1, 24),
+                planned_end_date=date(2027, 3, 22),
+                service_days=30,
+            )
+        elif "FROM confirmed_service_date_versions" in statement:
+            self.rows = [{"service_date": day} for day in self.saved] if self.confirmed else []
+        elif "FROM case_staff_assignments" in statement:
+            if self.assigned:
+                self.rows[0].update(
+                    assigned_start_date=date(2027, 1, 26), assigned_end_date=date(2027, 3, 16),
+                )
+            else:
+                self.rows = []
+
+
+def _displayed_period(sections):
+    rows = dict(row for section in sections for row in section.rows)
+    return rows.get("預計服務開始日"), rows.get("預計服務結束日")
+
+
+@pytest.mark.parametrize("audience", ["case", "candidate", "customer"])
+@pytest.mark.parametrize(("confirmed", "start", "end"), [
+    (True, "2027-01-25", "2027-03-18"),
+    (False, "2027-01-24", "2027-03-22"),
+])
+def test_order_previews_use_saved_service_days_not_stale_order_dates(audience, confirmed, start, end):
+    connection = _Connection()
+    connection.cursor_instance = _SavedPreviewDatesCursor(confirmed=confirmed)
+    repository = MySqlOrderInformationRepository(connection)
+
+    if audience == "customer":
+        customer = repository.load_customer_case_information("CASE-1")
+        assert customer is not None
+        info_one, info_two = customer.information_one, customer.information_two
+    elif audience == "case":
+        info_one = repository.preview_case_information("CASE-1", 1).line_sections
+        case_info_two = repository.preview_case_information("CASE-1", 2)
+        assert case_info_two.start_date == date.fromisoformat(start)
+        info_two = case_info_two.line_sections
+    else:
+        info_one = repository.preview_candidate_information("CASE-1", 17, 1).line_sections
+        info_two = repository.preview_candidate_information("CASE-1", 17, 2).line_sections
+
+    assert _displayed_period(info_one) == (start, end)
+    assert _displayed_period(info_two) == (None, None)
+    assert all(sql.lstrip().startswith("SELECT") for sql, _ in connection.cursor_instance.executed)
+
+
+def test_weekly_service_sheet_groups_by_calendar_week_without_using_its_end_as_service_end(monkeypatch):
+    from subsystems.scheduling import candidate_contact_pool_workflow
+
+    connection = _Connection()
+    connection.cursor_instance = _SavedPreviewDatesCursor()
+    monkeypatch.setattr(candidate_contact_pool_workflow, "get_connection", lambda: connection)
+
+    weekly = candidate_contact_pool_workflow.preview_case_information("CASE-1", 3)
+    assert weekly.start_date == date(2027, 1, 25)
+    assert weekly.send_allowed
+    assert len(weekly.line_sections[0].rows) == 8
+    assert weekly.line_sections[0].rows[-1] == (
+        "2027-03-15 ～ 2027-03-21", "每日 10 小時 · 2 天 · 共 20 小時",
+    )
+    candidate = MySqlOrderInformationRepository(connection).preview_candidate_information("CASE-1", 17, 3)
+    assert candidate.line_sections == weekly.line_sections
+
+
+def test_saved_dates_do_not_override_formal_assignment_or_explicit_candidate_period():
+    connection = _Connection()
+    connection.cursor_instance = _SavedPreviewDatesCursor(assigned=True)
+    repository = MySqlOrderInformationRepository(connection)
+    customer = repository.load_customer_case_information("CASE-1")
+    assert customer is not None
+    assert _displayed_period(customer.information_one) == ("2027-01-26", "2027-03-16")
+    candidate = repository.preview_candidate_information(
+        "CASE-1", 17, 1, service_period=(date(2027, 2, 1), date(2027, 3, 17)),
+    )
+    assert _displayed_period(candidate.line_sections) == ("2027-02-01", "2027-03-17")

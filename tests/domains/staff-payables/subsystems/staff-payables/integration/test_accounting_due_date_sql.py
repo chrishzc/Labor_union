@@ -32,16 +32,18 @@ def test_paid_evidence_covers_all_independent_sources():
         db.executescript("""
             CREATE TABLE staff_obligations (obligation_identity TEXT,status TEXT,payout_history_exists INT);
             CREATE TABLE staff_payout_obligation_links (obligation_identity TEXT);
+            CREATE TABLE historical_staff_payout_obligation_links (obligation_identity TEXT);
             CREATE TABLE historical_staff_payout_projections (obligation_identity TEXT);
             CREATE TABLE payroll_amount_controls (obligation_identity TEXT,settlement_base_ntd INT);
             INSERT INTO staff_obligations VALUES ('unpaid','open',0),('settled','settled',0),
-                ('flagged','open',1),('linked','open',0),('historical','open',0),('frozen','open',0);
+                ('flagged','open',1),('linked','open',0),('historical','open',0),('historical-link','open',0),('frozen','open',0);
             INSERT INTO staff_payout_obligation_links VALUES ('linked');
             INSERT INTO historical_staff_payout_projections VALUES ('historical');
+            INSERT INTO historical_staff_payout_obligation_links VALUES ('historical-link');
             INSERT INTO payroll_amount_controls VALUES ('frozen',123),('unpaid',NULL);
         """)
         rows = dict(db.execute(f"SELECT p.obligation_identity,{staff_payout_evidence_sql('p')} FROM staff_obligations p"))
-        assert rows == {"unpaid": 0, "settled": 1, "flagged": 1, "linked": 1, "historical": 1, "frozen": 1}
+        assert rows == {"unpaid": 0, "settled": 1, "flagged": 1, "linked": 1, "historical": 1, "historical-link": 1, "frozen": 1}
 
 
 
@@ -72,13 +74,15 @@ def test_unpaid_installment_operations_preserve_historical_payout_evidence():
         db.row_factory = sqlite3.Row
         db.executescript("""
             CREATE TABLE staff_obligations (obligation_identity TEXT, status TEXT, payout_history_exists INT, obligation_kind TEXT);
-            CREATE TABLE payroll_amount_controls (obligation_identity TEXT, settlement_base_ntd INT);
+            CREATE TABLE payroll_amount_controls (obligation_identity TEXT, settlement_base_ntd INT, amount_mode TEXT);
             CREATE TABLE staff_payout_obligation_links (obligation_identity TEXT);
             CREATE TABLE historical_staff_payout_obligation_links (obligation_identity TEXT);
             CREATE TABLE historical_staff_payout_projections (obligation_identity TEXT);
             CREATE TABLE staff_obligation_installments (obligation_identity TEXT, funding_kind TEXT, amount_ntd INT, due_date DATE);
             INSERT INTO staff_obligations VALUES ('linked','open',0,'service_pay'),
-                ('projected','open',0,'service_pay'),('unpaid','open',0,'service_pay');
+                ('projected','open',0,'service_pay'),('unpaid','open',0,'service_pay'),
+                ('manual','open',0,'service_pay');
+            INSERT INTO payroll_amount_controls VALUES ('manual',NULL,'manual');
             INSERT INTO historical_staff_payout_obligation_links VALUES ('linked');
             INSERT INTO historical_staff_payout_projections VALUES ('projected');
             INSERT INTO staff_obligation_installments
@@ -91,7 +95,8 @@ def test_unpaid_installment_operations_preserve_historical_payout_evidence():
                 self.result = db.execute(sql.removesuffix(" FOR UPDATE").replace("%s", "?"), args)
 
             def fetchone(self):
-                return self.result.fetchone()
+                row = self.result.fetchone()
+                return None if row is None else dict(row)
 
             def fetchall(self):
                 return self.result.fetchall()
@@ -99,10 +104,12 @@ def test_unpaid_installment_operations_preserve_historical_payout_evidence():
         for identity in ("linked", "projected"):
             assert not is_unpaid_client_only_installment(Cursor(), identity, 5000, for_update=True)
             assert not sync_unpaid_installments_for_amount(Cursor(), identity, 5000, 5100)
+        assert not sync_unpaid_installments_for_amount(Cursor(), "manual", 5000, 5100)
+        assert sync_unpaid_installments_for_amount(Cursor(), "manual", 5000, 5100, allow_manual=True)
         assert is_unpaid_client_only_installment(Cursor(), "unpaid", 5000, for_update=True)
         assert sync_unpaid_installments_for_amount(Cursor(), "unpaid", 5000, 5100)
         assert dict(db.execute("SELECT obligation_identity,amount_ntd FROM staff_obligation_installments")) == {
-            "linked": 5000, "projected": 5000, "unpaid": 5100,
+            "linked": 5000, "projected": 5000, "unpaid": 5100, "manual": 5100,
         }
 
 

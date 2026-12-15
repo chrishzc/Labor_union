@@ -33,6 +33,7 @@ class SubsidyHandoffFacts:
     customer_evidence_ambiguous: bool = False
     corrected_split_self_pay_ntd: int | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    unallocated_service_funding: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,8 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         staff_reason = client_reason = '正式補助金額與案件總額矛盾，請由原帳務流程核對。'
     elif facts.funding_conflict:
         staff_reason = client_reason = '正式客戶計價與月嫂應收來源互相矛盾，請由原帳務流程核對。'
+    elif facts.unallocated_service_funding and cash_reconciled:
+        staff_reason = client_reason = '服務差額尚未分配，正式補助金額不變；請核對是否為國定假日加給。'
     elif facts.full_subsidy_order and (facts.customer_amount_ntd != 0 or not cash_reconciled or facts.subsidy_ntd != facts.total_ntd):
         staff_reason = client_reason = '免自備正式來源與既有客戶款項矛盾，保留原證據並待確認。'
     elif scheme == 'split':

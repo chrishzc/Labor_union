@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify and upload an encrypted local backup to GCS, without overwrite or read access."""
+"""Upload or retrieve a verified encrypted backup without overwriting data."""
 
 import argparse
 import base64
@@ -121,23 +121,135 @@ def run(args, *, backup=None, connect=http.client.HTTPSConnection):
         return upload(snapshot, args.bucket, f"{args.prefix}/{args.archive}", token, connect)
 
 
+def verified_receipt(backend, path, bucket, prefix):
+    with backend["readonly"](path) as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+                "upload receipt must be owned and not writable by others")
+        raw = stream.read(MAX_RESPONSE + 1)
+    require(len(raw) <= MAX_RESPONSE, "oversized upload receipt")
+    try:
+        receipt = json.loads(raw)
+    except (UnicodeError, ValueError):
+        raise UploadError("invalid upload receipt") from None
+    require(isinstance(receipt, dict) and receipt.get("status") == "verified_upload"
+            and receipt.get("bucket") == bucket, "receipt does not match the configured bucket")
+    name = receipt.get("object")
+    require(isinstance(name, str) and name.startswith(prefix + "/"), "receipt does not match the configured prefix")
+    archive = name[len(prefix) + 1:]
+    require(backend["BACKUP_NAME"].fullmatch(archive), "invalid archive name in receipt")
+    generation, size, digest = receipt.get("generation"), receipt.get("bytes"), receipt.get("local_sha256")
+    require(isinstance(generation, str) and re.fullmatch(r"[1-9][0-9]{0,19}", generation)
+            and type(size) is int and size > 0
+            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+            "invalid generation, length or SHA-256 in receipt")
+    return archive, name, generation, size, digest
+
+
+def fetch_media(bucket, name, generation, size, digest, token, target, connect):
+    query = urlencode({"alt": "media", "generation": generation, "ifGenerationMatch": generation})
+    endpoint = f"/storage/v1/b/{quote(bucket, safe='')}/o/{quote(name, safe='')}?{query}"
+    connection = connect(HOST, 443, timeout=120)
+    try:
+        connection.request("GET", endpoint, headers={
+            "Authorization": "Bearer " + token, "Accept-Encoding": "identity",
+        })
+        response = connection.getresponse()
+        require(response.status == 200, f"GCS returned HTTP {response.status}; download not verified")
+        hasher = hashlib.sha256()
+        remaining = size
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as staged:
+            while remaining:
+                data = response.read(min(remaining, 1024 * 1024))
+                require(data and len(data) <= remaining, "backup length differs from receipt")
+                staged.write(data)
+                hasher.update(data)
+                remaining -= len(data)
+            require(not response.read(1), "backup length differs from receipt")
+            require(hasher.hexdigest() == digest, "backup checksum differs from receipt")
+            staged.flush()
+            os.fsync(staged.fileno())
+    finally:
+        connection.close()
+
+
+def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection):
+    """Retrieve exactly the generation in the receipt. Verify before making it visible."""
+    backend = backup if backup is not None else load_backup()
+    require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
+    require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
+    root = backend["checked_path"](args.root, directory=True)
+    info = root.stat()
+    require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+            "backup root must be an owned 0700 directory")
+    archive, name, generation, size, digest = verified_receipt(backend, args.fetch_receipt, args.bucket, args.prefix)
+    destination = root / archive
+    require(not destination.exists() and not destination.is_symlink(), "local backup already exists; never overwritten")
+    require(size <= shutil.disk_usage(root).free // 2, "insufficient disk space to download and verify the backup")
+    key = backend["read_key"](args.key_file)
+    token = read_token(backend, args.token_file)
+    with tempfile.TemporaryDirectory(prefix=".fetch-", dir=root) as work:
+        snapshot = Path(work) / archive
+        fetch_media(args.bucket, name, generation, size, digest, token, snapshot, connect)
+        try:
+            backend["verify"](snapshot, key)
+        except Exception:
+            raise UploadError("local encrypted backup verification failed; nothing published") from None
+        try:
+            os.link(snapshot, destination, follow_symlinks=False)
+        except FileExistsError:
+            raise UploadError("local backup already exists; never overwritten") from None
+    return {"status": "verified_download", "archive": archive, "generation": generation,
+            "local_sha256": digest, "restored": False}
+
+
+def remote_settings(path, bucket, prefix, backend):
+    if path is None:
+        require(bool(bucket), "a GCS bucket or remote config is required")
+        return bucket, "union-encrypted" if prefix is None else prefix
+    require(bucket is None and prefix is None, "remote config cannot be combined with bucket or prefix arguments")
+    with backend["readonly"](path) as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+                "remote config must be owned and not writable by others")
+        raw = stream.read(4097)
+    require(len(raw) <= 4096, "oversized remote config")
+    try:
+        values = json.loads(raw)
+    except (UnicodeError, ValueError):
+        raise UploadError("invalid remote config") from None
+    require(isinstance(values, dict) and values.keys() == {"bucket", "prefix"}
+            and isinstance(values["bucket"], str) and BUCKET.fullmatch(values["bucket"])
+            and isinstance(values["prefix"], str) and PREFIX.fullmatch(values["prefix"]),
+            "remote config only accepts a GCS bucket and object prefix")
+    return values["bucket"], values["prefix"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", help="encrypted archive basename")
+    parser.add_argument("archive", nargs="?", help="encrypted archive basename for upload")
+    parser.add_argument("--fetch-receipt", type=Path, help="verified upload receipt for an exact GCS generation")
     parser.add_argument("--root", type=Path, default=Path("/var/lib/union/backups"))
     parser.add_argument("--key-file", type=Path, default=Path("/etc/union/secrets/backup-passphrase"))
-    parser.add_argument("--bucket", required=True)
-    parser.add_argument("--prefix", default="union-encrypted")
+    parser.add_argument("--bucket")
+    parser.add_argument("--prefix")
+    parser.add_argument("--remote-config", type=Path, help="owned JSON with only bucket and prefix")
     parser.add_argument("--token-file", type=Path, required=True, help="owned 0600 short-lived OAuth access token file")
     args = parser.parse_args()
+    mode = "download" if args.fetch_receipt else "upload"
     try:
-        print(json.dumps(run(args)))
+        require(bool(args.archive) != bool(args.fetch_receipt), "provide exactly one upload archive or fetch receipt")
+        backend = load_backup()
+        args.bucket, args.prefix = remote_settings(args.remote_config, args.bucket, args.prefix, backend)
+        result = run_fetch(args, backup=backend) if args.fetch_receipt else run(args, backup=backend)
+        print(json.dumps(result))
         return 0
     except UploadError as error:
-        print(f"upload stopped: {error}", file=sys.stderr)
+        print(f"{mode} stopped: {error}", file=sys.stderr)
     except Exception:
         # Do not emit transport traces, provider response bodies, or credential values.
-        print("upload stopped: local verification or transport failed; no verified receipt", file=sys.stderr)
+        print(f"{mode} stopped: local verification or transport failed; no verified receipt", file=sys.stderr)
     return 1
 
 

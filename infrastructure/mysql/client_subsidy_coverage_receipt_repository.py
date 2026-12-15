@@ -75,18 +75,18 @@ class CoverageReceiptLineage:
 class CoverageReceiptPayload:
     case_no: str
     payout_allocation_id: int
-    government_period_receipt_id: int
     targets: tuple[CoverageReceiptTarget, ...]
     actor: str
     reason: str
     reversal: CoverageReceiptReversal | None = None
     lineage: CoverageReceiptLineage | None = None
+    government_period_receipt_id: int | None = None
 
     def __post_init__(self) -> None:
         if not (
             _text(self.case_no, 50)
             and _positive_bigint(self.payout_allocation_id)
-            and _positive_bigint(self.government_period_receipt_id)
+            and (self.government_period_receipt_id is None or _positive_bigint(self.government_period_receipt_id))
             and _text(self.actor, 100)
             and isinstance(self.reason, str)
             and len(self.reason) <= 500
@@ -150,9 +150,11 @@ def _snapshot_version(payload: CoverageReceiptPayload) -> int:
     return 3 if payload.lineage.general_refund_ledger_id is not None else 2
 
 
-def _snapshot(payload: CoverageReceiptPayload) -> str:
+def _snapshot(payload: CoverageReceiptPayload, *, omit_absent_government_receipt: bool = False) -> str:
     operation = "reverse" if payload.reversal else "apply"
     data = asdict(payload)
+    if omit_absent_government_receipt and payload.government_period_receipt_id is None:
+        del data["government_period_receipt_id"]
     version = _snapshot_version(payload)
     # Preserve the immutable bytes/fingerprints of preceding versions.
     if version == 1:
@@ -416,6 +418,7 @@ def _decode(row: dict[str, Any], case_no: str) -> StoredCoverageReceipt:
             lineage["customer_receipt_ids"] = tuple(lineage["customer_receipt_ids"])
             lineage["target_proofs"] = tuple(CoverageTargetProof(**p) for p in lineage["target_proofs"])
             snapshot["lineage"] = CoverageReceiptLineage(**lineage)
+        government_receipt_omitted = "government_period_receipt_id" not in snapshot
         payload = CoverageReceiptPayload(**snapshot)
         operation_expected = "reverse" if payload.reversal else "apply"
         version = _snapshot_version(payload)
@@ -423,7 +426,9 @@ def _decode(row: dict[str, Any], case_no: str) -> StoredCoverageReceipt:
         if (row["case_no"] != case_no or payload.case_no != case_no
                 or row["idempotency_key"] != key
                 or operation != f"subsidy_coverage_{operation_expected}.v{version}"
-                or row["command_fingerprint"] != _fingerprint(_snapshot(payload))):
+                or row["command_fingerprint"] != _fingerprint(_snapshot(
+                    payload, omit_absent_government_receipt=government_receipt_omitted,
+                ))):
             raise ValueError
         return StoredCoverageReceipt(row["id"], key, row["resulting_account_version"], payload)
     except (KeyError, TypeError, ValueError) as exc:

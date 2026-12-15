@@ -3,7 +3,7 @@ import { notifyCaseAccountingChanged } from '../shared/case_accounting_changes';
 import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
 import { transport } from '../shared/transport';
-import type { ApiHttpError } from '../shared/typed_errors';
+import { ApiHttpError } from '../shared/typed_errors';
 import { FullSubsidyCashSettlementSchema } from './full_subsidy_cash_settlement';
 
 const money = z.number().int().positive();
@@ -98,8 +98,8 @@ export function pricingTermsError(terms: PricingTerms): string {
   return '';
 }
 
-export function pricingRequestError(error: ApiHttpError, fallback: string): string {
-  switch (error.code) {
+function pricingErrorLabel(code: string): string | undefined {
+  switch (code) {
     case 'case_pricing_stale':
     case 'pricing_write_conflict': return '計價資料已變更，請重新查詢後再儲存。';
     case 'case_pricing_identity_not_confirmed': return '本案補助身分待確認，請至客戶資料核對。';
@@ -107,6 +107,19 @@ export function pricingRequestError(error: ApiHttpError, fallback: string): stri
     case 'case_pricing_birth_source_ambiguous': return '本案胎數資料不一致，請至客戶資料核對正式胎數。';
     case 'case_pricing_service_facts_required': return '本案缺少可計價的服務資料，請先核對服務條件與已確認服務日期或歷史服務時數。';
     case 'case_pricing_payroll_snapshot_required': return '本案缺少月嫂給付資料，請先核對案件的月嫂與薪資資料。';
+    case 'payroll_rate_policy_not_found': return '本案指派缺少可用的月嫂薪資費率快照或對應費率政策，請核對指派費率與計價政策。';
+    case 'payroll_bootstrap_required': return '本案尚未建立正式月嫂薪資帳務，請先核對帳務初始化狀態。';
+    case 'payroll_case_policy_bootstrap_required': return '本案尚未綁定正式月嫂薪資費率政策，請核對案件費率來源。';
+    case 'payroll_case_account_missing': return '找不到本案的正式月嫂薪資帳務，請至案件帳務核對。';
+    case 'payroll_scheduling_aggregate_missing': return '本案缺少正式排班資料，請先核對已確認的排班。';
+    case 'payroll_effective_generation_missing': return '本案沒有生效的排班版本，請核對目前有效的班表。';
+    case 'payroll_rate_snapshot_mismatch': return '本案月嫂費率快照與正式指派不一致，請核對指派與費率來源。';
+    case 'case_pricing_rate_authority_invalid': return '本案計價費率來源無法確認，請核對已綁定的費率政策或人工計價紀錄。';
+    case 'historical_client_payment_terms_missing': return '本案缺少歷史客戶付款條件，請核對原期款與正式付款資料。';
+    case 'order_terms_start_date_required': return '本案缺少服務開始日，請先核對正式服務條件。';
+    case 'order_terms_service_days_required': return '本案缺少可確認的服務天數，請先核對正式服務條件。';
+    case 'pricing_schema_not_initialized': return '計價資料尚未初始化，請聯絡系統管理員。';
+    case 'pricing_storage_unavailable': return '計價資料暫時無法讀取，請稍後重試。';
     case 'client_finance_bootstrap_required': return '本案尚未建立正式帳務資料，請先核對帳務初始化狀態。';
     case 'case_pricing_override_missing': return '找不到本案綁定的人工計價設定，請核對既有帳務資料。';
     case 'case_pricing_bound_policy_missing': return '找不到本案綁定的計價政策版本，請核對案件及政策版本。';
@@ -120,8 +133,20 @@ export function pricingRequestError(error: ApiHttpError, fallback: string): stri
     case 'historical_pricing_amount_conflict': return '本次計價差額無法套用至原始金額，請核對歷史收付款與退款資料。';
     case 'pricing_covered_rates_must_match': return '補助範圍內的客戶時薪與月嫂時薪必須相等，才能向政府報帳。';
     case 'pricing_covered_rate_must_be_positive': return '有補助時數時，補助內時薪必須為正整數。';
-    default: return error.status === 403 ? '目前帳號無權執行個案計價調整。' : fallback;
+    default: return undefined;
   }
+}
+
+export function pricingRequestError(error: ApiHttpError, fallback: string): string {
+  return pricingErrorLabel(error.code) ?? (error.status === 403 ? '目前帳號無權執行個案計價調整。' : fallback);
+}
+
+export function casePricingReadError(error: unknown): string {
+  const fallback = '目前無法取得本案計價資料，請重新查詢。';
+  if (!(error instanceof ApiHttpError)) return fallback;
+  if (error.status === 401) return '登入已失效，請重新登入後查詢計價資料。';
+  if (error.status === 403) return '目前帳號無權查閱本案計價資料。';
+  return pricingRequestError(error, fallback);
 }
 
 export function historicalPendingLabel(code: string): string {
@@ -149,7 +174,7 @@ export function historicalPendingLabel(code: string): string {
     historical_pricing_amount_conflict: '差額與原款項金額不相容，請核對原帳。',
   };
   const [reason, ...source] = code.split(':');
-  return `${labels[reason ?? ''] ?? '原帳或服務量證據不足，請至同案歷史帳務查核。'}${source.length ? ` 來源 ${source.join(':')}` : ''}`;
+  return `${labels[reason ?? ''] ?? pricingErrorLabel(reason ?? '') ?? '原帳或服務量證據不足，請至同案歷史帳務查核。'}${source.length ? ` 來源 ${source.join(':')}` : ''}`;
 }
 
 function options(key?: string) {
@@ -162,10 +187,61 @@ function decode<T>(schema: z.ZodType<T>, value: unknown): T {
   return decodePayload(z.strictObject({ success: z.literal(true), message: z.string(), data: schema, error: z.string().nullable().optional() }), value).data;
 }
 const root = '/api/v1/accounting-pricing';
+const adjustmentFingerprint = z.string().regex(/^[0-9a-f]{64}$/);
+const adjustmentRow = {
+  obligation_identity: z.string().min(1),
+  before_ntd: amount,
+  after_ntd: amount,
+  paid_ntd: amount,
+  remaining_before_ntd: amount.nullable(),
+  remaining_after_ntd: amount.nullable(),
+};
+export const UnsettledClientAdjustmentRowSchema = z.strictObject({
+  ...adjustmentRow,
+  payment_stage: z.string().min(1),
+  action: z.enum(['unchanged', 'adjust_unpaid', 'protected']).optional(),
+});
+const adjustmentAmounts = {
+  client_rows: z.array(UnsettledClientAdjustmentRowSchema),
+  payroll_rows: z.array(z.strictObject({
+    ...adjustmentRow,
+    staff_id: z.number().int().positive(),
+    after_ntd: amount.nullable(),
+    assignment_id: z.number().int().positive().nullable().optional(),
+    service_days: z.number().nonnegative().nullable().optional(),
+    service_hours: z.number().nonnegative().nullable().optional(),
+    delta_ntd: z.number().int().nullable().optional(),
+    action: z.enum(['unchanged', 'adjust_unpaid', 'create_missing', 'protected']).optional(),
+  })),
+
+  reason_code: z.string().nullable(),
+  client_before_ntd: amount.nullable(),
+  client_after_ntd: amount.nullable(),
+  payroll_before_ntd: amount.nullable(),
+  payroll_after_ntd: amount.nullable(),
+  client_paid_ntd: amount.nullable(),
+  payroll_paid_ntd: amount.nullable(),
+};
+const unsettledAdjustment = z.discriminatedUnion('status', [
+  z.strictObject({ ...adjustmentAmounts, status: z.literal('ready'), preview_fingerprint: adjustmentFingerprint }),
+  z.strictObject({ ...adjustmentAmounts, status: z.enum(['blocked', 'not_needed']), preview_fingerprint: z.null() }),
+]);
+export type UnsettledAdjustment = z.infer<typeof unsettledAdjustment>;
+const adjustmentPath = (caseNo: string) => `${root}/cases/${encodeURIComponent(caseNo)}/unsettled-adjustment`;
 export const accountingPricingClient = {
   async catalog() { return decode(catalog, await transport.get(root, options())); },
   async savePolicy(policy: PricingPolicy, expectedRevision: number, reason: string, key: string) {
     return decode(receipt, await transport.post(`${root}/policies`, { policy: PricingPolicySchema.parse(policy), expected_revision: expectedRevision, reason }, options(key)));
+  },
+  async unsettledAdjustment(caseNo: string, signal?: AbortSignal) {
+    return decode(unsettledAdjustment, await transport.get(adjustmentPath(caseNo), { ...options(), signal }));
+  },
+  async applyUnsettledAdjustment(caseNo: string, previewFingerprint: string, reason: string, key: string) {
+    const result = decode(unsettledAdjustment, await transport.post(`${adjustmentPath(caseNo)}/apply`, {
+      preview_fingerprint: adjustmentFingerprint.parse(previewFingerprint), reason,
+    }, options(key)));
+    notifyCaseAccountingChanged(caseNo);
+    return result;
   },
   async queryCase(caseNo: string) { return decode(caseView, await transport.get(`${root}/cases/${encodeURIComponent(caseNo)}`, options())); },
   async previewCase(caseNo: string, terms: PricingTerms, expectedRevision: number) {

@@ -15,8 +15,9 @@ from domains.client_finance.obligation_balance_projection import (
     BalanceReconciliationNeeded, ObligationBalance, ObligationBalanceFacts, ReconciliationReason,
 )
 from domains.finance_import.statement_archive import CaseArrangement, CaseSubsidyPlan, ReconciledSubsidyEvidence
+from domains.client_finance.obligation_balance_projection import effective_obligation_nominal_ntd
 from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState, build_accounting_workspace
-from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL, valid_allocation_entry_sql
 from infrastructure.mysql.client_payments_query_repository import ClientCoverageReconciliationRequired, query_case_payment_terms
 from infrastructure.mysql.client_subsidy_obligation_writer import query_subsidy_coverage_pending_reason
 from infrastructure.mysql.client_subsidy_coverage_receipt_repository import MySqlClientSubsidyCoverageReceipts
@@ -28,7 +29,16 @@ from infrastructure.mysql.staff_payable_correction_sql import effective_staff_ob
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem, ClientCasePaymentTerms
 from subsystems.finance_import.accounting_workspace import HistoricalAccountingMarker
-from subsystems.finance_import.case_list_accounting import CaseCollectionAccounting, historical_obligations_mismatch, resolve_case_collection
+from infrastructure.mysql.staff_case_settlement_repository import (
+    query_staff_case_settlement,
+    query_staff_case_settlement_batch,
+)
+from subsystems.finance_import.case_list_accounting import (
+    CaseCollectionAccounting,
+    apply_case_review_blockers,
+    historical_obligations_mismatch,
+    resolve_case_collection,
+)
 from subsystems.finance_import.case_list_query import CaseListAccounting, CaseListSource
 
 
@@ -79,6 +89,7 @@ class _Recovery(BaseModel):
 class _StaffTotal(BaseModel):
     total_ntd: int | None
     missing_projection: int
+    has_subsidy_installments: bool = False
 
 
 class _Party(BaseModel):
@@ -100,13 +111,12 @@ class _EvidenceEntry(BaseModel):
 
 class _StaffEvidence(BaseModel):
     finance_import_row_id: int
+    allocated_amount_ntd: int | None = None
+    has_subsidy_installment: bool = True
+    reconciliation_status: str | None = None
 
 
-_ALLOCATION_KINDS = f"""(
-    l.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance') OR
-    (l.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL})
-     AND base.entry_type IN ('receipt','refund','subsidy_return','subsidy_advance'))
-)"""
+_ALLOCATION_KINDS = valid_allocation_entry_sql("l", "base")
 
 
 _CLIENT_OBLIGATIONS_SQL = (
@@ -188,7 +198,9 @@ _UNALLOCATED_CASH_SQL = (
 _STAFF_TOTAL_SQL = (
     "SELECT {group_case}SUM({amount}) AS total_ntd,COALESCE(SUM(p.net_paid_ntd IS NULL AND EXISTS("
     "SELECT 1 FROM staff_payout_obligation_links link JOIN staff_payout_events event ON event.id=link.payout_event_id "
-    "WHERE link.obligation_identity=o.obligation_identity)),0) AS missing_projection "
+    "WHERE link.obligation_identity=o.obligation_identity)),0) AS missing_projection,"
+    "COALESCE(MAX(EXISTS(SELECT 1 FROM staff_obligation_installments i "
+    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy' AND i.amount_ntd>0)),0) AS has_subsidy_installments "
     "FROM staff_obligations o JOIN staff s ON s.id=o.staff_id "
     "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
     "WHERE o.case_no{case_filter} AND o.direction='payable_to_staff' AND o.status<>'cancelled' AND {selectable}{group_by}"
@@ -230,13 +242,15 @@ _LEDGER_EVIDENCE_SQL = (
 )
 
 _STAFF_EVIDENCE_SQL = (
-    "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id FROM staff_obligations o "
+    "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id,l.id AS allocation_id,l.allocated_amount_ntd,"
+    "b.reconciliation_status, EXISTS (SELECT 1 FROM staff_obligation_installments i "
+    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') AS has_subsidy_installment "
+    "FROM staff_obligations o "
     "JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
     "JOIN staff_payout_events e ON e.id=l.payout_event_id AND e.staff_id=o.staff_id "
     "JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
     "WHERE o.case_no{case_filter} AND e.event_type='payout' AND b.format_id='taishin' AND b.direction='outgoing' "
-    "AND COALESCE(b.summary,'')<>'人工補登' AND EXISTS(SELECT 1 FROM staff_obligation_installments i "
-    "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') "
+    "AND COALESCE(b.summary,'')<>'人工補登' "
     "AND NOT EXISTS(SELECT 1 FROM staff_payout_events r WHERE r.reversal_of_event_id=e.id "
     "AND r.event_type IN ('return','reversal')) ORDER BY e.id"
 )
@@ -308,9 +322,11 @@ def _assemble_client_items(
     covered = {item.facts.identity: item for item in balances if not item.subsidy_coverage.is_zero}
     items: list[ClientAccountingItem] = []
     for row in rows:
-        expected = row.amount_due_ntd + row.allocated_ntd + row.recognized_ntd
-        if row.status == "settled":
-            expected = max(expected, row.after_amount_ntd)
+        expected = effective_obligation_nominal_ntd(
+            remaining_ntd=row.amount_due_ntd, allocated_cash_ntd=row.allocated_ntd,
+            noncash_ntd=row.recognized_ntd, last_event_amount_ntd=row.after_amount_ntd,
+            settled=row.status == "settled",
+        )
         coverage = covered.get(row.obligation_identity)
         if coverage is not None:
             if coverage.due.amount != row.amount_due_ntd or coverage.settled != (row.status == "settled"):
@@ -357,7 +373,7 @@ def _has_client_cash(connection: _CursorConnection, case_no: str) -> bool:
         return cursor.fetchone() is not None
 
 
-def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int | None, str | None]:
+def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int | None, str | None, bool]:
     amount = effective_staff_obligation_amount("o")
     selectable = selectable_staff_obligation("o")
     with connection.cursor() as cursor:
@@ -380,13 +396,13 @@ def _query_staff_total(connection: _CursorConnection, case_no: str) -> tuple[int
 
 def _assemble_staff_total(
     aggregate: _StaffTotal, overages: tuple[_Amount, ...], parties: tuple[str, ...],
-) -> tuple[int | None, str | None]:
+) -> tuple[int | None, str | None, bool]:
     if aggregate.missing_projection:
         raise ValueError("staff_payment_projection_missing")
     total = aggregate.total_ntd
     if overages:
         total = (total or 0) + sum(item.amount_ntd for item in overages)
-    return total, "、".join(dict.fromkeys(parties)) or None
+    return total, "、".join(dict.fromkeys(parties)) or None, aggregate.has_subsidy_installments
 
 
 def _query_evidence(connection: _CursorConnection, case_no: str) -> ReconciledSubsidyEvidence:
@@ -440,12 +456,15 @@ def _assemble_evidence(
     government_received: bool, cross_case: bool,
 ) -> ReconciledSubsidyEvidence:
     receipts = tuple((f"client:{row.id}", row.net_ntd) for row in ledger if row.entry_type == "receipt" and row.net_ntd > 0)
-    payouts = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in staff))
+    payouts = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in staff if row.has_subsidy_installment))
     refunds = tuple(dict.fromkeys(f"bank:{row.finance_import_row_id}" for row in ledger if row.entry_type in {"subsidy_return", "subsidy_advance"}
         and row.finance_import_row_id is not None and row.net_ntd > 0))
     ambiguous = any(row.net_ntd < 0 or (row.net_ntd > 0 and row.entry_type == "receipt"
                     and row.finance_import_row_id is not None and row.direction != "incoming") for row in ledger)
-    return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous or cross_case)
+    allocated = tuple(row.allocated_amount_ntd for row in staff if row.reconciliation_status != "excluded")
+    paid = (sum(amount for amount in allocated if amount is not None)
+            if allocated and all(amount is not None and amount > 0 for amount in allocated) else None)
+    return ReconciledSubsidyEvidence(receipts, payouts, refunds, government_received, ambiguous or cross_case, paid)
 
 
 def _has_other_bank_case(connection: _CursorConnection, case_no: str, bank_ids: tuple[int, ...]) -> bool:
@@ -496,7 +515,7 @@ def _has_cancellation_settlement(connection: _CursorConnection, case_no: str) ->
 def query_case_list_accounting(connection: _CursorConnection, case_no: str, order_status: str) -> CaseListSource:
     """Read the list facts within the caller's read-only snapshot."""
     client_items = _query_client_items(connection, case_no)
-    staff_total, parties = _query_staff_total(connection, case_no)
+    staff_total, parties, has_staff_subsidy_installments = _query_staff_total(connection, case_no)
     state = MySqlAccountingWorkspaceState(connection)
     terms = query_case_payment_terms(connection, case_no)
     plan = state.subsidy_plan(case_no)
@@ -509,6 +528,8 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
         gross_total=gross_total,
         evidence=_query_evidence(connection, case_no),
         arrangement=state.arrangement(case_no), plan=plan,
+        has_staff_subsidy_installments=has_staff_subsidy_installments,
+        staff_settlement=query_staff_case_settlement(connection, case_no),
     )
     projection = _CaseListProjection(client_items, staff_total, parties, terms, gross_total, collection)
     mismatch = projection.historical_mismatch() and not _has_cancellation_settlement(connection, case_no)
@@ -579,12 +600,13 @@ class _CaseListProjection:
         marker: HistoricalAccountingMarker | None, root_balances_cleared: bool,
         *, read_errors: tuple[str, ...] = (),
     ) -> CaseListSource:
-        collection = self.collection
-        pending = [*collection.pending_reasons, *read_errors]
+        review = list(read_errors)
         if historical_mismatch:
-            pending.append("historical_client_obligations_total_mismatch")
+            review.append("historical_client_obligations_total_mismatch")
         if coverage_reason is not None:
-            pending.append(coverage_reason)
+            review.append(coverage_reason)
+        collection = apply_case_review_blockers(self.collection, tuple(review), root_closed=root_balances_cleared)
+        pending = [*collection.pending_reasons, *review]
         return CaseListSource(
             CaseListAccounting(
                 total, collection.collection_progress, collection.ongoing_completed,
@@ -596,6 +618,8 @@ class _CaseListProjection:
                 estimate_stage=estimate_stage,
                 historical_marked=root_balances_cleared,
                 historical_marker_reason=marker.reason if marker is not None else None,
+                ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
+                customer_collection_and_plan_complete=collection.customer_collection_and_plan_complete,
             ),
             self.parties, accounting_read_failed=bool(read_errors),
             customer_collection=collection.customer_collection,
@@ -743,6 +767,7 @@ def _query_case_list_chunk(
     workspace = state.case_list_plan_arrangement_batch(case_nos)
     markers = state.case_list_markers_batch(case_nos)
     subsidies = query_case_subsidy_amount_batch(connection, case_nos)
+    staff_settlement = query_staff_case_settlement_batch(connection, case_nos)
     pricing_facts = load_case_list_pricing_facts(connection, case_nos)
     pricing = query_case_pricing_total_batch(connection, case_nos, preloaded=pricing_facts)
     terms = query_case_payment_terms_batch(connection, case_nos, preloaded=pricing_facts)
@@ -767,7 +792,7 @@ def _query_case_list_chunk(
                 project_case_obligation_balances(case_no, _balance_facts(case_no, obligation_rows), receipts[case_no]),
             )
             step = "case_list_staff_payables_unavailable"
-            staff_total, staff_names = _assemble_staff_total(
+            staff_total, staff_names, has_staff_subsidy_installments = _assemble_staff_total(
                 _StaffTotal.model_validate(totals[case_no][0]) if totals[case_no] else _StaffTotal(
                     total_ntd=None, missing_projection=0,
                 ),
@@ -793,6 +818,8 @@ def _query_case_list_chunk(
                 items, case_terms, has_client_cash=case_no in cash, staff_total=staff_total,
                 subsidy=subsidy, gross_total=gross_total, evidence=evidence, arrangement=arrangement, plan=plan,
                 subsidy_amount_manual=subsidy_detail.manually_controlled,
+                has_staff_subsidy_installments=has_staff_subsidy_installments,
+                staff_settlement=staff_settlement[case_no],
             )
             projection = _CaseListProjection(items, staff_total, staff_names, case_terms, gross_total, collection)
             if projection.historical_mismatch():

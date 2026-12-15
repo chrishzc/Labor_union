@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LineConfigurationQueryClient } from '../../../../../../api/line_configuration/line_configuration_query_client';
 import type { LineIdentityClient } from '../../../../../../api/line_identity/line_identity_client';
 import type { LineRichMenuDraftClient } from '../../../../../../api/line_rich_menu_draft/line_rich_menu_draft_client';
-import { LineManagementPage } from '../../../../../../pages/LineManagementPage';
+import { LineManagementPage, resolveRichMenuUri } from '../../../../../../pages/LineManagementPage';
 import {
   BINDING_PAGE_FIXTURE,
   BOUND_IDENTITY_FIXTURE,
@@ -24,6 +24,17 @@ type IdentityQuery = Pick<LineIdentityClient, 'listBindings' | 'getBinding'>;
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Rich Menu 本機互動預覽', () => {
+  it('將更新個人資料與排班審核解析成各自的正式本機入口', () => {
+    expect(resolveRichMenuUri('?target=staff_profile_update')).toBe('/line-staff-profile-update');
+    expect(resolveRichMenuUri('?target=scheduling_review')).toBe('/line-mobile-admin?target=scheduling_review');
+  });
+  it.each(['staff_entry', 'staff_verification'])('將訪客選單 %s 解析至新／舊月嫂分流入口', target => {
+    expect(resolveRichMenuUri(`?target=${target}`)).toBe('/line-staff-gateway');
+  });
+  it.each(['direct=1', 'flow_id=example', 'purpose=staff_verification'])('保留指定的身分綁定入口 %s', context => {
+    const query = `?target=staff_verification&${context}`;
+    expect(resolveRichMenuUri(query)).toBe(`/line-identity${query}`);
+  });
   it('即時投影外觀與 typed message，取消還原，且維持零 mutation', async () => {
     const fetchSpy = vi.fn().mockRejectedValue(new Error('unexpected network'));
     vi.stubGlobal('fetch', fetchSpy);

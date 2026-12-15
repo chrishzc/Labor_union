@@ -425,7 +425,7 @@ describe('Finance import preview and replay boundary', () => {
     window.history.replaceState(null, '', '#finance?tab=finance-import');
     render(<FinancePage />);
     await importWorkbook();
-    await screen.findByText(/早於本筆正式到期日/);
+    await screen.findByText(/出款日在正式預計退款月份之前/);
     expect(applyRequests).toHaveLength(0);
   });
 

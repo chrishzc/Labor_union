@@ -200,7 +200,7 @@ def test_gateway_and_mobile_admin_use_canonical_liff_config_without_url_identity
 
 
 @pytest.mark.parametrize(("path", "shell"), [
-    ("/line-identity?target=staff_verification", "#form"),
+    ("/line-identity?target=staff_verification&direct=1", "#form"),
     ("/line-mobile-admin", "#authLoading"),
     ("/line-deposit-payment?case_no=synthetic", "#status"),
     ("/line-staff-orders", "#keyword"),
@@ -313,7 +313,13 @@ def test_liff_targets_route_to_existing_pages() -> None:
     )[0]
 
     assert "staff_leave_apply: '/line-identity?target=staff_leave_apply'" not in gateway
-    assert "non_citizen_registration: '/line-non-citizen-registration'" in gateway
+    for target, path in (
+        ("non_citizen_registration", "/line-non-citizen-registration"),
+        ("staff_entry", "/line-staff-gateway"),
+        ("staff_application", "/line-staff-application"),
+    ):
+        assert f"{target}: '{path}'" in gateway
+        assert f'{target}: "{path}"' in standalone_route
     assert 'id="register-non-citizen"' in identity
     assert 'location.assign("/line-non-citizen-registration")' in identity
     assert "profile_update: '/line-profile-guard'" not in gateway
@@ -331,6 +337,66 @@ def test_liff_targets_route_to_existing_pages() -> None:
         assert f"{target}:" in mobile_admin_route
         assert f"/line-mobile-admin?target={target}" in gateway
     assert "requestedUnavailableTarget" not in identity
+
+
+def test_old_staff_bind_button_enters_identity_without_a_redirect_loop() -> None:
+    identity = (ROOT / "line/static/identity.html").read_text(encoding="utf-8")
+    staff_gateway = (ROOT / "line/static/staff_gateway.html").read_text(encoding="utf-8")
+    script = identity.split("<script>", 1)[1].split('initialize().catch', 1)[0]
+    runner = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+async function visit(search) {
+  const redirects = [];
+  const binding = [];
+  const nodes = new Map();
+  const ctx = vm.createContext({
+    URL, URLSearchParams, location: {
+      search, hash: '', origin: 'https://example.test',
+      replace: path => redirects.push(path),
+    },
+    document: {getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, {addEventListener() {}});
+      return nodes.get(id);
+    }},
+    sessionStorage: {getItem: () => null},
+    liff: {isLoggedIn: () => true},
+  });
+  vm.runInContext(SOURCE, ctx);
+  ctx.buildForm = () => {};
+  ctx.loadLiffId = async () => 'test-liff';
+  ctx.loadLiffSdk = async () => ({init: async () => {}});
+  ctx.ensureLineIdToken = async () => {};
+  ctx.startIdentityReviewStatus = () => {};
+  ctx.recoverPendingBinding = async () => false;
+  ctx.openIdentityFlow = async (name) => {
+    binding.push([name, vm.runInContext('bindingEntryFlow', ctx)]);
+  };
+  ctx.showIdentityEntry = () => {};
+  await ctx.initialize();
+  return {redirects, binding};
+}
+(async () => {
+  const split = {redirects: ['/line-staff-gateway'], binding: []};
+  assert.deepEqual(await visit('?target=staff_verification'), split);
+  assert.deepEqual(await visit('?liff.state=' + encodeURIComponent('/?target=staff_verification')), split);
+  assert.deepEqual(await visit('?target=staff_entry'), split);
+  assert.deepEqual(await visit('?target=staff_verification&direct=0'), split);
+  assert.deepEqual(await visit(OLD_BIND), {redirects: [], binding: [['staff_verification', '']]});
+  assert.deepEqual(await visit(OLD_BIND + '&entry=gateway'), {redirects: [], binding: [['staff_verification', '']]});
+  assert.deepEqual(await visit('?target=staff_verification&purpose=staff_verification'), {redirects: [], binding: [['staff_verification', '']]});
+  assert.deepEqual(await visit('?target=staff_verification&flow_id='), {redirects: [], binding: [['staff_verification', '']]});
+  assert.deepEqual(await visit('?purpose=staff_verification&flow_id=f1'), {redirects: [], binding: [['staff_verification', 'f1']]});
+  assert.deepEqual(await visit('?target=staff_verification&flow_id=f2&mode=postpone'), {redirects: [], binding: [['staff_verification', 'f2']]});
+  const state = encodeURIComponent('/?target=staff_verification&direct=1&flow_id=f3');
+  assert.deepEqual(await visit('?liff.state=' + state), {redirects: [], binding: [['staff_verification', 'f3']]});
+})().catch(error => { console.error(error); process.exit(1); });
+""".replace("SOURCE", json.dumps(script))
+    old_bind = staff_gateway.split("'go-existing-bind': '", 1)[1].split("'", 1)[0]
+    assert old_bind.startswith("/line-identity?")
+    runner = runner.replace("OLD_BIND", json.dumps("?" + urlsplit(old_bind).query))
+    subprocess.run(["node"], input=runner, text=True, encoding="utf-8", check=True, timeout=10)
+    assert old_bind == "/line-identity?target=staff_verification&direct=1"
 
 
 def test_active_liff_pages_do_not_accept_query_string_user_id() -> None:
@@ -973,7 +1039,7 @@ def test_gateway_and_identity_route_all_guide_targets_without_dropping_context()
 
     assert 'target === "deposit_payment"' in identity
     assert "`/line-deposit-payment?case_no=${encodeURIComponent(caseNo)}`" in identity
-    assert "if (!purposeParam && flowIdParam && (modeParam || caseNoParam))" in identity
+    assert "if (!staffVerification && !purposeParam && flowIdParam && (modeParam || caseNoParam))" in identity
     assert 'if (caseNo) target.searchParams.set("case_no", caseNo);' in identity
     assert 'if (mode) target.searchParams.set("mode", mode);' in identity
 
@@ -1034,6 +1100,15 @@ async function check(search, retired = false) {
   assert.equal(await check('?liff.state=' + encodeURIComponent('/?target=staff_leave_apply'), true), null);
   assert.equal(await check('?target=deposit_payment&case_no=C-1'), '/line-deposit-payment?case_no=C-1');
   assert.equal(await check('?entry=registration'), '/line-identity?entry=registration');
+  assert.equal(await check('?target=staff_verification'), '/line-staff-gateway');
+  assert.equal(await check('?target=staff_verification&direct=0'), '/line-staff-gateway');
+  assert.equal(await check('?liff.state=' + encodeURIComponent('/line-identity?target=staff_verification')), '/line-staff-gateway');
+  assert.equal(await check('?target=staff_entry'), '/line-staff-gateway');
+  assert.equal(await check('?target=staff_verification&direct=1'), '/line-identity?target=staff_verification&direct=1');
+  assert.equal(await check('?target=staff_verification&flow_id='), '/line-identity?target=staff_verification&flow_id=');
+  assert.equal(await check('?target=staff_verification&flow_id=s%2B1'), '/line-identity?target=staff_verification&flow_id=s%2B1');
+  assert.equal(await check('?target=staff_verification&purpose=staff_verification'), '/line-identity?target=staff_verification&purpose=staff_verification');
+  assert.equal(await check('?target=staff_verification&liff.state=' + encodeURIComponent('/?direct=1&flow_id=f4')), '/line-identity?target=staff_verification&direct=1&flow_id=f4');
 })().catch((e) => { console.error(e); process.exit(1); });
 """.replace("SOURCE", json.dumps(gateway_script))
     subprocess.run(["node"], input=runner, text=True, encoding="utf-8", check=True, timeout=10)

@@ -22,6 +22,7 @@ from domains.payroll.historical_calculation import (
 )
 from domains.payroll.installments import PayrollInstallment, confirmed_subsidy_installments
 from domains.payroll.tiered_rates import TieredPayrollRate, price_historical_assignments
+from infrastructure.mysql.formal_payroll_schedule import find_formal_payroll_generation
 from infrastructure.mysql.payroll_rebuild_repository import (
     MySqlPayrollRebuildRepository,
     _amount_index,
@@ -137,6 +138,12 @@ def synchronize_missing_completed_payroll(
     if status == OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED:
         return CompletedPayrollBackfillResult("skipped", "historical_payroll_settled_source_required")
     if status == OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED:
+        formal = backfill_formal_historical_payroll(
+            connection, case_no, actor=actor, key=key, correlation_id=correlation_id,
+            assignment_id=assignment_id, staff_id=staff_id, record_durable_result=record_durable_result,
+        )
+        if formal is not None:
+            return formal
         observed = synchronize_historical_payroll(
             connection, case_no, actor=actor, _backfill_scope=(assignment_id, staff_id),
             _durable_backfill_identity=durable_identity,
@@ -157,6 +164,38 @@ def synchronize_missing_completed_payroll(
     )
 
 
+def backfill_formal_historical_payroll(
+    connection: Any,
+    case_no: str,
+    *,
+    actor: ActorContext,
+    key: IdempotencyKey,
+    correlation_id: CorrelationId,
+    assignment_id: int | None = None,
+    staff_id: int | None = None,
+    record_durable_result: bool = False,
+) -> CompletedPayrollBackfillResult | None:
+    """Borrow the caller's transaction and its order lock; None selects the legacy source."""
+    from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+
+    with connection.cursor() as cursor:
+        if find_formal_payroll_generation(cursor, case_no, lock=True) is None:
+            return None
+        if classify_staff_obligation_mutability(cursor, case_no, lock=True).root_closed:
+            return CompletedPayrollBackfillResult("skipped", "historical_payroll_root_accounting_closed")
+    repository = MySqlPayrollRebuildRepository(connection, checked_detail_correction=True)
+    try:
+        facts = repository.load(case_no, for_update=True)
+    except ValueError as error:
+        return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
+    owners = lock_service_pay_owners(connection, case_no)
+    return PayrollRebuildWorkflow(repository, cast(Any, None)).backfill_completed_in_unit_of_work(
+        facts, owners, actor=actor, key=key, correlation_id=correlation_id,
+        assignment_id=assignment_id, staff_id=staff_id, record_durable_result=record_durable_result,
+        formal_historical=True,
+    )
+
+
 def _historical_backfill_result(observed: Mapping[str, Any]) -> CompletedPayrollBackfillResult:
     items = observed.get("items") or (observed,)
     created = tuple(sorted(int(item["assignment_id"]) for item in items if item["action"] == "created"))
@@ -172,6 +211,7 @@ def synchronize_historical_payroll(
     connection, case_no, *, dry_run=False, actor=None,
     _backfill_scope: tuple[int | None, int | None] | None = None,
     _durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    _include_review_sources: bool = False,
 ) -> dict[str, Any]:
     """Borrow the caller's transaction. The order lock serializes first establishment."""
     with connection.cursor() as cursor:
@@ -263,11 +303,13 @@ def synchronize_historical_payroll(
                 missing_only=only_create is not None,
                 correction=correction[0] if correction is not None else None,
                 durable_backfill_identity=_durable_backfill_identity,
+                include_review_sources=_include_review_sources,
             )
         return _synchronize_multiple_assignments(
             connection, cursor, case_no, order, assignments, existing, dry_run=dry_run, actor=actor,
             only_create=only_create, backfill_issue=backfill_issue,
             durable_backfill_identity=_durable_backfill_identity,
+            include_review_sources=_include_review_sources,
         )
 
 
@@ -275,6 +317,7 @@ def _synchronize_single_assignment(
     connection, cursor, case_no, order, assignment, existing, *, dry_run, actor, missing_only=False,
     correction: HistoricalAssignmentServiceFact | None = None,
     durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    include_review_sources: bool = False,
 ):
     assignment_id = assignment.get("id")
     staff_id = assignment.get("staff_id")
@@ -365,6 +408,9 @@ def _synchronize_single_assignment(
         amount_ntd=effective_amount.amount,
         funding=funding,
     )
+    if include_review_sources:
+        result.update(service_days=days, service_hours=float(payroll.assignments[0].actual_hours),
+                      proposed_ntd=payroll.total_payable.amount)
     if dry_run:
         return result
 
@@ -419,6 +465,7 @@ def _synchronize_multiple_assignments(
     only_create: frozenset[int] | None = None,
     backfill_issue: str | None = None,
     durable_backfill_identity: DurablePayrollBackfillIdentity | None = None,
+    include_review_sources: bool = False,
 ):
     existing_by_assignment: dict[int, list[dict[str, Any]]] = {}
     orphans: list[dict[str, Any]] = []
@@ -658,14 +705,23 @@ def _synchronize_multiple_assignments(
             items.append(_original_sync_outcome(original, _already_synced_pending(funding)))
             continue
         planned.append(replace(outcome, action=replace(outcome.action, due_date=funding.due_date)))
-        items.append(_single_sync_outcome(
+        item = _single_sync_outcome(
             action_name="updated" if original else "created",
             assignment_id=outcome.assignment_id,
             staff_id=outcome.staff_id,
             obligation_identity=outcome.action.obligation_identity,
             amount_ntd=outcome.effective_amount.amount,
             funding=funding,
-        ))
+        )
+        if include_review_sources:
+            fact = outcome.service_fact
+            actual_hours = fact.actual_service_hours
+            if actual_hours is None and service_hours is not None:
+                actual_hours = fact.actual_service_days * service_hours
+            item.update(service_days=fact.actual_service_days,
+                        service_hours=float(actual_hours) if actual_hours is not None else None,
+                        proposed_ntd=outcome.action.after_amount.amount if original is None else None)
+        items.append(item)
 
     for row in orphans:
         items.append({

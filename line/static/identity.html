@@ -550,6 +550,12 @@ function requestedStandalonePage() {
   const target = parameters.get("target") || stateParameters.get("target");
   const entry = parameters.get("entry") || stateParameters.get("entry");
   const reference = parameters.get("ref") || stateParameters.get("ref") || "";
+  const direct = (parameters.get("direct") || stateParameters.get("direct")) === "1";
+  const purpose = parameters.get("purpose") || stateParameters.get("purpose");
+  const hasFlowId = parameters.has("flow_id") || stateParameters.has("flow_id");
+  if (target === "staff_verification") {
+    return direct || hasFlowId || purpose === "staff_verification" ? "" : "/line-staff-gateway";
+  }
   if (entry === "gateway" || target === "gateway") {
     return "/line-gateway";
   }
@@ -565,7 +571,10 @@ function requestedStandalonePage() {
   }
   return {
     faq: "/line-service-help",
-    ai_assistant: "/line-service-help"
+    ai_assistant: "/line-service-help",
+    non_citizen_registration: "/line-non-citizen-registration",
+    staff_entry: "/line-staff-gateway",
+    staff_application: "/line-staff-application"
   }[target] || "";
 }
 
@@ -636,7 +645,7 @@ async function initialize() {
   if (staffPage) { await openStaffPage(staffPage); return; }
   const modeParam = parameters.get("mode") || stateParameters.get("mode") || "";
   const caseNoParam = parameters.get("case_no") || stateParameters.get("case_no") || "";
-  if (!purposeParam && flowIdParam && (modeParam || caseNoParam)) {
+  if (!staffVerification && !purposeParam && flowIdParam && (modeParam || caseNoParam)) {
     const scheduleTarget = new URL("/line-staff-schedule", location.origin);
     scheduleTarget.searchParams.set("flow_id", flowIdParam);
     if (caseNoParam) scheduleTarget.searchParams.set("case_no", caseNoParam);

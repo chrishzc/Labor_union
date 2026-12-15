@@ -19,6 +19,7 @@ class _StrictModel(BaseModel):
 
 class LineIdentityBindingView(_StrictModel):
     line_user_id: str
+    line_display_name: str | None = None
     status: LineIdentityBindingStatus
     version: int
     subject_type: LineBindingSubjectType

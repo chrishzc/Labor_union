@@ -23,7 +23,11 @@ from domains.scheduling.matching_communication import CandidateMatchingError, ca
 from infrastructure.mysql.replacement_matching_query import require_candidate_matching_open
 from infrastructure.mysql.segmented_availability_repository import lock_active_candidate_staff
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
-from infrastructure.mysql.order_information_repository import MySqlOrderInformationRepository
+from infrastructure.mysql.order_information_repository import (
+    MySqlOrderInformationRepository,
+    effective_preview_period,
+    load_confirmed_service_dates,
+)
 from infrastructure.mysql.matching_notification_repository import MySqlMatchingNotificationRepository
 from shared_kernel.clock import SystemBusinessClock
 from shared_kernel.fingerprints import fingerprint_payload
@@ -777,10 +781,12 @@ def preview_case_information(case_no: str, info_type: int):
             with connection.cursor() as cursor:
                 cursor.execute("SELECT start_date FROM orders WHERE case_no=%s", (case_no,))
                 row = cursor.fetchone()
-            if not isinstance(row, Mapping):
-                raise ValueError("order_information_target_not_found")
+                if not isinstance(row, Mapping):
+                    raise ValueError("order_information_target_not_found")
+                service_dates = load_confirmed_service_dates(cursor, case_no)
+                start, _ = effective_preview_period(row["start_date"], None, service_dates)
             weekly = MySqlMatchingNotificationRepository(connection).case_weekly_service_preview(case_no)
-            return build_weekly_information(case_no, row["start_date"], weekly)
+            return build_weekly_information(case_no, start, weekly)
         return MySqlOrderInformationRepository(connection).preview_case_information(case_no, info_type)
     finally:
         _close(connection)
@@ -998,12 +1004,12 @@ def _send_information_in_transaction(
             )
             if cursor.fetchone() is not None:
                 raise ValueError("candidate_information_package_already_queued")
-        service_period = _current_service_period(entry)
-        refresh_period_from_order = service_period != (
+        service_period = _current_service_period(entry, load_confirmed_service_dates(cursor, case_no))
+        refresh_period = service_period != (
             entry["service_start_date"], entry["service_end_date"],
         )
         coverage = None
-        if not resend or refresh_period_from_order:
+        if not resend or refresh_period:
             coverage = _require_current_candidate(
                 case_no, entry["staff_id"], str(service_period[0]), str(service_period[1]),
             )
@@ -1018,10 +1024,10 @@ def _send_information_in_transaction(
             raise ValueError("candidate_information_preview_stale")
         refreshed_coverage_fingerprint = (
             _coverage_fingerprint(case_no, coverage)
-            if refresh_period_from_order
+            if refresh_period
             else None
         )
-        if refresh_period_from_order and (
+        if refresh_period and (
             service_period != (entry["service_start_date"], entry["service_end_date"])
             or refreshed_coverage_fingerprint != entry.get("coverage_fingerprint")
         ):
@@ -1099,9 +1105,14 @@ def _send_information_in_transaction(
         pass
 
 
-def _current_service_period(row: Mapping[str, object]) -> tuple[date, date]:
-    start = row.get("order_start_date", row.get("start_date"))
-    end = row.get("order_end_date", row.get("end_date"))
+def _current_service_period(
+    row: Mapping[str, object], service_dates: tuple[date, ...],
+) -> tuple[date, date]:
+    start, end = effective_preview_period(
+        row.get("order_start_date", row.get("start_date")),
+        row.get("order_end_date", row.get("end_date")),
+        service_dates,
+    )
     if start is None or end is None:
         raise CandidateMatchingError("candidate_inquiry_dates_missing")
     if type(start) is not date or type(end) is not date:

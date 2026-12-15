@@ -312,7 +312,7 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
     monkeypatch.setattr(private_operation_dependencies, "MySqlDueOrderAutoCompletionRepository", lambda _: object())
     monkeypatch.setattr(private_operation_dependencies, "DurableJobCommandApplication", lambda *_: object())
     monkeypatch.setattr(private_operation_dependencies, "AutoCompletionJobDispatcher",
-        lambda *_: SimpleNamespace(dispatch_due_orders=lambda _: None))
+        lambda *_: SimpleNamespace(dispatch_due_orders=lambda _: calls.append("dispatch-due-orders")))
 
     def finalize_files(worker_id: str) -> int:
         assert worker_id == "worker-1"
@@ -331,6 +331,7 @@ def test_durable_composition_delegates_heartbeat_to_typed_application_after_work
     ) == 1
     assert calls == [
         "schema",
+        "dispatch-due-orders",
         "worker-terminal-committed",
         "file-finalizer-finished",
         ("heartbeat-application", "durable-job-worker", 321, 1),

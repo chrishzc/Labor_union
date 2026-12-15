@@ -74,6 +74,50 @@ function LiffVisualPreview({ item }: { item: LiffAssetItem }) {
     );
   }
 
+  if (item.id === 'staff_gateway') {
+    return (
+      <div className="mock-form-inputs">
+        <div className="mock-step-indicator">依目前身分選擇服務</div>
+        <button type="button" className="mock-primary-btn" disabled>新月嫂申請</button>
+        <button type="button" className="mock-primary-btn" disabled>連結既有月嫂身分</button>
+      </div>
+    );
+  }
+
+  if (item.id === 'staff_application') {
+    return (
+      <div className="mock-form-inputs">
+        <div className="mock-step-indicator">填寫申請，送交工會審核</div>
+        <div className="mock-placeholder-box">基本身分與聯絡資料</div>
+        <div className="mock-placeholder-box">薪資收款帳戶</div>
+        <div className="mock-placeholder-box">接案條件與偏好</div>
+        <button type="button" className="mock-primary-btn" disabled>送出新月嫂申請</button>
+      </div>
+    );
+  }
+
+  if (item.id === 'deposit_payment') {
+    return (
+      <div className="mock-form-inputs">
+        <div className="mock-step-indicator">確認案件與訂金狀態</div>
+        <div className="mock-placeholder-box">案件編號｜訂金｜繳費狀態</div>
+        <div className="mock-placeholder-box">繳費期限｜銀行代碼｜虛擬帳號</div>
+        <button type="button" className="mock-primary-btn" disabled>複製帳號</button>
+        <small>已匯款請回到 LINE 提醒卡片回報。</small>
+      </div>
+    );
+  }
+
+  if (item.id === 'staff_web_profile') {
+    return (
+      <div className="mock-form-inputs">
+        <div className="mock-step-indicator">推薦月嫂資料</div>
+        <div className="mock-placeholder-box">月嫂簡介與服務經歷</div>
+        <div className="mock-placeholder-box">履歷照片（可開啟大圖）</div>
+      </div>
+    );
+  }
+
   if (item.id === 'staff_order_search') {
     return (
       <div className="mock-form-inputs">

@@ -2,6 +2,7 @@
  * File: preview_main.tsx
  * Description: 供瀏覽器驗證與展示用的合成資料頁面，展示核對交易抽屜頁面全部狀態統一為標準版之成果。
  */
+import './zod_csp_init';
 import { useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import './styles/design-tokens.css';

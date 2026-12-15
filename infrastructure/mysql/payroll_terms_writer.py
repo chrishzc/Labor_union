@@ -78,10 +78,9 @@ def persist_payroll_terms_impact(cursor, command) -> None:
             installments = rebalanced[action.obligation_identity]
             effective = sum(portion.amount for portion in installments)
             if effective != action.amount.amount:
-                cursor.execute(
-                    "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
-                    (effective, action.obligation_identity),
-                )
+                from infrastructure.mysql.staff_payable_refresh_writer import set_unpaid_staff_projection_amount
+
+                set_unpaid_staff_projection_amount(cursor, action.obligation_identity, effective)
             carry_rebalanced_installments(cursor, action.obligation_identity, installments)
     _advance_payroll_version(cursor, command)
     _append_outbox(cursor, command)
@@ -131,19 +130,27 @@ def persist_scheduling_assignment_rate_snapshots(cursor, scheduling_command, res
     rows = []
     for assignment in scheduling_command.candidate.assignments:
         source_policy = None
-        if assignment.source_assignment_id is not None:
+        source_id = assignment.source_assignment_id
+        if source_id is not None:
             cursor.execute(
-                "SELECT policy_version,policy_kind,hourly_rate_ntd,source_identity_status "
-                "FROM assignment_payroll_rate_snapshots WHERE assignment_id=%s",
-                (assignment.source_assignment_id,),
+                "SELECT source.staff_id,rate.policy_version,rate.policy_kind,rate.hourly_rate_ntd "
+                "FROM case_staff_assignments source LEFT JOIN assignment_payroll_rate_snapshots rate "
+                "ON rate.assignment_id=source.id WHERE source.id=%s AND source.case_no=%s",
+                (source_id, scheduling_command.candidate.case_no),
             )
-            source_policy = cursor.fetchone()
+            source = cursor.fetchone()
+            if source is None:
+                raise ValueError("payroll_assignment_lineage_invalid")
+            if int(source["staff_id"]) == assignment.staff_id and source["policy_version"] is not None:
+                source_policy = source
+        # A formal BeClass effective correction keeps its existing precedence.
+        # Ordinary replacements keep an exact same-person source before the case policy.
         policy = case_policy if rate_override is not None else source_policy or case_policy
         if policy is None:
             raise ValueError("payroll_case_policy_bootstrap_required")
         source_identity = (
-            f"carried-from:{assignment.source_assignment_id}"
-            if source_policy is not None
+            "beclass-effective-correction" if rate_override is not None
+            else f"carried-from:{source_id}" if source_policy is not None
             else "case-policy"
         )
         assignment_id = result.assignment_resolution.assignment_id_by_candidate_key.get(
@@ -160,14 +167,19 @@ def persist_scheduling_assignment_rate_snapshots(cursor, scheduling_command, res
                 source_identity,
             )
         )
+    insert_assignment_rate_snapshots(cursor, rows)
+
+
+def insert_assignment_rate_snapshots(cursor, rows) -> None:
+    """Persist pre-resolved assignment rates without overwriting immutable snapshots."""
+    rows = tuple(rows)
     if rows:
         cursor.executemany(
             "INSERT INTO assignment_payroll_rate_snapshots "
             "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,"
             "source_identity_status) VALUES (%s,%s,%s,%s,%s)",
-            tuple(rows),
+            rows,
         )
-
 
 def load_actual_start_source_rate_snapshots(cursor, assignments, *, lock):
     """Require one immutable Payroll snapshot for each source assignment."""
@@ -216,12 +228,7 @@ def persist_actual_start_rate_snapshot_carry(cursor, scheduling_command, result)
             policy["hourly_rate_ntd"],
             f"carried-from:{source_id}",
         ))
-    cursor.executemany(
-        "INSERT INTO assignment_payroll_rate_snapshots "
-        "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
-        "VALUES (%s,%s,%s,%s,%s)",
-        tuple(rows),
-    )
+    insert_assignment_rate_snapshots(cursor, rows)
 
 
 def load_historical_restart_arrangement_rates(cursor, case_no, assignments, *, lock):
@@ -300,12 +307,7 @@ def persist_historical_restart_arrangement_rates(cursor, policies, result):
         if assignment_id is None:
             raise ValueError("historical_arrangement_assignment_identity_missing")
         rows.append((assignment_id, version, kind, hourly_rate, source_identity))
-    cursor.executemany(
-        "INSERT INTO assignment_payroll_rate_snapshots "
-        "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
-        "VALUES (%s,%s,%s,%s,%s)",
-        tuple(rows),
-    )
+    insert_assignment_rate_snapshots(cursor, rows)
 
 
 def _action_requires_event(action) -> bool:
@@ -316,12 +318,8 @@ def _action_requires_event(action) -> bool:
 
 
 def persist_payroll_rate_snapshots(cursor, command):
-    rows = tuple(_rate_row(command, item) for item in command.candidate.carried_rate_snapshots)
-    cursor.executemany(
-        "INSERT INTO assignment_payroll_rate_snapshots "
-        "(assignment_id,policy_version,policy_kind,hourly_rate_ntd,"
-        "source_identity_status) VALUES (%s,%s,%s,%s,%s)",
-        rows,
+    insert_assignment_rate_snapshots(
+        cursor, (_rate_row(command, item) for item in command.candidate.carried_rate_snapshots),
     )
 
 
@@ -402,40 +400,33 @@ def _persist_projection(cursor, command, action, event_id):
 
 
 def _close_projection(cursor, command, action, event_id):
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND payout_history_exists=0",
-        (
-            event_id,
-            command.candidate.resulting_payroll_version,
-            action.obligation_identity,
-            command.candidate.case_no,
-        ),
-    )
-    if cursor.rowcount != 1:
-        raise RuntimeError("staff_obligation_frozen")
+    from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired, close_unpaid_staff_projection
+
+    try:
+        close_unpaid_staff_projection(
+            cursor, action.obligation_identity, command.candidate.case_no,
+            event_id, command.candidate.resulting_payroll_version,
+        )
+    except SettlementReviewRequired as error:
+        raise RuntimeError("staff_obligation_frozen") from error
 
 
 def _insert_projection(cursor, command, action, event_id):
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
-        (
-            action.obligation_identity,
-            _event_assignment_id(command, action),
-            command.candidate.case_no,
-            action.staff_id,
-            action.obligation_kind.value,
-            action.direction.value,
-            action.source_obligation_identity,
-            action.amount.amount,
-            action.due_date,
-            "open",
-            event_id,
-            command.candidate.resulting_payroll_version,
-            0,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        action.obligation_identity,
+        _event_assignment_id(command, action),
+        command.candidate.case_no,
+        action.staff_id,
+        action.obligation_kind.value,
+        action.direction.value,
+        action.source_obligation_identity,
+        action.amount.amount,
+        action.due_date,
+        event_id,
+        command.candidate.resulting_payroll_version,
     )
 
 
@@ -526,12 +517,4 @@ _EVENT_INSERT_SQL = (
     "expected_payroll_version,resulting_payroll_version,idempotency_key,"
     "actor,reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
     "%s,%s,%s,%s)"
-)
-
-_PROJECTION_INSERT_SQL = (
-    "INSERT INTO staff_obligations "
-    "(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
 )

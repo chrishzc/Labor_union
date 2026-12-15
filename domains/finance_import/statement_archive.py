@@ -36,6 +36,7 @@ class ReconciledSubsidyEvidence:
     customer_refunds: tuple[str, ...] = ()
     government_received: bool = False
     ambiguous: bool = False
+    staff_subsidy_paid_ntd: int | None = None
 
     @property
     def customer_received(self) -> int:
@@ -142,6 +143,7 @@ class CollectionProgress:
     remaining_ntd: int | None = None
     due_date: str | None = None
     customer_subsidy_cleared: bool = False
+    no_subsidy_required: bool = False
 
 
 def current_collection_progress(sources: tuple[CollectionStageSource, ...], *, historical: bool = False) -> CollectionProgress:
@@ -196,7 +198,3 @@ class CaseSubsidyPlan:
     @property
     def confirmation_source(self) -> str | None:
         return self.events[-1].source if self.events else None
-
-
-def ongoing_case_completed(fully_received: bool | None, plan: CaseSubsidyPlan | None) -> bool:
-    return fully_received is True and plan is not None and plan.selected_scheme in {"split", "advance", "direct"}

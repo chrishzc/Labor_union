@@ -12,7 +12,8 @@ class Cursor:
     rowcount = 1
     lastrowid = 9
 
-    def __init__(self, existing=None):
+    def __init__(self, existing=None, *, saved_dates=()):
+        self.saved_dates = saved_dates
         self.existing = existing
         self.current = None
         self.statements = []
@@ -38,6 +39,10 @@ class Cursor:
     def fetchone(self):
         return self.current
 
+    def fetchall(self):
+        assert "FROM confirmed_service_date_versions" in self.statements[-1][0]
+        return [{"service_date": day} for day in self.saved_dates]
+
 
 @pytest.fixture
 def ports(monkeypatch):
@@ -54,7 +59,7 @@ def ports(monkeypatch):
         def preview_candidate_information(self, case, candidate, info_type, **kwargs):
             calls.append(("preview", kwargs["service_period"]))
             start, end = kwargs["service_period"]
-            return SimpleNamespace(info_type=info_type, staff_name="月嫂甲", preview_fingerprint="current", line_sections=(
+            return SimpleNamespace(info_type=info_type, staff_name="月嫂甲", preview_fingerprint=f"{start}:{end}", line_sections=(
                 SimpleNamespace(title="服務約定", rows=(("預計服務開始日", str(start)), ("預計服務結束日", str(end)))),
             ))
 
@@ -91,6 +96,41 @@ def test_standard_send_refreshes_changed_period_and_preserves_history(ports):
     payload = json.loads(event[-1])
     assert payload["before_end_date"] == "2026-09-20"
     assert payload["after_end_date"] == "2026-12-19"
+
+
+def test_send_uses_current_saved_dates_for_preview_coverage_and_persisted_period(ports):
+    start, end = date(2027, 1, 25), date(2027, 3, 18)
+    cursor = Cursor(saved_dates=(start, end))
+    cursor.entry.update(order_start_date=date(2027, 1, 24), order_end_date=date(2027, 3, 22))
+    preview, _ = workflow._information_package_preview(object(), "CASE-1", 17, service_period=(start, end))
+    ports.clear()
+
+    receipt = workflow._send_information_in_transaction(
+        object(), cursor, "CASE-1", 17, "admin", "send-saved", preview.preview_fingerprint,
+    )
+
+    assert receipt["line_task_id"] == 10
+    assert ("coverage", "2027-01-25", "2027-03-18") in ports
+    assert ("preview", (start, end)) in ports
+    update = next(values for sql, values in cursor.statements if sql.startswith("UPDATE caregiver_candidate_contact_entries"))
+    assert update[:2] == (start, end)
+    event = next(values for sql, values in cursor.statements if "candidate_period_refreshed" in str(values))
+    assert json.loads(event[-1])["after_end_date"] == "2027-03-18"
+
+
+def test_changed_saved_dates_reject_the_previous_preview_before_updates_or_delivery(ports):
+    start, new_end = date(2027, 1, 25), date(2027, 3, 18)
+    cursor = Cursor(saved_dates=(start, new_end))
+    previous, _ = workflow._information_package_preview(
+        object(), "CASE-1", 17, service_period=(start, date(2027, 3, 17)),
+    )
+    ports.clear()
+    with pytest.raises(ValueError, match="candidate_information_preview_stale"):
+        workflow._send_information_in_transaction(
+            object(), cursor, "CASE-1", 17, "admin", "send-stale-saved", previous.preview_fingerprint,
+        )
+    assert all(sql.startswith("SELECT") for sql, _ in cursor.statements)
+    assert ("enqueue",) not in ports
 
 
 def test_old_preview_is_rejected_before_any_send_or_period_write(ports):

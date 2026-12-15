@@ -16,6 +16,7 @@ from domains.client_finance.financial_adjustment import (
     FinancialAdjustmentReversalTarget,
     FinancialAdjustmentScope,
 )
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.money import MoneyNTD
@@ -282,8 +283,7 @@ def _insert_client_obligation(cursor, request, preview) -> None:
         ),
     )
     event_id = int(cursor.lastrowid)
-    cursor.execute(
-        _CLIENT_OBLIGATION_INSERT_SQL,
+    ClientObligationWriter(cursor).establish_financial_adjustment(
         (
             candidate.client_obligation_identity,
             candidate.case_no,
@@ -391,20 +391,21 @@ def _insert_staff_obligation_event(
 def _insert_staff_obligation(cursor, preview, allocation, event_id) -> None:
     positive = allocation.amount_delta.amount > 0
     obligation_kind = "adjustment" if positive else "reversal"
-    cursor.execute(
-        _STAFF_OBLIGATION_INSERT_SQL,
-        (
-            allocation.obligation_identity,
-            allocation.assignment_id,
-            preview.candidate.case_no,
-            allocation.staff_id,
-            obligation_kind,
-            allocation.direction.value,
-            abs(allocation.amount_delta.amount),
-            allocation.due_date,
-            event_id,
-            preview.payroll_version + 1,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        allocation.obligation_identity,
+        allocation.assignment_id,
+        preview.candidate.case_no,
+        allocation.staff_id,
+        obligation_kind,
+        allocation.direction.value,
+        None,
+        abs(allocation.amount_delta.amount),
+        allocation.due_date,
+        event_id,
+        preview.payroll_version + 1,
     )
 
 
@@ -660,13 +661,6 @@ _CLIENT_OBLIGATION_EVENT_INSERT_SQL = (
     "expected_account_version,idempotency_key,actor,reason) "
     "VALUES (%s,%s,'adjustment',%s,'adjusted',0,%s,NULL,NULL,%s,NULL,%s,%s,%s,%s)"
 )
-_CLIENT_OBLIGATION_INSERT_SQL = (
-    "INSERT INTO client_obligations "
-    "(obligation_identity,case_no,obligation_type,direction,"
-    "source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,projection_version) "
-    "VALUES (%s,%s,'adjustment',%s,NULL,%s,NULL,'open',%s,%s)"
-)
 
 
 def _insert_refund_recipient_snapshot(cursor, obligation_identity, case_no, source_kind):
@@ -689,13 +683,6 @@ _STAFF_OBLIGATION_EVENT_INSERT_SQL = (
     "after_amount_ntd,due_date,payroll_fingerprint,"
     "expected_payroll_version,resulting_payroll_version,idempotency_key,"
     "actor,reason) VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,0,%s,%s,%s,%s,%s,%s,%s,%s)"
-)
-_STAFF_OBLIGATION_INSERT_SQL = (
-    "INSERT INTO staff_obligations "
-    "(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,'open',%s,%s,0)"
 )
 _CLIENT_OUTBOX_INSERT_SQL = (
     "INSERT INTO client_finance_outbox "

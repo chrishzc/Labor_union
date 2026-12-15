@@ -85,6 +85,12 @@ case "$action" in
   rollback) [[ $# -eq 0 ]]; delegate update rollback ;;
   backup)
     if [[ "${1:-}" == upload ]]; then shift; delegate backup-upload "$@"; fi
+    if [[ "${1:-}" == fetch ]]; then
+      shift
+      [[ $# -ge 1 ]] || { echo "用法：unionctl backup fetch <upload-receipt> [options]" >&2; exit 2; }
+      receipt="$1"; shift
+      delegate backup-upload --fetch-receipt "$receipt" "$@"
+    fi
     if [[ $# -eq 0 ]]; then delegate backup list; else delegate backup "$@"; fi ;;
   schedule)
     case "${1:-status}" in
@@ -118,6 +124,7 @@ case "$action" in
         echo "設定尚未套用；先以適當權限執行 unionctl config check，再明確重啟。" ;;
       *) exit 2 ;;
     esac ;;
+  tunnel) delegate tunnel "$@" ;;
   doctor)
     case "${1:-}" in
       '') [[ $# -eq 0 ]]; show_status; check_configuration ;;
@@ -135,6 +142,6 @@ case "$action" in
         printf '已寫入 %s（服務狀態，不含原始日誌或機密）。\n' "$out" ;;
       *) exit 2 ;;
     esac ;;
-  --help|-h|'') printf '%s\n' 'unionctl {status,logs,restart,update,rollback,schedule,backup,config,doctor}' ;;
+  --help|-h|'') printf '%s\n' 'unionctl {status,logs,restart,update,rollback,schedule,backup,config,tunnel,doctor}' ;;
   *) exit 2 ;;
 esac

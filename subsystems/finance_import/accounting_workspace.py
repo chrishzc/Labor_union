@@ -5,7 +5,7 @@ from typing import Callable, Protocol, cast
 from domains.client_finance.obligation_balance_projection import CustomerCollectionAmount
 from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
-from domains.payroll.installments import PayrollInstallment
+from domains.payroll.installments import ObsoleteSubsidyPortion, PayrollInstallment
 from shared_kernel.fingerprints import PreviewFingerprint
 
 from domains.finance_import.statement_archive import (
@@ -14,7 +14,11 @@ from domains.finance_import.statement_archive import (
     CaseSubsidyPlan,
 )
 from domains.finance_import.statement_archive import CollectionProgress
-from subsystems.finance_import.case_list_accounting import historical_obligations_mismatch, resolve_case_collection
+from subsystems.finance_import.case_list_accounting import (
+    apply_case_review_blockers,
+    historical_obligations_mismatch,
+    resolve_case_collection,
+)
 from subsystems.client_finance.case_accounting_query import (
     ClientAccountingItem, ClientAccountingTransaction, ClientCancellationAccounting, ClientCaseFunding, ClientCasePaymentTerms,
 )
@@ -64,6 +68,17 @@ class SubsidyPlanPreview:
     refund_plan: ClientSubsidyReturnPlan | None = None
     installments: tuple[SubsidyPlanStaffInstallments, ...] = ()
     manual_adjustment_reminder: str | None = None
+    refund_adjustment_event_id: int | None = None
+    original_unpaid_refund_ntd: int | None = None
+    isolated_refund: bool = False
+    obsolete_staff_subsidy_portions: tuple[ObsoleteSubsidyPortion, ...] = ()
+
+
+def has_pending_subsidy_return(case: CaseAccounting) -> bool:
+    return any(
+        item.obligation_type == "subsidy_return" and item.remaining_ntd > 0
+        for item in case.client_items
+    )
 
 
 class AccountingConflict(ValueError):
@@ -152,6 +167,49 @@ def _subsidy_payments(scheme, subsidy, service_end, client_name, client_items, s
 
 
 @dataclass(frozen=True)
+class CaseAccountingActionHints:
+    subsidy_refund_pending: bool
+    subsidy_installments_pending: bool
+    subsidy_installments_missing: bool
+    subsidy_confirmation_evidence_changed: bool
+    subsidy_reconfirmation_required: bool
+    unpaid_subsidy_refund_ntd: int | None
+    payroll_review_required: bool
+
+
+def case_accounting_action_hints(
+    client_items: tuple[ClientAccountingItem, ...], staff_items: tuple[StaffAccountingItem, ...],
+    staff_availability: tuple[StaffAccountingAvailability, ...], *,
+    order_status: str | None, historical: bool, saved_scheme: str | None, subsidy_ntd: int | None,
+    conflict: bool, scheme_reason: str | None, no_subsidy_required: bool, reasons: tuple[str, ...],
+) -> CaseAccountingActionHints:
+    """Read-only advisories; the owning preview still checks whether Apply is allowed."""
+    completed = order_status in {"訂單完成", "歷史訂單－服務完成", "歷史訂單－帳務完成"}
+    refunds = tuple(item for item in client_items if item.direction == "payable" and item.obligation_type == "subsidy_return")
+    refund_pending = not no_subsidy_required and saved_scheme == "advance" and not refunds
+    allocated = sum(portion.amount_ntd for item in staff_items for portion in item.funding_portions
+                    if portion.funding_kind == "subsidy")
+    installments_pending = bool(saved_scheme == "split" and completed and subsidy_ntd and allocated < subsidy_ntd)
+    evidence_changed = saved_scheme is not None and bool(conflict or scheme_reason)
+    refund = refunds[0] if len(refunds) == 1 else None
+    unpaid_refund = (
+        refund.expected_ntd if saved_scheme == "advance" and completed and not historical and refund is not None
+        and subsidy_ntd is not None and refund.actual_ntd == 0 and not refund.settled
+        and refund.remaining_ntd == refund.expected_ntd and refund.expected_ntd != subsidy_ntd else None
+    )
+    payroll_review = order_status != "成立後未服務" and (
+        any(item.status != "formal" for item in staff_availability)
+        or any(reason in {"staff_payroll_missing", "staff_payroll_unverified"} for reason in reasons)
+    )
+    return CaseAccountingActionHints(
+        refund_pending, installments_pending, saved_scheme == "split" and subsidy_ntd != 0 and allocated == 0,
+        evidence_changed,
+        evidence_changed or refund_pending or installments_pending or unpaid_refund is not None,
+        unpaid_refund, payroll_review,
+    )
+
+
+@dataclass(frozen=True)
 class CaseAccounting:
     case_no: str
     client_name: str
@@ -201,11 +259,14 @@ class CaseAccounting:
     reconciled_subsidy_evidence: ReconciledSubsidyEvidence | None = None
     scheme_case_total_ntd: int | None = None
     accounting_pending_reasons: tuple[str, ...] = ()
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     client_net_payable_ntd: int | None = None
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
+    accounting_action_hints: CaseAccountingActionHints | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +330,8 @@ class AccountingWorkspace:
                  case_total: Callable[..., int | None] | None = None,
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
                  subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
-                 order_status_allows_accounting_close: Callable[..., bool] | None = None):
+                 order_status_allows_accounting_close: Callable[..., bool] | None = None,
+                 staff_settlement=None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -284,6 +346,7 @@ class AccountingWorkspace:
         self.subsidy_coverage_pending_reason = subsidy_coverage_pending_reason
         self.subsidy_detail = subsidy_detail
         self.staff_availability = staff_availability
+        self.staff_settlement = staff_settlement
         self.order_status_allows_accounting_close = order_status_allows_accounting_close
 
     def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
@@ -334,10 +397,11 @@ class AccountingWorkspace:
                     if preview.blocker in {
                         "full_subsidy_advance_not_allowed", "full_subsidy_scheme_source_conflict",
                         "full_subsidy_direct_not_ready", "direct_arrangement_confirmation_required",
-                        "direct_arrangement_subsidy_cash_conflict",
+                        "direct_arrangement_subsidy_cash_conflict", "direct_arrangement_pending_subsidy_return",
+                        "subsidy_plan_not_required", "zero_subsidy_funding_conflict",
                     }:
                         raise ArrangementNotReady(preview.blocker)
-                    if ((preview.payables or preview.blocker or preview_fingerprint is not None)
+                    if ((preview.payables or preview.blocker or preview.obsolete_staff_subsidy_portions or preview_fingerprint is not None)
                             and preview_fingerprint != preview.fingerprint.value):
                         raise AccountingConflict('subsidy_plan_preview_changed')
                 if active_direct and scheme != "direct":
@@ -381,6 +445,8 @@ class AccountingWorkspace:
                 raise AccountingConflict("arrangement_version_changed")
             if action == "confirm_direct":
                 fresh = self.query(case_no, for_update=True)
+                if has_pending_subsidy_return(fresh):
+                    raise ArrangementNotReady("direct_arrangement_pending_subsidy_return")
                 if fresh.full_subsidy_eligibility is True or not fresh.can_confirm_direct:
                     raise ArrangementNotReady("direct_arrangement_not_ready")
             elif not current.direct_confirmed:
@@ -513,12 +579,20 @@ class AccountingWorkspace:
         plan = self.plan(case_no) if include_sources and self.plan is not None else None
         evidence = (self.subsidy_evidence(case_no, for_update=for_update)
                     if include_sources and self.subsidy_evidence is not None else ReconciledSubsidyEvidence())
+        staff_settlement = self.staff_settlement(case_no) if include_sources and self.staff_settlement else None
+        staff_availability = (self.staff_availability(case_no)
+                              if include_sources and self.staff_availability is not None else ())
         collection = resolve_case_collection(
             client_items, terms, has_client_cash=any(row.amount_ntd for row in client_transactions),
             staff_total=sum(item.expected_ntd for item in staff_due) if staff_due else None,
             subsidy=subsidy, gross_total=gross_total, evidence=evidence,
             arrangement=arrangement, plan=plan, case_total_available=self.case_total is not None,
             subsidy_amount_manual=bool(subsidy_detail and getattr(subsidy_detail, "manually_controlled", False)),
+            staff_settlement=staff_settlement,
+            has_staff_subsidy_installments=any(
+                portion.funding_kind == "subsidy" and portion.amount_ntd > 0
+                for item in staff_items for portion in item.funding_portions
+            ),
         )
         subsidy = collection.subsidy
         funding = terms.funding
@@ -532,13 +606,19 @@ class AccountingWorkspace:
         cancellation_settlement = (
             self.cancellation(case_no) if include_sources and self.cancellation else None
         )
+        settlement_review = []
         if (terms.historical_stages and cancellation_settlement is None
                 and historical_obligations_mismatch(client_items, collection, gross_total)):
-            pending_reasons.append("historical_client_obligations_total_mismatch")
+            settlement_review.append("historical_client_obligations_total_mismatch")
         if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
             coverage_reason = self.subsidy_coverage_pending_reason(case_no)
             if coverage_reason is not None:
-                pending_reasons.append(coverage_reason)
+                settlement_review.append(coverage_reason)
+        root_closed = marker is not None and (
+            not marker.line_settlement_recorded or not any(item.remaining_ntd for item in items)
+        )
+        collection = apply_case_review_blockers(collection, tuple(settlement_review), root_closed=root_closed)
+        pending_reasons.extend(settlement_review)
         from domains.client_finance.subsidy_advance import subsidy_advance_due_date
         estimated_subsidy_payment_date = (
             subsidy_advance_due_date(terms.service_end_date).isoformat()
@@ -563,6 +643,8 @@ class AccountingWorkspace:
                 collection.staff_total - collection.subsidy if collection.staff_total is not None and collection.subsidy is not None else None),
             arrangement, conflict, collection.direct_ready and (full_subsidy or saved_scheme in (None, "direct")),
             collection.collection_progress, plan, collection.ongoing_completed,
+            ongoing_blocking_reasons=collection.ongoing_blocking_reasons,
+            customer_collection_and_plan_complete=collection.customer_collection_and_plan_complete,
             scheme_pending_reason=collection.scheme_reason, scheme_evidence_identities=collection.scheme_sources,
             reconciled_subsidy_evidence=evidence if include_sources else None,
             scheme_case_total_ntd=collection.scheme_total,
@@ -586,7 +668,15 @@ class AccountingWorkspace:
             full_subsidy_eligibility=collection.eligibility,
             accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,
-            staff_accounting_availability=self.staff_availability(case_no) if include_sources and self.staff_availability is not None else (),
+            staff_accounting_availability=staff_availability,
+            accounting_action_hints=case_accounting_action_hints(
+                client_items, staff_items, staff_availability,
+                order_status=staff_settlement.order_status if staff_settlement else None,
+                historical=terms.historical_stages, saved_scheme=saved_scheme, subsidy_ntd=subsidy,
+                conflict=conflict, scheme_reason=collection.scheme_reason,
+                no_subsidy_required=collection.collection_progress.no_subsidy_required,
+                reasons=collection.ongoing_blocking_reasons,
+            ) if include_sources else None,
         )
 
     def dismiss(self, case_no, target: AccountingWarning, actor):

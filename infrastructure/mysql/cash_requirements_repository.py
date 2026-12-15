@@ -3,8 +3,10 @@
 from datetime import date
 from decimal import Decimal
 
+from infrastructure.mysql.accounting_read_predicates import (root_accounting_marker_exists_sql)
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
-from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL
+from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_REVERSAL_TYPES_SQL, valid_allocation_entry_sql
+from infrastructure.mysql.formal_payroll_schedule import formal_payroll_evidence_sql
 from infrastructure.mysql.accounts_payable_export_sources import MySqlStaffPayableExportSource
 from subsystems.staff_payables.cash_requirements_query import CashRefundFact, CashRequirementCase
 
@@ -36,8 +38,9 @@ class MySqlCashRequirementsRepository:
             ) for r in cursor.fetchall())
         staff_items = self._staff.load_case(case_no, date.min)
         current = self._case_query(case_no) if self._case_query is not None else None
-        hours = row["historical_hours"]
-        if hours is None and row["work_day_count"] and row["service_hours_per_day"] is not None:
+        published = bool(row.get("formal_schedule_published"))
+        hours = row.get("formal_work_hours") if published else row["historical_hours"]
+        if not published and hours is None and row["work_day_count"] and row["service_hours_per_day"] is not None:
             hours = Decimal(str(row["work_day_count"])) * Decimal(str(row["service_hours_per_day"]))
         return CashRequirementCase(
             str(case_no), str(row["client_name"]), str(row["order_status"]), bool(row["has_arrangement"]),
@@ -60,6 +63,15 @@ class MySqlCashRequirementsRepository:
 _CASES_SQL = f"""
 SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_status,
        o.service_hours_per_day,
+       {formal_payroll_evidence_sql('aggregate')} AS formal_schedule_published,
+       (SELECT SUM(COALESCE(s.service_hours_override,o.service_hours_per_day))
+          FROM staff_schedule s
+          JOIN scheduling_generations g ON g.id=s.generation_id AND g.case_no=s.case_no AND g.status='effective'
+          JOIN case_staff_assignments a ON a.id=s.assignment_id AND a.case_no=s.case_no
+                   AND a.generation_id=s.generation_id AND a.staff_id=s.staff_id
+                   AND a.status IN ('planned','active','completed')
+          WHERE s.case_no=o.case_no AND s.generation_id=aggregate.effective_generation_id
+               AND s.effective_marker=1 AND s.is_work_day=1) AS formal_work_hours,
        CASE WHEN o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
             THEN COALESCE(day_event.historical_floor_fee_ntd,o.floor_fee) ELSE o.floor_fee END AS floor_fee,
        CASE WHEN o.status IN ('歷史訂單－服務完成','歷史訂單－帳務完成')
@@ -70,9 +82,13 @@ SELECT o.case_no,c.name AS client_name,o.status AS order_status,c.identity_statu
                 AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL)) AS has_arrangement,
        {effective_end_date_sql("o")} AS planned_end_date,
        (SELECT COUNT(*) FROM staff_schedule s JOIN case_staff_assignments a ON a.id=s.assignment_id
-         WHERE s.case_no=o.case_no AND s.effective_marker=1 AND s.is_work_day=1
-           AND a.status IN ('planned','active','completed')
-           AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL)) AS work_day_count,
+         WHERE s.case_no=o.case_no AND a.case_no=s.case_no AND a.staff_id=s.staff_id
+           AND s.effective_marker=1 AND s.is_work_day=1 AND a.status IN ('planned','active','completed')
+           AND (({formal_payroll_evidence_sql('aggregate')}
+                 AND s.generation_id=aggregate.effective_generation_id AND a.generation_id=s.generation_id
+                 AND EXISTS (SELECT 1 FROM scheduling_generations g WHERE g.id=s.generation_id
+                             AND g.case_no=s.case_no AND g.status='effective'))
+                OR (NOT {formal_payroll_evidence_sql('aggregate')} AND a.generation_id IS NULL))) AS work_day_count,
        (SELECT COUNT(*) FROM client_obligations b WHERE b.case_no=o.case_no
          AND b.direction='receivable_from_client' AND b.obligation_type IN ('deposit','first','second')
          AND b.status<>'cancelled') AS receivable_count,
@@ -92,7 +108,7 @@ LEFT JOIN client_payment_terms terms ON terms.case_no=o.case_no
 LEFT JOIN historical_service_day_projections day_projection ON day_projection.case_no=o.case_no
 LEFT JOIN historical_service_day_events day_event ON day_event.id=day_projection.current_event_id
 WHERE (%s IS NULL OR o.case_no>%s)
-  AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
+  AND NOT {root_accounting_marker_exists_sql('o')}
   AND (EXISTS(SELECT 1 FROM case_staff_assignments a WHERE a.case_no=o.case_no
                AND a.status IN ('planned','active','completed')
                AND (a.generation_id=aggregate.effective_generation_id OR a.generation_id IS NULL))
@@ -118,7 +134,8 @@ LEFT JOIN historical_client_payment_projections historical
 LEFT JOIN (
     SELECT allocation.obligation_identity,
            SUM(CASE WHEN ledger.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN allocation.amount_ntd
-                    WHEN ledger.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) AND target.entry_type IN ('refund','subsidy_return','subsidy_advance') THEN -allocation.amount_ntd
+                    WHEN ledger.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) AND target.entry_type IN ('refund','subsidy_return','subsidy_advance')
+                         AND {valid_allocation_entry_sql('ledger', 'target')} THEN -allocation.amount_ntd
                     ELSE 0 END) AS net_paid_ntd
     FROM client_ledger_obligation_allocations allocation
     JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id

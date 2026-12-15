@@ -77,6 +77,7 @@ class SubsidyConfirmationPreflight:
     payable_amount_ntd: int | None = None
     payable_due_date: str | None = None
     existing_confirmed_payable: bool = False
+    requires_single_row_confirmation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +99,7 @@ class CanonicalFinanceImportRow:
     subsidy_preflight: SubsidyConfirmationPreflight | None = None
     staff_subsidy_cases: tuple[StaffSubsidyCaseCandidate, ...] | None = None
     selected_staff_subsidy_case: str | None = None
+    verified_subsidy_case_no: str | None = None
 
     def __post_init__(self) -> None:
         _validate_row_identity(self)
@@ -477,6 +479,8 @@ def _subsidy_preflight_payload(preflight):
     if preflight is None:
         return None
     payload = asdict(preflight)
+    if not preflight.requires_single_row_confirmation:
+        payload.pop('requires_single_row_confirmation')
     if preflight.proposed_refund is not None:
         payload['proposed_refund']['due_date'] = preflight.proposed_refund.due_date.isoformat()
     return payload

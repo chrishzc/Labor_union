@@ -1507,6 +1507,30 @@ def apply_historical_birth_correction(connection, *, preview: HistoricalBirthCor
         'historical-birth-pricing:' + idempotency_key)
 
 
+_MISSING_PRICING_INPUTS = frozenset({
+    "client_finance_bootstrap_required",
+    "payroll_rate_policy_not_found",
+    "payroll_bootstrap_required",
+    "payroll_case_policy_bootstrap_required",
+    "payroll_case_account_missing",
+    "payroll_scheduling_aggregate_missing",
+    "payroll_effective_generation_missing",
+    "payroll_rate_snapshot_mismatch",
+    "case_pricing_service_facts_required",
+    "case_pricing_payroll_snapshot_required",
+    "case_pricing_birth_source_ambiguous",
+    "case_pricing_bound_policy_missing",
+    "case_pricing_override_missing",
+    "case_pricing_identity_not_confirmed",
+    "order_terms_start_date_required",
+    "order_terms_service_days_required",
+})
+
+
+def is_pricing_input_missing(error: ValueError) -> bool:
+    return str(error) in _MISSING_PRICING_INPUTS
+
+
 class MySqlPricingConfigurationRepository:
     def __init__(self, connection):
         self.connection = connection
@@ -1620,25 +1644,31 @@ class MySqlPricingConfigurationRepository:
         try:
             return self.case(case_no)
         except ValueError as error:
-            if str(error) not in {
-                "client_finance_bootstrap_required",
-                "payroll_rate_policy_not_found",
-                "payroll_bootstrap_required",
-                "payroll_case_policy_bootstrap_required",
-            }:
+            if not is_pricing_input_missing(error):
                 raise
             with self.connection.cursor() as cursor:
                 order = select_order(cursor, case_no, lock=False)
-                terms = load_case_pricing(cursor, order)
+                try:
+                    terms = load_case_pricing(cursor, order)
+                except ValueError as terms_error:
+                    if not is_pricing_input_missing(terms_error):
+                        raise
+                    terms = None
             if terms is None:
                 raise
+            try:
+                total = query_case_pricing_total(self.connection, case_no)
+            except ValueError as total_error:
+                if not is_pricing_input_missing(total_error):
+                    raise
+                total = None
             source = "manual" if order.get("pricing_override_event_id") else "policy"
             return CasePricingKnownTerms(
                 case_no=case_no,
                 revision=int(order.get("pricing_revision", 0)),
                 terms=terms,
                 source=source,
-                case_total_amount=query_case_pricing_total(self.connection, case_no),
+                case_total_amount=total,
                 historical=str(order["status"]).startswith('歷史'),
                 accounting_pending=(str(error),),
             )

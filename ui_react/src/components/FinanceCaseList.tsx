@@ -3,14 +3,14 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_operations_view_cache';
 import './FinanceCaseAccounting.css';
 import { financeAccountingClient, type FinanceCaseListOrderStatus, type FinanceCaseListPage, type FinanceCaseListStage } from '../api/finance_import/finance_accounting_client';
-import { caseListAccountingReview, formatAccountingReasonForUser } from './case_accounting_presentation';
-import { financeMoney } from './FinanceReceiptsWorkspace';
+import { caseListAccountingReview, formatAccountingReasonForUser, noSubsidyRequired } from './case_accounting_presentation';
+import { collectionStageLabels, financeMoney as money } from '../shared/finance_presentation';
 
 type Row = FinanceCaseListPage['items'][number] & {
   freshness: 'current' | 'stale';
 };
 const casePageSize = 20;
-const stageLabels = { deposit: '訂金', first: '第一期', second: '第二期', scheme: '設定補助退款方案' };
+const stageLabels = { ...collectionStageLabels, scheme: '設定補助退款方案' } as const;
 type StatusFilter = FinanceCaseListOrderStatus | 'all';
 const quickStatuses = [
   ['all', '全部狀態'],
@@ -37,7 +37,6 @@ function ServiceDate({ actual, planned, edge }: { actual: string | null; planned
   );
 }
 
-const money = (value: number | bigint | null | undefined) => financeMoney(value ?? 0);
 function taipeiDate() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }
@@ -45,6 +44,7 @@ function dateStatus(row: Row, today: string) {
   if (row.accounting?.ongoing_completed) return '已結清';
   const progress = row.accounting?.collection_progress;
   if (!progress || !progress.sources_complete) return '來源待確認';
+  if (progress.stage === 'settled') return '待完成帳務';
   if (progress.stage === 'scheme') return '待確認';
   if (!progress.due_date) return '日期待確認';
   return progress.due_date > today ? '未到期' : progress.due_date === today ? '今日到期' : '逾期';
@@ -271,29 +271,35 @@ export function FinanceCaseList({
               {shown.map(row => {
                 const { order, accounting: a } = row;
                 const caseTotal = a?.case_total_ntd;
-                const isCompleted = Boolean(a?.ongoing_completed);
                 const progress = a?.collection_progress;
                 const current = progress?.stage;
+                const isCompleted = a?.ongoing_completed === true;
+                const collectionAndPlanComplete = a?.customer_collection_and_plan_complete === true;
+                const noSubsidy = noSubsidyRequired(progress);
                 const customerNetCleared = progress?.customer_subsidy_cleared === true;
                 const state = dateStatus(row, today);
                 const needsReview = row.accounting_read_failed;
                 const canWriteOff = !needsReview && !isCompleted && progress?.sources_complete === true
-                  && progress.stage !== 'scheme' && (progress.remaining_ntd ?? 0) > 0;
+                  && current !== undefined && current !== 'scheme' && current !== 'settled' && (progress.remaining_ntd ?? 0) > 0;
                 const pendingReasons = a?.accounting_pending_reasons ?? [];
+                const ongoingReasons = a?.ongoing_blocking_reasons ?? [];
                 const schemeReason = a?.scheme_pending_reason ?? null;
+                const subsidyRecordsNeedReview = schemeReason === 'zero_subsidy_funding_conflict';
                 const estimateLabel = a?.estimate_stage === 'rough' ? '粗估階段'
                   : a?.estimate_stage === 'detailed' ? '細估階段' : null;
                 const mainStatusLabel = a?.historical_marked ? '歷史人工核銷（無佐證結案）'
+                  : subsidyRecordsNeedReview ? '補助紀錄待核對'
                   : isCompleted ? '已結清'
+                  : collectionAndPlanComplete || current === 'settled' ? '待完成帳務'
                   : current === 'scheme' ? (customerNetCleared ? '客戶自備款已結清' : '待設定補助方案')
                   : pendingReasons.length > 0 ? '資料待核對'
                   : estimateLabel ?? '資料待核對';
-                const badgeLabel = canWriteOff ? `${stageLabels[progress.stage]} · ${state}`
-                  : isCompleted ? null
+                const badgeLabel = canWriteOff ? `${stageLabels[current]} · ${state}`
+                  : isCompleted || subsidyRecordsNeedReview || collectionAndPlanComplete || current === 'settled' ? null
                   : current === 'scheme' ? (customerNetCleared ? '待補助款核銷' : a?.full_subsidy ? '僅限方案 1／3' : '待設定方案')
                   : current ? stageLabels[current] : null;
                 const badgeTone = canWriteOff ? (state === '逾期' ? 'overdue' : state === '今日到期' ? 'today' : 'future') : 'completed';
-                const reasonTexts = pendingReasons.map(reason => formatAccountingReasonForUser(reason));
+                const reasonTexts = [...new Set([...pendingReasons, ...ongoingReasons])].map(reason => formatAccountingReasonForUser(reason));
                 const schemeReasonText = schemeReason ? formatAccountingReasonForUser(schemeReason) : null;
                 const review = needsReview ? caseListAccountingReview(pendingReasons) : null;
                 const staleId = row.freshness === 'stale' ? `${staleDescriptionId}-${order.case_no}` : undefined;
@@ -342,7 +348,10 @@ export function FinanceCaseList({
                             {review.details.map(detail => <span key={detail}>{detail}</span>)}
                           </div>
                         ) : isCompleted ? (
-                          <small>客戶款已齊 · 方案已設定</small>
+                          <small>{subsidyRecordsNeedReview ? schemeReasonText
+                            : noSubsidy ? '客戶自備款已結清 · 無補助' : '客戶款已齊 · 方案已設定'}</small>
+                        ) : (collectionAndPlanComplete || current === 'settled') && ongoingReasons.length > 0 ? (
+                          <small>{[...new Set(ongoingReasons)].map(reason => formatAccountingReasonForUser(reason)).join(' ')}</small>
                         ) : current === 'scheme' ? (
                           (schemeReasonText || reasonTexts[0]) && <small>{schemeReasonText || reasonTexts[0]}</small>
                         ) : canWriteOff ? (
@@ -352,6 +361,7 @@ export function FinanceCaseList({
                             {(progress.received_ntd ?? 0) > 0 && (
                               <small>部分已收 {money(progress.received_ntd)}</small>
                             )}
+                            {subsidyRecordsNeedReview && <small>{schemeReasonText}</small>}
                           </>
                         ) : reasonTexts.length > 0 ? (
                           <small title={reasonTexts.join('；')}>

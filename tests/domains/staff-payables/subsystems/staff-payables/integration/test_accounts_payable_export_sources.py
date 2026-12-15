@@ -424,7 +424,7 @@ def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_c
     from infrastructure.mysql import subsidy_confirmation_repository
 
     target = date(2026, 3, 15)
-    cases = ("ELIGIBLE", "INELIGIBLE", "CONFIRM-CASH", "FROZEN", "NO-PORTION")
+    cases = ("ELIGIBLE", "INELIGIBLE", "CONFIRM-CASH", "FROZEN", "NO-PORTION", "BAD-SCHEDULE")
     candidate = {"order_status": "訂單完成", "projection_status": "payable", "net_paid_ntd": 0,
         "effective_total": 1500, "has_payment": False, "funding_not_held": True,
         "end_date": None, "staff_payment_due_date": target, "obligation_due": target,
@@ -438,7 +438,10 @@ def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_c
             if "WITH candidates AS" in sql:
                 self.rows = [
                     {**candidate, "case_no": case, "obligation_identity": f"obligation-{case}",
-                     "frozen_obligation": case == "FROZEN"} for case in cases
+                     "frozen_obligation": case == "FROZEN",
+                     **({"formal_schedule_published": 1, "work_hours": None,
+                         "staff_payment_due_date": None, "obligation_due": None}
+                        if case == "BAD-SCHEDULE" else {})} for case in cases
                 ]
             elif "FROM staff_obligation_installments" in sql:
                 self.rows = []
@@ -466,4 +469,6 @@ def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_c
     assert result.needs_refresh_count == 1
     assert "待確認分期 1 筆" in result.refresh_breakdown
     assert {item.case_no for item in result.blocked_settlement_cases} == set(cases[1:])
-    assert calls == [(case, "split", 7, True) for case in cases if case != "FROZEN"]
+    assert calls == [(case, "split", 7, True) for case in cases if case not in {"FROZEN", "BAD-SCHEDULE"}]
+    assert any(item.case_no == "BAD-SCHEDULE" and "正式排班資料不完整" in item.reason
+               for item in result.blocked_settlement_cases)

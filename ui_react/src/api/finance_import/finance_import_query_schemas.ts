@@ -54,6 +54,9 @@ export const FinanceBankTransactionPageSchema = z.strictObject({
     service_end_receipt_case_no: z.string().nullish(),
     service_end_receipt_new_refund_ntd: z.number().int().nonnegative().nullish(),
     staff_subsidy_manual_review_allowed: z.boolean().optional(),
+    staff_subsidy_cross_month_candidates: z.array(z.strictObject({
+      case_no: z.string().min(1), payable_due_date: z.iso.date(), payable_amount_ntd: exactNtd,
+    })).optional(),
     staff_subsidy_batch_identity: z.string().nullish(),
     client_subsidy_batch_identity: z.string().nullish(),
     bank_memo: z.string().nullish(),

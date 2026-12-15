@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 
+from infrastructure.mysql.client_ledger_allocation_sql import current_stage_receipt_total
 from subsystems.client_finance.second_payment_query import SecondPaymentFinancialFacts
 
 
@@ -45,16 +46,13 @@ class MySqlSecondPaymentQueryRepository:
             payload = _object(events[0]['payload_snapshot'])
             if payload['obligation_identities'] != [current.obligation_identity] or int(payload['amount_ntd']) <= 0:
                 return None
-            cursor.execute('SELECT l.id,l.entry_type,l.reconciliation_reference,l.reversal_of_entry_id,x.amount_ntd '
-                           'FROM client_ledger_obligation_allocations x JOIN client_ledger_entries l ON l.id=x.ledger_entry_id '
-                           'WHERE x.obligation_identity=%s ORDER BY l.id' + suffix, (current.obligation_identity,))
-            ledger = cursor.fetchall()
-        net = sum(int(row['amount_ntd']) * (-1 if row['entry_type'] in ('refund','reversal') else 1) for row in ledger)
-        receipts = [row for row in ledger if row['entry_type']=='receipt' and row['reconciliation_reference']==identity]
-        reversed_ids = {row['reversal_of_entry_id'] for row in ledger if row['reversal_of_entry_id'] is not None}
-        received = sum(int(row['amount_ntd']) for row in receipts)
-        if (not receipts or any(row['id'] in reversed_ids for row in receipts)
-                or net != current.required_amount or received != int(payload['amount_ntd'])):
+            receipt_totals = current_stage_receipt_total(
+                cursor, case_no, current.obligation_identity, identity, suffix=suffix,
+            )
+        if receipt_totals is None:
+            return None
+        received, net = receipt_totals
+        if net != current.required_amount or received != int(payload['amount_ntd']):
             return None
         return replace(current, settlement_identity=identity, settled_amount=received)
 

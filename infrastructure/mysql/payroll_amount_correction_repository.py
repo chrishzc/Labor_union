@@ -11,14 +11,15 @@ def _today():
     return datetime.now(ZoneInfo('Asia/Taipei')).date()
 
 
-def _sync_unpaid_source_amount(cursor, identity, old_total, new_total):
+def _sync_unpaid_source_amount(cursor, identity, old_total, new_total, *, allow_manual=False):
     from infrastructure.mysql.payroll_installments import sync_unpaid_installments_for_amount
 
-    if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total):
-        cursor.execute(
-            "UPDATE staff_obligations SET amount_due_ntd=%s WHERE obligation_identity=%s",
-            (new_total, identity),
-        )
+    if sync_unpaid_installments_for_amount(cursor, identity, old_total, new_total, allow_manual=allow_manual):
+        from infrastructure.mysql.staff_payable_refresh_writer import set_unpaid_staff_projection_amount
+
+        set_unpaid_staff_projection_amount(cursor, identity, new_total)
+        return True
+    return False
 
 
 def persist_historical_source_amounts(connection, plan, actor, reason, key):
@@ -68,7 +69,10 @@ class MySqlPayrollAmountRepository:
 
     def record_historical_unpaid(self, command):
         from infrastructure.mysql.order_terms_read_model import select_current_assignments, select_scheduling_aggregate
-        from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL, _PROJECTION_INSERT_SQL
+        from infrastructure.mysql.payroll_rebuild_repository import _EVENT_INSERT_SQL
+        from infrastructure.mysql.staff_payable_refresh_writer import (
+            close_unpaid_staff_projection, insert_open_staff_obligation,
+        )
 
         if command.amount_ntd <= 0 or not command.evidence.strip():
             raise PayrollAmountConflict("historical_payable_evidence_required")
@@ -150,19 +154,17 @@ class MySqlPayrollAmountRepository:
                     old["amount_due_ntd"], 0, old["due_date"], digest, version, version + 1,
                     event_key + ":close", command.actor, command.evidence,
                 ))
-                cursor.execute(
-                    "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',current_event_id=%s,payroll_version=%s "
-                    "WHERE obligation_identity=%s",
-                    (cursor.lastrowid, version + 1, command.obligation_identity),
+                close_unpaid_staff_projection(
+                    cursor, command.obligation_identity, command.case_no, cursor.lastrowid, version + 1,
                 )
             cursor.execute(_EVENT_INSERT_SQL, (
                 event_key, *owner, command.obligation_identity, "established", 0, command.amount_ntd,
                 command.due_date, digest, version, version + 1, event_key, command.actor, command.evidence,
             ))
-            cursor.execute(_PROJECTION_INSERT_SQL, (
-                event_key, *owner, command.obligation_identity, command.amount_ntd, command.due_date,
+            insert_open_staff_obligation(
+                cursor, event_key, *owner, command.obligation_identity, command.amount_ntd, command.due_date,
                 cursor.lastrowid, version + 1,
-            ))
+            )
             cursor.execute("UPDATE payroll_case_accounts SET aggregate_version=%s WHERE case_no=%s", (version + 1, command.case_no))
             cursor.execute("UPDATE staff_payable_accounts SET aggregate_version=aggregate_version+1 WHERE staff_id=%s", (command.staff_id,))
             cursor.execute(
@@ -218,18 +220,22 @@ class MySqlPayrollAmountRepository:
             decision=payroll_amount_decision(item.mode,item.effective_ntd,item.computed_ntd,command.action,command.amount_ntd)
             from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, persist_payroll_installments
 
+            funding_rebalanced = False
             if decision.delta_ntd and has_confirmed_payroll_split(cursor, command.case_no):
                 try:
-                    _sync_unpaid_source_amount(cursor, item.identity, item.effective_ntd, decision.effective_ntd)
+                    funding_rebalanced = _sync_unpaid_source_amount(
+                        cursor, item.identity, item.effective_ntd, decision.effective_ntd, allow_manual=True,
+                    )
                 except ValueError as error:
                     raise PayrollAmountConflict(str(error)) from error
-            _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
+            assignment_id = _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
                 item.effective_ntd,command.action,command.key,_digest(command),command.actor,command.reason,command.expected_version+1)
-            from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
-            from domains.payroll.calculation import build_case_payroll_candidate
-            facts=MySqlPayrollRebuildRepository(self.connection).load(command.case_no,for_update=False)
-            candidate=build_case_payroll_candidate(facts.service_facts,facts.rate_snapshots,facts.terms,facts.adjustments)
-            persist_payroll_installments(cursor,command.case_no,candidate)
+            if not funding_rebalanced:
+                from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+                from domains.payroll.calculation import build_case_payroll_candidate
+                facts=MySqlPayrollRebuildRepository(self.connection).load(command.case_no,for_update=False)
+                candidate=build_case_payroll_candidate(facts.service_facts,facts.rate_snapshots,facts.terms,facts.adjustments)
+                persist_payroll_installments(cursor, command.case_no, candidate, assignment_ids={assignment_id})
             cursor.execute('UPDATE payroll_case_accounts SET aggregate_version=aggregate_version+1 WHERE case_no=%s AND aggregate_version=%s',(command.case_no,command.expected_version))
             if cursor.rowcount!=1:
                 raise PayrollAmountConflict('payroll_amount_stale')
@@ -274,6 +280,7 @@ def _persist_amount(connection,cursor,case_no,identity,mode,computed,effective,b
         staff_version=int(cursor.fetchone()['aggregate_version'])
         for projection in _projection_rows(cursor,(identity,)):
             _upsert_projection(cursor,projection,staff_version)
+    return int(row["assignment_id"])
 
 
 def _separate_payroll_difference(connection,cursor,row,delta,key,actor,reason,version):
@@ -288,8 +295,12 @@ def _separate_payroll_difference(connection,cursor,row,delta,key,actor,reason,ve
     cursor.execute('INSERT INTO staff_obligation_events(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,source_obligation_identity,event_type,before_amount_ntd,after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,resulting_payroll_version,idempotency_key,actor,reason) '
         'VALUES(%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s,%s,%s)',(child,row['assignment_id'],row['case_no'],row['staff_id'],kind,direction,row['obligation_identity'],kind,abs(delta),row['due_date'],sha256(key.encode()).hexdigest(),version-1,version,event_key,actor,reason))
     event=int(cursor.lastrowid)
-    cursor.execute('INSERT INTO staff_obligations(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,payroll_version,payout_history_exists) '
-        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s,0)",(child,row['assignment_id'],row['case_no'],row['staff_id'],kind,direction,row['obligation_identity'],abs(delta),row['due_date'],event,version))
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor, child, row['assignment_id'], row['case_no'], row['staff_id'], kind, direction,
+        row['obligation_identity'], abs(delta), row['due_date'], event, version,
+    )
     if not positive:
         StaffOverpaymentRecoveryCreationApplication(MySqlStaffOverpaymentRecoveryRepository(connection)).create_from_payroll_correction(
             StaffOverpaymentRecoveryCreationRequest(PayrollCorrectionRecoverySource(child,row['case_no'],row['obligation_identity'],int(row['staff_id']),MoneyNTD(abs(delta))),

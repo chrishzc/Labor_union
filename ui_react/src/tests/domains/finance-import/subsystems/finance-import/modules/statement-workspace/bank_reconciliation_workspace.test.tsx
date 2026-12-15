@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { BankTransactionFacts, FinanceBankReconciliationWorkspace } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
+import { BankTransactionFacts, FinanceBankReconciliationWorkspace, SubsidyBankReview } from '../../../../../../../components/FinanceBankReconciliationWorkspace';
 import { financeBankReviewPresentation, financeImportReviewReason } from '../../../../../../../adapters/finance/finance_import_query_adapter';
 import { financeImportQueryClient } from '../../../../../../../api/finance_import/finance_import_query_client';
 import type { FinanceBankTransaction } from '../../../../../../../api/finance_import/finance_import_query_schemas';
@@ -152,7 +152,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     { subsidyNtd: undefined, reason: /尚無可供核對的正式客戶補助退款款項/ },
     { subsidyNtd: null, reason: /本案正式補助金額來源待確認/ },
     { subsidyNtd: 12000, reason: /本案正式補助金額 NT\$ 12,000，目前沒有可供核對的正式客戶補助退款款項/ },
-  ])('keeps a client subsidy return with no refund candidate read-only (subsidy data: $subsidyNtd)', async ({ subsidyNtd, reason }) => {
+  ])('keeps a client subsidy return without a refund candidate unposted but removable (subsidy data: $subsidyNtd)', async ({ subsidyNtd, reason }) => {
     window.location.hash = '#finance?tab=bank';
     const caseNo = '115000001';
     const row: FinanceBankTransaction = {
@@ -161,7 +161,6 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       reconciliation_target: subsidyNtd === undefined ? null : {
         case_no: caseNo, staff_id: null, obligation_identities: [], requires_selection: true,
       },
-      pairing_candidates: [{ case_no: caseNo, purpose: 'client_subsidy_return', person_id: 17 }],
       staff_subsidy_batch_identity: 'finance-import-batch:9',
     };
     vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({
@@ -190,7 +189,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       if (subsidyNtd === undefined) {
         await review.findByRole('region', { name: '銀行原始交易事實' });
         await waitFor(() => expect(review.queryByText(/正在查詢原流水及最新核對款項/)).not.toBeInTheDocument());
-        expect(review.queryByText(reason)).not.toBeInTheDocument();
+        expect(review.getByText(reason)).toBeVisible();
       } else {
         expect(await review.findByText(reason)).toBeVisible();
       }
@@ -205,12 +204,13 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       if (subsidyNtd === undefined) {
         await returned.findByRole('region', { name: '銀行原始交易事實' });
         await waitFor(() => expect(returned.queryByText(/正在查詢原流水及最新核對款項/)).not.toBeInTheDocument());
-        expect(returned.queryByText(reason)).not.toBeInTheDocument();
+        expect(returned.getByText(reason)).toBeVisible();
       } else {
         expect(await returned.findByText(reason)).toBeVisible();
       }
       expect(returned.queryByRole('group', { name: '候選案件' })).not.toBeInTheDocument();
-      expect(returned.queryByRole('button', { name: /預覽|確認|更正|單筆人工核對|移除誤匯入明細|調整本案/ })).not.toBeInTheDocument();
+      expect(returned.queryByRole('button', { name: /預覽|確認|更正|單筆人工核對|調整本案/ })).not.toBeInTheDocument();
+      expect(returned.getByRole('button', { name: '移除誤匯入明細' })).toBeEnabled();
       expect(financeImportQueryClient.pairBankTransaction).not.toHaveBeenCalled();
       expect(financeImportQueryClient.excludeBankTransaction).not.toHaveBeenCalled();
       expect(batchPreview).not.toHaveBeenCalled();
@@ -224,6 +224,45 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
         .forEach(mock => mock.mockRestore());
       window.location.hash = '';
     }
+  });
+
+  it('lists only server-returned subsidy refund choices without settling a cross-month row', async () => {
+    window.location.hash = '#finance?tab=bank';
+    const row: FinanceBankTransaction = {
+      ...taishin, direction: 'outgoing', classification_type: 'client_subsidy_return',
+      recorded_pending_reason: 'outgoing_client_refund_month_no_match',
+      reconciliation_target: null, cases: [],
+      pairing_candidates: [
+        { case_no: '115000011', purpose: 'client_subsidy_return', person_id: 17,
+          outstanding_amount: { status: 'known', amount_ntd: 8000 } },
+        { case_no: '115000012', purpose: 'client_subsidy_return', person_id: 17,
+          outstanding_amount: { status: 'known', amount_ntd: 12000 } },
+        { case_no: '115000099', purpose: 'client_refund', person_id: 17 },
+      ],
+    };
+    vi.mocked(financeImportQueryClient.listBankTransactions).mockResolvedValue({
+      items: [row], pending_count: 1, next_before_row_id: null,
+    });
+    vi.mocked(financeImportQueryClient.pairBankTransaction).mockResolvedValue(row.row_id);
+    try {
+      render(<FinancePage />);
+      fireEvent.click(await screen.findByRole('button', { name: `核對交易 ${row.reference}` }));
+      const review = within(screen.getByRole('dialog', { name: '核對交易' }));
+      const group = within(await review.findByRole('group', { name: '候選案件' }));
+      expect(group.getAllByRole('radio').map(choice => choice.getAttribute('aria-label'))).toEqual([
+        expect.stringContaining('115000011'), expect.stringContaining('115000012'),
+      ]);
+      expect(group.getByText('NT$ 8,000')).toBeVisible();
+      const choose = group.getByRole('button', { name: '確認配對' });
+      expect(choose).toBeDisabled();
+      expect(financeImportQueryClient.pairBankTransaction).not.toHaveBeenCalled();
+      expect(review.queryByRole('button', { name: /確認核銷/ })).not.toBeInTheDocument();
+      fireEvent.click(group.getByRole('radio', { name: /115000011/ }));
+      fireEvent.click(choose);
+      await waitFor(() => expect(financeImportQueryClient.pairBankTransaction).toHaveBeenCalledWith(
+        row.row_id, row.pairing_candidates?.[0],
+      ));
+    } finally { window.location.hash = ''; }
   });
 
   it.each(['success', 'typed conflict', 'terminal failure'] as const)(
@@ -658,6 +697,35 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       [preview, token, post, outcome].forEach(mock => mock.mockRestore());
       window.location.hash = '';
     }
+  });
+
+  it.each([
+    ['client_subsidy_return', 'advance', 'outgoing_client_refund_no_open_obligation', '本案沒有可供本次核對的未清客戶補助退款單'],
+    ['client_subsidy_return', 'advance', 'outgoing_client_refund_month_no_match', '找不到同年月的客戶補助待退款'],
+    ['staff_payout', 'split', 'subsidy_service_not_completed', '服務尚未完工'],
+    ['staff_payout', 'split', 'staff_installment_funding_unconfirmed', '分期'],
+    ['staff_payout', 'split', 'future_preflight_code', 'future_preflight_code'],
+  ] as const)('本次補助預檢顯示實際阻擋原因（%s / %s / %s）', (classification, scheme, blocker, expected) => {
+    const row: FinanceBankTransaction = { ...taishin, direction: 'outgoing', classification_type: classification };
+    render(<SubsidyBankReview row={row} preview={{ kind: 'ready', data: {
+      batch_identity: 'finance-import-batch:9', batch_version: 0, preview_fingerprint: 'a'.repeat(64),
+      source_content_digest: 'b'.repeat(64), classifier_version: 'v1', fingerprint_version: 'v1',
+      counts: { source_rows: 1, canonical_created: 1, duplicate_occurrences: 0, ready_dispatch: 0,
+        existing: 0, manual_review: 0, business_pending: 1, blocked: 0 },
+      rows: [{ row_identity: row.row_identity, canonical_fact_version: 0, amount_ntd: 12000,
+        classification_type: classification, disposition: 'business_pending', target_identities: [],
+        evidence: [], available_actions: [], integrity_violations: [], fingerprint_collision: false,
+        formal_reference_conflict: false, subsidy_preflight: {
+          case_no: '115000001', scheme, subsidy_ntd: 12000, total_ntd: 48000, confirmation_only: false,
+          payable_amount_ntd: null, payable_due_date: null, bank_cash_ntd: 12000, transfer_fee_ntd: null,
+          settlement_ntd: null, remaining_ntd: null, blocker,
+        },
+      }], dispatch_summaries: [], blocking_codes: [], apply_allowed: true,
+    } }} job={{ kind: 'idle' }} outcome={{ kind: 'idle' }} submitted={false} busy={false}
+      onPreview={vi.fn()} onApply={vi.fn()} onObserve={vi.fn()} />);
+    expect(screen.getByRole('alert')).toHaveTextContent(expected);
+    expect(screen.queryByText('未留存當次未核銷原因，請進入核對確認')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '確認核銷本筆交易' })).not.toBeInTheDocument();
   });
 
   it('預檢客戶補助退款只顯示候選，取得原操作成功回執後才讀回案件補助方案', async () => {

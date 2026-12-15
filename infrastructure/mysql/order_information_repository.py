@@ -103,6 +103,9 @@ class MySqlOrderInformationRepository:
             case = _apply_explicit_rate_correction(cursor, case, case_no)
             cursor.execute(_ASSIGNMENTS_SQL, (case_no,))
             assignments = tuple(row for row in cursor.fetchall() or () if row.get("status") != "replaced")
+            period = _select_assignment(assignments, None)
+            if period is None:
+                period = _case_preview_assignment(case, load_confirmed_service_dates(cursor, case_no))
             staff_rows = assignments
             if not staff_rows:
                 cursor.execute(_ACTIVE_PLAN_STAFF_SQL, (case_no,))
@@ -111,10 +114,6 @@ class MySqlOrderInformationRepository:
         staff_name = "、".join(dict.fromkeys(
             str(row["staff_name"]).strip() for row in staff_rows if row.get("staff_name")
         )) or "待指派月嫂"
-        period = _select_assignment(assignments, None) or {
-            "assigned_start_date": case.get("planned_start_date"),
-            "assigned_end_date": case.get("planned_end_date"),
-        }
         facts, issues = _facts(case, period)
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         facts["staff_name"] = staff_name
@@ -126,7 +125,6 @@ class MySqlOrderInformationRepository:
         )
 
     def preview_case_information(self, case_no: str, info_type: int, *, for_update: bool = False):
-        service_dates: tuple[date, ...] = ()
         double_pay_dates: tuple[date, ...] = ()
         with self._connection.cursor() as cursor:
             cursor.execute(_CASE_SQL + (" FOR UPDATE" if for_update else ""), (case_no,))
@@ -134,11 +132,10 @@ class MySqlOrderInformationRepository:
             if not isinstance(case, Mapping):
                 raise ValueError("order_information_target_not_found")
             case = _apply_explicit_rate_correction(cursor, case, case_no)
+            service_dates = load_confirmed_service_dates(cursor, case_no)
             if info_type == 1:
-                service_dates = _load_confirmed_service_dates(cursor, case_no)
                 double_pay_dates = _load_enabled_double_pay_dates(cursor, case, service_dates)
-        facts, issues = _facts(case, {"assigned_start_date": case.get("planned_start_date"),
-                                   "assigned_end_date": case.get("planned_end_date")})
+        facts, issues = _facts(case, _case_preview_assignment(case, service_dates))
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         if info_type == 1:
             _merge_caregiver_estimate(case, facts, service_dates=service_dates,
@@ -170,7 +167,11 @@ class MySqlOrderInformationRepository:
                 AND binding.binding_status='bound' AND binding.line_user_id=s.line_user_id
                 WHERE p.case_no=%s AND e.id=%s AND e.active_marker=1""", (case_no, candidate_id))
             candidate = cursor.fetchone()
-            service_dates = _load_confirmed_service_dates(cursor, case_no) if info_type == 1 else ()
+            service_dates = (
+                load_confirmed_service_dates(cursor, case_no)
+                if isinstance(case, Mapping) and isinstance(candidate, Mapping)
+                and (info_type == 1 or service_period is None) else ()
+            )
             double_pay_dates = (
                 _load_enabled_double_pay_dates(cursor, case, service_dates)
                 if info_type == 1 and isinstance(case, Mapping) else ()
@@ -180,7 +181,9 @@ class MySqlOrderInformationRepository:
         if service_period is not None:
             start_date, end_date = service_period
         else:
-            start_date, end_date = case.get("planned_start_date"), case.get("planned_end_date")
+            start_date, end_date = effective_preview_period(
+                case.get("planned_start_date"), case.get("planned_end_date"), service_dates,
+            )
         candidate = {
             **candidate,
             "assigned_start_date": start_date,
@@ -255,7 +258,7 @@ class MySqlOrderInformationRepository:
                 case = _apply_explicit_rate_correction(cursor, case, case_no)
             cursor.execute(_FORMAL_PLAN_SEGMENTS_SQL, (plan_id, case_no))
             segments = tuple(cursor.fetchall() or ())
-            service_dates = _load_confirmed_service_dates(cursor, case_no)
+            service_dates = load_confirmed_service_dates(cursor, case_no)
             double_pay_dates = (
                 _load_enabled_double_pay_dates(cursor, case, service_dates)
                 if isinstance(case, Mapping) else ()
@@ -412,7 +415,24 @@ def _apply_explicit_rate_correction(cursor, case, case_no):
     return result
 
 
-def _load_confirmed_service_dates(cursor, case_no: str) -> tuple[date, ...]:
+def effective_preview_period(
+    planned_start: object, planned_end: object, service_dates: tuple[date, ...],
+) -> tuple[object, object]:
+    if service_dates:
+        return min(service_dates), max(service_dates)
+    return planned_start, planned_end
+
+
+def _case_preview_assignment(
+    case: Mapping[str, object], service_dates: tuple[date, ...],
+) -> dict[str, object]:
+    start, end = effective_preview_period(
+        case.get("planned_start_date"), case.get("planned_end_date"), service_dates,
+    )
+    return {"assigned_start_date": start, "assigned_end_date": end}
+
+
+def load_confirmed_service_dates(cursor, case_no: str) -> tuple[date, ...]:
     cursor.execute(
         "SELECT d.service_date FROM confirmed_service_date_versions v "
         "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id "
@@ -922,4 +942,4 @@ SELECT staff.name AS staff_name
 """
 
 
-__all__ = ["MySqlOrderInformationRepository"]
+__all__ = ["MySqlOrderInformationRepository", "effective_preview_period", "load_confirmed_service_dates"]

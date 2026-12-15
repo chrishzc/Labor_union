@@ -215,7 +215,7 @@ class FinanceImportWorkflow:
                     row = self._posting_port.resolve_pending_government(row)
                 else:
                     row = self._posting_port.resolve(row)
-            rows.append(row)
+            rows.append(_enforce_single_row_confirmation(row, None))
         return build_finance_import_plan(replace(facts, rows=defer_conflicting_subsidy_schemes(tuple(rows))))
     def _apply_in_unit_of_work(self, request):
         command_fingerprint = _command_fingerprint(request)
@@ -273,7 +273,9 @@ class FinanceImportWorkflow:
                 continue
             if row.row_identity in selections:
                 row = replace(row, selected_staff_subsidy_case=selections[row.row_identity])
-            resolved_rows.append(self._posting_port.resolve(row))
+            resolved_rows.append(_enforce_single_row_confirmation(
+                self._posting_port.resolve(row), None if automatic else review_row_identity,
+            ))
         resolved_rows = tuple(resolved_rows)
         if automatic:
             resolved_rows = tuple(
@@ -337,6 +339,16 @@ def _validate_dispatch_results(plan, results, request):
 def _build_receipt(plan, results):
     outcomes = tuple(item.outcome for item in results)
     return FinanceImportApplyReceipt(plan.batch_identity, plan.batch_version + 1, plan.fingerprint, outcomes.count(FinanceDispatchOutcome.RECONCILED), outcomes.count(FinanceDispatchOutcome.EXISTING), outcomes.count(FinanceDispatchOutcome.PENDING))
+def _enforce_single_row_confirmation(row, review_row_identity):
+    preflight = row.subsidy_preflight
+    if (row.disposition is FinanceImportDisposition.CREATE and preflight is not None
+            and preflight.requires_single_row_confirmation and row.row_identity != review_row_identity):
+        reason = 'subsidy_requires_manual_confirmation'
+        return replace(row, disposition=FinanceImportDisposition.BUSINESS_PENDING, pending_reason=reason,
+                       subsidy_preflight=replace(preflight, blocker=reason))
+    return row
+
+
 def _command_fingerprint(request):
     payload = {
         "batch_identity": request.batch_identity,

@@ -877,11 +877,7 @@ def _cancellation_subsidy_return_plan(
                 subsidy_advance_due_date(order_terms.planned_start_date))
         return None
     if source_facts.pricing is not None:
-        amount = (source_facts.pricing.subsidy_return_for_volume(facts.charge_volume)
-                  if any(day.service_hours is not None for day in facts.charge_days)
-                  else source_facts.pricing.subsidy_return(facts.total_charge_hours))
-        if amount == 0 and not source_facts.existing_subsidy_return_count:
-            return None
+        amount = source_facts.pricing.subsidy_return_for_volume(facts.charge_volume)
         return ClientSubsidyReturnPlan(
             f"client-subsidy-return:{source_facts.case_no}:terminal",
             MoneyNTD(amount), subsidy_advance_due_date(max(service_dates)),
@@ -889,15 +885,13 @@ def _cancellation_subsidy_return_plan(
     identity_status = normalize_subsidy_policy_identity(
         str(source_facts.identity_status or "")
     )
-    hour_cap = {
-        "一般市民": Decimal("40"),
-    }.get(identity_status)
-    if hour_cap is None:
+    if identity_status != "一般市民":
         return None
-    actual_hours = facts.total_charge_hours
-    amount = min(hour_cap, actual_hours) * Decimal(
-        source_facts.payment_terms.client_hourly_rate.amount
+    coverage = derive_subsidy_coverage(
+        identity_status, facts.total_charge_hours, Decimal(facts.floor_fee.amount),
+        daily_hours_sequence=tuple(hours for hours, _ in facts.charge_volume.days),
     )
+    amount = coverage.subsidy_hours * Decimal(source_facts.payment_terms.client_hourly_rate.amount)
     if amount <= 0 or amount != amount.to_integral_value():
         raise ValueError("subsidy return amount must be positive whole NTD")
     return ClientSubsidyReturnPlan(

@@ -517,8 +517,17 @@ def test_customer_menu_case_information_unbound_and_no_case_guidance():
     assert "預約與登記" in req.payload_json
 
 
-@pytest.mark.parametrize("contract_completed", [False, True], ids=["before-signing", "signed"])
-def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(monkeypatch, contract_completed):
+@pytest.mark.parametrize(
+    ("contract_completed", "saved_dates"),
+    [
+        pytest.param(False, (), id="before-signing"),
+        pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), id="before-signing-saved-dates"),
+        pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), id="signed"),
+    ],
+)
+def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
+    monkeypatch, contract_completed, saved_dates,
+):
     from domains.line.identities import LineWebhookEventId
     from domains.line.order_group import LineOrderGroupBindingStatus
     from infrastructure.mysql import order_information_repository
@@ -561,6 +570,9 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(monk
                 return []
             if self.sql == order_information_repository._ACTIVE_PLAN_STAFF_SQL:
                 return [{"staff_name": "測試月嫂"}]
+            if "FROM confirmed_service_date_versions v" in self.sql:
+                assert "v.is_current=1" in self.sql and queries[-1][1] == (case_no,)
+                return [{"service_date": day} for day in saved_dates]
             pytest.fail(f"Unexpected query {self.sql}")
 
     monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
@@ -598,7 +610,11 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(monk
     assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
     assert "訂單資訊－2" in second and "代購食材" in second and account not in second
     assert "table-images" not in request.payload_json
-    assert "2027-03-05" in first
+    if saved_dates and not contract_completed:
+        assert "2027-03-07" in first and "2027-03-18" in first
+        assert "2027-03-05" not in first and "2027-03-20" not in first
+    else:
+        assert "2027-03-05" in first and "2027-03-20" in first
 
     uow.order_groups = SimpleNamespace(get_by_group=lambda group_id: (
         SimpleNamespace(case_no=case_no, status=LineOrderGroupBindingStatus.ACTIVE)

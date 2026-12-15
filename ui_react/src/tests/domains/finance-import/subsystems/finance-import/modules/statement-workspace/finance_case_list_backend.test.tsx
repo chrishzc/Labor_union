@@ -89,6 +89,75 @@ describe('original finance case list with the backend page', () => {
     expect(row).not.toHaveTextContent(/逾期|待收|待設定補助方案|可以銷帳/);
   });
 
+  it.each(['settled', 'scheme'] as const)('不以已收齊客戶款覆蓋後端尚未結清的退款狀態（%s）', async stage => {
+    const data = result(['OPEN-REFUND'], 1, null);
+    const accounting = data.items[0].accounting!;
+    accounting.ongoing_blocking_reasons = ['client_refund_pending'];
+    accounting.case_total_ntd = 36000;
+    accounting.customer_collection_and_plan_complete = true;
+    accounting.collection_progress = {
+      stage, sources_complete: true, expected_ntd: null,
+      received_ntd: null, remaining_ntd: 0, due_date: null,
+    };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    const row = within((await screen.findByRole('button', {name: 'OPEN-REFUND'})).closest('tr')!);
+    expect(row.getByText('待完成帳務')).toBeVisible();
+    expect(row.getByText('仍有客戶退款待出款。')).toBeVisible();
+    expect(row.queryByText('已結清')).not.toBeInTheDocument();
+    expect(row.queryByText('待設定補助方案')).not.toBeInTheDocument();
+  });
+
+  it('客戶收齊後仍呈現個別月嫂多付與未出款，不合併成結清', async () => {
+    const data = result(['STAFF-MIXED'], 1, null);
+    const accounting = data.items[0].accounting!;
+    accounting.case_total_ntd = 19200;
+    accounting.ongoing_blocking_reasons = ['staff_payroll_pending', 'staff_payroll_overpayment'];
+    accounting.collection_progress = {
+      stage: 'settled', sources_complete: true, expected_ntd: 19200,
+      received_ntd: 19200, remaining_ntd: 0, due_date: null,
+    };
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    const row = within((await screen.findByRole('button', {name: 'STAFF-MIXED'})).closest('tr')!);
+    expect(row.getByText('待完成帳務')).toBeVisible();
+    expect(row.getByText(/仍有月嫂應付尚未結清.*月嫂已出款金額有差額/)).toBeVisible();
+    expect(row.queryByText('已結清')).not.toBeInTheDocument();
+  });
+
+  it('顯示零補助案件結清與未繳期別，但仍呈現異常補助核對', async () => {
+    const data = result(['ZERO-PAID', 'ZERO-UNPAID', 'ZERO-REVIEW'], 3, null);
+    const [paid, unpaid, conflict] = data.items;
+    for (const item of data.items) {
+      item.order.identity_status = '非市民';
+      item.accounting!.case_total_ntd = 500;
+    }
+    paid.accounting = {...paid.accounting!, ongoing_completed: true, collection_progress: {
+      stage: 'settled', no_subsidy_required: true, sources_complete: true,
+      expected_ntd: null, received_ntd: null, remaining_ntd: 0, due_date: null,
+    }};
+    unpaid.accounting!.collection_progress = {...unpaid.accounting!.collection_progress!, no_subsidy_required: true};
+    conflict.accounting = {...conflict.accounting!, scheme_pending_reason: 'zero_subsidy_funding_conflict',
+      collection_progress: {...paid.accounting.collection_progress!, stage: 'scheme', no_subsidy_required: false},
+    };
+    // Like a real API response, the payload must pass the strict schema before rendering.
+    vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(financeCaseListSchema.parse(data));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+
+    const row = async (name: string) => within((await screen.findByRole('button', {name})).closest('tr')!);
+    const paidRow = await row('ZERO-PAID');
+    expect(paidRow.getByText('已結清')).toBeVisible();
+    expect(paidRow.getByText('客戶自備款已結清 · 無補助')).toBeVisible();
+    expect(paidRow.queryByText(/待設定補助方案|方案已設定/)).not.toBeInTheDocument();
+    const unpaidRow = await row('ZERO-UNPAID');
+    expect(unpaidRow.getByText(/第一期 ·/)).toBeVisible();
+    expect(unpaidRow.getByText('待收 NT$ 400')).toBeVisible();
+    const conflictRow = await row('ZERO-REVIEW');
+    expect(conflictRow.getByText('補助紀錄待核對')).toBeVisible();
+    expect(conflictRow.getByText(/仍有補助紀錄/)).toBeVisible();
+    expect(conflictRow.queryByText('已結清')).not.toBeInTheDocument();
+  });
+
   it('shares one server-side status filter between the quick buttons and select, resetting pagination', async () => {
     const keys = Array.from({ length: 21 }, (_, index) => `CASE-${String(index + 1).padStart(3, '0')}`);
     const read = vi.spyOn(financeAccountingClient, 'queryCaseList').mockImplementation(async request => {
@@ -162,7 +231,7 @@ describe('original finance case list with the backend page', () => {
     const review = await screen.findByRole('button', { name: '帳務待查核（點擊開啟）' });
     const row = review.closest('tr')!;
     expect(within(row).getByText('同名客戶')).toBeVisible();
-    expect(within(row).getByText('—')).toBeVisible();
+    expect(row.querySelector('.finance-num')).toHaveTextContent('—');
     expect(within(row).queryByText('NT$ 0')).not.toBeInTheDocument();
     expect(screen.getByText('有 1 案帳務異常待查核，已保留於清單中，請點擊該案查看')).toBeVisible();
     expect(screen.getByText('搜尋範圍共 1 案；已顯示全部進行中案件')).toBeVisible();

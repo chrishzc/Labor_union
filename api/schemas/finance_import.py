@@ -288,6 +288,7 @@ class SubsidyPlanPreviewView(_StrictModel):
     blocker: str | None
     preview_fingerprint: str = Field(json_schema_extra={"pattern": r"^[0-9a-f]{64}$"})
     manual_adjustment_reminder: str | None = None
+    original_unpaid_refund_ntd: ExactNtd | None = None
 
 
 class SubsidyPlanApplyView(_StrictModel):
@@ -300,13 +301,14 @@ class SubsidyPlanApplyView(_StrictModel):
 class CollectionProgressView(_StrictModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
-    stage: Literal["deposit", "first", "second", "scheme"]
+    stage: Literal["deposit", "first", "second", "scheme", "settled"]
     sources_complete: bool
     expected_ntd: int | None = None
     received_ntd: int | None = None
     remaining_ntd: int | None = None
     due_date: str | None = None
     customer_subsidy_cleared: bool = False
+    no_subsidy_required: bool = False
 
 
 class CaseCancellationSettlementView(_StrictModel):
@@ -370,6 +372,8 @@ class StaffAccountingAvailabilityView(_StrictModel):
 class FinanceCaseListAccountingView(_StrictModel):
     case_total_ntd: ExactNtd | None
     collection_progress: CollectionProgressView | None
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     ongoing_completed: bool
     accounting_pending_reasons: tuple[str, ...] = ()
     scheme_pending_reason: str | None = None
@@ -405,6 +409,16 @@ class CashByFlowView(_StrictModel):
     PT: int
     RS: int
     RT: int
+
+
+class CaseAccountingActionHintsView(_StrictModel):
+    subsidy_refund_pending: bool
+    subsidy_installments_pending: bool
+    subsidy_installments_missing: bool
+    subsidy_confirmation_evidence_changed: bool
+    subsidy_reconfirmation_required: bool
+    unpaid_subsidy_refund_ntd: ExactNtd | None
+    payroll_review_required: bool
 
 
 class CaseAccountingView(_StrictModel):
@@ -443,6 +457,7 @@ class CaseAccountingView(_StrictModel):
     collection_progress: CollectionProgressView | None = None
     subsidy_plan: CaseSubsidyPlanView | None = None
     bank_memos: list[CaseBankMemoView] = Field(default_factory=list)
+    accounting_action_hints: CaseAccountingActionHintsView | None = None
     subsidy_payments: list[SubsidyPaymentView] = Field(default_factory=list)
     estimated_subsidy_payment_date: str | None = None
     zero_stages: list[Literal["deposit", "first", "second"]] = Field(default_factory=list)
@@ -455,6 +470,8 @@ class CaseAccountingView(_StrictModel):
     accounting_pending_reasons: list[str] = Field(default_factory=list)
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: list[StaffAccountingAvailabilityView] = Field(default_factory=list)
+    ongoing_blocking_reasons: tuple[str, ...] = ()
+    customer_collection_and_plan_complete: bool = False
     ongoing_completed: bool = False
     cancellation_settlement: CaseCancellationSettlementView | None = None
 
@@ -588,6 +605,12 @@ class FinanceBankReconciliationRecordView(_StrictModel):
     recorded_at: str
 
 
+class StaffSubsidyCaseCandidateView(_StrictModel):
+    case_no: str
+    payable_due_date: _DateString
+    payable_amount_ntd: ExactNtd
+
+
 class FinanceBankTransactionView(_StrictModel):
     row_id: int = Field(json_schema_extra={"minimum": 1})
     bank_memo: str | None = None
@@ -595,6 +618,7 @@ class FinanceBankTransactionView(_StrictModel):
     service_end_receipt_new_refund_ntd: int | None = None
     reconciliation_records: list[FinanceBankReconciliationRecordView] = Field(default_factory=list)
     staff_subsidy_manual_review_allowed: bool = False
+    staff_subsidy_cross_month_candidates: list[StaffSubsidyCaseCandidateView] = Field(default_factory=list)
     staff_subsidy_batch_identity: str | None = None
     client_subsidy_batch_identity: str | None = None
     pairing_candidates: list[FinanceBankPairingCandidateView] = Field(default_factory=list)
@@ -801,12 +825,6 @@ class SubsidyConfirmationPreflightView(_StrictModel):
     blocker: str | None
 
 
-class StaffSubsidyCaseCandidateView(_StrictModel):
-    case_no: str
-    payable_due_date: str
-    payable_amount_ntd: ExactNtd
-
-
 class FinanceImportRowView(_StrictModel):
     row_identity: str
     canonical_fact_version: int = Field(ge=0)
@@ -822,6 +840,7 @@ class FinanceImportRowView(_StrictModel):
     client_receipt_review: FinanceBankClientReceiptReviewView | None = None
     pending_reason: str | None = None
     subsidy_preflight: SubsidyConfirmationPreflightView | None = None
+    verified_subsidy_case_no: str | None = None
     staff_subsidy_cases: list[StaffSubsidyCaseCandidateView] | None = None
     selected_staff_subsidy_case: str | None = None
 
