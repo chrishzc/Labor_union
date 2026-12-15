@@ -47,10 +47,11 @@ def add_restore_arguments(parser):
     parser.add_argument("--receipt-hmac-key-file", type=Path, help="original offline native account-receipt-hmac-key")
     parser.add_argument("--receipt-hmac-sha256", help="independently kept SHA-256 of the original account receipt key file")
     parser.add_argument("--confirm-restore", help="exact write confirmation: RESTORE union_db; omit to preview")
+    parser.add_argument("--root-password-file", type=Path, help="original root password; used once for localhost sign-in before boot enable")
 
 
 def validate_restore_mode(args):
-    require(args.restore or not any(getattr(args, key) is not None for key in ARGS),
+    require(args.restore or not any(getattr(args, key) is not None for key in (*ARGS, "root_password_file")),
             "restore：復原專用參數不可作為安裝或設定選項。")
 
 
@@ -69,14 +70,18 @@ def fresh_boundaries(installer):
         require(absent(path), "restore：目標已有受管路徑或前次操作；保留現況，不覆寫或重跑。")
 
 
-def original_native_key(path):
+def private_input(path, max_size):
     require(not any(x.is_symlink() for x in (path, *path.parents)), "restore：離線金鑰不可含符號連結。")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         require(info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077,
                 "restore：離線金鑰必須是執行者持有的私有普通檔案。")
-        data = stream.read(128)
+        return stream.read(max_size + 1)
+
+
+def original_native_key(path):
+    data = private_input(path, 128)
     require(KEY_RE.fullmatch(data) and base64.urlsafe_b64encode(base64.urlsafe_b64decode(data + b"=")) == data + b"=",
             "restore：離線金鑰不合原生安裝格式。")
     return data.decode("ascii")
@@ -330,6 +335,67 @@ with LocalRoot().connect("union_db") as connection:
                   cwd=package, env={**env, **prod}, capture=True)
 
 
+def verify_local_root_login(installer, prod, password):
+    """One real password/MFA check against the new loopback server, then revoke."""
+    command = r"""
+import json, sys, time
+from datetime import datetime, timezone
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+import pymysql
+from subsystems.access.totp import EncryptedTotpSecret, _totp_code, totp_cipher_from_environment, totp_step
+password = sys.stdin.read()
+with pymysql.connect(user="root", database="union_db", unix_socket="/run/mysqld/mysqld.sock",
+                     cursorclass=pymysql.cursors.DictCursor, read_timeout=10) as conn:
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT u.username, f.seed_ciphertext, f.encryption_key_version, f.last_successful_step "
+            "FROM admin_root_account r JOIN admin_users u ON u.id=r.admin_user_id "
+            "JOIN admin_totp_factors f ON f.admin_user_id=u.id "
+            "WHERE r.singleton_key=1 AND u.enabled=1 AND f.factor_state='active'")
+        row = cursor.fetchone()
+assert row
+seed = totp_cipher_from_environment().decrypt(EncryptedTotpSecret(row["seed_ciphertext"], row["encryption_key_version"]))
+deadline = time.monotonic() + 35
+while True:
+    step = totp_step(datetime.now(timezone.utc))
+    if row["last_successful_step"] is None or step > row["last_successful_step"]:
+        break
+    assert time.monotonic() < deadline, "restored root TOTP step is ahead of target"
+    time.sleep(1)
+origin = "http://127.0.0.1:8000"
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+opener = build_opener(ProxyHandler({}), NoRedirect())
+def post(path, payload, token=None):
+    headers = {"Content-Type": "application/json", "Origin": origin}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    with opener.open(Request(origin + "/api/v1/admin/auth" + path, data=json.dumps(payload).encode(), headers=headers),
+                     timeout=8) as response:
+        return json.load(response)["data"]
+challenge = post("/login/challenges", {"username": row["username"], "password": password})
+assert challenge["challenge_type"] == "factor_verification"
+session = post("/login/challenges/" + challenge["challenge_id"] + "/verify",
+               {"challenge_token": challenge["challenge_token"], "factor_code": _totp_code(seed, step)})
+assert session["admin"]["username"] == row["username"] and session["admin"]["is_root"]
+assert post("/logout", {}, session["access_token"]) == {"logged_out": True}
+"""
+    package = OPT / "current"
+    py, env = runtime(package)
+    installer.run("original administrator password／MFA sign-in and logout gate", [py, "-c", command],
+                  cwd=package, env={**env, **prod}, capture=True, input_text=password)
+
+
+def root_password(path):
+    data = private_input(path.absolute(), 1024).rstrip(b"\r\n")
+    decoded = data.decode("utf-8")
+    require(1 <= len(decoded) <= 256 and not any(char in decoded for char in ("\x00", "\r", "\n")),
+            "restore：最高管理員密碼檔格式不正確。")
+    return decoded
+
+
+
 def restore(args, values, installer):
     require(all(getattr(args, value) is not None for value in ARGS[:-1]),
             "restore：需要原加密備份、備份金鑰、原登入金鑰與回執金鑰／獨立指紋。")
@@ -339,6 +405,10 @@ def restore(args, values, installer):
     installer.first_install_preflight()
     fresh_boundaries(installer)
     keys = keys_for(args)
+    password = None
+    if args.confirm_restore is not None:
+        require(args.root_password_file is not None, "restore：套用前需要原最高管理員私有密碼檔。")
+        password = root_password(args.root_password_file)
     with tempfile.TemporaryDirectory(prefix=".union-recovery-", dir="/var/tmp") as directory:
         work = Path(directory)
         staged = installer.verified_releases(args, work, OPT)
@@ -393,7 +463,7 @@ def restore(args, values, installer):
                         shutil.copytree(folder, shadow / version, symlinks=True)
                     installer.publish_releases(OPT, (staged[0], shadow / staged[0], staged[2], shadow / staged[2]))
                 try:
-                    installer.activate_local()
+                    installer.activate_local(verify_recovery=lambda: verify_local_root_login(installer, prod, password))
                     recovery_journal(installer, "completed", metadata)
                 except (installer.InstallBlocked, OSError):
                     # The distro's MySQL might already be enabled when the
@@ -404,9 +474,10 @@ def restore(args, values, installer):
                     except installer.InstallBlocked:
                         print("restore：無法確認受管服務已停用，必須人工核對 systemd。")
                     raise
-            except (installer.InstallBlocked, ValueError, OSError, subprocess.SubprocessError):
+            except (installer.InstallBlocked, ValueError, OSError, subprocess.SubprocessError) as error:
+                phase = str(error) if isinstance(error, (installer.InstallBlocked, RestoreBlocked)) else type(error).__name__
                 raise RestoreBlocked(
                     "restore：未完成；保留本次日誌與資料。不可重跑或接管半成品。"
-                    " 請核對 /var/lib/union/restore-*.json，或使用另一台乾淨 Ubuntu。"
+                    f" 請核對 /var/lib/union/restore-*.json，或使用另一台乾淨 Ubuntu。階段：{phase}"
                 ) from None
         print(json.dumps({"status": "restored", "target": "union_db", "release": staged[0]}))

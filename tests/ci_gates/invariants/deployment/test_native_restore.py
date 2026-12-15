@@ -44,3 +44,14 @@ def test_restore_stops_when_original_key_identity_cannot_be_proven(inputs, failu
         inputs.totp_key_file.write_text("invalid")
     with pytest.raises(NATIVE["RestoreBlocked"]):
         NATIVE["keys_for"](inputs)
+
+
+def test_original_password_file_is_private_and_never_rewritten(tmp_path):
+    password = tmp_path / "root-password"
+    password.write_text("fixture password\n")
+    password.chmod(0o600)
+    assert NATIVE["root_password"](password) == "fixture password"
+    assert password.read_text() == "fixture password\n"
+    password.chmod(0o644)
+    with pytest.raises(NATIVE["RestoreBlocked"]):
+        NATIVE["root_password"](password)

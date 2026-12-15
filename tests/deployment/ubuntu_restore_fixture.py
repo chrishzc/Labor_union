@@ -60,6 +60,7 @@ def source():
     write_private(ROOT / "source-totp", Path("/etc/union/secrets/totp-key").read_bytes())
     write_private(ROOT / "source-hmac", Path("/etc/union/secrets/account-receipt-hmac-key").read_bytes())
     write_private(ROOT / "synthetic-verifier-seed", seed)
+    write_private(ROOT / "synthetic-root-password", PASSWORD)
     write_private(ROOT / "pack-key", os.urandom(48).hex())
     storage = Path("/var/lib/union/storage")
     (storage / "ci-fixture.txt").write_text(MARKER)

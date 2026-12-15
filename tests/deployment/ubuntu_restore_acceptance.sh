@@ -49,7 +49,7 @@ readonly_gate
 sudo ./linux/install.sh "${args[@]}" | grep -F '"status": "verified_preflight_only"'
 readonly_gate
 mysql_local -e 'CREATE DATABASE lu_test_restore_excluded; CREATE TABLE lu_test_restore_excluded.sentinel (id INT PRIMARY KEY); INSERT INTO lu_test_restore_excluded.sentinel VALUES (603);'
-if sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db'; then
+if sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password; then
   echo 'Existing target incorrectly accepted' >&2; exit 1
 fi
 test "$(mysql_local -e 'SELECT id FROM lu_test_restore_excluded.sentinel;')" = 603
@@ -61,16 +61,19 @@ sudo cp "$admitted_backup" "$tampered"
 sudo truncate -s 256 "$tampered"
 negative=("${args[@]}")
 negative[2]="$tampered"
-if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'; then
+if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password; then
   echo 'Damaged snapshot incorrectly accepted' >&2; exit 1
 fi
 readonly_gate
 negative[4]="$(sudo sha256sum "$tampered" | cut -d ' ' -f1)"
-if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'; then
+if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password; then
   echo 'Tampered GCM accepted with changed outer digest' >&2; exit 1
 fi
 readonly_gate
-sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' | grep -F '"status": "restored"'
+sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'
+# The installer proved one real sign-in before enabling boot. The external
+# acceptance check observes an independent valid TOTP, not the consumed code.
+sleep 31
 sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py target ci-restore-source
 GUEST
 target_boot="$(guest cat /proc/sys/kernel/random/boot_id)"

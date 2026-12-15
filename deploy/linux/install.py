@@ -450,13 +450,13 @@ def activate_local(*, verify_recovery=None) -> None:
         while True:
             try:
                 probe_core()
-                if verify_recovery is not None:
-                    verify_recovery()
                 break
             except (InstallBlocked, OSError):
                 if time.monotonic() >= deadline:
                     raise InstallBlocked("readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。") from None
                 time.sleep(1)
+        if verify_recovery is not None:
+            verify_recovery()
     except InstallBlocked:
         try:
             # Only services admitted by this fresh deployment, never the host
