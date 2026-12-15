@@ -302,7 +302,7 @@ def test_wizard_records_domains_but_does_not_enable_public_ingress(tmp_path):
     root.mkdir()
     result = subprocess.run(
         [LINUX / "install.sh", "--wizard", "--prepare-only", "--root", root],
-        input="https://portal.example.test\nhttps://line.example.test\n",
+        input="https://portal.example.test\nhttps://line.example.test\n" + "\n" * 5 + "INSTALL union_db\n",
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -467,7 +467,7 @@ def test_wizard_keeps_file_origin_if_skipped_and_does_not_echo_credentials(tmp_p
     target.mkdir()
     result = subprocess.run(
         [LINUX / "install.sh", "--wizard", "--prepare-only", "--root", target, "--config", config],
-        input="\n\n", text=True, capture_output=True,
+        input="\n" * 6 + "INSTALL union_db\n", text=True, capture_output=True,
     )
     assert result.returncode == 0, result.stderr
     env = target / "etc/union/union.env"

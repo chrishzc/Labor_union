@@ -89,6 +89,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 class ReleaseSource:
     def __init__(self, config):
+        self.channel = config.get("channel", "stable")
+        require(self.channel == "stable", "unsupported release channel")
         self.directory = Path(config["source_directory"]).resolve() if config.get("source_directory") else None
         self.https = config.get("base_url")
         require(bool(self.directory) != bool(self.https), "configure one release source")
@@ -116,7 +118,7 @@ class ReleaseSource:
         return build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15)
 
     def metadata(self, name, limit):
-        with self.open("stable/" + name) as stream:
+        with self.open(f"{self.channel}/{name}") as stream:
             raw = stream.read(limit + 1)
         require(len(raw) <= limit, "release metadata exceeds size limit")
         return raw
