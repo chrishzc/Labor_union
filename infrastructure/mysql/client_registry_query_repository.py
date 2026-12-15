@@ -24,6 +24,7 @@ from domains.case_import.order_information import (
 from domains.clients.profile import can_reclassify_client
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
+from infrastructure.mysql.order_staff_display_sql import ASSIGNED_STAFF_NAMES_SQL
 from subsystems.case_import.beclass_correction_workflow import (
     allows_manual_beclass_source,
     beclass_birth_count_correction_mode,
@@ -167,6 +168,41 @@ class MySqlClientRegistryQueryRepository:
             offset + limit if len(rows) > limit else None,
         )
 
+
+    def query_roster_personal_rows(self) -> Mapping[str, Mapping[str, object]]:
+        """One row per order; only uniquely bound BeClass data is exportable."""
+        fields = (
+            "name", "gender", "phone", "email", "city", "district", "address", "identity_status",
+            "residence_type", "delivery_type", "baby_info", "due_month", "service_start_date",
+            "service_days", "service_time", "service_type", "created_at", "notes", "admin_notes",
+        )
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.case_no," + ",".join(f"c.{field}" for field in fields)
+                + f",{ASSIGNED_STAFF_NAMES_SQL} AS staff_names,"
+                "b.id AS beclass_id,b.birth_date,b.tel,b.ext,b.zip_code,b.refund_bank_code,b.refund_account_no,"
+                "b.survey_details,correction.effective_values_json "
+                "FROM orders o JOIN clients c ON c.id=o.client_id "
+                "LEFT JOIN (SELECT bound_case_no,MIN(id) AS id FROM beclass_records "
+                "WHERE bound_case_no IS NOT NULL GROUP BY bound_case_no HAVING COUNT(*)=1) unique_binding "
+                "ON unique_binding.bound_case_no=o.case_no "
+                "LEFT JOIN beclass_records b ON b.id=unique_binding.id "
+                "LEFT JOIN beclass_record_correction_states correction ON correction.beclass_record_id=b.id "
+                "ORDER BY o.case_no"
+            )
+            result = {str(row["case_no"]): dict(row) for row in cursor.fetchall()}
+        for row in result.values():
+            if row.pop("beclass_id") is not None:
+                correction = _decode(row.get("effective_values_json"))
+                for field in ("tel", "ext", "zip_code", "refund_bank_code", "refund_account_no"):
+                    if field in correction:
+                        row[field] = correction[field]
+                row["multi_birth_count"] = project_order_information(
+                    row.get("survey_details"), correction,
+                ).values.get("multi_birth_count")
+            row.pop("survey_details", None)
+            row.pop("effective_values_json", None)
+        return result
 
     def query_order_accounting_rows(
         self, selection: OrderAccountingExportQuery

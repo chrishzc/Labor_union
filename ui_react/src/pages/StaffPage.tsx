@@ -1191,6 +1191,31 @@ const StaffRosterPage: React.FC = () => {
     { id: 'web', label: '履歷網頁' },
   ];
   if (canReviewStaff) rosterTabs.push({ id: 'applications', label: '新月嫂申請' });
+  const [rosterExport, setRosterExport] = useState<{ kind: 'idle' } | { kind: 'loading' } | { kind: 'error'; message: string }>({ kind: 'idle' });
+  const exportingRoster = useRef(false);
+  const downloadRoster = async (): Promise<void> => {
+    if (exportingRoster.current) return;
+    exportingRoster.current = true;
+    setRosterExport({ kind: 'loading' });
+    try {
+      const { blob, filename } = await staffDirectoryClient.downloadStaffRoster();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      try {
+        anchor.click();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+      setRosterExport({ kind: 'idle' });
+    } catch (error) {
+      setRosterExport({ kind: 'error', message: error instanceof Error ? error.message : '月嫂名冊匯出失敗。' });
+    } finally {
+      exportingRoster.current = false;
+    }
+  };
+
   const selectedRosterTab: StaffRosterTab = showApplications ? 'applications' : showWebProfiles ? 'web' : rosterLifecycle;
 
   const latestRosterTab = useRef(selectedRosterTab);
@@ -1412,6 +1437,15 @@ const StaffRosterPage: React.FC = () => {
             </button>
           )}
         </div>
+        <button
+          type="button"
+          className="staff-next-btn"
+          disabled={rosterExport.kind === 'loading'}
+          onClick={() => void downloadRoster()}
+        >
+          {rosterExport.kind === 'loading' ? '匯出中…' : '匯出月嫂名冊'}
+        </button>
+        {rosterExport.kind === 'error' && <div className="staff-directory-message error" role="alert">{rosterExport.message}</div>}
         <span className="staff-directory-count" role="status">
           {searchQuery.trim()
             ? directorySearch.status === 'loading' || directorySearch.status === 'idle'

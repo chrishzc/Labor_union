@@ -26,6 +26,53 @@ describe('StaffPage directory presentation', () => {
     vi.spyOn(staffQualificationMasterClient, 'query').mockResolvedValue(STAFF_QUALIFICATION_MASTER);
   });
 
+  it('downloads the unfiltered workbook from both roster tabs', async () => {
+    const blob = new Blob(['workbook fixture']);
+    const download = vi.spyOn(staffDirectoryClient, 'downloadStaffRoster').mockResolvedValue({ blob, filename: 'staff-roster.xlsx' });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const create = vi.fn((_blob: Blob) => 'blob:staff-roster-fixture');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
+    try {
+      render(<StaffPage />);
+      await screen.findByRole('table', { name: '月嫂名冊清單' });
+      fireEvent.change(screen.getByRole('textbox', { name: '即時搜尋月嫂' }), { target: { value: '完全不符' } });
+      fireEvent.click(screen.getByRole('button', { name: '匯出月嫂名冊' }));
+      await waitFor(() => expect(revoke).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole('tab', { name: '已退役月嫂' }));
+      expect(screen.getByRole('tab', { name: '已退役月嫂' })).toHaveAttribute('aria-selected', 'true');
+      fireEvent.click(screen.getByRole('button', { name: '匯出月嫂名冊' }));
+      await waitFor(() => expect(revoke).toHaveBeenCalledTimes(2));
+      expect(download.mock.calls).toEqual([[], []]);
+      expect(click.mock.instances.map((anchor) => (anchor as HTMLAnchorElement).download)).toEqual(['staff-roster.xlsx', 'staff-roster.xlsx']);
+      expect(create.mock.calls).toEqual([[blob], [blob]]);
+    } finally {
+      vi.unstubAllGlobals();
+      download.mockRestore();
+      click.mockRestore();
+    }
+  });
+
+  it('disables duplicate requests and shows a download error', async () => {
+    let rejectRequest!: (error: Error) => void;
+    const download = vi.spyOn(staffDirectoryClient, 'downloadStaffRoster').mockReturnValue(
+      new Promise((_resolve, reject) => { rejectRequest = reject; }),
+    );
+    try {
+      render(<StaffPage />);
+      fireEvent.click(screen.getByRole('button', { name: '匯出月嫂名冊' }));
+      const loading = screen.getByRole('button', { name: '匯出中…' });
+      expect(loading).toBeDisabled();
+      fireEvent.click(loading);
+      expect(download).toHaveBeenCalledTimes(1);
+      await act(async () => { rejectRequest(new Error('月嫂名冊匯出測試失敗')); });
+      expect(screen.getByRole('alert')).toHaveTextContent('月嫂名冊匯出測試失敗');
+      expect(screen.getByRole('button', { name: '匯出月嫂名冊' })).toBeEnabled();
+    } finally {
+      download.mockRestore();
+    }
+  });
+
   it('renders server summary values without unsupported placeholders', async () => {
     render(<StaffPage />);
 

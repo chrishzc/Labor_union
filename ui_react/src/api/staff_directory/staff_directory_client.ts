@@ -2,6 +2,7 @@
  * File: staff_directory_client.ts
  * Description: 以最新記憶體 Session 執行 Staff 摘要唯讀 GET，並防止 cursor 與 identity 漂移。
  */
+import { applicationFetch } from '../shared/application_fetch';
 import { sessionClient } from '../auth/session_client';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiDecodeError } from '../shared/typed_errors';
@@ -28,7 +29,10 @@ export interface StaffDirectoryQueryOptions {
   baseUrl?: string;
 }
 
+export interface StaffRosterExportArtifact { blob: Blob; filename: string }
+
 export interface StaffDirectoryClient {
+  downloadStaffRoster(): Promise<StaffRosterExportArtifact>;
   queryPage(params?: StaffDirectoryQueryParams, options?: StaffDirectoryQueryOptions): Promise<StaffDirectoryPage>;
   resetPagination(): void;
 }
@@ -125,6 +129,22 @@ const newPagination = () => ({
 class DefaultStaffDirectoryClient implements StaffDirectoryClient {
   private pagination = newPagination();
   private paginationBySignal = new WeakMap<AbortSignal, ReturnType<typeof newPagination>>();
+
+  public async downloadStaffRoster(): Promise<StaffRosterExportArtifact> {
+    const token = sessionClient.getToken();
+    if (!token) throw new StaffDirectoryUnauthenticatedError();
+    const response = await applicationFetch('/api/v1/staff/export/roster', {
+      method: 'GET', headers: { Authorization: `Bearer ${token}` }, cache: 'no-store',
+    });
+    if (!response.ok) throw new Error(`月嫂名冊匯出失敗（HTTP ${response.status}）。`);
+    const type = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+    if (type !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+      throw new Error('月嫂名冊匯出回應不是 Excel 檔案。');
+    }
+    const blob = await response.blob();
+    if (!blob.size) throw new Error('月嫂名冊匯出檔案為空。');
+    return { blob, filename: 'staff-roster.xlsx' };
+  }
 
   public resetPagination(): void {
     this.pagination = newPagination();

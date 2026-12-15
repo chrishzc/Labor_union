@@ -6,7 +6,7 @@ Description: 提供管理員會話保護的 bounded Staff 摘要 cursor 查詢�
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
 from pydantic import BaseModel
 from domains.staff.retirement import StaffLifecycleState
 from pymysql.err import OperationalError, ProgrammingError
@@ -15,6 +15,7 @@ from api.dependencies.admin_auth import require_admin, require_registry_reader
 from api.dependencies.staff_case_preference_summary import (
     get_staff_case_preference_summary_application,
 )
+from api.dependencies.staff_roster_export import get_staff_roster_export_application
 from api.dependencies.staff_summary import get_staff_summary_application
 from api.dependencies.staff_profile import get_staff_profile_application
 from api.dependencies.controlled_files import get_controlled_file_workflow
@@ -44,6 +45,11 @@ from subsystems.staff.profile_query import (
     StaffProfileQueryApplication,
 )
 
+from subsystems.staff.staff_roster_export import StaffRosterExportApplication
+
+
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 router = APIRouter(prefix="/api/v1/staff", tags=["Staff 服務人員/月嫂名冊"])
 
 
@@ -56,6 +62,29 @@ class StaffResumeItemView(BaseModel):
 class StaffResumeView(BaseModel):
     staff_id: int
     resume: StaffResumeItemView | None
+
+
+@router.get(
+    "/export/roster",
+    response_class=Response,
+    responses={200: {"content": {_XLSX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}}},
+)
+def export_staff_roster(
+    principal: AdminPrincipal = Depends(require_registry_reader),
+    application: StaffRosterExportApplication = Depends(get_staff_roster_export_application),
+) -> Response:
+    del principal
+    try:
+        workbook = application.export()
+    except (OperationalError, ProgrammingError, ValueError) as error:
+        raise typed_http_error(
+            500, "internal", "staff_roster_export_failed", "月嫂名冊匯出失敗。", uuid4().hex,
+        ) from error
+    return Response(
+        content=workbook,
+        media_type=_XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": 'attachment; filename="staff-roster.xlsx"', "Cache-Control": "no-store"},
+    )
 
 
 @router.get("/roster", response_model=BaseResponse[StaffRosterPageView])

@@ -15,7 +15,7 @@ describe('shared Staff identity presentation', () => {
   const query = vi.fn<directory.StaffDirectoryClient['queryPage']>();
   beforeEach(() => {
     query.mockReset();
-    vi.spyOn(directory, 'createStaffDirectoryClient').mockReturnValue({ queryPage: query, resetPagination: vi.fn() });
+    vi.spyOn(directory, 'createStaffDirectoryClient').mockReturnValue({ queryPage: query, resetPagination: vi.fn(), downloadStaffRoster: vi.fn() });
   });
 
   it('shares every bounded page across consumers, preserves same-name identity and sorts option labels', async () => {

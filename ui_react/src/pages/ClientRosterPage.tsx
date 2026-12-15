@@ -152,6 +152,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
   useEffect(() => {
     onEditStateChange?.({ ...editState, busy: editState.busy || deletionBusy || orderBusy });
   }, [editState, deletionBusy, orderBusy, onEditStateChange]);
+  const exportInFlight = useRef(false);
   const detailRequest = useRef(0);
   const listRequest = useRef(0);
   const tableViewport = useRef<HTMLDivElement>(null);
@@ -390,22 +391,24 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     if (orderOperation === 'reopen') setReopenObserved(true);
     void refreshAfterOrderOperation();
   };
-  const exportWorkbook = async (kind: 'order-accounting' | 'case-inspection') => {
-    const label = kind === 'case-inspection' ? '案件資料檢查' : '訂單帳務';
+  const exportWorkbook = async () => {
+    if (exportInFlight.current) return;
+    exportInFlight.current = true;
     setExporting(true); setExportMessage(null); setExportError(null);
     try {
-      const request = toRequest(appliedFilters);
-      const artifact = kind === 'case-inspection'
-        ? await clientRegistryClient.downloadCaseInspection(request)
-        : await clientRegistryClient.downloadOrderAccounting(request);
+      const artifact = await clientRegistryClient.downloadClientRoster();
       const objectUrl = URL.createObjectURL(artifact.blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl; anchor.download = artifact.filename; anchor.click();
-      URL.revokeObjectURL(objectUrl);
-      setExportMessage(`${label} Excel 已下載。`);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl; anchor.download = artifact.filename; anchor.click();
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+      setExportMessage('客戶名冊 Excel 已下載。');
     } catch (caught) {
-      setExportError(caught instanceof Error ? caught.message : `${label}匯出失敗。`);
+      setExportError(caught instanceof Error ? caught.message : '客戶名冊匯出失敗。');
     } finally {
+      exportInFlight.current = false;
       setExporting(false);
     }
   };
@@ -419,7 +422,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     </nav>}
     <form className="client-roster-filters" onSubmit={applyFilters}>
       <label>搜尋<input aria-label="搜尋客戶名冊清單" value={filters.query} placeholder="案件編號、姓名或電話" onChange={(event) => setFilters((value) => ({ ...value, query: event.target.value }))} /></label>
-      <div className="client-roster-filter-actions"><button type="submit" disabled={loading}>搜尋</button><button type="button" disabled={exporting || loading || !!error} onClick={() => void exportWorkbook('order-accounting')}>{exporting ? '匯出中…' : '匯出訂單帳務'}</button><button type="button" disabled={exporting || loading || !!error} onClick={() => void exportWorkbook('case-inspection')}>案件資料檢查匯出</button></div>
+      <div className="client-roster-filter-actions"><button type="submit" disabled={loading}>搜尋</button><button type="button" disabled={exporting} onClick={() => void exportWorkbook()}>{exporting ? '匯出中…' : '匯出客戶名冊'}</button></div>
     </form>
     <div className="client-roster-active-filters" aria-label="已套用篩選">
       <span className="client-roster-filter-help">點欄名旁的 ▾ 可篩選、隱藏或凍結；拖曳欄位右緣調整寬度（雙擊自動貼齊）。不同欄位的條件會同時套用。</span>

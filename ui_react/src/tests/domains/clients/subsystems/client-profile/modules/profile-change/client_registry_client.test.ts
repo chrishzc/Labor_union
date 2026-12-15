@@ -11,21 +11,17 @@ describe('clientRegistryClient list query', () => {
     vi.spyOn(sessionClient, 'getToken').mockReturnValue('test-token');
   });
 
-  it('shares serialized column filters between list and export and pages full-list options', async () => {
+  it('serializes list filters but exports every case and pages filter options', async () => {
     const columnFilters = [{ field: 'requires_cooking', operator: 'in', values: ['false', null] }] as const;
     const request = { columnFilters: [{ ...columnFilters[0], values: [...columnFilters[0].values] }] };
     const get = vi.spyOn(transport, 'get').mockResolvedValue(response);
     await clientRegistryClient.list(request);
     expect(get).toHaveBeenLastCalledWith('/api/v1/admin/registries/clients', expect.objectContaining({ params: expect.objectContaining({ column_filters: JSON.stringify(request.columnFilters) }) }));
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(new Blob(['test']), { headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' } }));
-    await clientRegistryClient.downloadOrderAccounting(request);
+    await clientRegistryClient.downloadClientRoster();
     const url = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost');
-    expect(url.searchParams.get('column_filters')).toBe(JSON.stringify(request.columnFilters));
-    await clientRegistryClient.downloadCaseInspection({ ...request, limit: 1, offset: 100, after: 'CASE-001' });
-    const inspectionUrl = new URL(String(fetchMock.mock.calls[1][0]), 'http://localhost');
-    expect(inspectionUrl.pathname).toBe('/api/v1/admin/registries/clients/export/case-inspection');
-    expect(inspectionUrl.searchParams.get('column_filters')).toBe(JSON.stringify(request.columnFilters));
-    expect([...inspectionUrl.searchParams.keys()]).toEqual(['column_filters']);
+    expect(url.pathname).toBe('/api/v1/admin/registries/clients/export/roster');
+    expect(url.search).toBe('');
     get.mockResolvedValue({ success: true, message: 'ok', data: { values: [null, '東區'], next_offset: 200 }, error: null });
     const options = await clientRegistryClient.filterOptions('district', ' 區 ', 100);
     expect(get).toHaveBeenLastCalledWith('/api/v1/admin/registries/clients/filter-options', { token: 'test-token', params: { field: 'district', search: '區', limit: 100, offset: 100 } });
@@ -105,21 +101,27 @@ describe('clientRegistryClient list query', () => {
       status: 200,
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'Content-Disposition': 'attachment; filename="client-order-accounting.xlsx"',
+        'Content-Disposition': 'attachment; filename="client-roster.xlsx"',
       },
     }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const artifact = await clientRegistryClient.downloadOrderAccounting({
-      query: ' 王 ', multiBirthCount: '雙胞胎', orderStatus: '訂單成立', requiresCooking: false,
-      sortBy: 'service_days', sortOrder: 'desc', limit: 100,
-    });
+    const artifact = await clientRegistryClient.downloadClientRoster();
 
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/v1/admin/registries/clients/export/order-accounting?query=%E7%8E%8B&multi_birth_count=%E9%9B%99%E8%83%9E%E8%83%8E&order_status=%E8%A8%82%E5%96%AE%E6%88%90%E7%AB%8B&requires_cooking=false&sort_by=service_days&sort_order=desc',
+      '/api/v1/admin/registries/clients/export/roster',
       { method: 'GET', headers: { Authorization: 'Bearer test-token' } },
     );
-    expect(artifact.filename).toBe('client-order-accounting.xlsx');
+    expect(artifact.filename).toBe('client-roster.xlsx');
     expect(artifact.blob.size).toBeGreaterThan(0);
   });
+  it.each([
+    [500, 'text/plain', 'failure', 'HTTP 500'],
+    [200, 'application/json', '{}', '不是 Excel'],
+    [200, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '', '檔案為空'],
+  ] as const)('rejects invalid export responses (%s, %s)', async (status, type, body, message) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, { status, headers: { 'content-type': type } }));
+    await expect(clientRegistryClient.downloadClientRoster()).rejects.toThrow(message);
+  });
+
 });

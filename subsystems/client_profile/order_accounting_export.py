@@ -113,6 +113,13 @@ def build_order_accounting_workbook(
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "訂單帳務"
+    populate_order_accounting_sheet(worksheet, rows)
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def populate_order_accounting_sheet(worksheet, rows: Sequence[OrderAccountingExportRow]) -> None:
     worksheet.append(HEADERS)
     for row in rows:
         worksheet.append((
@@ -194,10 +201,6 @@ def build_order_accounting_workbook(
         for cell in cells:
             if isinstance(cell.value, str):
                 cell.data_type = "s"
-
-    output = BytesIO()
-    workbook.save(output)
-    return output.getvalue()
 
 
 def _normalize_query(selection: OrderAccountingExportQuery) -> OrderAccountingExportQuery:

@@ -13,9 +13,8 @@ from api.routes.client_registry import router
 from infrastructure.mysql import client_registry_query_repository as adapter
 from subsystems.client_profile.registry_filters import RegistryColumnFilter, parse_column_filters
 from subsystems.client_profile.registry_query import ClientRegistryQueryApplication
-from subsystems.client_profile.order_accounting_export import (
-    ClientRegistryOrderAccountingExportApplication, OrderAccountingExportQuery,
-)
+from subsystems.client_profile.order_accounting_export import OrderAccountingExportQuery
+from subsystems.client_profile.roster_export import ClientRosterExportApplication
 
 
 class _Cursor:
@@ -67,6 +66,10 @@ def roster(monkeypatch):
             "2026-10-01", "訂單取消" if number <= 100 else "服務中", None, None, None,
         ))
     monkeypatch.setattr(adapter, "_load_imported_virtual_accounts", lambda cursor, cases: {case: () for case in cases})
+    # These finance/scheduling projections have their own MySQL contracts.
+    # The SQLite fixture exercises only roster search, filters and pagination.
+    monkeypatch.setattr(adapter, "effective_end_date_sql", lambda alias: f"COALESCE({alias}.actual_end_date,{alias}.end_date)")
+    monkeypatch.setattr(adapter, "_load_registry_formula_accounts", lambda cursor, cases: dict.fromkeys(cases))
     monkeypatch.setattr(adapter, "_load_obligation_dates", lambda cursor, cases: {case: {"client_obligation_dates": [], "staff_obligation_dates": []} for case in cases})
     yield connection, adapter.MySqlClientRegistryQueryRepository(_Connection(connection))
     connection.close()
@@ -186,16 +189,18 @@ def test_http_options_route_and_typed_validation_use_same_reader(roster):
         assert [item["case_no"] for item in filtered.json()["data"]["items"]] == ["TEST-205"]
 
 
-def test_export_preserves_the_same_typed_selection():
+def test_registry_filters_are_not_reused_by_the_full_roster_export():
     class Repository:
         def query_order_accounting_rows(self, selection):
             self.selection = selection
             return ()
 
+        def query_roster_personal_rows(self):
+            return {}
+
     repository = Repository()
-    predicates = (RegistryColumnFilter("order_status", "in", ("訂單成立", "服務中")), RegistryColumnFilter("requires_cooking", "blank"))
-    ClientRegistryOrderAccountingExportApplication(repository).export(OrderAccountingExportQuery(column_filters=predicates))
-    assert repository.selection.column_filters == predicates
+    ClientRosterExportApplication(repository).export()
+    assert repository.selection == OrderAccountingExportQuery()
 
 
 def test_registry_filters_matches_case_no_with_or_without_hc_prefix(roster):

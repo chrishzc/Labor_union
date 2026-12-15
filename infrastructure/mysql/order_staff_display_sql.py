@@ -1,6 +1,6 @@
 """Shared read-only caregiver name projections for an order aliased as o."""
 
-_ASSIGNED_STAFF_NAMES_SQL = """
+ASSIGNED_STAFF_NAMES_SQL = """
            (
                SELECT GROUP_CONCAT(
                           assigned_staff.name
@@ -122,18 +122,18 @@ def _recommended_staff_sql(display: str) -> str:
 
 _RECOMMENDED_STAFF_NAMES_SQL = _recommended_staff_sql("recommended_staff.name")
 # Use the same source precedence whether a display includes union numbers or not.
-_ASSIGNED_STAFF_LABELS_SQL = _ASSIGNED_STAFF_NAMES_SQL.replace(
+_ASSIGNED_STAFF_LABELS_SQL = ASSIGNED_STAFF_NAMES_SQL.replace(
     "assigned_staff.name", "CONCAT(COALESCE(assigned_staff.union_no, '未設定'), ' ', COALESCE(assigned_staff.name, '姓名未設定'))",
 )
 _HISTORICAL_STAFF_LABELS_SQL = _HISTORICAL_STAFF_NAMES_SQL.replace(
     "historical_staff.name", "CONCAT(COALESCE(historical_staff.union_no, '未設定'), ' ', COALESCE(historical_staff.name, '姓名未設定'))",
 )
 
-STAFF_NAMES_SQL = f"COALESCE({_ASSIGNED_STAFF_NAMES_SQL}, {_HISTORICAL_STAFF_NAMES_SQL})"
+STAFF_NAMES_SQL = f"COALESCE({ASSIGNED_STAFF_NAMES_SQL}, {_HISTORICAL_STAFF_NAMES_SQL})"
 STAFF_LABELS_SQL = f"COALESCE({_ASSIGNED_STAFF_LABELS_SQL}, {_HISTORICAL_STAFF_LABELS_SQL})"
 SCHEDULED_STAFF_LABELS_SQL = _SCHEDULED_STAFF_LABELS_SQL
 DETAIL_STAFF_NAMES_SQL = (
-    f"COALESCE({_ASSIGNED_STAFF_NAMES_SQL}, {_RECOMMENDED_STAFF_NAMES_SQL}, s.name, {_HISTORICAL_STAFF_NAMES_SQL})"
+    f"COALESCE({ASSIGNED_STAFF_NAMES_SQL}, {_RECOMMENDED_STAFF_NAMES_SQL}, s.name, {_HISTORICAL_STAFF_NAMES_SQL})"
 )
 
 _RECOMMENDED_STAFF_LABELS_SQL = _recommended_staff_sql(

@@ -50,6 +50,32 @@ describe('staff directory client', () => {
     sessionClient.clearSession();
   });
 
+  it('downloads the full staff workbook with no filters and the current bearer token', async () => {
+    const blob = new Blob(['fixture-workbook']);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true, headers: new Headers({
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }), blob: async () => blob,
+    });
+
+    expect(await createStaffDirectoryClient().downloadStaffRoster()).toEqual({ blob, filename: 'staff-roster.xlsx' });
+    expect(globalThis.fetch).toHaveBeenCalledExactlyOnceWith('/api/v1/staff/export/roster', expect.objectContaining({
+      method: 'GET', cache: 'no-store', headers: expect.objectContaining({ Authorization: 'Bearer staff-token-1' }),
+    }));
+  });
+
+  it.each([
+    { ok: false, status: 503, type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'bytes', error: 'HTTP 503' },
+    { ok: true, status: 200, type: 'text/html', body: 'not Excel', error: '不是 Excel' },
+    { ok: true, status: 200, type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: '', error: '檔案為空' },
+  ])('rejects invalid staff workbook responses: $error', async ({ ok, status, type, body, error }) => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok, status, headers: new Headers({ 'content-type': type }),
+      blob: async () => new Blob([body]),
+    });
+    await expect(createStaffDirectoryClient().downloadStaffRoster()).rejects.toThrow(error);
+  });
+
   it('sends one GET with current memory token and strict cursor params', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(response(STAFF_RESPONSE_ONE));
     const client = createStaffDirectoryClient();
