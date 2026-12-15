@@ -57,3 +57,11 @@ sudo deploy/linux/install.sh --restore \
 不加確認時只讀主機清冊、驗簽和驗備份，並在無 TCP 監聽的臨時 MySQL 驗證實際匯入及結構；不改目標資料庫或管理設定、不啟動服務。正式套用會重做同一關卡。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db' --root-password-file /root/keys/root-password` 才套用。密碼檔只在套用時需要，由 root 以 0600 保存原最高管理員密碼，復原後按維運規則移除。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務與本機管理頁就緒後，安裝精靈會用原密碼和原 TOTP 做一次本機登入並登出；通過才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
 
 只適用空的專用 Ubuntu。若碰到舊資料、舊設定或上一次未完成的操作，工具會拒絕，原樣保留。若寫入後中斷，核對 `/var/lib/union/restore-*.json` 記錄；未出現 completed 不能視作可用。不得原地清空重跑，另用一台乾淨 Ubuntu 或由維護人員按受管復原紀錄處理。
+
+
+## 安裝設定與選用公開登記入口
+
+- 將選填的管理 HTTPS origin、LINE origin 和憑證放入私有的 `KEY=VALUE` 檔，檔案權限 0600。可執行 `./deploy/linux/install.sh --wizard --plan-config --config ./operator.env` 檢視，管理和 LINE origin 提示若留空就保留檔案設定；LINE 密鑰、token 與 Google Maps API key 只標示已設定，不顯示值。確認後用相同設定文件執行首裝。安裝器保留固定的本機綁定、認證與資料庫邊界，不接受自訂覆寫。
+- 安裝不接觸 Cloudflare。設定 LINE HTTPS origin 時只產生唯讀的登記路徑預覽。`sudo unionctl tunnel plan` 列出同一 hostname、四個既有登記路徑和本機 8080 目標；管理員頁面、其他 API、健康端點、資料庫和 SSH 均未公開，未匹配一律 404。
+- 如已另外取得專用的 locally-managed Tunnel、已核可 hostname/DNS、root 持有的 0600 Tunnel JSON 憑證及信任來源安裝的 `/usr/bin/cloudflared`，可在本機健康通過後執行 `sudo unionctl tunnel enable --credentials /path/to/tunnel.json --confirm 'ENABLE TUNNEL line.example.test'`。此命令只管理專用的 `union-cloudflared.service`，不修改 Cloudflare 帳戶、DNS 或其他既有連接器。程序成功啟動不代表外部已可達，請獨立驗證所核可的登記路徑。
+- `sudo unionctl tunnel disable` 僅停用該專用連接器及其開機自啟，保留本機設定與其他服務，也不刪除 Cloudflare 資源或 DNS。工具不替換既有不同的憑證或服務設定；換憑證須另行安排。

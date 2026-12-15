@@ -11,6 +11,7 @@ on:
       - tests/deployment/ubuntu_remote_backup_acceptance.sh
       - tests/deployment/ubuntu_restore_acceptance.sh
       - tests/deployment/ubuntu_restore_fixture.py
+      - tests/deployment/ubuntu_tunnel_acceptance.sh
       - .github/workflows/ubuntu-native-install.yml
   workflow_dispatch:
 

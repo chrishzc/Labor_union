@@ -422,3 +422,48 @@ def test_host_check_rejects_provisioning_options(monkeypatch, capsys):
     monkeypatch.setattr(installer, "host_preflight", lambda: pytest.fail("do not probe mixed-mode invocation"))
     assert installer.cli(["--check-host", "--release", "/unused"]) == 1
     assert "不可搭配安裝或設定選項" in capsys.readouterr().err
+
+
+def test_configuration_preview_masks_secrets_and_writes_nothing(tmp_path):
+    config = tmp_path / "external"
+    put_config(config, "LINE_PUBLIC_BASE_URL=https://line.example.test\nLINE_CHANNEL_SECRET=synthetic-not-public\n")
+    result = run_installer("--plan-config", "--config", config)
+    assert result.returncode == 0, result.stderr
+    assert "LINE_CHANNEL_SECRET=<已設定，已遮罩>" in result.stdout
+    assert "LINE_PUBLIC_BASE_URL=https://line.example.test" in result.stdout
+    assert "synthetic-not-public" not in result.stdout + result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["external"]
+
+
+def test_wizard_keeps_file_origin_if_skipped_and_does_not_echo_credentials(tmp_path):
+    config = tmp_path / "external"
+    put_config(config, "LINE_PUBLIC_BASE_URL=https://line.example.test\nLINE_CHANNEL_SECRET=synthetic-not-public\n")
+    target = tmp_path / "target"
+    target.mkdir()
+    result = subprocess.run(
+        [LINUX / "install.sh", "--wizard", "--prepare-only", "--root", target, "--config", config],
+        input="\n\n", text=True, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    env = target / "etc/union/union.env"
+    assert "LINE_CHANNEL_SECRET=synthetic-not-public\n" in env.read_text()
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+    assert "synthetic-not-public" not in result.stdout + result.stderr
+    existing = env.read_bytes()
+    put_config(config, "LINE_CHANNEL_SECRET=other-not-public\n")
+    changed = run_installer("--prepare-only", "--root", target, "--config", config)
+    assert changed.returncode == 1
+    assert env.read_bytes() == existing
+
+
+def test_review_ingress_only_lists_registration_router_endpoints():
+    source = (ROOT / "api/registration_intake.py").read_text()
+    paths = re.findall(r'@app.post\("(/api/v1/line/identity/registration/[^"]+)"\)', source)
+    rules = installer.cloudflare.registration_routes()
+    assert len(rules) == 4
+    assert set(rules) == set(paths)
+    preview = installer.cloudflare.review_ingress("line.example.test")
+    assert preview.count("hostname: line.example.test") == len(paths)
+    assert preview.count("service: http://127.0.0.1:8080") == len(paths)
+    assert preview.endswith("  - service: http_status:404\n")
+    assert "(/.*)" not in preview and "127.0.0.1:8000" not in preview

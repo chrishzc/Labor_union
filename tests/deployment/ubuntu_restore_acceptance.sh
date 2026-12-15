@@ -25,15 +25,19 @@ guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_I
 scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_restore_fixture.py \
   "$root/current" "$root/previous" "$root/public.pem" "$root/ci-restore-source" ubuntu@127.0.0.1:acceptance/
 guest bash -se <<'GUEST'
-set -euo pipefail
+set -Eeuo pipefail
+stage=target-native-packages
+trap 'printf "Recovery target failed: stage=%s line=%s\n" "$stage" "$LINENO" >&2' ERR
 cd acceptance
 sudo apt-get -qq -o Acquire::Languages=none update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends mysql-server redis-server
 sudo systemctl disable --now redis-server.service
 sudo systemctl start mysql.service
+stage=target-private-inputs
 sudo chown -R root:root ci-restore-source public.pem
 sudo chmod 0700 ci-restore-source
-sudo chmod 0600 ci-restore-source/*key ci-restore-source/source-*
+sudo chmod 0600 ci-restore-source/pack-key ci-restore-source/source-totp ci-restore-source/source-hmac \
+  ci-restore-source/synthetic-root-password ci-restore-source/synthetic-verifier-seed
 sudo chmod 0644 public.pem
 mysql_local() { sudo mysql --protocol=socket --batch --skip-column-names --user=root "$@"; }
 admitted_backup="$(sudo find ci-restore-source/compatible -maxdepth 1 -name '*.backup' -type f)"
@@ -45,9 +49,11 @@ readonly_gate() {
   [[ ! -e /etc/union && ! -e /opt/union && ! -e /var/lib/union ]]
   test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');")" = 0
 }
+stage=target-readonly-restore-preview
 readonly_gate
 sudo ./linux/install.sh "${args[@]}" | grep -F '"status": "verified_preflight_only"'
 readonly_gate
+stage=target-incompatible-schema-negative
 incompatible="$(sudo find ci-restore-source/incompatible -maxdepth 1 -name '*.backup' -type f)"
 negative=("${args[@]}")
 negative[2]="$incompatible"
@@ -57,6 +63,7 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
 fi
 grep -F 'restored schema inventory and existing administrator key check' incompatible.log
 readonly_gate
+stage=target-existing-database-negative
 mysql_local -e 'CREATE DATABASE lu_test_restore_excluded; CREATE TABLE lu_test_restore_excluded.sentinel (id INT PRIMARY KEY); INSERT INTO lu_test_restore_excluded.sentinel VALUES (603);'
 if sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password; then
   echo 'Existing target incorrectly accepted' >&2; exit 1
@@ -64,6 +71,7 @@ fi
 test "$(mysql_local -e 'SELECT id FROM lu_test_restore_excluded.sentinel;')" = 603
 [[ ! -e /etc/union && ! -e /opt/union && ! -e /var/lib/union ]]
 mysql_local -e 'DROP DATABASE lu_test_restore_excluded;'
+stage=target-incompatible-digest-negative
 sudo mkdir -m 700 ci-restore-source/tampered
 tampered="ci-restore-source/tampered/$(basename "$admitted_backup")"
 sudo cp "$admitted_backup" "$tampered"
@@ -79,6 +87,7 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
   echo 'Tampered GCM accepted with changed outer digest' >&2; exit 1
 fi
 readonly_gate
+stage=target-confirmed-restore
 sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'
 # The installer proved one real sign-in before enabling boot. The external
 # acceptance check observes an independent valid TOTP, not the consumed code.
