@@ -27,6 +27,9 @@ DATA = Path("/var/lib/union")
 REG = Path("/var/lib/redis-registration")
 LINK = Path("/usr/local/bin/unionctl")
 CONFIRM = "RESTORE union_db"
+PRIVATE_MYSQL_INITIALIZE_TIMEOUT = 1800
+SCOPED_MYSQL_IMPORT_TIMEOUT = 1800
+SCOPED_MYSQL_IMPORT_CLEANUP_GRACE = 30
 KEY_RE = re.compile(rb"[A-Za-z0-9_-]{43}")
 ROOT_MYSQL = ["mysql", "--no-defaults", "--protocol=socket", "--user=root", "--batch"]
 KEY_ARGS = ("backup_key_file", "totp_key_file", "receipt_hmac_key_file", "receipt_hmac_sha256")
@@ -365,8 +368,12 @@ def temporary_mysql(installer, scratch):
         "--skip-log-bin", "--event-scheduler=OFF", "--performance-schema=OFF",
         "--local-infile=OFF", "--secure-file-priv=NULL",
         "--innodb-buffer-pool-size=128M",
+        # The schema verification data directory is disposable. Do not apply
+        # these settings to the host MySQL daemon or its configuration.
+        "--innodb-flush-log-at-trx-commit=2", "--innodb-doublewrite=OFF",
     ]
-    installer.run("initialize private schema verification MySQL", [*command, "--initialize-insecure"], capture=True)
+    installer.run("initialize private schema verification MySQL", [*command, "--initialize-insecure"],
+                  capture=True, timeout=PRIVATE_MYSQL_INITIALIZE_TIMEOUT)
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     socket = sockets / "mysqld.sock"
     try:
@@ -411,9 +418,13 @@ GRANT {IMPORT_GRANTS} ON `union_db`.* TO {account};
     command = r'''
 from scripts.nas_database_maintenance import validate_backup
 from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
-import re, subprocess, sys
+import re, signal, subprocess, sys
 from pathlib import Path
-sql, defaults, socket = Path(sys.argv[1]), *sys.argv[2:]
+sql, defaults, socket, wait_budget = Path(sys.argv[1]), *sys.argv[2:]
+wait_budget = int(wait_budget)
+def timed_out(_signum, _frame):
+    raise TimeoutError("scoped MySQL import exceeded its budget")
+signal.signal(signal.SIGALRM, timed_out)
 receipt = validate_backup(sql)
 assert re.fullmatch(r"[A-Za-z0-9_]{1,64}", receipt["database"])
 assert receipt["database"].casefold() not in {"mysql", "sys", "performance_schema", "information_schema"}
@@ -428,19 +439,26 @@ directive = re.compile(rb"^(?P<prefix>(?:(?:/\*!\d{5} CREATE\*/ )?/\*!\d{5} |CRE
 with _open_decompressed_dump_stream(sql) as dump:
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        # Bound pipe writes as well as wait so a stalled client cannot
+        # outlive its Python wrapper and the temporary import grants.
+        signal.alarm(wait_budget)
         for line in dump:
             line = directive.sub(rb"\g<prefix>DEFINER=CURRENT_USER", line, count=1)
             process.stdin.write(line)
         process.stdin.close()
-        assert process.wait(timeout=300) == 0
+        assert process.wait(timeout=wait_budget) == 0
     finally:
+        signal.alarm(0)
         if process.poll() is None:
             process.kill()
             process.wait(timeout=10)
 '''
     try:
-        installer.run("scoped MySQL import", [py, "-c", command, str(sql), str(ini), str(staging_socket or "")],
-                      cwd=package, env={**env, **prod}, capture=True)
+        # Give the wrapper some time to reap the client if its own wait expires.
+        installer.run("scoped MySQL import", [
+            py, "-c", command, str(sql), str(ini), str(staging_socket or ""), str(SCOPED_MYSQL_IMPORT_TIMEOUT),
+        ], cwd=package, env={**env, **prod}, capture=True,
+            timeout=SCOPED_MYSQL_IMPORT_TIMEOUT + SCOPED_MYSQL_IMPORT_CLEANUP_GRACE)
     finally:
         ini.unlink(missing_ok=True)
         # Do not retain schema DROP/CREATE TABLE privileges after this phase,
@@ -580,6 +598,7 @@ def restore(args, values, installer):
     keys = keys_for(args)
     password = None
     if args.confirm_restore is not None:
+        installer.native_text_assets()
         require(args.root_password_file is not None, "restore：套用前需要原最高管理員私有密碼檔。")
         password = root_password(args.root_password_file)
     with tempfile.TemporaryDirectory(prefix=".union-recovery-", dir="/var/tmp") as directory:

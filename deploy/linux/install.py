@@ -191,7 +191,21 @@ def wizard_native_files():
     )
 
 
+def native_text_assets() -> dict[str, bytes]:
+    """Read bootstrap assets before any write and keep their validated bytes."""
+    contents = {}
+    for directory in ("bin", "systemd", "configs"):
+        for source in sorted((HERE / directory).iterdir()):
+            name = f"{directory}/{source.name}"
+            data = source.read_bytes()
+            if b"\r" in data:
+                raise InstallBlocked(f"installer：{name} 含 CR／CRLF；請重新取得 LF 版 Linux 安裝包。")
+            contents[name] = data
+    return contents
+
+
 def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None:
+    assets = native_text_assets()
     for name, mode in (
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
@@ -243,19 +257,20 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "REGISTRATION_REDIS_HOST": "127.0.0.1", "REGISTRATION_REDIS_PORT": "6380",
     }, 0o640)
     for name, destination in NATIVE_CONFIG_FILES:
-        create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
-    acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
+        create_file(root, destination, assets[f"configs/{name}"], 0o644)
     acl_text = registration_redis.render_acl(
-        acl_source.read_bytes(), private["reg-intake-redis-pass"].encode(), private["reg-admin-redis-pass"].encode(),
+        assets["configs/redis-registration-users.acl.tmpl"], private["reg-intake-redis-pass"].encode(),
+        private["reg-admin-redis-pass"].encode(),
         private["reg-backup-redis-pass"].encode()
     )
     create_file(root, "etc/redis/union-registration-users.acl", acl_text, 0o640)
-    config = (HERE / "configs/redis-registration.conf").read_bytes()
+    config = assets["configs/redis-registration.conf"]
     create_file(root, "etc/redis/redis-registration.conf", config + b"aclfile /etc/redis/union-registration-users.acl\n", 0o644)
-    for source in sorted((HERE / "systemd").iterdir()):
-        create_file(root, "etc/systemd/system/" + source.name, source.read_bytes(), 0o644)
+    for source, data in assets.items():
+        if source.startswith("systemd/"):
+            create_file(root, "etc/systemd/system/" + source.removeprefix("systemd/"), data, 0o644)
     for name in ("unionctl", "union-runtime"):
-        create_file(root, "opt/union/bin/" + name, (HERE / "bin" / name).read_bytes(), 0o755)
+        create_file(root, "opt/union/bin/" + name, assets[f"bin/{name}"], 0o755)
     if external.get("LINE_PUBLIC_BASE_URL"):
         host = urlsplit(external["LINE_PUBLIC_BASE_URL"]).hostname
         assert host
@@ -263,13 +278,13 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         create_file(root, "etc/union/cloudflared.yml.review", review.encode(), 0o640)
 
 
-def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None) -> str:
+def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None, timeout=300) -> str:
     child_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "HOME") if key in os.environ}
     if env is not None:
         child_env.update(env)
     try:
         proc = subprocess.run(args, input=input_text, text=True, stdout=subprocess.PIPE if capture else None,
-                             stderr=subprocess.PIPE, cwd=cwd, env=child_env, timeout=300, check=False)
+                             stderr=subprocess.PIPE, cwd=cwd, env=child_env, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise InstallBlocked(phase + "：無法執行或逾時。") from None
     if proc.returncode:
@@ -550,6 +565,7 @@ def apply(arguments, values, *, wizard_plan=None) -> None:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
     if arguments.confirm_fresh != "INSTALL union_db":
         raise InstallBlocked("database：明確確認 --confirm-fresh 'INSTALL union_db' 才允許空庫寫入。")
+    native_text_assets()
     first_install_preflight()
     opt = Path("/opt/union")
     bound_mkdir(Path("/"), "opt/union", 0o755)
