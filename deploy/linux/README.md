@@ -27,3 +27,13 @@
 - `unionctl backup upload --bucket BUCKET --token-file PATH FILE` 先重驗加密備份再以 create-only 向固定 GCS HTTPS 端點寫入。不跟 redirects、不刪或覆寫舊物；以寫入回覆核對物件 identity／長度／MD5。這不是雲端 SHA-256 獨立驗證；不要求老主機具有讀權。短效 token 取得／輪替與真 Bucket 權限、生命週期由部署端另配置，未啟用。
 - `unionctl backup restore-plan` 驗證加密、檔案與受控的測試庫目標，不連或回復資料庫、不替換儲存、不啟動 Tunnel。處理實體主機及完整未備份使用者可用性仍須完成離線演練；正式資料庫異動沿既有保留資料升級／驗證／切換流程。
 - 主站與 worker 使用獨立非登入系統身分，只把內部 API 憑證交給 worker，不讀資料庫或 TOTP 密鑰。設定先限制 loopback，公開入口模板仍待正式驗證與啟用。服務重啟設限、容量上限是防失效，不是對低規格主機的容量保證。現機停電自啟（BIOS）與外部告警未代為更改。
+
+## 遠端備份取回與復原進度
+
+- 可把 GCS 的非機密設定集中在操作員持有的 JSON，例如 `{"bucket":"union-backups","prefix":"union-encrypted"}`，避免上傳與取回使用不同目的地。遠端設定檔只接受這兩欄，不存憑證、不指定其他端點。
+- 上傳時用只准新增物件的短效憑證，將成功回傳的 JSON 收據存到另一個可取得的安全位置（避免主機毀損後只剩備份、找不到版本）。例如：
+  `unionctl backup upload <archive> --remote-config <remote.json> --token-file <write-token> > <upload-receipt.json>`。
+- 新主機可用獨立的唯讀憑證和原備份離線密鑰執行：
+  `unionctl backup fetch <upload-receipt.json> --remote-config <remote.json> --token-file <read-token> --key-file <offline-key>`。
+  取回收據的固定 generation，不猜「最新」、不跟轉址；比對大小、SHA-256 和加密備份內部清單後才寫入本機備份目錄，不覆寫同名檔案。
+- 這一步只取回備份，**不會還原 MySQL、附件、Redis 或認證密鑰**。一鍵復原的驗收須在第二台乾淨 Ubuntu 按同一份備份復原 MySQL、附件及登記 Redis，使用獨立保管的原 TOTP／回執金鑰，驗管理頁登入與可讀資料；目標不是空庫時須在寫入前拒絕。只在還原及本機驗證通過後啟用核心服務開機自啟，並實際重開新主機，確認管理頁與資料仍可用。公開 Tunnel、開始排程和客戶通知都不是復原的一部分。
