@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -253,14 +255,66 @@ APP_GRANTS = "SELECT,INSERT,UPDATE,DELETE,SHOW VIEW,TRIGGER,EXECUTE,CREATE ROUTI
 IMPORT_GRANTS = APP_GRANTS + ",CREATE,ALTER,DROP,INDEX,REFERENCES,LOCK TABLES,CREATE VIEW"
 
 
-def import_database(installer, package, prod, sql, scratch):
+@contextmanager
+def temporary_mysql(installer, scratch):
+    """Verify exact schema in a private MySQL instance without touching host DB."""
+    account = pwd.getpwnam("mysql")
+    data, sockets = scratch / "schema-check-data", scratch / "schema-check-run"
+    for path in (data, sockets):
+        path.mkdir(mode=0o700)
+        os.chown(path, account.pw_uid, account.pw_gid)
+    require(Path("/var/lib/mysql").is_dir() and Path("/run/mysqld").is_dir(),
+            "restore：MySQL 套件未準備暫存查核所需的目錄。")
+    # Bind only inside a private mount namespace. Standard paths keep Ubuntu's
+    # MySQL AppArmor policy in force; the host mount, socket and DB are unchanged.
+    command = [
+        "unshare", "--mount", "--propagation", "private", "sh", "-ec",
+        'mount --bind "$1" /var/lib/mysql; mount --bind "$2" /run/mysqld; shift 2; exec "$@"',
+        "restore-mysql", str(data), str(sockets), "mysqld", "--no-defaults",
+        "--user=mysql", "--datadir=/var/lib/mysql", "--socket=/run/mysqld/mysqld.sock",
+        "--pid-file=/run/mysqld/mysqld.pid", "--skip-networking", "--mysqlx=OFF",
+        "--skip-log-bin", "--event-scheduler=OFF", "--performance-schema=OFF",
+        "--local-infile=OFF", "--secure-file-priv=NULL",
+        "--innodb-buffer-pool-size=128M",
+    ]
+    installer.run("initialize private schema verification MySQL", [*command, "--initialize-insecure"], capture=True)
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    socket = sockets / "mysqld.sock"
+    try:
+        for _ in range(150):
+            require(proc.poll() is None, "restore：暫存 MySQL 未成功啟動。")
+            if socket.exists():
+                output = subprocess.run([*ROOT_MYSQL, "--socket=" + str(socket), "--skip-column-names", "-e",
+                                         "SELECT @@skip_networking,@@event_scheduler"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                        timeout=5, check=False)
+                if output.returncode == 0 and output.stdout.strip() == "1\tOFF":
+                    break
+            time.sleep(0.2)
+        else:
+            raise RestoreBlocked("restore：無法核對暫存 MySQL 的隔離 socket。")
+        yield socket
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def import_database(installer, package, prod, sql, scratch, *, staging_socket=None):
     password = prod["DB_PASSWORD"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{43}", password), "restore：應用資料庫密碼格式不正確。")
     collation = "utf8mb4_unicode_ci"
-    installer.run("create new schema and scoped import user", ROOT_MYSQL, input_text=f"""
+    socket_args = [] if staging_socket is None else ["--socket=" + str(staging_socket)]
+    root = [*ROOT_MYSQL, *socket_args]
+    account = SQL_ACCOUNT if staging_socket is None else "'union_app'@'localhost'"
+    installer.run("create new schema and scoped import user", root, input_text=f"""
 CREATE DATABASE `union_db` CHARACTER SET utf8mb4 COLLATE {collation};
-CREATE USER {SQL_ACCOUNT} IDENTIFIED BY '{password}';
-GRANT {IMPORT_GRANTS} ON `union_db`.* TO {SQL_ACCOUNT};
+CREATE USER {account} IDENTIFIED BY '{password}';
+GRANT {IMPORT_GRANTS} ON `union_db`.* TO {account};
 """, capture=True)
     ini = scratch / "mysql.cnf"
     installer.create_file(scratch, ini.name, f"[client]\nuser=union_app\npassword={password}\n".encode(), 0o600)
@@ -270,10 +324,11 @@ from scripts.nas_database_maintenance import validate_backup
 from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
 import re, subprocess, sys
 from pathlib import Path
-sql, defaults = Path(sys.argv[1]), sys.argv[2]
+sql, defaults, socket = Path(sys.argv[1]), *sys.argv[2:]
 receipt = validate_backup(sql)
 assert receipt["database"] == "union_db"
-cmd = ["mysql", "--defaults-file=" + defaults, "--protocol=tcp", "--host=127.0.0.1", "--binary-mode",
+transport = ["--protocol=socket", "--socket=" + socket] if socket else ["--protocol=tcp", "--host=127.0.0.1"]
+cmd = ["mysql", "--defaults-file=" + defaults, *transport, "--binary-mode",
        "--one-database", "--batch", "--local-infile=0", "--skip-reconnect", "union_db"]
 # mysqldump prints source-owner DEFINER only in DDL directives at the start
 # of a line. Replace that owner with the target schema-only user. No SQL is
@@ -294,27 +349,35 @@ with _open_decompressed_dump_stream(sql) as dump:
             process.wait(timeout=10)
 '''
     try:
-        installer.run("scoped MySQL import", [py, "-c", command, str(sql), str(ini)],
+        installer.run("scoped MySQL import", [py, "-c", command, str(sql), str(ini), str(staging_socket or "")],
                       cwd=package, env={**env, **prod}, capture=True)
     finally:
         ini.unlink(missing_ok=True)
         # Do not retain schema DROP/CREATE TABLE privileges after this phase,
         # even when the import fails. Preserve the partial schema for diagnosis.
-        installer.run("restrict restored app database grants", ROOT_MYSQL,
-                      input_text=f"REVOKE ALL PRIVILEGES, GRANT OPTION FROM {SQL_ACCOUNT};"
-                                 f"GRANT {APP_GRANTS} ON `union_db`.* TO {SQL_ACCOUNT};", capture=True)
+        installer.run("restrict restored app database grants", root,
+                      input_text=f"REVOKE ALL PRIVILEGES, GRANT OPTION FROM {account};"
+                                 f"GRANT {APP_GRANTS} ON `union_db`.* TO {account};", capture=True)
 
     check = r'''
 import os, sys, pymysql
 from pathlib import Path
 from scripts.nas_database_maintenance import validate_backup, schema_inventory, verify_restored_inventory
+from scripts import update_local_database as updater
 from subsystems.access.totp import EncryptedTotpSecret, totp_cipher_from_environment
 from subsystems.access.account_receipt_fingerprints import account_receipt_key, require_protected_account_receipts
 expected = validate_backup(Path(sys.argv[1]))
+socket = sys.argv[2] or "/run/mysqld/mysqld.sock"
 class LocalRoot:
-    def connect(self, database=None):
-        return pymysql.connect(user="root", database=database, unix_socket="/run/mysqld/mysqld.sock",
-                               charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor, read_timeout=90)
+    host, port = "localhost", 3306
+    def connect(self, database=None, *, timeout_seconds=None):
+        return pymysql.connect(user="root", database=database, unix_socket=socket,
+                               charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
+                               autocommit=True, init_command="SET SESSION TRANSACTION READ ONLY",
+                               read_timeout=timeout_seconds or 90, write_timeout=30)
+if sys.argv[2]:
+    result = updater.build_additive_preview(LocalRoot(), "union_db", updater.DEFAULT_RECEIPT_ROOT)
+    updater.require_current_database(result)
 verify_restored_inventory(schema_inventory(LocalRoot(), "union_db"), expected["inventory"])
 with LocalRoot().connect("union_db") as connection:
     with connection.cursor() as cursor:
@@ -329,10 +392,11 @@ with LocalRoot().connect("union_db") as connection:
         account_receipt_key()
         require_protected_account_receipts(cursor)
 '''
-    installer.run("restored schema inventory and existing administrator key check", [py, "-c", check, str(sql)],
+    installer.run("restored schema inventory and existing administrator key check", [py, "-c", check, str(sql), str(staging_socket or "")],
                   cwd=package, env={**env, **prod}, capture=True)
-    installer.run("canonical read-only schema gate", [py, "-m", "scripts.check_runtime_database", "--windows-production"],
-                  cwd=package, env={**env, **prod}, capture=True)
+    if staging_socket is None:
+        installer.run("canonical read-only schema gate", [py, "-m", "scripts.check_runtime_database", "--windows-production"],
+                      cwd=package, env={**env, **prod}, capture=True)
 
 
 def verify_local_root_login(installer, prod, password):
@@ -401,7 +465,8 @@ def restore(args, values, installer):
             "restore：需要原加密備份、備份金鑰、原登入金鑰與回執金鑰／獨立指紋。")
     require(args.confirm_restore is None or args.confirm_restore == CONFIRM,
             "restore：寫入必須明確確認 RESTORE union_db。")
-    require(shutil.which("redis-cli") and shutil.which("redis-check-rdb"), "restore：缺少 Ubuntu Redis 驗證工具。")
+    require(all(shutil.which(tool) for tool in ("redis-cli", "redis-check-rdb", "unshare", "mount")),
+            "restore：缺少 Ubuntu Redis 或私有 MySQL 驗證工具。")
     installer.first_install_preflight()
     fresh_boundaries(installer)
     keys = keys_for(args)
@@ -416,6 +481,14 @@ def restore(args, values, installer):
         snapshot = work / "snapshot"
         snapshot.mkdir(mode=0o700)
         sql = verify_snapshot(installer, package, args, snapshot)
+        validation = {
+            "DB_PASSWORD": secrets.token_urlsafe(32),
+            "ACCESS_CONTROL_TOTP_KEYRING": "v1:" + keys["totp-key"] + "=",
+            "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION": "v1",
+            "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY": keys["account-receipt-hmac-key"] + "=",
+        }
+        with temporary_mysql(installer, work) as isolated_socket:
+            import_database(installer, package, validation, sql, work, staging_socket=isolated_socket)
         if args.confirm_restore is None:
             print(json.dumps({"status": "verified_preflight_only", "target": "union_db", "release": staged[0],
                               "previous": staged[2], "writes": ["MySQL", "storage", "registration Redis"], "restored": False}))

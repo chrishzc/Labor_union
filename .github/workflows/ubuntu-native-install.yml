@@ -24,7 +24,7 @@ concurrency:
 jobs:
   fresh-install:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       PREVIOUS_SHA: 2dcd3f7d8e20c576b36c4b2682651173ed076cfc
     steps:

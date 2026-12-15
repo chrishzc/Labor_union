@@ -54,6 +54,6 @@ sudo deploy/linux/install.sh --restore \
   --public-key /root/keys/public.pem
 ```
 
-不加確認時只驗主機、發版和備份，沒有匯入資料或啟動服務。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db' --root-password-file /root/keys/root-password` 才套用。密碼檔只在套用時需要，由 root 以 0600 保存原最高管理員密碼，復原後按維運規則移除。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務與本機管理頁就緒後，安裝精靈會用原密碼和原 TOTP 做一次本機登入並登出；通過才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
+不加確認時只讀主機清冊、驗簽和驗備份，並在無 TCP 監聽的臨時 MySQL 驗證實際匯入及結構；不改目標資料庫或管理設定、不啟動服務。正式套用會重做同一關卡。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db' --root-password-file /root/keys/root-password` 才套用。密碼檔只在套用時需要，由 root 以 0600 保存原最高管理員密碼，復原後按維運規則移除。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務與本機管理頁就緒後，安裝精靈會用原密碼和原 TOTP 做一次本機登入並登出；通過才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
 
 只適用空的專用 Ubuntu。若碰到舊資料、舊設定或上一次未完成的操作，工具會拒絕，原樣保留。若寫入後中斷，核對 `/var/lib/union/restore-*.json` 記錄；未出現 completed 不能視作可用。不得原地清空重跑，另用一台乾淨 Ubuntu 或由維護人員按受管復原紀錄處理。

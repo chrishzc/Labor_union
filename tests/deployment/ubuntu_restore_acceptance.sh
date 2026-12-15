@@ -36,7 +36,7 @@ sudo chmod 0700 ci-restore-source
 sudo chmod 0600 ci-restore-source/*key ci-restore-source/source-*
 sudo chmod 0644 public.pem
 mysql_local() { sudo mysql --protocol=socket --batch --skip-column-names --user=root "$@"; }
-admitted_backup="$(sudo find ci-restore-source -name '*.backup' -type f)"
+admitted_backup="$(sudo find ci-restore-source -maxdepth 1 -name '*.backup' -type f)"
 args=(--restore --backup-file "$admitted_backup" --archive-sha256 "$(sudo sha256sum "$admitted_backup" | cut -d ' ' -f1)" --backup-key-file ci-restore-source/pack-key
       --totp-key-file ci-restore-source/source-totp --receipt-hmac-key-file ci-restore-source/source-hmac
       --receipt-hmac-sha256 "$(sudo sha256sum ci-restore-source/source-hmac | cut -d ' ' -f 1)"
@@ -47,6 +47,15 @@ readonly_gate() {
 }
 readonly_gate
 sudo ./linux/install.sh "${args[@]}" | grep -F '"status": "verified_preflight_only"'
+readonly_gate
+incompatible="$(sudo find ci-restore-source/incompatible -maxdepth 1 -name '*.backup' -type f)"
+negative=("${args[@]}")
+negative[2]="$incompatible"
+negative[4]="$(sudo sha256sum "$incompatible" | cut -d ' ' -f1)"
+if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'      --root-password-file ci-restore-source/synthetic-root-password > incompatible.log 2>&1; then
+  echo 'Authentic but incompatible SQL admitted' >&2; exit 1
+fi
+grep -F 'restored schema inventory and existing administrator key check' incompatible.log
 readonly_gate
 mysql_local -e 'CREATE DATABASE lu_test_restore_excluded; CREATE TABLE lu_test_restore_excluded.sentinel (id INT PRIMARY KEY); INSERT INTO lu_test_restore_excluded.sentinel VALUES (603);'
 if sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password; then

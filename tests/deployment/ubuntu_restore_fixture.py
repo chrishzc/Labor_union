@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
@@ -89,9 +89,20 @@ def source():
     finally:
         subprocess.run(["redis-cli", "-s", str(sock), "SHUTDOWN", "NOSAVE"], check=True)
     env = {**os.environ, "PYTHONPATH": "/opt/union/current:/opt/union/current/vendor"}
-    subprocess.run([sys.executable, "/opt/union/current/deploy/linux/bin/union-backup", "--root", str(ROOT),
-                    "--key-file", str(ROOT / "pack-key"), "now", "--quiesced", "--mysql-backup", str(sql),
-                    "--storage", str(copied), "--redis-rdb", str(rdb / "dump.rdb")], env=env, check=True)
+    def pack(folder, dump):
+        subprocess.run([sys.executable, "/opt/union/current/deploy/linux/bin/union-backup", "--root", str(folder),
+                        "--key-file", str(ROOT / "pack-key"), "now", "--quiesced", "--mysql-backup", str(dump),
+                        "--storage", str(copied), "--redis-rdb", str(rdb / "dump.rdb")], env=env, check=True)
+
+    pack(ROOT, sql)
+    # Authentic encryption and canonical ZIP, but not current-release schema.
+    with NativeSocketBackup().connect("union_db") as conn, conn.cursor() as cursor:
+        cursor.execute("ALTER TABLE admin_totp_factors DROP COLUMN seed_ciphertext")
+    incompatible = ROOT / "incompatible"
+    incompatible.mkdir(mode=0o700)
+    incompatible_sql = nas.backup({"database": "union_db"}, operation_root=mysql,
+                                  moment=nas.backup_time() + timedelta(seconds=2))
+    pack(incompatible, incompatible_sql)
     for disposable in (mysql, copied, rdb):
         shutil.rmtree(disposable)
     print("Source: real MySQL export, controlled file and Redis snapshots packaged.")
