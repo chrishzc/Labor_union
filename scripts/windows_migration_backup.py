@@ -109,6 +109,7 @@ def windows_acl_status(path):
         allowed = {user, "S-1-5-18", "S-1-5-32-544"}
         if sid_string(owner) not in allowed:
             return "owner"
+        allowed.add("S-1-3-4")  # OWNER RIGHTS only applies to the validated owner.
         for index in range(ACLHeader.from_address(acl.value).count):
             ace = ptr()
             if not security.GetAce(acl, index, c.byref(ace)) or not ace:
@@ -149,9 +150,17 @@ def readonly(path):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        require(stat.S_ISREG(opened.st_mode) and identity(before) == identity(opened), "來源在開啟時改變")
+        same_entry = identity(before)[:3] == identity(opened)[:3] if os.name == "nt" else identity(before) == identity(opened)
+        require(stat.S_ISREG(opened.st_mode) and same_entry, "來源在開啟時改變")
         yield stream
-        require(identity(checked(path).lstat()) == identity(opened), "來源在打包期間改變，未發布")
+        if os.name == "nt":
+            # Windows path and descriptor timestamps can differ in precision.
+            # Compare descriptor timestamps to another descriptor for the same path.
+            with os.fdopen(os.open(checked(path), flags), "rb") as after:
+                unchanged = identity(os.fstat(after.fileno())) == identity(opened)
+        else:
+            unchanged = identity(checked(path).lstat()) == identity(opened)
+        require(unchanged, "來源在打包期間改變，未發布")
 
 
 def private(path, *, directory=False):
