@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
@@ -109,8 +109,9 @@ def source():
         with config.connect(legacy) as conn, conn.cursor() as cursor:
             cursor.execute("SELECT display_name FROM admin_users WHERE username=%s", (USER,))
             assert cursor.fetchone() == {"display_name": MARKER}
-        legacy_zip = nas.backup({"database": legacy}, operation_root=mysql,
-                                moment=nas.backup_time() + timedelta(seconds=5))
+        legacy_export = mysql / "legacy"
+        legacy_export.mkdir(mode=0o700)
+        legacy_zip = nas.backup({"database": legacy}, operation_root=legacy_export)
         assert nas.validate_backup(legacy_zip)["database"] == legacy
         migration = "/opt/union/current/scripts/windows_migration_backup.py"
         subprocess.run([sys.executable, migration, "--mysql-backup", str(legacy_zip),
@@ -128,8 +129,10 @@ def source():
         cursor.execute("ALTER TABLE admin_totp_factors DROP COLUMN seed_ciphertext")
     incompatible = ROOT / "incompatible"
     incompatible.mkdir(mode=0o700)
-    incompatible_sql = nas.backup({"database": "union_db"}, operation_root=mysql,
-                                  moment=nas.backup_time() + timedelta(seconds=2))
+    # Canonical ZIP names use second precision, independent of the source schema.
+    incompatible_export = mysql / "incompatible"
+    incompatible_export.mkdir(mode=0o700)
+    incompatible_sql = nas.backup({"database": "union_db"}, operation_root=incompatible_export)
     pack(incompatible, incompatible_sql)
     for disposable in (mysql, copied, rdb):
         shutil.rmtree(disposable)
