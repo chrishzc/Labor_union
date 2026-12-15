@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - deploy/linux/**
+      - scripts/windows_migration_backup.py
+      - tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
       - scripts/migrate_preserved_database_additive_schema.py
       - scripts/initialize_nas_schema.py
       - tests/deployment/ubuntu_native_acceptance.sh
@@ -26,10 +28,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-offline-package:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run offline packaging with real Windows file permissions
+        shell: pwsh
+        run: |
+          $pins = Get-Content requirements.txt | Select-String '^(pytest|cryptography|pymysql|python-dotenv)=='
+          python -m pip install ($pins.Line)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pytest -q --strict-markers tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
+
   fresh-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [cloud-regression, offline-scp]
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
+      UNION_OFFLINE_MIGRATION: ${{ matrix.route == 'offline-scp' && '1' || '0' }}
       PREVIOUS_SHA: 2dcd3f7d8e20c576b36c4b2682651173ed076cfc
     steps:
       - uses: actions/checkout@v6

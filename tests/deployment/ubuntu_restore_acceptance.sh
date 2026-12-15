@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Sourced by ubuntu_native_acceptance.sh after its existing source VM passes.
 set -euo pipefail
-guest 'cd acceptance; sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py source /var/tmp/ci-restore-source'
+offline="${UNION_OFFLINE_MIGRATION:-0}"
+source_mode=source
+target_mode=target
+if [[ "$offline" == "1" ]]; then
+  source_mode=source-offline
+  target_mode=target-offline
+fi
+guest "cd acceptance; sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py $source_mode /var/tmp/ci-restore-source"
+
 guest 'sudo chmod 0700 /var/tmp/ci-restore-source; sudo chown -R ubuntu:ubuntu /var/tmp/ci-restore-source'
 scp -q -P 22133 "${options[@]}" -r ubuntu@127.0.0.1:/var/tmp/ci-restore-source "$root"
 kill "$tunnel_pid"
@@ -24,7 +32,7 @@ wait_boot
 guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:24.04; mkdir -m 700 acceptance'
 scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_restore_fixture.py tests/deployment/ubuntu_gcs_restore_fixture.py \
   "$root/current" "$root/previous" "$root/public.pem" "$root/ci-restore-source" ubuntu@127.0.0.1:acceptance/
-guest bash -se <<'GUEST'
+guest bash -se -- "$offline" "$target_mode" <<'GUEST'
 set -Eeuo pipefail
 stage=target-native-packages
 trap 'printf "Recovery target failed: stage=%s line=%s\n" "$stage" "$LINENO" >&2' ERR
@@ -87,6 +95,18 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
   echo 'Tampered GCM accepted with changed outer digest' >&2; exit 1
 fi
 readonly_gate
+if [[ "$1" == "1" ]]; then
+  stage=target-scoped-offline-wizard
+  sudo iptables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+  sudo ip6tables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+  offline_wizard() {
+    printf '2\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$admitted_backup"       "$(sudo cat ci-restore-source/compatible/archive.sha256)" ci-restore-source/pack-key       ci-restore-source/source-totp ci-restore-source/source-hmac       "$(sudo sha256sum ci-restore-source/source-hmac | cut -d ' ' -f 1)" "$1" |
+      sudo ./linux/install.sh --wizard --restore --release current --previous-release previous         --public-key public.pem --root-password-file ci-restore-source/synthetic-root-password
+  }
+  offline_wizard 'no' | grep -F '"status": "configuration_preview"'
+  readonly_gate
+  offline_wizard 'RESTORE union_db' | grep -F '"status": "restored"'
+else
 stage=target-gcs-private-https-provider
 # This disposable target needs loopback only. Established inbound SSH stays
 # usable; any new non-loopback connection (including to real Google) is denied.
@@ -196,17 +216,18 @@ sudo systemctl stop union-ci-gcs-fixture
 sudo cp /var/tmp/ci-gcs-restore-original-hosts /etc/hosts
 sudo rm -- /usr/local/share/ca-certificates/ci-gcs-restore.crt
 sudo update-ca-certificates --fresh >/dev/null
+fi
 # The installer proved one real sign-in before enabling boot. The external
 # acceptance check observes an independent valid TOTP, not the consumed code.
 sleep 31
-sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py target ci-restore-source
+sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py "$2" ci-restore-source
 GUEST
 target_boot="$(guest cat /proc/sys/kernel/random/boot_id)"
 guest sudo systemctl reboot || true
 wait_boot "$target_boot"
 # Authentication codes are single use; wait for the previous TOTP time step.
 sleep 31
-guest bash -se <<'GUEST'
+guest bash -se -- "$offline" "$target_mode" <<'GUEST'
 set -euo pipefail
 cd acceptance
 for _ in {1..90}; do
@@ -217,6 +238,10 @@ for unit in mysql.service redis-server@main.service redis-server@registration.se
   sudo systemctl is-active --quiet "$unit"
   sudo systemctl is-enabled --quiet "$unit"
 done
-sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py target ci-restore-source
+sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py "$2" ci-restore-source
 GUEST
-printf 'Fresh second Ubuntu VM recovered original authenticated data from an exact synthetic Workspace Drive file and survived reboot.\n'
+if [[ "$offline" == "1" ]]; then
+  printf 'Fresh second Ubuntu VM recovered authentic lu_nas backup transferred by SCP, with no cloud path, and survived reboot.\n'
+else
+  printf 'Fresh second Ubuntu VM recovered original authenticated data from an exact synthetic Workspace Drive file and survived reboot.\n'
+fi

@@ -196,7 +196,6 @@ with ExitStack() as cleanup:
             assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"]) and hmac.compare_digest(
                 hashlib.file_digest(stream, "sha256").hexdigest(), source["sha256"])
     with module["staged_restore"](pinned, module["read_key"](keypath)) as (m, sql, rdb, storage):
-        assert m["source_database"] == "union_db"
         (target / sql.parent.name).mkdir(mode=0o700)
         shutil.copy2(sql, target / sql.parent.name / sql.name)
         shutil.copy2(rdb, target / "registration.rdb")
@@ -404,7 +403,8 @@ import re, subprocess, sys
 from pathlib import Path
 sql, defaults, socket = Path(sys.argv[1]), *sys.argv[2:]
 receipt = validate_backup(sql)
-assert receipt["database"] == "union_db"
+assert re.fullmatch(r"[A-Za-z0-9_]{1,64}", receipt["database"])
+assert receipt["database"].casefold() not in {"mysql", "sys", "performance_schema", "information_schema"}
 transport = ["--protocol=socket", "--socket=" + socket] if socket else ["--protocol=tcp", "--host=127.0.0.1"]
 cmd = ["mysql", "--defaults-file=" + defaults, *transport, "--binary-mode",
        "--one-database", "--batch", "--local-infile=0", "--skip-reconnect", "union_db"]
@@ -456,7 +456,10 @@ class LocalRoot:
 if sys.argv[2]:
     result = updater.build_additive_preview(LocalRoot(), "union_db", updater.DEFAULT_RECEIPT_ROOT)
     updater.require_current_database(result)
-verify_restored_inventory(schema_inventory(LocalRoot(), "union_db"), expected["inventory"])
+source = expected["database"]
+aliases = () if source.casefold() == "union_db" else (source,)
+actual = schema_inventory(LocalRoot(), "union_db", aliases, reject_source_references=True)
+verify_restored_inventory(actual, expected["inventory"])
 with LocalRoot().connect("union_db") as connection:
     with connection.cursor() as cursor:
         cursor.execute(
