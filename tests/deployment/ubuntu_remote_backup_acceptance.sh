@@ -10,10 +10,12 @@ ns="union-gcs-ci-$$"
 server=
 ns_created=0
 hosts_created=0
+netns_dir_created=0
 cleanup() {
   if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
   if [[ "$ns_created" == 1 ]]; then ip netns del "$ns"; fi
   if [[ "$hosts_created" == 1 ]]; then rm -f "/etc/netns/$ns/hosts"; rmdir "/etc/netns/$ns"; fi
+  if [[ "$netns_dir_created" == 1 ]]; then rmdir /etc/netns 2>/dev/null || true; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -22,6 +24,10 @@ trap cleanup EXIT
 # reach the real provider. /etc/hosts and TLS trust are private to this check.
 ip netns add "$ns"
 ns_created=1
+if [[ ! -d /etc/netns ]]; then
+  mkdir -m 755 /etc/netns
+  netns_dir_created=1
+fi
 mkdir -m 700 "/etc/netns/$ns"
 hosts_created=1
 printf '127.0.0.1 localhost storage.googleapis.com\n' > "/etc/netns/$ns/hosts"
