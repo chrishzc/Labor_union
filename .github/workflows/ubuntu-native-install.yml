@@ -42,8 +42,8 @@ jobs:
       - name: Run offline packaging with real Windows file permissions
         shell: pwsh
         run: |
-          $pins = Get-Content requirements.txt | Select-String '^(pytest|cryptography|pymysql|python-dotenv|starlette|uvicorn|httpx)=='
-          python -m pip install ($pins.Line) 'tzdata==2025.3'
+          $pins = Get-Content requirements.txt | Select-String '^(pytest|cryptography|pymysql|python-dotenv|starlette|uvicorn)=='
+          python -m pip install ($pins.Line) 'tzdata==2025.3' 'httpx==0.28.1'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m pytest -q --strict-markers tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
 

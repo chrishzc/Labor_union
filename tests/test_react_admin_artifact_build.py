@@ -5,6 +5,7 @@ Description: 驗證 React artifact 建置、Vite 快取資格白名單、環境�
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -302,7 +303,10 @@ def test_linux_release_identity_preserves_windows_and_supports_identical_fronten
     opts = {"source": source, "source_ref": "same-source"}
     old_result = build_artifact(old, **opts)
     other_result = build_artifact(other, source=source, source_ref="another-source")
-    assert old_result["artifact_version"] == other_result["artifact_version"]
+    manifest = json.loads((old / "artifact-manifest.json").read_text(encoding="utf-8"))
+    inventory = json.dumps(manifest["files"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    legacy_id = "react-admin-" + hashlib.sha256(inventory.encode("utf-8")).hexdigest()[:16]
+    assert old_result["artifact_version"] == other_result["artifact_version"] == legacy_id
     assert old_result["artifact_digest"] != other_result["artifact_digest"]
     previous_result = build_artifact(previous, linux_release_version="1.2.3", **opts)
     current_result = build_artifact(current, linux_release_version="1.2.4", **opts)

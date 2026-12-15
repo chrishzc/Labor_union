@@ -77,7 +77,7 @@ jobs:
           printf 'PYTHON_BIN=%s\nPYTHON_RUNTIME=%s\n' "$portable" "$runtime" >> "$GITHUB_ENV"
           grep -Ev '^(chromadb|playwright|pytest|pyyaml|schemathesis)==' requirements.txt > "$RUNNER_TEMP/union-linux-pins.txt"
           uv pip install --python "$portable" --target "$RUNNER_TEMP/union-vendor" -r "$RUNNER_TEMP/union-linux-pins.txt"
-          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-test-deps" --constraint requirements.txt pytest pyyaml
+          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-test-deps" --constraint requirements.txt pytest pyyaml 'httpx==0.28.1'
       - name: Build checked React artifact
         shell: bash
         env:
