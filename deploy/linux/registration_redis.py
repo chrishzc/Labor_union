@@ -15,7 +15,11 @@ class RedisReadinessError(Exception):
     pass
 
 
-def render_acl(template: bytes, intake_password: bytes, admin_password: bytes) -> bytes:
+def render_acl(template: bytes, intake_password: bytes, admin_password: bytes, backup_password: bytes | None = None) -> bytes:
+    if b"@BACKUP@" in template:
+        if not backup_password:
+            raise RedisReadinessError("registration snapshot credential missing")
+        template = template.replace(b"@BACKUP@", sha256(backup_password).hexdigest().encode())
     return template.replace(b"@INTAKE@", sha256(intake_password).hexdigest().encode()).replace(
         b"@ADMIN@", sha256(admin_password).hexdigest().encode()
     )
@@ -87,7 +91,9 @@ def require_candidate_acl(candidate: Path, acl_file: Path, secret_dir: Path) -> 
     template = candidate / "deploy/linux/configs/redis-registration-users.acl.tmpl"
     try:
         intake_password, admin_password = credentials(secret_dir)
-        expected = render_acl(template.read_bytes(), intake_password, admin_password)
+        source = template.read_bytes()
+        backup_password = (secret_dir / "reg-backup-redis-pass").read_bytes() if b"@BACKUP@" in source else None
+        expected = render_acl(source, intake_password, admin_password, backup_password)
         actual = acl_file.read_bytes()
     except OSError:
         raise RedisReadinessError("signed or installed registration Redis ACL inputs unavailable") from None

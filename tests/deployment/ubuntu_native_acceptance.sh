@@ -51,6 +51,7 @@ guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_I
 guest 'mkdir -m 700 acceptance'
 scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_remote_backup_acceptance.sh tests/deployment/ubuntu_tunnel_acceptance.sh "$root/current" "$root/previous" "$root/public.pem" ubuntu@127.0.0.1:acceptance/
 scp -q -P 22133 "${options[@]}" tests/deployment/ubuntu_restore_fixture.py ubuntu@127.0.0.1:acceptance/
+scp -q -P 22133 "${options[@]}" tests/deployment/ubuntu_native_snapshot_acceptance.sh tests/deployment/ubuntu_gcs_snapshot_fixture.py ubuntu@127.0.0.1:acceptance/
 guest bash -se <<'GUEST'
 set -euo pipefail
 cd acceptance
@@ -160,6 +161,8 @@ test "$(readlink /opt/union/previous)" = releases/v1.0.0
 PROBE
 bash verify-runtime
 sudo bash ubuntu_remote_backup_acceptance.sh
+sudo bash ubuntu_native_snapshot_acceptance.sh
+bash verify-runtime
 sudo bash ubuntu_tunnel_acceptance.sh before-reboot
 cat > read-installed-state <<'STATE'
 #!/usr/bin/env bash

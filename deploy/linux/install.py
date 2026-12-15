@@ -173,11 +173,11 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
         ("var/lib/union/storage", 0o750), ("var/lib/union/runtime", 0o750),
-        ("var/lib/union/backups", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
+        ("var/lib/union/backups", 0o700), ("var/lib/union/backup-staging", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
     ):
         bound_mkdir(root, name, mode)
     names = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
-             "internal-shared-key", "totp-key", "account-receipt-hmac-key")
+             "internal-shared-key", "totp-key", "account-receipt-hmac-key", "reg-backup-redis-pass")
     recovery_keys = recovery_keys or {}
     private = {}
     for name in names:
@@ -230,7 +230,8 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
     acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
     acl_text = registration_redis.render_acl(
-        acl_source.read_bytes(), private["reg-intake-redis-pass"].encode(), private["reg-admin-redis-pass"].encode()
+        acl_source.read_bytes(), private["reg-intake-redis-pass"].encode(), private["reg-admin-redis-pass"].encode(),
+        private["reg-backup-redis-pass"].encode()
     )
     create_file(root, "etc/redis/union-registration-users.acl", acl_text, 0o640)
     config = (HERE / "configs/redis-registration.conf").read_bytes()

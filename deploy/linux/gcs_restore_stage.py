@@ -1,0 +1,65 @@
+"""Private receipt-driven staging seam; no restore or installation side effects."""
+import http.client
+import os
+import shutil
+import stat
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import gcs_auth
+
+
+@dataclass(frozen=True)
+class RestorePlan:
+    bucket: str
+    archive: str
+    object_name: str
+    generation: str
+    size: int
+    sha256: str
+    service_account_path: Path | None = field(default=None, repr=False)
+    token_path: Path | None = field(default=None, repr=False)
+
+
+def plan(*, receipt, remote_config, service_account_path, token_path, uploader, backend):
+    if bool(service_account_path) == bool(token_path):
+        raise ValueError("provide exactly one GCS read credential")
+    bucket, prefix = uploader["remote_settings"](remote_config, None, None, backend)
+    archive, name, generation, size, digest = uploader["verified_receipt"](backend, receipt, bucket, prefix)
+    if service_account_path is not None:
+        gcs_auth.validate_service_account_file(service_account_path)
+    else:
+        gcs_auth.load_token_file(token_path)
+    return RestorePlan(bucket, archive, name, generation, size, digest, service_account_path, token_path)
+
+
+@contextmanager
+def staged_archive(plan, *, staging_root, backup_key_file, uploader, backend,
+                   media_connect=http.client.HTTPSConnection,
+                   oauth_connect=http.client.HTTPSConnection, verify_archive=True):
+    root = backend["checked_path"](staging_root, directory=True)
+    info = root.stat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("restore staging root must be owned mode 0700")
+    if plan.size > shutil.disk_usage(root).free // 2:
+        raise ValueError("insufficient disk space to download and verify the backup")
+    key = backend["read_key"](backup_key_file) if verify_archive else None
+    if plan.service_account_path is not None:
+        token = gcs_auth.access_token(gcs_auth.load_service_account(plan.service_account_path),
+                                      purpose="restore", connect=oauth_connect)
+    else:
+        token = gcs_auth.load_token_file(plan.token_path)
+    with tempfile.TemporaryDirectory(prefix=".gcs-restore-", dir=root) as scratch:
+        path = Path(scratch) / plan.archive
+        try:
+            uploader["fetch_media"](plan.bucket, plan.object_name, plan.generation, plan.size,
+                                    plan.sha256, token, path, media_connect)
+            if verify_archive:
+                backend["verify"](path, key)
+        except Exception:
+            raise ValueError("remote backup download or archive verification failed; restore not started") from None
+        finally:
+            del token
+        yield path

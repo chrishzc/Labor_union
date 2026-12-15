@@ -1,0 +1,141 @@
+"""Isolated draft: cross-store capture, verified upload receipt and retention."""
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+from typing import Protocol
+
+ARCHIVE_NAME = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup\Z")
+
+
+class SnapshotFailure(RuntimeError):
+    """Redacted phase-only diagnostics from the capture pipeline."""
+
+
+class Ports(Protocol):
+    def validate_configuration(self) -> bool: ...
+    def quiesce_writers(self) -> AbstractContextManager[None]: ...
+    def capture_canonical_mysql(self, directory: Path) -> Path: ...
+    def validate_canonical_mysql(self, archive: Path) -> None: ...
+    def capture_storage(self, destination: Path) -> None: ...
+    def capture_fresh_redis(self, destination: Path) -> None: ...
+    def encrypt_and_verify(self, mysql: Path, storage: Path, redis: Path) -> Path: ...
+    def upload_verified(self, archive: Path) -> dict: ...
+
+
+@dataclass(frozen=True)
+class SaveState:
+    busy: bool
+    healthy: bool
+    lastsave: int
+    inode: tuple[int, int] | None
+
+
+def fresh_rdb(before: SaveState, after: SaveState, *, accepted: bool) -> bool:
+    return (accepted and not before.busy and not after.busy and after.healthy
+            and after.lastsave >= before.lastsave and after.inode is not None
+            and after.inode != before.inode)
+
+
+def private_directory(path: Path) -> None:
+    path.mkdir(exist_ok=True, mode=0o700)
+    metadata = path.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise RuntimeError("snapshot directory is not owned and private")
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def publish_receipt(folder: Path, archive: Path, receipt: dict) -> None:
+    private_directory(folder)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = os.fstat(stream.fileno()).st_size
+    name = receipt.get("object")
+    generation = receipt.get("generation")
+    if (receipt.get("status") != "verified_upload" or not isinstance(name, str) or name.rsplit("/", 1)[-1] != archive.name
+            or not isinstance(receipt.get("bucket"), str) or not receipt["bucket"]
+            or not isinstance(generation, str) or len(generation) > 20 or not generation.isascii()
+            or not generation.isdecimal() or generation.startswith("0")
+            or type(receipt.get("bytes")) is not int or receipt["bytes"] != size
+            or receipt.get("local_sha256") != digest):
+        raise RuntimeError("verified upload receipt does not match archive")
+    record = {key: receipt[key] for key in ("status", "bucket", "object", "generation", "bytes", "local_sha256")}
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json.dumps(record, sort_keys=True).encode() + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temporary, folder / f"{archive.name}.receipt.json")
+        finally:
+            temporary.unlink()
+    sync_directory(folder)
+
+
+def rotate(root: Path, current: Path, keep: int) -> None:
+    previous = []
+    for candidate in root.iterdir():
+        if candidate != current and ARCHIVE_NAME.fullmatch(candidate.name):
+            metadata = candidate.lstat()
+            if stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid():
+                previous.append((metadata.st_mtime_ns, candidate))
+    for _, candidate in sorted(previous, reverse=True)[keep - 1:]:
+        candidate.unlink()
+    sync_directory(root)
+
+
+def snapshot(ports: Ports, root: Path, stage_root: Path, *, keep: int = 14) -> Path:
+    if type(keep) is not int or keep < 1:
+        raise ValueError("invalid local retention")
+    private_directory(root)
+    private_directory(stage_root)
+    # Only trusted private dirs are accepted at these injected deployment paths.
+    if root.resolve().is_relative_to(stage_root.resolve()) or stage_root.resolve().is_relative_to(root.resolve()):
+        raise ValueError("staging and backups must be disjoint")
+    descriptor = os.open(root / ".snapshot.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        phase = "configuration"
+        try:
+            upload = ports.validate_configuration()
+            phase = "quiesce/capture"
+            with tempfile.TemporaryDirectory(prefix="capture-", dir=stage_root) as tmp:
+                stage = Path(tmp)
+                sql = stage / "sql"
+                sql.mkdir(mode=0o700)
+                storage, redis = stage / "storage", stage / "dump.rdb"
+                with ports.quiesce_writers():
+                    mysql = ports.capture_canonical_mysql(sql)
+                    ports.validate_canonical_mysql(mysql)
+                    ports.capture_storage(storage)
+                    ports.capture_fresh_redis(redis)
+                phase = "encryption"
+                archive = ports.encrypt_and_verify(mysql, storage, redis)
+                if (archive.parent != root or not ARCHIVE_NAME.fullmatch(archive.name)
+                        or not stat.S_ISREG(archive.lstat().st_mode)):
+                    raise RuntimeError("unexpected archive")
+                if upload:
+                    phase = "remote verification"
+                    publish_receipt(root / "receipts", archive, ports.upload_verified(archive))
+                phase = "local retention"
+                rotate(root, archive, keep)
+                return archive
+        except Exception:
+            # Never emit dependency output that may contain credentials.
+            raise SnapshotFailure(f"snapshot failed during {phase}") from None
+    finally:
+        os.close(descriptor)

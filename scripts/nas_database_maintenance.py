@@ -595,10 +595,10 @@ def _publish_backup_bundle(pending, bundle):
     pending.rename(bundle)
 
 
-def backup(settings, *, operation_root=None, moment=None):
+def backup(settings, *, operation_root=None, moment=None, transport=None):
     print("正在備份資料，完成前請勿關閉視窗。", flush=True)
     root = operation_root if operation_root is not None else destination_ready(settings, writable=True)
-    config, database = reader(settings), settings["database"]
+    config, database = (reader(settings) if transport is None else transport), settings["database"]
     config.client_prefix("mysqldump")
     moment = moment or backup_time()
     month, stem = moment.strftime("%Y-%m"), moment.strftime("union_db_%Y%m%d_%H%M%S")

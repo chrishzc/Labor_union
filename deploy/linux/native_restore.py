@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import runpy
 import secrets
 import shutil
 import stat
@@ -28,8 +29,10 @@ LINK = Path("/usr/local/bin/unionctl")
 CONFIRM = "RESTORE union_db"
 KEY_RE = re.compile(rb"[A-Za-z0-9_-]{43}")
 ROOT_MYSQL = ["mysql", "--no-defaults", "--protocol=socket", "--user=root", "--batch"]
-ARGS = ("backup_file", "archive_sha256", "backup_key_file", "totp_key_file", "receipt_hmac_key_file",
-        "receipt_hmac_sha256", "confirm_restore")
+KEY_ARGS = ("backup_key_file", "totp_key_file", "receipt_hmac_key_file", "receipt_hmac_sha256")
+GCS_ARGS = ("restore_receipt", "remote_config", "gcs_read_sa_file", "gcs_read_token_file")
+ARGS = ("backup_file", "archive_sha256", *KEY_ARGS, *GCS_ARGS, "confirm_restore")
+RESTORE_WRITES = ("MySQL", "storage", "registration Redis", "native installation and services")
 
 
 class RestoreBlocked(ValueError):
@@ -42,7 +45,13 @@ def require(safe, message):
 
 
 def add_restore_arguments(parser):
-    parser.add_argument("--backup-file", type=Path, help="exact encrypted backup fetched from the trusted receipt")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--backup-file", type=Path, help="exact local encrypted backup")
+    source.add_argument("--restore-receipt", type=Path, help="trusted upload receipt for an exact GCS generation")
+    parser.add_argument("--remote-config", type=Path, help="GCS bucket and object prefix for receipt restore")
+    credential = parser.add_mutually_exclusive_group()
+    credential.add_argument("--gcs-read-sa-file", type=Path, help="independent root-owned 0600 read-only GCS service account")
+    credential.add_argument("--gcs-read-token-file", type=Path, help="root-owned 0600 short-lived read-only GCS access token")
     parser.add_argument("--archive-sha256", help="archive SHA-256 from the trusted receipt")
     parser.add_argument("--backup-key-file", type=Path)
     parser.add_argument("--totp-key-file", type=Path, help="original offline native totp-key")
@@ -55,6 +64,24 @@ def add_restore_arguments(parser):
 def validate_restore_mode(args):
     require(args.restore or not any(getattr(args, key) is not None for key in (*ARGS, "root_password_file")),
             "restore：復原專用參數不可作為安裝或設定選項。")
+
+
+def gcs_plan(args, installer):
+    from gcs_restore_stage import plan
+
+    uploader = runpy.run_path(str(installer.HERE / "bin/union-backup-upload"))
+    backend = uploader["load_backup"]()
+    try:
+        return plan(receipt=args.restore_receipt, remote_config=args.remote_config,
+                    service_account_path=args.gcs_read_sa_file, token_path=args.gcs_read_token_file,
+                    uploader=uploader, backend=backend)
+    except (ValueError, OSError, uploader["UploadError"], backend["Blocked"]):
+        raise RestoreBlocked("restore：無法核對 GCS 收據、遠端設定或唯讀憑證權限／格式。") from None
+
+
+def gcs_identity(plan):
+    return {"bucket": plan.bucket, "object": plan.object_name, "generation": plan.generation,
+            "bytes": plan.size, "sha256": plan.sha256}
 
 
 def absent(path):
@@ -105,46 +132,70 @@ def runtime(package):
     }
 
 
-def verify_snapshot(installer, package, args, destination):
+def verify_snapshot(installer, package, args, destination, *, remote=None):
     # Cryptography and canonical zip format run in the verified release Python.
     # It receives paths only; keys are read from their private files.
     command = r'''
 import hashlib, hmac, json, os, re, runpy, shutil, sys
 from pathlib import Path
-backup, keypath, target = map(Path, sys.argv[1:4])
-expected_sha = sys.argv[4]
-backup = backup.absolute()
+from contextlib import ExitStack
+keypath, target, tools = map(Path, sys.argv[1:4])
+source = json.loads(sys.argv[4])
 module = runpy.run_path("deploy/linux/bin/union-backup")
-assert module["BACKUP_NAME"].fullmatch(backup.name)
-owner = backup.parent.stat()
-assert owner.st_uid == os.geteuid() and not owner.st_mode & 0o077
-# Copy the exact bytes to a private location before decoding them. This
-# binds the admitted input to the immutable digest rather than to a path.
-pinned = target / backup.name
-with module["readonly"](backup) as source, pinned.open("xb") as out:
-    os.fchmod(out.fileno(), 0o600)
-    shutil.copyfileobj(source, out)
-with pinned.open("rb") as source:
-    assert re.fullmatch(r"[0-9a-f]{64}", expected_sha) and hmac.compare_digest(
-        hashlib.file_digest(source, "sha256").hexdigest(), expected_sha)
-with module["staged_restore"](pinned, module["read_key"](keypath)) as (m, sql, rdb, storage):
-    assert m["source_database"] == "union_db"
-    (target / sql.parent.name).mkdir(mode=0o700)
-    shutil.copy2(sql, target / sql.parent.name / sql.name)
-    shutil.copy2(rdb, target / "registration.rdb")
-    shutil.copytree(storage, target / "storage")
-    (target / "manifest.json").write_text(json.dumps(m, sort_keys=True), encoding="utf-8")
-    from scripts.nas_database_maintenance import validate_backup
-    receipt = validate_backup(sql)
-    assert isinstance(receipt["inventory"], dict) and receipt["inventory"]["tables"]
-    assert receipt["inventory"].get("charset") == "utf8mb4"
-    assert receipt["inventory"].get("events") == []  # No replayed SQL schedulers.
-    print(json.dumps({"sql": sql.name, "month": sql.parent.name}))
-pinned.unlink()
+with ExitStack() as cleanup:
+    if "bucket" in source:
+        # The tools below are from the invoking installer, not from the archive.
+        sys.path.insert(0, str(tools))
+        from gcs_restore_stage import plan, staged_archive
+        uploader = runpy.run_path(str(tools / "bin/union-backup-upload"))
+        remote = plan(receipt=Path(source["receipt"]), remote_config=Path(source["config"]),
+                      service_account_path=Path(source["sa"]) if source["sa"] else None,
+                      token_path=Path(source["token"]) if source["token"] else None,
+                      uploader=uploader, backend=module)
+        assert (remote.bucket, remote.object_name, remote.generation, remote.size, remote.sha256) == (
+            source["bucket"], source["object"], source["generation"], source["bytes"], source["sha256"])
+        # Authentication and internal manifest checks run in staged_restore below.
+        pinned = cleanup.enter_context(staged_archive(remote, staging_root=target,
+                                     backup_key_file=keypath, uploader=uploader, backend=module,
+                                     verify_archive=False))
+    else:
+        backup = Path(source["backup"]).absolute()
+        assert module["BACKUP_NAME"].fullmatch(backup.name)
+        owner = backup.parent.stat()
+        assert owner.st_uid == os.geteuid() and not owner.st_mode & 0o077
+        pinned = target / backup.name
+        with module["readonly"](backup) as stream, pinned.open("xb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            shutil.copyfileobj(stream, out)
+        cleanup.callback(pinned.unlink)
+        with pinned.open("rb") as stream:
+            assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"]) and hmac.compare_digest(
+                hashlib.file_digest(stream, "sha256").hexdigest(), source["sha256"])
+    with module["staged_restore"](pinned, module["read_key"](keypath)) as (m, sql, rdb, storage):
+        assert m["source_database"] == "union_db"
+        (target / sql.parent.name).mkdir(mode=0o700)
+        shutil.copy2(sql, target / sql.parent.name / sql.name)
+        shutil.copy2(rdb, target / "registration.rdb")
+        shutil.copytree(storage, target / "storage")
+        (target / "manifest.json").write_text(json.dumps(m, sort_keys=True), encoding="utf-8")
+        from scripts.nas_database_maintenance import validate_backup
+        receipt = validate_backup(sql)
+        assert isinstance(receipt["inventory"], dict) and receipt["inventory"]["tables"]
+        assert receipt["inventory"].get("charset") == "utf8mb4"
+        assert receipt["inventory"].get("events") == []  # No replayed SQL schedulers.
+        print(json.dumps({"sql": sql.name, "month": sql.parent.name}))
 '''
     py, env = runtime(package)
+    if remote is None:
+        source = {"backup": str(args.backup_file.absolute()), "sha256": args.archive_sha256}
+    else:
+        source = {**gcs_identity(remote), "receipt": str(args.restore_receipt.absolute()),
+                  "config": str(args.remote_config.absolute()),
+                  "sa": str(args.gcs_read_sa_file.absolute()) if args.gcs_read_sa_file else None,
+                  "token": str(args.gcs_read_token_file.absolute()) if args.gcs_read_token_file else None}
     raw = installer.run("backup authenticity, database receipt and Redis RDB gate", [
-        py, "-c", command, str(args.backup_file.absolute()), str(args.backup_key_file.absolute()), str(destination), args.archive_sha256,
+        py, "-c", command, str(args.backup_key_file.absolute()), str(destination), str(installer.HERE),
+        json.dumps(source),
     ], cwd=package, env=env, capture=True)
     sql = json.loads(raw)
     return destination / sql["month"] / sql["sql"]
@@ -461,10 +512,23 @@ def root_password(path):
 
 
 def restore(args, values, installer):
-    require(all(getattr(args, value) is not None for value in ARGS[:-1]),
-            "restore：需要原加密備份、備份金鑰、原登入金鑰與回執金鑰／獨立指紋。")
     require(args.confirm_restore is None or args.confirm_restore == CONFIRM,
             "restore：寫入必須明確確認 RESTORE union_db。")
+    remote = None
+    if args.restore_receipt is not None:
+        require(args.archive_sha256 is None and args.remote_config is not None,
+                "restore：GCS 來源需要遠端設定，SHA-256 必須來自收據，不接受 --archive-sha256。")
+        remote = gcs_plan(args, installer)
+        if args.confirm_restore is None:
+            print(json.dumps({"status": "gcs_plan_only", "target": "union_db", "source": gcs_identity(remote),
+                              "writes": RESTORE_WRITES, "download_verified": False, "restored": False}))
+            return
+    else:
+        require(not any(getattr(args, key) is not None for key in GCS_ARGS)
+                and args.backup_file is not None and args.archive_sha256 is not None,
+                "restore：指定本機備份與 SHA-256，或使用 GCS 收據與唯讀憑證。")
+    require(all(getattr(args, value) is not None for value in KEY_ARGS),
+            "restore：需要原備份加密金鑰、原登入金鑰與回執金鑰／獨立指紋。")
     require(all(shutil.which(tool) for tool in ("redis-cli", "redis-check-rdb", "unshare", "mount")),
             "restore：缺少 Ubuntu Redis 或私有 MySQL 驗證工具。")
     installer.first_install_preflight()
@@ -480,7 +544,7 @@ def restore(args, values, installer):
         package = staged[1]
         snapshot = work / "snapshot"
         snapshot.mkdir(mode=0o700)
-        sql = verify_snapshot(installer, package, args, snapshot)
+        sql = verify_snapshot(installer, package, args, snapshot, remote=remote)
         validation = {
             "DB_PASSWORD": secrets.token_urlsafe(32),
             "ACCESS_CONTROL_TOTP_KEYRING": "v1:" + keys["totp-key"] + "=",

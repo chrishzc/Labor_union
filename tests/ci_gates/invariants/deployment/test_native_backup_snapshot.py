@@ -1,0 +1,147 @@
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from deploy.linux.backup_snapshot import SaveState, fresh_rdb, snapshot
+
+
+class Fake:
+    def __init__(self, root, *, upload_fails=False, bad_receipt=False, quiesce_fails=False):
+        self.root = root
+        self.events = []
+        self.quiesced = False
+        self.upload_fails = upload_fails
+        self.bad_receipt = bad_receipt
+        self.quiesce_fails = quiesce_fails
+
+    def validate_configuration(self):
+        return True
+
+    @contextmanager
+    def quiesce_writers(self):
+        if self.quiesce_fails:
+            raise RuntimeError("cannot prove quiesced")
+        self.quiesced = True
+        try:
+            yield
+        finally:
+            self.quiesced = False
+
+    def capture_canonical_mysql(self, directory):
+        assert self.quiesced
+        self.events.append("mysql")
+        return directory / "canonical.zip"
+
+    def validate_canonical_mysql(self, archive):
+        assert self.quiesced
+        self.events.append("sql validated")
+
+    def capture_storage(self, destination):
+        assert self.quiesced
+        self.events.append("storage")
+
+    def capture_fresh_redis(self, destination):
+        assert self.quiesced
+        self.events.append("redis")
+
+    def encrypt_and_verify(self, mysql, storage, redis):
+        assert not self.quiesced
+        self.events.append("encrypt")
+        result = self.root / "union-20261215T033000Z-aaaaaaaaaaaa.backup"
+        result.write_bytes(b"synthetic ciphertext")
+        return result
+
+    def upload_verified(self, archive):
+        assert not self.quiesced
+        self.events.append("upload")
+        if self.upload_fails:
+            raise RuntimeError("SECRET")
+        return {"status": "verified_upload", "bucket": "test-bucket", "object": f"backup/{archive.name}",
+                "generation": "123", "bytes": archive.stat().st_size,
+                "local_sha256": "0" * 64 if self.bad_receipt else hashlib.sha256(archive.read_bytes()).hexdigest()}
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        self.root, self.stage = directory / "archives", directory / "staging"
+        self.root.mkdir(mode=0o700)
+        self.old = self.root / "union-20261214T033000Z-bbbbbbbbbbbb.backup"
+        self.old.write_bytes(b"old")
+
+    def test_success_order_receipt_and_rotation(self):
+        fake = Fake(self.root)
+        current = snapshot(fake, self.root, self.stage, keep=1)
+        self.assertEqual(fake.events, ["mysql", "sql validated", "storage", "redis", "encrypt", "upload"])
+        receipt = self.root / "receipts" / f"{current.name}.receipt.json"
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(current.is_file())
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_upload_failure_redacts_secret_and_preserves_old(self):
+        fake = Fake(self.root, upload_fails=True)
+        with self.assertRaisesRegex(RuntimeError, "^snapshot failed during remote verification$"):
+            snapshot(fake, self.root, self.stage, keep=1)
+        self.assertTrue(self.old.is_file())
+        self.assertEqual(len(list(self.root.glob("*.backup"))), 2)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_wrong_receipt_does_not_rotate(self):
+        fake = Fake(self.root, bad_receipt=True)
+        with self.assertRaisesRegex(RuntimeError, "remote verification"):
+            snapshot(fake, self.root, self.stage, keep=1)
+        self.assertTrue(self.old.is_file())
+        self.assertEqual(list((self.root / "receipts").iterdir()), [])
+
+    def test_unconfirmed_quiesce_fails_before_data_capture(self):
+        fake = Fake(self.root, quiesce_fails=True)
+        with self.assertRaisesRegex(RuntimeError, "quiesce/capture"):
+            snapshot(fake, self.root, self.stage, keep=1)
+        self.assertEqual(fake.events, [])
+        self.assertTrue(self.old.is_file())
+
+    def test_redis_same_second_fresh_inode_only(self):
+        before = SaveState(False, True, 123, (1, 15))
+        self.assertTrue(fresh_rdb(before, SaveState(False, True, 123, (1, 16)), accepted=True))
+        for after in [before, SaveState(False, False, 124, (1, 16)), SaveState(True, True, 124, (1, 16)),
+                      SaveState(False, True, 122, (1, 16))]:
+            self.assertFalse(fresh_rdb(before, after, accepted=True))
+        self.assertFalse(fresh_rdb(before, SaveState(False, True, 124, (1, 16)), accepted=False))
+
+
+def test_native_acl_is_dedicated_without_data_commands():
+    from pathlib import Path
+    from deploy.linux.registration_redis import render_acl
+
+    template = Path("deploy/linux/configs/redis-registration-users.acl.tmpl").read_bytes()
+    rendered = render_acl(template, b"fixture-intake", b"fixture-admin", b"fixture-backup")
+    row = next(line for line in rendered.splitlines() if line.startswith(b"user registration-backup "))
+    _, _, on, digest, *grants = row.split()
+    assert on == b"on" and digest.startswith(b"#") and len(digest) == 65
+    assert set(grants) == {b"-@all", b"+ping", b"+info", b"+lastsave", b"+bgsave"}
+    assert b"fixture-backup" not in rendered
+    assert b"@BACKUP@" not in rendered
+    for user in (b"registration-admin", b"registration-intake"):
+        original = next(line for line in template.splitlines() if line.startswith(b"user " + user))
+        actual = next(line for line in rendered.splitlines() if line.startswith(b"user " + user))
+        assert original.split()[4:] == actual.split()[4:]
+
+
+def test_services_expose_same_capture_and_keep_timer_disabled():
+    from pathlib import Path
+
+    linux = Path("deploy/linux")
+    service = (linux / "systemd/union-backup.service").read_text()
+    ctl = (linux / "bin/unionctl").read_text()
+    install = (linux / "install.py").read_text()
+    assert "ExecStart=/opt/union/bin/unionctl backup _capture\n" in service
+    assert "ExecStopPost=/opt/union/bin/unionctl backup _recover\n" in service
+    assert "ConditionPathIsExecutable" not in service
+    assert "OnFailure=union-alert@union-backup.service" in service
+    assert 'delegate backup-snapshot run "$@"' in ctl
+    assert '"var/lib/union/backup-staging", 0o700' in install
+    assert '"union-backup.timer"' not in install

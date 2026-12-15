@@ -1,0 +1,156 @@
+"""Native command orchestration under synthetic systemd/SQL ports only."""
+
+from pathlib import Path
+from types import SimpleNamespace
+import runpy
+
+import pytest
+
+LINUX = Path(__file__).resolve().parents[4] / "deploy/linux"
+
+
+@pytest.mark.parametrize("failure", ["stop", "sql_lock", "mysql", "storage", "redis", None])
+def test_capture_restores_only_previously_active_managed_writers(tmp_path, monkeypatch, failure):
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    runtime = entry["Native"].quiesce_writers.__wrapped__.__globals__
+    units = entry["UNITS"]
+    previously_running = {units[0], units[-1]}
+    running = set(previously_running)
+    statements = []
+    restarted = []
+
+    def systemctl(action, *requested, **_):
+        assert all(unit in units for unit in requested)
+        if action == "is-active":
+            return "active" if requested[0] in running else "inactive"
+        if action == "stop":
+            running.difference_update(requested)
+            if failure == "stop":
+                raise RuntimeError("synthetic interruption")
+            return ""
+        assert action == "start"
+        restarted.extend(requested)
+        running.update(requested)
+        return ""
+
+    class Cursor:
+        def execute(self, statement):
+            statements.append(statement)
+            if failure == "sql_lock" and statement.startswith("FLUSH"):
+                raise RuntimeError("synthetic lock error")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class Connection(Cursor):
+        def cursor(self):
+            return Cursor()
+
+        def __exit__(self, *_):
+            statements.append("close")
+
+    monkeypatch.setitem(runtime, "WORK", tmp_path)
+    monkeypatch.setitem(runtime, "systemctl", systemctl)
+    port = SimpleNamespace(mysql=SimpleNamespace(connect=Connection))
+
+    def do_capture():
+        with entry["Native"].quiesce_writers(port):
+            assert not running
+            assert statements[-1] == "FLUSH TABLES WITH READ LOCK"
+            for phase in ("mysql", "storage", "redis"):
+                if failure == phase:
+                    raise RuntimeError("synthetic capture error")
+
+    if failure:
+        with pytest.raises(RuntimeError, match="synthetic"):
+            do_capture()
+    else:
+        do_capture()
+    assert set(restarted) == previously_running
+    assert running == previously_running
+    assert not (tmp_path / "previously-active.json").exists()
+    if failure in {"mysql", "storage", "redis", None}:
+        assert statements[-2:] == ["UNLOCK TABLES", "close"]
+    elif failure == "sql_lock":
+        assert statements[-1] == "close"
+
+
+def test_remote_upload_passes_token_only_in_memory_and_pins_approved_prefix(monkeypatch):
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    function = entry["Native"].upload_verified
+    credentials = object()
+    token = "fixture-token-never-print"
+    seen = []
+
+    def access_token(account, purpose):
+        assert account is credentials and purpose == "upload"
+        return token
+
+    def upload(archive, bucket, name, credential):
+        assert credential == token
+        seen.append((archive, bucket, name))
+        return {"status": "verified_upload"}
+
+    monkeypatch.setitem(function.__globals__, "access_token", access_token)
+    ports = SimpleNamespace(destination=("fixture-bucket", "prefix/subdir"), account=credentials,
+                            remote={"upload": upload})
+    path = Path("/synthetic/union-20261215T023000Z-000000000001.backup")
+    assert function(ports, path) == {"status": "verified_upload"}
+    assert seen == [(path, "fixture-bucket", f"prefix/subdir/{path.name}")]
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    (["status"], [("list-timers", "--all", "union-backup.timer")]),
+    (["on"], [("validate",), ("enable", "--now", "union-backup.timer")]),
+    (["off"], [("disable", "--now", "union-backup.timer")]),
+    (["set", "02:30"], [("schedule", "02:30")]),
+    (["run"], [("start", "union-backup.service")]),
+])
+def test_native_backup_commands_have_fixed_systemd_targets(monkeypatch, arguments, expected):
+    from contextlib import nullcontext
+    import os
+
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    cli = entry["cli"]
+    seen = []
+
+    def register(*args):
+        seen.append(args)
+        return ""
+
+    configure = SimpleNamespace(validate_configuration=lambda: register("validate"))
+    for point, fake in {
+        "Native": lambda: configure,
+        "systemctl": register,
+        "retention": lambda _: 14,
+        "lock_file": lambda _: nullcontext(),
+        "update_schedule": lambda hour: register("schedule", hour),
+    }.items():
+        monkeypatch.setitem(cli.__globals__, point, fake)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "umask", lambda _: None)
+    assert cli(arguments) == 0
+    assert seen == expected
+
+
+def test_timer_on_does_not_enable_incomplete_configuration(monkeypatch, capsys):
+    from contextlib import nullcontext
+    import os
+
+    cli = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))["cli"]
+
+    def invalid():
+        raise RuntimeError("fixture-secret-never-print")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "umask", lambda _: None)
+    monkeypatch.setitem(cli.__globals__, "lock_file", lambda _: nullcontext())
+    monkeypatch.setitem(cli.__globals__, "Native", lambda: SimpleNamespace(validate_configuration=invalid))
+    monkeypatch.setitem(cli.__globals__, "systemctl", lambda *_: pytest.fail("unready timer cannot start"))
+    assert cli(["on"]) == 1
+    captured = capsys.readouterr()
+    assert "fixture-secret-never-print" not in captured.err
+    assert "Backup timer not enabled" in captured.err
