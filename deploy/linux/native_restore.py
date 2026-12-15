@@ -194,7 +194,7 @@ def redis_snapshot_to_aof(snapshot, target):
                     "restore：暫存 Redis 無法建立 AOF。")
             for _ in range(150):
                 state = redis("INFO", "persistence").splitlines()
-                if all(item in state for item in ("aof_enabled:1", "aof_rewrite_in_progress:0",
+                if all(item in state for item in ("aof_enabled:1", "aof_rewrite_in_progress:0", "aof_rewrite_scheduled:0",
                                                    "aof_last_bgrewrite_status:ok", "aof_last_write_status:ok")):
                     break
                 time.sleep(0.2)
@@ -392,8 +392,18 @@ def restore(args, values, installer):
                     for version, folder in ((staged[0], staged[1]), (staged[2], staged[3])):
                         shutil.copytree(folder, shadow / version, symlinks=True)
                     installer.publish_releases(OPT, (staged[0], shadow / staged[0], staged[2], shadow / staged[2]))
-                installer.activate_local()
-                recovery_journal(installer, "completed", metadata)
+                try:
+                    installer.activate_local()
+                    recovery_journal(installer, "completed", metadata)
+                except (installer.InstallBlocked, OSError):
+                    # The distro's MySQL might already be enabled when the
+                    # operation starts. Disable/stop only this restore's units.
+                    try:
+                        installer.run("disable unfinished local deployment",
+                                      ["systemctl", "disable", "--now", *installer.CORE_UNITS[1:]])
+                    except installer.InstallBlocked:
+                        print("restore：無法確認受管服務已停用，必須人工核對 systemd。")
+                    raise
             except (installer.InstallBlocked, ValueError, OSError, subprocess.SubprocessError):
                 raise RestoreBlocked(
                     "restore：未完成；保留本次日誌與資料。不可重跑或接管半成品。"
