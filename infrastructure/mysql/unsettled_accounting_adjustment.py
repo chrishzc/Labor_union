@@ -66,6 +66,7 @@ class _AmountRow:
 class ClientAdjustmentRow(_AmountRow):
     after_ntd: int
     payment_stage: str
+    action: Literal["unchanged", "adjust_unpaid", "protected"] = "unchanged"
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +263,9 @@ class MySqlUnsettledAccountingAdjustment:
                 for row in plan.view.payroll_rows
             ) if plan.view.payroll_before_ntd is not None else None,
             client_rows=tuple(
-                replace(row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd)
-                if row.remaining_after_ntd is not None else row
+                replace(
+                    row, before_ntd=row.after_ntd, remaining_before_ntd=row.remaining_after_ntd, action="unchanged",
+                ) if row.action == "adjust_unpaid" else row
                 for row in plan.view.client_rows
             ),
             payroll_rows=tuple(replace(
@@ -772,10 +774,11 @@ def _client_preview_rows(client, stage_map, stage_items, mutability):
         paid = item.actual_ntd if item is not None else 0
         remaining_before = item.remaining_ntd if item is not None else None
         can_change = _client_action_allowed(action, source, item, mutability)
+        label = "unchanged" if before == after else "adjust_unpaid" if can_change else "protected"
         remaining_after = remaining_before if before == after else max(0, after - paid) if can_change else None
         if before or after or paid:
             entries.append(ClientAdjustmentRow(
-                identity, before, after, paid, remaining_before, remaining_after, stage.payment_stage.value,
+                identity, before, after, paid, remaining_before, remaining_after, stage.payment_stage.value, label,
             ))
     return tuple(entries)
 

@@ -356,6 +356,7 @@ def test_authenticated_http_preview_apply_returns_rows_and_rejects_missing_key(s
         review = response.json()["data"]
         assert [row["staff_id"] for row in review["payroll_rows"]] == [1, 2]
         assert review["client_rows"][1]["remaining_after_ntd"] == 5200
+        assert review["client_rows"][1]["action"] == "adjust_unpaid"
         body = {"preview_fingerprint": review["preview_fingerprint"], "reason": "approved at review"}
         assert caller.post(f"{url}/apply", json=body).status_code == 422
         applied = caller.post(f"{url}/apply", json=body, headers={"Idempotency-Key": "new-http-request"})
@@ -739,14 +740,25 @@ def test_current_payroll_correction_holds_ambiguous_formal_lineage(situation, mo
     assert not conn.changed
 
 
-def test_client_plan_reprices_unposted_peer_without_replacing_fully_reversed_source(situation, monkeypatch):
+@pytest.mark.parametrize("protected_kind", ["posted", "reversed", "manual"])
+def test_client_adjustment_preserves_protected_stage_in_preview_apply_and_replay(situation, monkeypatch, protected_kind):
     """DIFF-CORRECT-01: a reversed original and an independent unpaid stage are separate details."""
-    conn, _ = situation
+    conn, service = situation
     from domains.client_finance.obligation_planning import ClientObligationActionKind
 
     deposit, first = conn.finance.existing_obligations
-    old = replace(deposit, net_receipt_amount=MoneyNTD(0), net_settled_amount=MoneyNTD(0))
-    peer = replace(first, net_receipt_amount=MoneyNTD(0), net_settled_amount=MoneyNTD(0), formal_history_exists=False)
+    original_paid = 12000 if protected_kind == "posted" else 0
+    old = replace(
+        deposit, obligation_identity="first-protected", payment_stage=PaymentStage.FIRST,
+        contracted_amount=MoneyNTD(12000), net_receipt_amount=MoneyNTD(original_paid),
+        net_settled_amount=MoneyNTD(original_paid),
+        manual_amount=MoneyNTD(12000) if protected_kind == "manual" else None,
+    )
+    peer = replace(
+        first, obligation_identity="second-unpaid", payment_stage=PaymentStage.SECOND,
+        contracted_amount=MoneyNTD(12000), net_receipt_amount=MoneyNTD(0),
+        net_settled_amount=MoneyNTD(0), formal_history_exists=False,
+    )
     finance = replace(conn.finance, existing_obligations=(old, peer))
     stages = tuple(SimpleNamespace(
         payment_stage=row.payment_stage, amount=MoneyNTD(row.contracted_amount.amount - 1000), due_date=START,
@@ -788,11 +800,34 @@ def test_client_plan_reprices_unposted_peer_without_replacing_fully_reversed_sou
         finance, "unpaid-refresh", {row.payment_stage: row for row in (old, peer)},
         {row.obligation_identity: ClientAccountingItem(
             row.obligation_identity, "receivable", "stage", "synthetic",
-            row.contracted_amount.amount, 0, False, "1", None,
+            row.contracted_amount.amount, row.net_settled_amount.amount, False, "1", None,
         ) for row in (old, peer)}, (), adjustment.UnsettledAdjustmentView("not_needed"),
-        ClientObligationMutability(False, {old.obligation_identity: "posted_cash_history", peer.obligation_identity: None}),
+        ClientObligationMutability(False, {
+            old.obligation_identity: "amount_controlled" if protected_kind == "manual" else "posted_cash_history",
+            peer.obligation_identity: None,
+        }),
     )
     assert [change.obligation_identity for change in applied.actions] == [peer.obligation_identity]
     assert [stage.payment_stage for stage in applied.stage_plans] == [peer.payment_stage]
-    assert view.client_rows[0].remaining_after_ntd is None
-    assert view.client_rows[1].remaining_after_ntd == peer.contracted_amount.amount - 1000
+    assert (view.client_before_ntd, view.client_after_ntd) == (24000, 23000)
+    protected, editable = view.client_rows
+    assert (protected.before_ntd, protected.after_ntd, protected.action) == (12000, 11000, "protected")
+    assert protected.remaining_after_ntd is None
+    assert (editable.action, editable.remaining_after_ntd) == ("adjust_unpaid", 11000)
+
+    key, fingerprint, reason, actor = "mixed-stages", "a" * 64, "checked against formal receipt", "clerk"
+    preview = replace(view, status="ready", preview_fingerprint=fingerprint)
+    monkeypatch.setattr(service, "_plan", lambda *_args, **_kwargs: adjustment._Plan(preview, client=applied))
+    result = service.apply(CASE, fingerprint, reason, actor, key)
+    assert result.client_rows[0] == protected
+    assert (result.client_rows[1].before_ntd, result.client_rows[1].action) == (11000, "unchanged")
+    assert service.apply(CASE, fingerprint, reason, actor, key) == result
+
+    receipt = next(iter(conn.receipts.values()))
+    legacy = json.loads(receipt["result_snapshot"])
+    for row in legacy["adjustment"]["client_rows"]:
+        row.pop("action")
+    receipt["result_snapshot"] = json.dumps(legacy)
+    replay = service.apply(CASE, fingerprint, reason, actor, key)
+    assert [row.action for row in replay.client_rows] == ["unchanged", "unchanged"]
+    assert len(conn.changed) == 1
