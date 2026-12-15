@@ -8,6 +8,7 @@ on:
       - scripts/migrate_preserved_database_additive_schema.py
       - scripts/initialize_nas_schema.py
       - tests/deployment/ubuntu_native_acceptance.sh
+      - tests/deployment/ubuntu_remote_backup_acceptance.sh
       - .github/workflows/ubuntu-native-install.yml
   workflow_dispatch:
 
