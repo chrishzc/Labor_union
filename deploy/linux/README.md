@@ -150,3 +150,25 @@ sudo deploy/linux/install.sh --restore \
 - Workspace 自動備份使用專用 Contributor 帳號及私人資料夾；可匯入既有備份金鑰或自動產生。備份排程預設停用，只有明確選擇且通過檢查才啟用。更新來源支援 `stable` 和選填 `download_key_file`（將 root 持有的 `0600` 憑證檔複製到 `/etc/union/secrets/`，不輸出值）；須通過 `unionctl update --check` 才另行開啟更新。Cloudflare Tunnel 只預覽四條登記路徑，不公開管理端、MySQL 或 SSH。
 - `install.sh --wizard --restore --release <目前套件> --previous-release <上一版套件> --public-key <信任公鑰>` 可選本機或 Workspace 共用雲端硬碟。Workspace 使用獨立 Viewer 短效 token，以收據固定檔案 ID、大小與 SHA-256。先看唯讀計畫，只有確認 `RESTORE union_db` 才下載、驗證及復原；保留原最高管理員本機登入驗證。既有 GCS 非互動參數不變。
 - 離線備份 `backup.key`、`totp-key`、`account-receipt-hmac-key`、金鑰指紋及上傳收據；安裝後先以 `unionctl status` 確認服務，再驗證本機登入。
+
+### 舊 Windows 站離線搬入（內網 SCP）
+
+1. 正式 Ubuntu 保持空主機，只做 --check-host、準備兩份可信的簽章套件與公鑰；不要執行 --apply。安排舊站停止寫入，取得同一截點的 canonical SQL ZIP、四類業務檔案、登記 Redis RDB。保留 ZIP 原本的月份資料夾及收據，不自行改檔或庫名。
+2. 在舊站用專案的 Python 環境跑以下命令。可先把 --quiesced 換成 --dry-run 檢查輸入。移交目錄必須已存在、為空且權限私有：Windows 使用只有本人、SYSTEM 和 Administrators 可存取的 NTFS ACL，Linux 用 0700。舊 .env 也必須為私有檔案。
+
+    python scripts/windows_migration_backup.py --quiesced --mysql-backup "<月份目錄>/<canonical SQL ZIP>" --storage-root "<業務檔案目錄>" --redis-rdb "<登記 Redis 的 dump.rdb>" --old-env "<舊站私有 .env>" --handoff-dir "<空的私有移交目錄>"
+
+   工具不連網、不讀寫資料庫、不停服務，也不改原始檔。它讀回核對加密封包與內部清單；Ubuntu 正式復原前另用 redis-check-rdb 驗證完整 RDB。它只提取原生復原支援的原 v1 TOTP／HMAC，金鑰不進封包，遇輪替或不相容格式停止。由可信來源另行記錄封包 SHA-256 及原 HMAC 金鑰指紋，別在收件端重算後當成可信原值。
+3. 用已核對主機指紋的內網 SSH／SCP 搬移加密封包，例如：
+
+    scp -o StrictHostKeyChecking=yes <archive.backup> <operator>@<LAN-host>:<private-inbox>/
+
+   不開公開 SSH 或停用主機驗證。原 backup.key、TOTP、HMAC、原最高管理員密碼檔與可信雜湊走分開的受控管道；到 Ubuntu 後由 root 持有，使用私有檔案權限。
+4. 跑 --wizard --restore，選 **2 本機檔案**，或用上文的 --backup-file 指令先跑驗證。來源可為 lu_nas…，目的固定 union_db；不改寫收據或全文取代 SQL。若舊庫相依或目標發版不相容便停止。確認後輸入 RESTORE union_db，本機核對原登入、案件與附件、登記 Redis，重開機後再切流量。
+5. 舊站停寫留作回復點，別雙邊接單。新站驗收後維持既有 unionctl backup run；本離線流程不設定 GCP、Workspace、Tunnel 或更新／備份排程。
+
+
+離線復原也要先核對 **Redis 持久檔格式**，不能只比主版本號。例如來源
+Redis 7.4 的 RDB 格式 12，Ubuntu 24.04 內建的 Redis 7.0 無法讀取。
+復原會在寫入目標前指出不相容格式；請準備相容的 Redis 套件，再用同一份
+備份重試。不要修改 RDB 檔頭，也不要為了通過檢查改用空快照。

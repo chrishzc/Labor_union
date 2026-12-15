@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
@@ -21,6 +21,8 @@ PASSWORD = "synthetic-restore-fixture-only-9574"
 USER = "synthetic-restore-ci"
 MARKER = "Ubuntu restore sentinel 603"
 ORIGIN = "http://127.0.0.1:8000"
+OFFLINE = sys.argv[1] in {"source-offline", "target-offline"}
+ATTACHMENT = Path("01_案件合約 (orders)/ci-fixture.txt" if OFFLINE else "ci-fixture.txt")
 
 
 def http(path, payload=None):
@@ -63,8 +65,9 @@ def source():
     write_private(ROOT / "synthetic-root-password", PASSWORD)
     write_private(ROOT / "pack-key", os.urandom(48).hex())
     storage = Path("/var/lib/union/storage")
-    (storage / "ci-fixture.txt").write_text(MARKER)
-    (storage / "ci-fixture.txt").chmod(0o600)
+    (storage / ATTACHMENT).parent.mkdir(parents=True, exist_ok=True)
+    (storage / ATTACHMENT).write_text(MARKER)
+    (storage / ATTACHMENT).chmod(0o600)
     # Freeze app writers and use the canonical export transport against the
     # source's local MySQL socket, never an imported/off-box data set.
     subprocess.run(["systemctl", "stop", "union-app", "union-worker", "union-reg-intake", "union-reg-verifier"], check=True)
@@ -74,7 +77,8 @@ def source():
     sql = nas.backup({"database": "union_db"}, operation_root=mysql)
     copied = ROOT / "storage"
     copied.mkdir(mode=0o700)
-    shutil.copy2(storage / "ci-fixture.txt", copied / "ci-fixture.txt")
+    (copied / ATTACHMENT).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(storage / ATTACHMENT, copied / ATTACHMENT)
     rdb = ROOT / "rdb"
     rdb.mkdir(mode=0o700)
     sock = rdb / "socket"
@@ -96,14 +100,39 @@ def source():
 
     compatible = ROOT / "compatible"
     compatible.mkdir(mode=0o700)
-    pack(compatible, sql)
+    if OFFLINE:
+        legacy = "lu_nas_offline_fixture"
+        config = NativeSocketBackup()
+        with config.connect() as conn, conn.cursor() as cursor:
+            cursor.execute("CREATE DATABASE lu_nas_offline_fixture CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        nas._restore_import(config, legacy, sql)
+        with config.connect(legacy) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT display_name FROM admin_users WHERE username=%s", (USER,))
+            assert cursor.fetchone() == {"display_name": MARKER}
+        legacy_export = mysql / "legacy"
+        legacy_export.mkdir(mode=0o700)
+        legacy_zip = nas.backup({"database": legacy}, operation_root=legacy_export)
+        assert nas.validate_backup(legacy_zip)["database"] == legacy
+        migration = "/opt/union/current/scripts/windows_migration_backup.py"
+        subprocess.run([sys.executable, migration, "--mysql-backup", str(legacy_zip),
+                        "--storage-root", str(copied), "--redis-rdb", str(rdb / "dump.rdb"),
+                        "--old-env", "/etc/union/union.env", "--handoff-dir", str(compatible),
+                        "--backup-key-file", str(ROOT / "pack-key"), "--quiesced"], env=env, check=True)
+        assert (compatible / "totp-key").read_bytes() == (ROOT / "source-totp").read_bytes()
+        assert (compatible / "account-receipt-hmac-key").read_bytes() == (ROOT / "source-hmac").read_bytes()
+        for name in ("totp-key", "account-receipt-hmac-key", "receipt-hmac.sha256"):
+            (compatible / name).unlink()  # use the independently saved recovery keys
+    else:
+        pack(compatible, sql)
     # Authentic encryption and canonical ZIP, but not current-release schema.
     with NativeSocketBackup().connect("union_db") as conn, conn.cursor() as cursor:
         cursor.execute("ALTER TABLE admin_totp_factors DROP COLUMN seed_ciphertext")
     incompatible = ROOT / "incompatible"
     incompatible.mkdir(mode=0o700)
-    incompatible_sql = nas.backup({"database": "union_db"}, operation_root=mysql,
-                                  moment=nas.backup_time() + timedelta(seconds=2))
+    # Canonical ZIP names use second precision, independent of the source schema.
+    incompatible_export = mysql / "incompatible"
+    incompatible_export.mkdir(mode=0o700)
+    incompatible_sql = nas.backup({"database": "union_db"}, operation_root=incompatible_export)
     pack(incompatible, incompatible_sql)
     for disposable in (mysql, copied, rdb):
         shutil.rmtree(disposable)
@@ -115,7 +144,7 @@ def target():
     with NativeSocketBackup().connect("union_db") as conn, conn.cursor() as cursor:
         cursor.execute("SELECT display_name FROM admin_users WHERE username=%s", (USER,))
         assert cursor.fetchone() == {"display_name": MARKER}
-    file = Path("/var/lib/union/storage/ci-fixture.txt")
+    file = Path("/var/lib/union/storage") / ATTACHMENT
     assert file.read_text() == MARKER and file.stat().st_mode & 0o777 == 0o600 and file.owner() == "union-app"
     for staged, installed in (("source-totp", "totp-key"), ("source-hmac", "account-receipt-hmac-key")):
         assert hashlib.file_digest((ROOT / staged).open("rb"), "sha256").hexdigest() == hashlib.file_digest(
@@ -134,4 +163,4 @@ def target():
     print("Target: real MySQL, original root login, Redis readback, and attachment metadata all match.")
 
 
-{"source": source, "target": target}[sys.argv[1]]()
+{"source": source, "source-offline": source, "target": target, "target-offline": target}[sys.argv[1]]()

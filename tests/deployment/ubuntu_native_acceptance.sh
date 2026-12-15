@@ -295,9 +295,11 @@ printf 'Native Ubuntu wizard, service readiness, safe rerun, browser, and reboot
 # after the existing reboot, separate from the Tunnel unhealthy-worker case,
 # so the combined acceptance does not consume a sixth start in the initial
 # systemd StartLimitIntervalSec. Keep every check and the real unit limits.
+if [[ "${UNION_OFFLINE_MIGRATION:-0}" != "1" ]]; then
 guest 'cd acceptance && sudo bash ubuntu_native_snapshot_acceptance.sh && bash verify-runtime' || {
   guest 'sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p NRestarts union-app.service union-worker.service union-backup.service'
   exit 1
 }
+fi
 
 source tests/deployment/ubuntu_restore_acceptance.sh
