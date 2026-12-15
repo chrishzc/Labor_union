@@ -174,3 +174,20 @@ def test_remote_fetch_round_trip_uses_real_encrypted_backup_verifier(local_backu
     assert app["run_fetch"](args, connect=lambda *_args, **_kwargs: ReadOnlyProvider())["restored"] is False
     assert (root / filename).read_bytes() == encrypted
     assert json.loads(call("verify", filename).stdout)["source_database"] == "lu_test_source"
+
+
+def test_restore_plan_authenticates_all_components_before_admitting_backup(local_backup):
+    root, _, _, _, _, call, create = local_backup
+    created = create("--quiesced")
+    assert created.returncode == 0, created.stderr
+    name = json.loads(created.stdout)["archive"]
+    # Re-run the actual restore-plan entry after the destination's RDB checker
+    # rejects the same file (e.g. the target Redis version cannot load it).
+    checker = root.parent / "bin" / "redis-check-rdb"
+    checker.write_text("#!/bin/sh\nexit 1\n")
+    result = call("restore-plan", name, "--target-db", "lu_test_new")
+    assert result.returncode == 1
+    assert "RDB" in result.stderr
+    # Verification/inspection stays separate from admission for restoration.
+    assert call("verify", name).returncode == 0
+    assert [p.name for p in root.iterdir()] == [name]

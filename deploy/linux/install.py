@@ -168,7 +168,7 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
     create_file(root, "etc/union/" + name, contents.encode(), mode)
 
 
-def prepare(root: Path, external: dict[str, str]) -> None:
+def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None:
     for name, mode in (
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
@@ -178,7 +178,15 @@ def prepare(root: Path, external: dict[str, str]) -> None:
         bound_mkdir(root, name, mode)
     names = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
              "internal-shared-key", "totp-key", "account-receipt-hmac-key")
-    private = {name: secret(root, name) for name in names}
+    recovery_keys = recovery_keys or {}
+    private = {}
+    for name in names:
+        if name in recovery_keys:
+            value = recovery_keys[name]
+            create_file(root, "etc/union/secrets/" + name, value.encode("ascii"), 0o600)
+            private[name] = value
+        else:
+            private[name] = secret(root, name)
     values = {
         "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
         "LIFF_REQUIRE_ID_TOKEN": "true",
@@ -375,7 +383,7 @@ def install_database(release: Path, values: dict[str, str]) -> None:
 
 def probe_core() -> None:
     for unit in CORE_UNITS:
-        run("systemd local units", ["systemctl", "is-active", "--quiet", unit])
+        run("systemd readiness " + unit, ["systemctl", "is-active", "--quiet", unit])
     try:
         intake, admin = registration_redis.credentials(registration_redis.SECRET_DIR)
         registration_redis.probe(6379)
@@ -383,17 +391,22 @@ def probe_core() -> None:
         registration_redis.probe(6380, registration_redis.ADMIN, admin)
     except registration_redis.RedisReadinessError as exc:
         raise InstallBlocked(f"readiness：{exc}。") from None
-    with socket.create_connection(("127.0.0.1", 8081), timeout=2):
-        pass
-    with HTTP.open("http://127.0.0.1:8000/health", timeout=2) as response:
-        if response.status != 200:
-            raise InstallBlocked("readiness：主站健康端點異常。")
-    with HTTP.open("http://127.0.0.1:8080/health", timeout=2) as response:
-        if response.status != 200:
-            raise InstallBlocked("readiness：登記服務健康端點異常。")
-    with HTTP.open("http://127.0.0.1:8000/admin/", timeout=2) as response:
-        if response.status != 200 or b'id="root"' not in response.read(262144):
-            raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
+    try:
+        with socket.create_connection(("127.0.0.1", 8081), timeout=2):
+            pass
+    except OSError:
+        raise InstallBlocked("readiness：本機登記驗證器未就緒。") from None
+    for target, address in (("主站健康端點", "http://127.0.0.1:8000/health"),
+                            ("登記服務健康端點", "http://127.0.0.1:8080/health"),
+                            ("管理入口", "http://127.0.0.1:8000/admin/")):
+        try:
+            with HTTP.open(address, timeout=2) as response:
+                if response.status != 200:
+                    raise InstallBlocked(f"readiness：{target}異常。")
+                if target == "管理入口" and b'id="root"' not in response.read(262144):
+                    raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
+        except OSError:
+            raise InstallBlocked(f"readiness：無法連到本機{target}。") from None
 
 
 def verify_release_runtime(release: Path) -> None:
@@ -410,6 +423,13 @@ def verify_release_runtime(release: Path) -> None:
             "套件相容性：無法載入隨附 Python 依賴；請確認 x86-64-v2 CPU 與套件相容。未建立資料庫或啟動服務。"
         ) from None
 
+    # Databases with an existing root read this tracked catalog at every app
+    # startup. A clean DB alone cannot exercise or validate that dependency.
+    run("bundled startup QA catalog", [str(python), "-c",
+        "from api.dependencies.line_ai_qa_catalog import load_line_ai_qa_catalog;"
+        "assert load_line_ai_qa_catalog()",
+    ], cwd=release, env={"PYTHONPATH": str(release / "vendor"), "PYTHONDONTWRITEBYTECODE": "1"}, capture=True)
+
 
 def first_install_preflight() -> None:
     """Check the same read-only host and first-install boundaries for both entry points."""
@@ -417,6 +437,67 @@ def first_install_preflight() -> None:
     opt = Path("/opt/union")
     if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
         raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
+
+
+def verified_releases(arguments, folder: Path, opt: Path):
+    if not arguments.release or not arguments.previous_release or not arguments.public_key:
+        raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
+    cv, package = stage_release(arguments.release, arguments.public_key, folder)
+    pv, previous = stage_release(arguments.previous_release, arguments.public_key, folder)
+    if cv == pv or any((opt / "releases" / v).exists() for v in (cv, pv)):
+        raise InstallBlocked("release：兩版本必須不同，且不覆寫已存在的版本。")
+    for verified in (package, previous):
+        verify_release_runtime(verified)
+    test_env = {
+        "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
+        "REACT_ADMIN_ACTIVE_SELECTOR": "current", "PYTHONPATH": f"{package}:{package}/vendor",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "REACT_ADMIN_CURRENT_ARTIFACT_DIR": str(package / "ui_react/dist"),
+        "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": str(previous / "ui_react/dist"),
+    }
+    run("dual artifact manifest gate", [
+        str(package / "runtime/bin/python3"), "-c",
+        "from infrastructure.runtime.react_admin_artifact import load_react_admin_runtime_from_environment; "
+        "assert load_react_admin_runtime_from_environment() is not None",
+    ], cwd=package, env=test_env, capture=True)
+    return cv, package, pv, previous
+
+
+def publish_releases(opt: Path, releases) -> None:
+    cv, package, pv, previous = releases
+    for source, version in ((package, cv), (previous, pv)):
+        source.rename(opt / "releases" / version)
+    (opt / "previous").symlink_to("releases/" + pv)
+    (opt / "current").symlink_to("releases/" + cv)
+
+
+def activate_local(*, verify_recovery=None) -> None:
+    if not Path("/usr/local/bin/unionctl").exists() and not Path("/usr/local/bin/unionctl").is_symlink():
+        Path("/usr/local/bin/unionctl").symlink_to("/opt/union/bin/unionctl")
+    run("systemd reload", ["systemctl", "daemon-reload"])
+    try:
+        run("local core start", ["systemctl", "start", *CORE_UNITS])
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                probe_core()
+                break
+            except (InstallBlocked, OSError) as error:
+                if time.monotonic() >= deadline:
+                    reason = str(error) if isinstance(error, InstallBlocked) else type(error).__name__
+                    raise InstallBlocked(f"readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。{reason}") from None
+                time.sleep(1)
+        if verify_recovery is not None:
+            verify_recovery()
+    except InstallBlocked:
+        try:
+            # Only services admitted by this fresh deployment, never the host
+            # MySQL or another instance. Preserve the DB and signed releases.
+            run("stop unready local deployment", ["systemctl", "stop", *CORE_UNITS[1:]])
+        except InstallBlocked:
+            print("readiness：受管服務停機未確認，請用 unionctl status 查核。", file=sys.stderr)
+        raise
+    run("local core boot registration", ["systemctl", "enable", *CORE_UNITS])
 
 
 def apply(arguments, values) -> None:
@@ -429,57 +510,14 @@ def apply(arguments, values) -> None:
     bound_mkdir(Path("/"), "opt/union", 0o755)
     releases = bound_mkdir(Path("/"), "opt/union/releases", 0o755)
     with tempfile.TemporaryDirectory(dir=releases, prefix=".bootstrap-") as tmp:
-        folder = Path(tmp)
-        cv, package = stage_release(arguments.release, arguments.public_key, folder)
-        pv, previous = stage_release(arguments.previous_release, arguments.public_key, folder)
-        if cv == pv or any((opt / "releases" / v).exists() for v in (cv, pv)):
-            raise InstallBlocked("release：兩版本必須不同，且不覆寫已存在的版本。")
-        for verified in (package, previous):
-            verify_release_runtime(verified)
-        test_env = {
-            "APP_ENV": "production", "ACCESS_CONTROL_PROFILE": "production", "ENABLE_ADMIN_AUTH": "true",
-            "REACT_ADMIN_ACTIVE_SELECTOR": "current", "PYTHONPATH": f"{package}:{package}/vendor",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "REACT_ADMIN_CURRENT_ARTIFACT_DIR": str(package / "ui_react/dist"),
-            "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": str(previous / "ui_react/dist"),
-        }
-        run("dual artifact manifest gate", [
-            str(package / "runtime/bin/python3"), "-c",
-            "from infrastructure.runtime.react_admin_artifact import load_react_admin_runtime_from_environment; "
-            "assert load_react_admin_runtime_from_environment() is not None",
-        ], cwd=package, env=test_env, capture=True)
+        staged = verified_releases(arguments, Path(tmp), opt)
         prepare(Path("/"), values)
         prod = parse_config(Path("/etc/union/union.env"))
         set_runtime_ownership()
         run("mysql native configuration", ["systemctl", "restart", "mysql.service"])
-        install_database(package, prod)
-        for source, version in ((package, cv), (previous, pv)):
-            source.rename(opt / "releases" / version)
-        (opt / "previous").symlink_to("releases/" + pv)
-        (opt / "current").symlink_to("releases/" + cv)
-    if not Path("/usr/local/bin/unionctl").exists() and not Path("/usr/local/bin/unionctl").is_symlink():
-        Path("/usr/local/bin/unionctl").symlink_to("/opt/union/bin/unionctl")
-    run("systemd reload", ["systemctl", "daemon-reload"])
-    try:
-        run("local core start", ["systemctl", "start", *CORE_UNITS])
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                probe_core()
-                break
-            except (InstallBlocked, OSError):
-                if time.monotonic() >= deadline:
-                    raise InstallBlocked("readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。") from None
-                time.sleep(1)
-    except InstallBlocked:
-        try:
-            # Only services admitted by this fresh deployment, never the host
-            # MySQL or another instance. Preserve the DB and signed releases.
-            run("stop unready local deployment", ["systemctl", "stop", *CORE_UNITS[1:]])
-        except InstallBlocked:
-            print("readiness：受管服務停機未確認，請用 unionctl status 查核。", file=sys.stderr)
-        raise
-    run("local core boot registration", ["systemctl", "enable", *CORE_UNITS])
+        install_database(staged[1], prod)
+        publish_releases(opt, staged)
+    activate_local()
     print("本機核心就緒：http://127.0.0.1:8000/admin/。未啟用公開 Tunnel、SSH 變更或維運排程。")
     print("請將 /etc/union/secrets 中的 TOTP／回執金鑰安全離線保存；不會列印值。")
 
@@ -491,7 +529,7 @@ def cli(argv=None):
     mode.add_argument("--plan-config", action="store_true", help="show validated, masked configuration without writes")
     mode.add_argument("--prepare-only", action="store_true", help="populate a disposable FHS prefix without using systemd")
     mode.add_argument("--apply", action="store_true", help="explicitly provision a newly prepared dedicated Ubuntu host")
-    mode.add_argument("--restore", action="store_true", help="reserved for the reviewed recovery workflow")
+    mode.add_argument("--restore", action="store_true", help="verify or restore an encrypted backup on a dedicated blank host")
     parser.add_argument("--root", type=Path, help="existing isolated prefix; only used by --prepare-only")
     parser.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
     parser.add_argument("--wizard", action="store_true", help="prompt for optional HTTPS origins; read other settings from --config")
@@ -499,8 +537,11 @@ def cli(argv=None):
     parser.add_argument("--previous-release", type=Path, help="distinct previous signed bundle directory")
     parser.add_argument("--public-key", type=Path, help="operator's established offline trust anchor")
     parser.add_argument("--confirm-fresh")
+    from native_restore import RestoreBlocked, add_restore_arguments, restore, validate_restore_mode
+    add_restore_arguments(parser)
     args = parser.parse_args(argv)
     try:
+        validate_restore_mode(args)
         if args.check_host:
             if any(value is not None for value in (args.root, args.config, args.release, args.previous_release,
                                                     args.public_key, args.confirm_fresh)) or args.wizard:
@@ -508,8 +549,6 @@ def cli(argv=None):
             first_install_preflight()
             print("主機前置檢查通過；未寫入設定或資料、未啟動服務，尚未驗證簽章套件。")
             return 0
-        if args.restore:
-            raise InstallBlocked("restore：未以安裝器執行復原；請使用已審閱的復原工具與離線金鑰。")
         supplied = parse_config(args.config)
         if args.wizard:
             if not (args.plan_config or args.prepare_only or args.apply):
@@ -530,7 +569,11 @@ def cli(argv=None):
                 raise InstallBlocked("plan：--plan-config 不接受安裝或目標選項。")
             print_config_plan(values)
             return 0
-        if args.prepare_only:
+        if args.restore:
+            if args.root is not None or args.confirm_fresh is not None:
+                raise InstallBlocked("restore：不接受 prefix 或首裝確認。")
+            restore(args, values, sys.modules[__name__])
+        elif args.prepare_only:
             if args.root is None or args.root.is_symlink() or not args.root.is_dir() or args.root.resolve() == Path("/"):
                 raise InstallBlocked("plan：--prepare-only 需要非系統根目錄的獨立資料夾。")
             prepare(args.root.resolve(), values)
@@ -547,8 +590,8 @@ def cli(argv=None):
             print("驗收端口：" + ", ".join(map(str, FIXED_PORTS)) + "，限本機。")
             print("正式啟動前需要兩個不同已簽版本、可信公鑰、專用空 MySQL 與明確 apply 確認。")
             print("此模式零變更，沒有連線、部署、發送告警或啟用排程。")
-    except (InstallBlocked, OSError, ValueError) as error:
-        print(str(error) if isinstance(error, InstallBlocked) else "本機檔案、設定或連線無法核對；已停止。", file=sys.stderr)
+    except (InstallBlocked, RestoreBlocked, OSError, ValueError) as error:
+        print(str(error) if isinstance(error, (InstallBlocked, RestoreBlocked)) else "本機檔案、設定或連線無法核對；已停止。", file=sys.stderr)
         return 1
     return 0
 

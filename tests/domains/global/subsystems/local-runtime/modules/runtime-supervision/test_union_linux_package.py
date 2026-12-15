@@ -23,6 +23,8 @@ def sandbox(tmp_path):
         "api/.ENV": "credential-not-for-a-bundle\n",
         "deploy/linux/bin/unionctl": "#!/bin/sh\n",
         "outputs/captured.txt": "not application source\n",
+        "document/line/AI客服QA題庫.jsonl": '{"id":"fixture"}\n',
+        "document/line/internal-notes.txt": "not application source\n",
     }
     for name, value in files.items():
         target = repo / name
@@ -58,6 +60,8 @@ def test_signed_linux_package_excludes_secrets_and_flattens_internal_links(tmp_p
         assert set(release.MANDATORY).issubset(names)
         assert not any("private.pem" in name or name.startswith("outputs/") for name in names)
         assert "api/.ENV" not in names and "api/runtime-record.json" not in names
+        assert "document/line/internal-notes.txt" not in names
+        assert tar.extractfile("document/line/AI客服QA題庫.jsonl").read() == (repo / "document/line/AI客服QA題庫.jsonl").read_bytes()
         assert tar.getmember("runtime/bin/python3").isfile()
         assert tar.getmember("runtime/bin/python3").mode == 0o755
         assert not any(member.issym() or member.islnk() for member in tar)
