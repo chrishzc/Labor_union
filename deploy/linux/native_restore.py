@@ -1,0 +1,402 @@
+"""One-time restore into an unused Ubuntu installation; never replace a deployment."""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+
+OPT = Path("/opt/union")
+CONFIG = Path("/etc/union")
+DATA = Path("/var/lib/union")
+REG = Path("/var/lib/redis-registration")
+LINK = Path("/usr/local/bin/unionctl")
+CONFIRM = "RESTORE union_db"
+KEY_RE = re.compile(rb"[A-Za-z0-9_-]{43}")
+ROOT_MYSQL = ["mysql", "--no-defaults", "--protocol=socket", "--user=root", "--batch"]
+ARGS = ("backup_file", "archive_sha256", "backup_key_file", "totp_key_file", "receipt_hmac_key_file",
+        "receipt_hmac_sha256", "confirm_restore")
+
+
+class RestoreBlocked(ValueError):
+    """Operator-facing refusal with no backup bytes or credentials."""
+
+
+def require(safe, message):
+    if not safe:
+        raise RestoreBlocked(message)
+
+
+def add_restore_arguments(parser):
+    parser.add_argument("--backup-file", type=Path, help="exact encrypted backup fetched from the trusted receipt")
+    parser.add_argument("--archive-sha256", help="archive SHA-256 from the trusted receipt")
+    parser.add_argument("--backup-key-file", type=Path)
+    parser.add_argument("--totp-key-file", type=Path, help="original offline native totp-key")
+    parser.add_argument("--receipt-hmac-key-file", type=Path, help="original offline native account-receipt-hmac-key")
+    parser.add_argument("--receipt-hmac-sha256", help="independently kept SHA-256 of the original account receipt key file")
+    parser.add_argument("--confirm-restore", help="exact write confirmation: RESTORE union_db; omit to preview")
+
+
+def validate_restore_mode(args):
+    require(args.restore or not any(getattr(args, key) is not None for key in ARGS),
+            "restore：復原專用參數不可作為安裝或設定選項。")
+
+
+def absent(path):
+    return not os.path.lexists(path)
+
+
+def fresh_boundaries(installer):
+    # A prior installer or interrupted restore is not ours to adopt. Neither
+    # symlinks nor pre-existing directories in the managed layout are accepted.
+    units = tuple(Path("/etc/systemd/system") / source.name for source in (installer.HERE / "systemd").iterdir())
+    for path in (OPT, CONFIG, DATA, REG, LINK, Path("/var/lib/redis-main"),
+                 Path("/etc/redis/redis-main.conf"), Path("/etc/redis/redis-registration.conf"),
+                 Path("/etc/redis/union-registration-users.acl"), Path("/etc/mysql/mysql.conf.d/99-union-mysql.cnf"),
+                 Path("/etc/systemd/journald.conf.d/80-union.conf"), *units):
+        require(absent(path), "restore：目標已有受管路徑或前次操作；保留現況，不覆寫或重跑。")
+
+
+def original_native_key(path):
+    require(not any(x.is_symlink() for x in (path, *path.parents)), "restore：離線金鑰不可含符號連結。")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077,
+                "restore：離線金鑰必須是執行者持有的私有普通檔案。")
+        data = stream.read(128)
+    require(KEY_RE.fullmatch(data) and base64.urlsafe_b64encode(base64.urlsafe_b64decode(data + b"=")) == data + b"=",
+            "restore：離線金鑰不合原生安裝格式。")
+    return data.decode("ascii")
+
+
+def keys_for(args):
+    totp = original_native_key(args.totp_key_file.absolute())
+    receipt = original_native_key(args.receipt_hmac_key_file.absolute())
+    digest = hashlib.sha256(receipt.encode("ascii")).hexdigest()
+    require(re.fullmatch(r"[0-9a-f]{64}", args.receipt_hmac_sha256) and
+            hmac.compare_digest(digest, args.receipt_hmac_sha256),
+            "restore：回執金鑰與獨立保存的指紋不一致。")
+    return {"totp-key": totp, "account-receipt-hmac-key": receipt}
+
+
+def runtime(package):
+    return str(package / "runtime/bin/python3"), {
+        "PYTHONPATH": f"{package}:{package}/vendor", "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def verify_snapshot(installer, package, args, destination):
+    # Cryptography and canonical zip format run in the verified release Python.
+    # It receives paths only; keys are read from their private files.
+    command = r'''
+import hashlib, hmac, json, os, re, runpy, shutil, sys
+from pathlib import Path
+backup, keypath, target = map(Path, sys.argv[1:4])
+expected_sha = sys.argv[4]
+backup = backup.absolute()
+module = runpy.run_path("deploy/linux/bin/union-backup")
+assert module["BACKUP_NAME"].fullmatch(backup.name)
+owner = backup.parent.stat()
+assert owner.st_uid == os.geteuid() and not owner.st_mode & 0o077
+# Copy the exact bytes to a private location before decoding them. This
+# binds the admitted input to the immutable digest rather than to a path.
+pinned = target / backup.name
+with module["readonly"](backup) as source, pinned.open("xb") as out:
+    os.fchmod(out.fileno(), 0o600)
+    shutil.copyfileobj(source, out)
+with pinned.open("rb") as source:
+    assert re.fullmatch(r"[0-9a-f]{64}", expected_sha) and hmac.compare_digest(
+        hashlib.file_digest(source, "sha256").hexdigest(), expected_sha)
+with module["staged_restore"](pinned, module["read_key"](keypath)) as (m, sql, rdb, storage):
+    assert m["source_database"] == "union_db"
+    (target / sql.parent.name).mkdir(mode=0o700)
+    shutil.copy2(sql, target / sql.parent.name / sql.name)
+    shutil.copy2(rdb, target / "registration.rdb")
+    shutil.copytree(storage, target / "storage")
+    (target / "manifest.json").write_text(json.dumps(m, sort_keys=True), encoding="utf-8")
+    from scripts.nas_database_maintenance import validate_backup
+    receipt = validate_backup(sql)
+    assert isinstance(receipt["inventory"], dict) and receipt["inventory"]["tables"]
+    assert receipt["inventory"].get("charset") == "utf8mb4"
+    assert receipt["inventory"].get("events") == []  # No replayed SQL schedulers.
+    print(json.dumps({"sql": sql.name, "month": sql.parent.name}))
+pinned.unlink()
+'''
+    py, env = runtime(package)
+    raw = installer.run("backup authenticity, database receipt and Redis RDB gate", [
+        py, "-c", command, str(args.backup_file.absolute()), str(args.backup_key_file.absolute()), str(destination), args.archive_sha256,
+    ], cwd=package, env=env, capture=True)
+    sql = json.loads(raw)
+    return destination / sql["month"] / sql["sql"]
+
+
+def recovery_journal(installer, phase, metadata):
+    payload = (json.dumps({"phase": phase, **metadata}, sort_keys=True) + "\n").encode()
+    path = installer.create_file(DATA, "restore-" + phase + ".json", payload, 0o600)
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+    fd = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def redis_snapshot_to_aof(snapshot, target):
+    account = pwd.getpwnam("redis")
+    # Temp redis receives only the verified snapshot. It has no TCP listener,
+    # runs as the unprivileged redis account and is always reaped.
+    with tempfile.TemporaryDirectory(prefix=".union-redis-restore-", dir="/var/tmp") as directory:
+        root = Path(directory)
+        root.chmod(0o711)
+        work = root / "redis"
+        work.mkdir(mode=0o700)
+        os.chown(work, account.pw_uid, account.pw_gid)
+        sock = work / "socket"
+        shutil.copyfile(snapshot, work / "dump.rdb")
+        os.chown(work / "dump.rdb", account.pw_uid, account.pw_gid)
+        (work / "dump.rdb").chmod(0o600)
+        proc = subprocess.Popen([
+            "redis-server", "--bind", "127.0.0.1", "--port", "0",
+            "--unixsocket", str(sock), "--unixsocketperm", "700", "--dir", str(work),
+            "--protected-mode", "yes", "--save", "", "--appendonly", "no", "--daemonize", "no",
+            "--appendfsync", "always",
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+           user=account.pw_uid, group=account.pw_gid, extra_groups=())
+
+        def redis(*argv):
+            result = subprocess.run(["redis-cli", "-s", str(sock), "--raw", *argv], capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=5, check=False)
+            return result.stdout if result.returncode == 0 else ""
+
+        try:
+            for _ in range(100):
+                require(proc.poll() is None, "restore：暫存 Redis 無法載入原 RDB。")
+                if redis("PING").strip() == "PONG":
+                    break
+                time.sleep(0.2)
+            else:
+                raise RestoreBlocked("restore：暫存 Redis 未就緒。")
+            require(redis("CONFIG", "SET", "appendonly", "yes").strip() == "OK",
+                    "restore：暫存 Redis 無法建立 AOF。")
+            for _ in range(150):
+                state = redis("INFO", "persistence").splitlines()
+                if all(item in state for item in ("aof_enabled:1", "aof_rewrite_in_progress:0",
+                                                   "aof_last_bgrewrite_status:ok", "aof_last_write_status:ok")):
+                    break
+                time.sleep(0.2)
+            else:
+                raise RestoreBlocked("restore：暫存 Redis 未完成轉換。")
+            redis("SHUTDOWN", "NOSAVE")
+            require(proc.wait(timeout=10) == 0, "restore：暫存 Redis 未正常結束。")
+            source = work / "appendonlydir"
+            require((source / "appendonly.aof.manifest").is_file(), "restore：暫存 AOF 缺少清單。")
+            staged_aof = target / "appendonlydir"
+            staged_aof.mkdir(mode=0o700)
+            for file in sorted(source.iterdir()):
+                require(file.is_file() and not file.is_symlink(), "restore：暫存 AOF 含非法檔案。")
+                with file.open("rb") as src, (staged_aof / file.name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                    os.fchmod(dst.fileno(), 0o600)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def adopt_files(source, target, account):
+    require(target.is_dir() and not target.is_symlink() and not any(target.iterdir()),
+            "restore：操作目錄不再是空目錄；不接管或覆寫。")
+    for parent, dirs, files in os.walk(source):
+        relative = Path(parent).relative_to(source)
+        for dirname in sorted(dirs):
+            directory = target / relative / dirname
+            directory.mkdir(mode=0o750)
+            os.chown(directory, account.pw_uid, account.pw_gid)
+        for filename in sorted(files):
+            with (Path(parent) / filename).open("rb") as src, (target / relative / filename).open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+                os.fchmod(dst.fileno(), 0o600)
+                os.fchown(dst.fileno(), account.pw_uid, account.pw_gid)
+                dst.flush()
+                os.fsync(dst.fileno())
+    for parent, _, _ in os.walk(target, topdown=False):
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+SQL_ACCOUNT = "'union_app'@'127.0.0.1'"
+APP_GRANTS = "SELECT,INSERT,UPDATE,DELETE,SHOW VIEW,TRIGGER,EXECUTE,CREATE ROUTINE,ALTER ROUTINE"
+IMPORT_GRANTS = APP_GRANTS + ",CREATE,ALTER,DROP,INDEX,REFERENCES,LOCK TABLES,CREATE VIEW"
+
+
+def import_database(installer, package, prod, sql, scratch):
+    password = prod["DB_PASSWORD"]
+    require(re.fullmatch(r"[A-Za-z0-9_-]{43}", password), "restore：應用資料庫密碼格式不正確。")
+    collation = "utf8mb4_unicode_ci"
+    installer.run("create new schema and scoped import user", ROOT_MYSQL, input_text=f"""
+CREATE DATABASE `union_db` CHARACTER SET utf8mb4 COLLATE {collation};
+CREATE USER {SQL_ACCOUNT} IDENTIFIED BY '{password}';
+GRANT {IMPORT_GRANTS} ON `union_db`.* TO {SQL_ACCOUNT};
+""", capture=True)
+    ini = scratch / "mysql.cnf"
+    installer.create_file(scratch, ini.name, f"[client]\nuser=union_app\npassword={password}\n".encode(), 0o600)
+    py, env = runtime(package)
+    command = r'''
+from scripts.nas_database_maintenance import validate_backup
+from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
+import re, subprocess, sys
+from pathlib import Path
+sql, defaults = Path(sys.argv[1]), sys.argv[2]
+receipt = validate_backup(sql)
+assert receipt["database"] == "union_db"
+cmd = ["mysql", "--defaults-file=" + defaults, "--protocol=tcp", "--host=127.0.0.1", "--binary-mode",
+       "--one-database", "--batch", "--local-infile=0", "--skip-reconnect", "union_db"]
+# mysqldump prints source-owner DEFINER only in DDL directives at the start
+# of a line. Replace that owner with the target schema-only user. No SQL is
+# sent through the locally privileged root connection.
+owner = rb"`(?:[^`\r\n]|``)+`@`(?:[^`\r\n]|``)+`"
+directive = re.compile(rb"^(?P<prefix>(?:(?:/\*!\d{5} CREATE\*/ )?/\*!\d{5} |CREATE ))DEFINER=" + owner)
+with _open_decompressed_dump_stream(sql) as dump:
+    process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for line in dump:
+            line = directive.sub(rb"\g<prefix>DEFINER=CURRENT_USER", line, count=1)
+            process.stdin.write(line)
+        process.stdin.close()
+        assert process.wait(timeout=300) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+'''
+    try:
+        installer.run("scoped MySQL import", [py, "-c", command, str(sql), str(ini)],
+                      cwd=package, env={**env, **prod}, capture=True)
+    finally:
+        ini.unlink(missing_ok=True)
+        # Do not retain schema DROP/CREATE TABLE privileges after this phase,
+        # even when the import fails. Preserve the partial schema for diagnosis.
+        installer.run("restrict restored app database grants", ROOT_MYSQL,
+                      input_text=f"REVOKE ALL PRIVILEGES, GRANT OPTION FROM {SQL_ACCOUNT};"
+                                 f"GRANT {APP_GRANTS} ON `union_db`.* TO {SQL_ACCOUNT};", capture=True)
+
+    check = r'''
+import os, sys, pymysql
+from pathlib import Path
+from scripts.nas_database_maintenance import validate_backup, schema_inventory, verify_restored_inventory
+from subsystems.access.totp import EncryptedTotpSecret, totp_cipher_from_environment
+from subsystems.access.account_receipt_fingerprints import account_receipt_key, require_protected_account_receipts
+expected = validate_backup(Path(sys.argv[1]))
+class LocalRoot:
+    def connect(self, database=None):
+        return pymysql.connect(user="root", database=database, unix_socket="/run/mysqld/mysqld.sock",
+                               charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor, read_timeout=90)
+verify_restored_inventory(schema_inventory(LocalRoot(), "union_db"), expected["inventory"])
+with LocalRoot().connect("union_db") as connection:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT seed_ciphertext, encryption_key_version FROM admin_totp_factors "
+            "JOIN admin_root_account ON admin_totp_factors.admin_user_id=admin_root_account.admin_user_id "
+            "WHERE factor_state='active'")
+        factors = cursor.fetchall()
+        assert factors, "no enrolled root"
+        for row in factors:
+            totp_cipher_from_environment().decrypt(EncryptedTotpSecret(row["seed_ciphertext"], row["encryption_key_version"]))
+        account_receipt_key()
+        require_protected_account_receipts(cursor)
+'''
+    installer.run("restored schema inventory and existing administrator key check", [py, "-c", check, str(sql)],
+                  cwd=package, env={**env, **prod}, capture=True)
+    installer.run("canonical read-only schema gate", [py, "-m", "scripts.check_runtime_database", "--windows-production"],
+                  cwd=package, env={**env, **prod}, capture=True)
+
+
+def restore(args, values, installer):
+    require(all(getattr(args, value) is not None for value in ARGS[:-1]),
+            "restore：需要原加密備份、備份金鑰、原登入金鑰與回執金鑰／獨立指紋。")
+    require(args.confirm_restore is None or args.confirm_restore == CONFIRM,
+            "restore：寫入必須明確確認 RESTORE union_db。")
+    require(shutil.which("redis-cli") and shutil.which("redis-check-rdb"), "restore：缺少 Ubuntu Redis 驗證工具。")
+    installer.first_install_preflight()
+    fresh_boundaries(installer)
+    keys = keys_for(args)
+    with tempfile.TemporaryDirectory(prefix=".union-recovery-", dir="/var/tmp") as directory:
+        work = Path(directory)
+        staged = installer.verified_releases(args, work, OPT)
+        package = staged[1]
+        snapshot = work / "snapshot"
+        snapshot.mkdir(mode=0o700)
+        sql = verify_snapshot(installer, package, args, snapshot)
+        if args.confirm_restore is None:
+            print(json.dumps({"status": "verified_preflight_only", "target": "union_db", "release": staged[0],
+                              "previous": staged[2], "writes": ["MySQL", "storage", "registration Redis"], "restored": False}))
+            return
+        converted = work / "converted"
+        converted.mkdir(mode=0o700)
+        redis_snapshot_to_aof(snapshot / "registration.rdb", converted)
+        source_fingerprint = hashlib.sha256((snapshot / "manifest.json").read_bytes()).hexdigest()
+        lock_fd = os.open("/run/lock/union-native-restore.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        with os.fdopen(lock_fd, "wb") as lock:
+            lock_info = os.fstat(lock.fileno())
+            require(stat.S_ISREG(lock_info.st_mode) and lock_info.st_uid == os.geteuid()
+                    and not lock_info.st_mode & 0o077, "restore：操作鎖無法確認所有權。")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RestoreBlocked("restore：另一次復原正在執行。") from None
+            installer.first_install_preflight()
+            fresh_boundaries(installer)
+            installer.bound_mkdir(Path("/"), "var/lib/union", 0o755)
+            metadata = {"manifest_sha256": source_fingerprint, "release": staged[0]}
+            recovery_journal(installer, "started", metadata)
+            try:
+                installer.prepare(Path("/"), values, recovery_keys=keys)
+                prod = installer.parse_config(CONFIG / "union.env")
+                installer.set_runtime_ownership()
+                installer.run("mysql native configuration", ["systemctl", "restart", "mysql.service"])
+                import_database(installer, package, prod, sql, work)
+                adopt_files(converted, REG, pwd.getpwnam("redis"))
+                adopt_files(snapshot / "storage", DATA / "storage", pwd.getpwnam("union-app"))
+                manifest = json.loads((snapshot / "manifest.json").read_text())
+                for name, file_info in manifest["files"].items():
+                    if not name.startswith("storage/"):
+                        continue
+                    with (DATA / name).open("rb") as file:
+                        require(os.fstat(file.fileno()).st_size == file_info["bytes"] and
+                                hashlib.file_digest(file, "sha256").hexdigest() == file_info["sha256"],
+                                "restore：已安裝附件讀回不一致。")
+                recovery_journal(installer, "data-verified", metadata)
+                # Signed releases were verified outside the destination to keep
+                # preview clean. Copy into private staging on its own filesystem.
+                with tempfile.TemporaryDirectory(prefix=".restore-publish-", dir=OPT / "releases") as tmp:
+                    shadow = Path(tmp)
+                    for version, folder in ((staged[0], staged[1]), (staged[2], staged[3])):
+                        shutil.copytree(folder, shadow / version, symlinks=True)
+                    installer.publish_releases(OPT, (staged[0], shadow / staged[0], staged[2], shadow / staged[2]))
+                installer.activate_local()
+                recovery_journal(installer, "completed", metadata)
+            except (installer.InstallBlocked, ValueError, OSError, subprocess.SubprocessError):
+                raise RestoreBlocked(
+                    "restore：未完成；保留本次日誌與資料。不可重跑或接管半成品。"
+                    " 請核對 /var/lib/union/restore-*.json，或使用另一台乾淨 Ubuntu。"
+                ) from None
+        print(json.dumps({"status": "restored", "target": "union_db", "release": staged[0]}))

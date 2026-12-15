@@ -9,6 +9,8 @@ on:
       - scripts/initialize_nas_schema.py
       - tests/deployment/ubuntu_native_acceptance.sh
       - tests/deployment/ubuntu_remote_backup_acceptance.sh
+      - tests/deployment/ubuntu_restore_acceptance.sh
+      - tests/deployment/ubuntu_restore_fixture.py
       - .github/workflows/ubuntu-native-install.yml
   workflow_dispatch:
 
@@ -22,7 +24,7 @@ concurrency:
 jobs:
   fresh-install:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 55
     env:
       PREVIOUS_SHA: 2dcd3f7d8e20c576b36c4b2682651173ed076cfc
     steps:
@@ -66,7 +68,7 @@ jobs:
           )
           make_bundle "$GITHUB_WORKSPACE" current 1.0.1
           make_bundle "$root/previous-source" previous 1.0.0
-      - name: Boot a fresh Ubuntu VM and test the actual wizard
+      - name: Boot Ubuntu VMs and test first install and recovery
         shell: bash
         run: |
           set -euo pipefail

@@ -15,7 +15,7 @@
 
 - 主站 FastAPI 與已驗 React 共用 `127.0.0.1:8000`。主站與登記 Redis 分開，登記使用雙 ACL；登記服務帳戶不讀主站 DB 環境，也不能向外連線。驗證 relay 仍走既有固定 LINE 驗證契約。無反向代理、Docker、Node.js 或 uv 的主機建置。預打包 runtime 路徑為 `runtime/bin/python3`，依賴位於 `vendor/`。
 - `unionctl status`、`unionctl logs app -n 50`、`unionctl restart intake`。只可經本入口重啟應用服務；不經通用重啟指令停止或重啟原生 MySQL/Redis。 `unionctl config check` 不顯示內容；`unionctl config edit` 使用系統 `sudoedit`，不自動重啟。
-- `unionctl update`、`rollback`、`backup` 轉交各子工具。未配置簽章更新 hooks 或異地憑證時，不假裝已完成；更新與備份 timer 預設不開。診斷包只匯出固定服務狀態，不包含原始日誌或秘密。公開端只提供待審的精確登記路徑設定；不自改原 Tunnel、SSH、OS 更新、公開部署或外部告警。復原仍須有另外審查過的離線復原操作，`--restore` 不會在既有 DB 匯入。
+- `unionctl update`、`rollback`、`backup` 轉交各子工具。未配置簽章更新 hooks 或異地憑證時，不假裝已完成；更新與備份 timer 預設不開。診斷包只匯出固定服務狀態，不包含原始日誌或秘密。公開端只提供待審的精確登記路徑設定；不自改原 Tunnel、SSH、OS 更新、公開部署或外部告警。一鍵復原限定專用空主機，`--restore` 不會在既有 DB 匯入。
 - 隔離驗收：`python -m pytest -q tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py`。涵蓋 prefix 受控寫入、同次重跑、設定拒絕、具名日誌路由、單包不得啟動與空庫 SQL／唯讀 gate 接線。隔離測試不替代原生驗收。[#593 的 Ubuntu VM 首裝與重開機](https://github.com/chrishzc/Labor_union/pull/593)另有實跑證據，不代表 Windows 正式站或公開網域已驗。
 
 
@@ -37,3 +37,23 @@
   `unionctl backup fetch <upload-receipt.json> --remote-config <remote.json> --token-file <read-token> --key-file <offline-key>`。
   取回收據的固定 generation，不猜「最新」、不跟轉址；比對大小、SHA-256 和加密備份內部清單後才寫入本機備份目錄，不覆寫同名檔案。
 - 這一步只取回備份，**不會還原 MySQL、附件、Redis 或認證密鑰**。一鍵復原的驗收須在第二台乾淨 Ubuntu 按同一份備份復原 MySQL、附件及登記 Redis，使用獨立保管的原 TOTP／回執金鑰，驗管理頁登入與可讀資料；目標不是空庫時須在寫入前拒絕。只在還原及本機驗證通過後啟用核心服務開機自啟，並實際重開新主機，確認管理頁與資料仍可用。公開 Tunnel、開始排程和客戶通知都不是復原的一部分。
+
+### 乾淨主機的一鍵復原
+
+先按上節以可信的遠端收據取回指定備份。新主機準備兩份已驗簽發版、離線信任公鑰、原備份金鑰、原 `totp-key` 和原 `account-receipt-hmac-key`。將離線金鑰放在 root 持有的 0600 檔案，備份放在 root 持有的 0700 目錄；不要把金鑰寫進指令、備份或部署設定。回執金鑰的 SHA-256 須來自獨立保管的原值，不要拿未知來源的檔案即時計算來代替身分核對。
+
+```sh
+sudo deploy/linux/install.sh --restore \
+  --backup-file /root/recovery/union-20261215T031400Z-000000000000.backup \
+  --archive-sha256 '<可信備份收據的 SHA-256>' \
+  --backup-key-file /root/keys/backup-passphrase \
+  --totp-key-file /root/keys/totp-key \
+  --receipt-hmac-key-file /root/keys/account-receipt-hmac-key \
+  --receipt-hmac-sha256 '<離線保管的原金鑰 SHA-256>' \
+  --release /root/releases/current --previous-release /root/releases/previous \
+  --public-key /root/keys/public.pem
+```
+
+不加確認時只驗主機、發版和備份，沒有匯入資料或啟動服務。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db'` 才套用。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務及本機管理頁通過查核才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
+
+只適用空的專用 Ubuntu。若碰到舊資料、舊設定或上一次未完成的操作，工具會拒絕，原樣保留。若寫入後中斷，核對 `/var/lib/union/restore-*.json` 記錄；未出現 completed 不能視作可用。不得原地清空重跑，另用一台乾淨 Ubuntu 或由維護人員按受管復原紀錄處理。

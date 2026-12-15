@@ -49,7 +49,7 @@ wait_boot() {
 wait_boot
 guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:24.04; test "$(ps -p 1 -o comm=)" = systemd; python3 -V'
 guest 'mkdir -m 700 acceptance'
-scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_remote_backup_acceptance.sh "$root/current" "$root/previous" "$root/public.pem" ubuntu@127.0.0.1:acceptance/
+scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_remote_backup_acceptance.sh tests/deployment/ubuntu_restore_fixture.py "$root/current" "$root/previous" "$root/public.pem" ubuntu@127.0.0.1:acceptance/
 guest bash -se <<'GUEST'
 set -euo pipefail
 cd acceptance
@@ -230,3 +230,5 @@ ssh "${options[@]}" -p 22133 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:
 tunnel_pid=$!
 verify_browser
 printf 'Native Ubuntu wizard, service readiness, safe rerun, browser, and reboot passed.\n'
+
+source tests/deployment/ubuntu_restore_acceptance.sh
