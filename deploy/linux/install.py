@@ -37,7 +37,8 @@ EXTERNAL_VALUES = {
     "LINE_LIFF_ID", "LINE_LOGIN_CHANNEL_ID", "CLIENT_DEPOSIT_BANK_CODE", "GOOGLE_MAPS_ROUTES_API_KEY",
     "LINE_STAFF_SCHEDULE_LIFF_ID", "LINE_STAFF_ENTRY_LIFF_ID", "LINE_STAFF_APPLICATION_LIFF_ID",
 }
-PINNED_PACKAGES = ("mysql-server", "redis-server", "cloudflared")
+HOST_TOOLS = ("systemctl", "mysql", "mysqld", "redis-server", "getent", "useradd", "ss", "openssl")
+REQUIRED_PACKAGES = ("python3", "mysql-server", "redis-server", "iproute2", "openssl")
 HTTP = build_opener(ProxyHandler({}))
 DB_SQL = """
 SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
@@ -241,9 +242,10 @@ def host_preflight() -> None:
     ram = re.search(r"^MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
     if not ram or int(ram[1]) < 2 * 1024 * 1024:
         raise InstallBlocked("host preflight：實體記憶體須至少有 2 GiB（僅前置檢查，非效能保證）。")
-    for tool in ("systemctl", "mysql", "mysqld", "redis-server", "getent", "useradd", "ss", "openssl"):
-        if not shutil.which(tool):
-            raise InstallBlocked(f"host preflight：缺少 {tool}；先從已信任套件庫安裝必要套件。")
+    missing_tools = [tool for tool in HOST_TOOLS if not shutil.which(tool)]
+    if missing_tools:
+        missing = "、".join(missing_tools)
+        raise InstallBlocked(f"host preflight：缺少 {missing}；先從已信任的 Ubuntu 套件庫安裝必要套件。")
     version = run("mysql version", ["mysqld", "--version"], capture=True)
     if not re.search(r"\b8\.0\.\d+\b", version) or "mariadb" in version.lower():
         raise InstallBlocked("host preflight：需要 MySQL 8.0；不支援 MariaDB 或未核可版本。")
@@ -257,7 +259,7 @@ def host_preflight() -> None:
         if port.isdecimal() and int(port) in FIXED_PORTS and address != "127.0.0.1:3306":
             raise InstallBlocked(f"host preflight：埠 {port} 已佔用；不接管既有服務。")
     schemas = run("mysql existing database inventory",
-                  ["mysql", "--protocol=socket", "--batch", "--skip-column-names", "--user=root"],
+                  ["mysql", "--no-defaults", "--protocol=socket", "--batch", "--skip-column-names", "--user=root"],
                   capture=True, input_text=DB_SQL).splitlines()
     if schemas != ["0"]:
         raise InstallBlocked("host preflight：MySQL 已有其他業務 schema 或 union_app；不接管、不重新初始化。")
@@ -390,15 +392,21 @@ def verify_release_runtime(release: Path) -> None:
         ) from None
 
 
+def first_install_preflight() -> None:
+    """Check the same read-only host and first-install boundaries for both entry points."""
+    host_preflight()
+    opt = Path("/opt/union")
+    if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
+        raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
+
+
 def apply(arguments, values) -> None:
     if not arguments.release or not arguments.previous_release or not arguments.public_key:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
     if arguments.confirm_fresh != "INSTALL union_db":
         raise InstallBlocked("database：明確確認 --confirm-fresh 'INSTALL union_db' 才允許空庫寫入。")
-    host_preflight()
+    first_install_preflight()
     opt = Path("/opt/union")
-    if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
-        raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
     bound_mkdir(Path("/"), "opt/union", 0o755)
     releases = bound_mkdir(Path("/"), "opt/union/releases", 0o755)
     with tempfile.TemporaryDirectory(dir=releases, prefix=".bootstrap-") as tmp:
@@ -460,6 +468,7 @@ def apply(arguments, values) -> None:
 def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-host", action="store_true", help="check fresh-install host requirements without writes")
     mode.add_argument("--prepare-only", action="store_true", help="populate a disposable FHS prefix without using systemd")
     mode.add_argument("--apply", action="store_true", help="explicitly provision a newly prepared dedicated Ubuntu host")
     mode.add_argument("--restore", action="store_true", help="reserved for the reviewed recovery workflow")
@@ -473,6 +482,13 @@ def cli(argv=None):
     parser.add_argument("--confirm-fresh")
     args = parser.parse_args(argv)
     try:
+        if args.check_host:
+            if any(value is not None for value in (args.root, args.config, args.release, args.previous_release,
+                                                    args.public_key, args.confirm_fresh)) or args.wizard:
+                raise InstallBlocked("host preflight：--check-host 不可搭配安裝或設定選項。")
+            first_install_preflight()
+            print("主機前置檢查通過；未寫入設定或資料、未啟動服務，尚未驗證簽章套件。")
+            return 0
         if args.restore:
             raise InstallBlocked("restore：未以安裝器執行復原；請使用已審閱的復原工具與離線金鑰。")
         supplied = parse_config(args.config)
@@ -500,7 +516,7 @@ def cli(argv=None):
             apply(args, values)
         else:
             print("計畫：Ubuntu LTS + MySQL 8.0、雙 Redis、包內 Python/React、systemd；不使用 Docker、Node、uv。")
-            print("必要套件：" + ", ".join(PINNED_PACKAGES))
+            print("常用前置套件：" + ", ".join(REQUIRED_PACKAGES) + "；公開 Tunnel 不在首裝範圍。")
             print("驗收端口：" + ", ".join(map(str, FIXED_PORTS)) + "，限本機。")
             print("正式啟動前需要兩個不同已簽版本、可信公鑰、專用空 MySQL 與明確 apply 確認。")
             print("此模式零變更，沒有連線、部署、發送告警或啟用排程。")
