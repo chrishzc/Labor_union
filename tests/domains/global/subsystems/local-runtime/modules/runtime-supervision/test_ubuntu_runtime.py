@@ -5,8 +5,10 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import os
 import re
+import shlex
 import stat
 import subprocess
+import sys
 from time import monotonic, sleep
 
 import pytest
@@ -208,9 +210,27 @@ def test_packaged_runtime_rejects_incompatible_cpu_before_install(tmp_path):
     assert "未建立資料庫或啟動服務" in str(error.value)
     assert "synthetic loader detail" not in str(error.value)
 
-    python.write_text(
-        '#!/bin/sh\ntest "$1" = -c && test "$2" = "import numpy, pandas"\n'
+    # Exercise the second preflight with an executable fixture, not a shell
+    # mock that rejects any call other than the exact CPU import string.
+    python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    for module in ("numpy", "pandas"):
+        (vendor / (module + ".py")).touch()
+    qa = tmp_path / "api/dependencies/line_ai_qa_catalog.py"
+    qa.parent.mkdir(parents=True)
+    (tmp_path / "api/__init__.py").touch()
+    (qa.parent / "__init__.py").touch()
+    qa.write_text(
+        "from pathlib import Path\n"
+        "def load_line_ai_qa_catalog():\n"
+        "    return Path('document/line/AI客服QA題庫.jsonl').read_text(encoding='utf-8')\n"
     )
+    with pytest.raises(installer.InstallBlocked, match="bundled startup QA catalog"):
+        installer.verify_release_runtime(tmp_path)
+    catalog = tmp_path / "document/line/AI客服QA題庫.jsonl"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text('{"id":"synthetic"}\n', encoding="utf-8")
     installer.verify_release_runtime(tmp_path)
 
 
