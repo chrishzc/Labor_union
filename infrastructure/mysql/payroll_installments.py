@@ -2,6 +2,12 @@
 
 from domains.payroll.installments import ObsoleteSubsidyPortion, PayrollInstallment, payroll_installments, rebalance_unpaid_installments
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql, select_effective_end_date, staff_payout_evidence_sql
+from infrastructure.mysql.staff_payable_refresh_writer import (
+    retire_verified_obsolete_staff_subsidy,
+    update_established_staff_funding_dates,
+    write_complete_staff_funding_projection,
+    write_rebalanced_staff_funding_projection,
+)
 
 
 def query_subsidy_completion_date(cursor, case_no, *, for_update=False):
@@ -22,16 +28,17 @@ _HAS_INSTALLMENT_PAYOUT = (
 )
 
 
-def _unpaid_installment_source(cursor, identity, *, for_update):
+def _unpaid_installment_source(cursor, identity, *, for_update, allow_manual=False):
     suffix = " FOR UPDATE" if for_update else ""
     cursor.execute(
-        "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,"
+        "SELECT o.status,o.payout_history_exists,c.settlement_base_ntd,c.amount_mode,"
         f"{_HAS_INSTALLMENT_PAYOUT} AS has_payout "
         "FROM staff_obligations o LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity "
         "WHERE o.obligation_identity=%s AND o.obligation_kind='service_pay'" + suffix, (identity,))
     root = cursor.fetchone()
     if (not root or root["status"] != "open" or root["payout_history_exists"]
-            or root["has_payout"] or root["settlement_base_ntd"] is not None):
+            or root["has_payout"] or (not allow_manual and root.get("amount_mode") == "manual")
+            or root["settlement_base_ntd"] is not None):
         return ()
     cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
                    "WHERE obligation_identity=%s ORDER BY funding_kind" + suffix, (identity,))
@@ -40,21 +47,19 @@ def _unpaid_installment_source(cursor, identity, *, for_update):
 
 
 def validate_unpaid_installments_for_amount(
-    cursor, identity, old_total_ntd, new_total_ntd, *, for_update=False,
+    cursor, identity, old_total_ntd, new_total_ntd, *, for_update=False, allow_manual=False,
 ) -> tuple[PayrollInstallment, ...]:
-    portions = _unpaid_installment_source(cursor, identity, for_update=for_update)
+    portions = _unpaid_installment_source(cursor, identity, for_update=for_update, allow_manual=allow_manual)
     return rebalance_unpaid_installments(portions, old_total_ntd, new_total_ntd) if portions else ()
 
 
-def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_total_ntd, *, for_update=True):
+def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_total_ntd, *, for_update=True, allow_manual=False):
     portions = validate_unpaid_installments_for_amount(
-        cursor, identity, old_total_ntd, new_total_ntd, for_update=for_update,
+        cursor, identity, old_total_ntd, new_total_ntd, for_update=for_update, allow_manual=allow_manual,
     )
     if not portions:
         return False
-    client = next(portion for portion in portions if portion.funding_kind == "client")
-    cursor.execute("UPDATE staff_obligation_installments SET amount_ntd=%s "
-                   "WHERE obligation_identity=%s AND funding_kind='client'", (client.amount, identity))
+    write_rebalanced_staff_funding_projection(cursor, identity, portions, replacement_total=new_total_ntd)
     return True
 
 
@@ -67,11 +72,7 @@ def has_confirmed_payroll_split(cursor, case_no):
 
 def carry_rebalanced_installments(cursor, identity, portions):
     """Write a checked unpaid schedule to its one-to-one successor obligation."""
-    cursor.executemany(
-        "INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-        "VALUES(%s,%s,%s,%s)",
-        tuple((identity, portion.funding_kind, portion.amount, portion.due_date) for portion in portions),
-    )
+    write_complete_staff_funding_projection(cursor, identity, portions)
 
 
 def is_unpaid_client_only_installment(cursor, identity, total, *, for_update=False):
@@ -103,11 +104,9 @@ def establish_confirmed_subsidy_installments(cursor, identity, portions, *, repl
         if {(r['funding_kind'], int(r['amount_ntd']), r['due_date']) for r in existing} != expected:
             raise ValueError('staff_subsidy_split_schedule_changed')
         return
-    sql = ('INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) '
-           'VALUES(%s,%s,%s,%s)')
-    if replace_unpaid_client_only:
-        sql += ' ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),due_date=VALUES(due_date)'
-    cursor.executemany(sql, tuple((identity, p.funding_kind, p.amount, p.due_date) for p in portions))
+    write_complete_staff_funding_projection(
+        cursor, identity, portions, replace=replace_unpaid_client_only,
+    )
 
 
 def preview_obsolete_subsidy_portions(case) -> tuple[ObsoleteSubsidyPortion, ...]:
@@ -131,16 +130,8 @@ def preview_obsolete_subsidy_portions(case) -> tuple[ObsoleteSubsidyPortion, ...
 
 def retire_obsolete_subsidy_portions(cursor, portions: tuple[ObsoleteSubsidyPortion, ...]) -> None:
     """Apply the checked preview without rewriting its client segment or any cash event."""
-    from subsystems.finance_import.accounting_workspace import AccountingConflict
-
     for portion in portions:
-        cursor.execute(
-            "DELETE FROM staff_obligation_installments WHERE obligation_identity=%s "
-            "AND funding_kind='subsidy' AND amount_ntd=%s AND due_date <=> %s",
-            (portion.identity, portion.amount_ntd, portion.due_date),
-        )
-        if cursor.rowcount != 1:
-            raise AccountingConflict("subsidy_plan_preview_changed")
+        retire_verified_obsolete_staff_subsidy(cursor, portion)
 
 
 def payment_date_projection(portions):
@@ -158,10 +149,13 @@ def hourly_rate_projection(pricing):
     return f"補助內 {pricing.payroll.covered} 元／時；用盡後 {pricing.payroll.excess} 元／時"
 
 
-def persist_payroll_installments(cursor, case_no, candidate, identities=None, *, unchanged_paid=frozenset(), staff_ids=None):
+def persist_payroll_installments(
+    cursor, case_no, candidate, identities=None, *, unchanged_paid=frozenset(), staff_ids=None, assignment_ids=None,
+):
     tiered = tuple(item for item in candidate.assignments
                    if item.tiered_pricing and item.assignment_identity not in unchanged_paid
-                   and (staff_ids is None or item.staff_id in staff_ids))
+                   and (staff_ids is None or item.staff_id in staff_ids)
+                   and (assignment_ids is None or int(item.assignment_identity.rsplit(":", 1)[-1]) in assignment_ids))
     if not tiered:
         return
     if any(item.covered_holiday_salary for item in tiered):
@@ -205,24 +199,25 @@ def persist_payroll_installments(cursor, case_no, candidate, identities=None, *,
             total = item.total_payable.amount if effective is None else effective
             # Existing confirmed funding was rebalanced by the amount writer, or
             # carried from the same unpaid owner. Do not derive it from tiering.
-            if validate_unpaid_installments_for_amount(cursor, identity, total, total, for_update=True):
+            portions = validate_unpaid_installments_for_amount(cursor, identity, total, total, for_update=True)
+            if portions:
                 if completed_on is not None:
                     from domains.payroll.tiered_rates import funding_due_date
-                    for kind in ('client', 'subsidy'):
-                        cursor.execute(
-                            "UPDATE staff_obligation_installments SET due_date=%s "
-                            "WHERE obligation_identity=%s AND funding_kind=%s "
-                            "AND (due_date IS NULL OR DAYOFMONTH(due_date)=15)",
-                            (funding_due_date(completed_on, directly_subsidized=kind == 'subsidy'), identity, kind),
-                        )
+
+                    update_established_staff_funding_dates(cursor, identity, tuple(
+                        PayrollInstallment(part.funding_kind, part.amount, funding_due_date(
+                            completed_on, directly_subsidized=part.funding_kind == "subsidy",
+                        )) for part in portions
+                    ))
                 continue
-        portions = {portion.funding_kind: portion for portion in payroll_installments(item, completed_on,effective_total=effective)}
-        for kind in ("client", "subsidy"):
-            portion = portions.get(kind)
-            cursor.execute("INSERT INTO staff_obligation_installments(obligation_identity,funding_kind,amount_ntd,due_date) "
-                "VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE amount_ntd=VALUES(amount_ntd),"
-                "due_date=CASE WHEN due_date IS NULL OR DAYOFMONTH(due_date)=15 THEN VALUES(due_date) ELSE due_date END",
-                (identity, kind, portion.amount if portion else 0, portion.due_date if portion else None))
+        portions = {portion.funding_kind: portion for portion in payroll_installments(
+            item, completed_on, effective_total=effective,
+        )}
+        write_complete_staff_funding_projection(
+            cursor, identity, tuple(portions.get(kind, PayrollInstallment(kind, 0, None))
+                                    for kind in ("client", "subsidy")),
+            replace=True, preserve_off_cycle=True,
+        )
 
 
 def installment_export_sql(statement):

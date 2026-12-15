@@ -253,7 +253,7 @@ def _raise_repository_error(error) -> None:
 def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_id) -> CompletedPayrollBackfillResult:
     """Customer cash alone protects existing amounts, not absence of a staff payable."""
     from infrastructure.mysql.accounting_freeze import (
-        has_client_manual_override, is_staff_payroll_accounting_frozen,
+        classify_staff_obligation_mutability,
     )
     from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
@@ -267,32 +267,17 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         order = cursor.fetchone()
         if not order or order["status"] != OrderLifecycleStatus.COMPLETED:
             return CompletedPayrollBackfillResult("skipped", "payroll_backfill_order_not_completed")
-        cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s FOR UPDATE", (case_no,))
-        if (cursor.fetchone() is not None or has_client_manual_override(cursor, case_no, lock=True)
-                or is_staff_payroll_accounting_frozen(cursor, case_no, lock=True)):
-            return CompletedPayrollBackfillResult("skipped", "payroll_completion_existing_accounting_protected")
-        cursor.execute(
-            "SELECT 1 FROM staff_obligations o LEFT JOIN payroll_amount_controls c "
-            "ON c.obligation_identity=o.obligation_identity WHERE o.case_no=%s "
-            "AND (o.status='settled' OR c.settlement_base_ntd IS NOT NULL "
-            f"OR NOT ({staff_obligation_funding_not_held('o')})) LIMIT 1 FOR UPDATE", (case_no,),
-        )
-        if cursor.fetchone() is not None:
-            return CompletedPayrollBackfillResult("skipped", "payroll_completion_existing_accounting_protected")
-        cursor.execute(
-            "SELECT 1 FROM client_ledger_entries WHERE case_no=%s AND entry_type<>'receipt' "
-            "LIMIT 1 FOR UPDATE", (case_no,),
-        )
-        if cursor.fetchone() is not None:
+        cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE", (case_no,))
+        cursor.fetchone()
+        mutability = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+        if mutability.root_closed:
             return CompletedPayrollBackfillResult("skipped", "payroll_completion_existing_accounting_protected")
         try:
             facts = repository.load(case_no, for_update=True)
         except ValueError as error:
             return CompletedPayrollBackfillResult("skipped", payroll_backfill_source_reason(error))
-        if any(item.payout_history_exists or item.handover_corrections_exist for item in facts.existing_obligations):
-            return CompletedPayrollBackfillResult("skipped", "payroll_completion_existing_accounting_protected")
         owners = lock_service_pay_owners(connection, case_no)
-        # Completion may replace an estimate, but does not confirm a funding source.
+        # The intervened completion path fills gaps without replacing a stored date.
         scheme = MySqlAccountingWorkspaceState(connection).subsidy_plan(case_no, for_update=True).selected_scheme
         identity = normalize_subsidy_policy_identity(order["identity_status"] or "")
         projected_due = order["staff_payment_due_date"]
@@ -306,7 +291,7 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
             return CompletedPayrollBackfillResult("skipped", "payroll_completion_funding_conflict")
         due_date = projected_due
         actual_end = order["actual_end_date"]
-        if actual_end is not None and _is_projectable_due_date(due_date):
+        if actual_end is not None and due_date is None:
             due_date = funding_due_date(actual_end, directly_subsidized=full_subsidy is True)
         workflow = PayrollRebuildWorkflow(repository, lambda: MySqlUnitOfWork(connection))
         result = workflow.backfill_completed_in_unit_of_work(
@@ -316,10 +301,19 @@ def fill_completed_payroll_gaps(connection, case_no, *, actor, key, correlation_
         )
         if result.reason is None and due_date is not None:
             if _complete_unpaid_service_dates(
-                cursor, facts, owners, due_date, scheme, order["actual_end_date"],
+                cursor, facts, due_date, scheme, order["actual_end_date"],
                 advance_version=result.action != "created",
             ):
-                sync_unpaid_completed_order_due_date(cursor, case_no, due_date)
+                effective_assignments = {
+                    row.assignment_identity for row in facts.service_facts if row.effective
+                }
+                has_unprotected_payable = result.action == "created" or any(
+                    row.assignment_identity in effective_assignments
+                    and mutability.decision(row.obligation_identity).mutable
+                    for row in facts.existing_obligations
+                )
+                if projected_due is None and has_unprotected_payable:
+                    sync_unpaid_completed_order_due_date(cursor, case_no, due_date)
             else:
                 return replace(result, reason="payroll_completion_due_date_conflict")
         elif result.reason is None:
@@ -346,74 +340,62 @@ def _is_projectable_due_date(due_date: date | None) -> bool:
 
 
 def _complete_unpaid_service_dates(
-    cursor, facts, owners, due_date, scheme, completed_on, *, advance_version: bool,
+    cursor, facts, due_date, scheme, completed_on, *, advance_version: bool,
 ) -> bool:
-    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
+    from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+    from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_amount
+    from infrastructure.mysql.staff_payable_refresh_writer import StaffObligationWriter
+
+    mutability = classify_staff_obligation_mutability(cursor, facts.case_no, lock=True)
+    writer = StaffObligationWriter(cursor, mutability)
 
     assignments = {item.assignment_identity for item in facts.service_facts if item.effective}
-    if any(item.payout_history_exists or item.handover_corrections_exist for item in facts.existing_obligations):
-        return False
-    if not assignments or any(
-        owner.cancelled or f"assignment:{owner.assignment_id}" not in assignments for owner in owners
-    ):
+    if not assignments:
         return False
     # Preflight every active payable before writing any date. A split with an
     # unconfirmed source or a conflicting prior date belongs to its owner flow.
     cursor.execute(
-        "SELECT o.obligation_identity,o.assignment_id,o.amount_due_ntd,o.due_date,"
-        f"({staff_payout_evidence_sql('o')}) AS payout_evidence "
+        "SELECT o.obligation_identity,o.assignment_id,o.due_date,"
+        f"{effective_staff_obligation_amount('o')} AS effective_total "
         "FROM staff_obligations o WHERE o.case_no=%s AND o.obligation_kind='service_pay' "
         "AND o.direction='payable_to_staff' AND o.status='open' AND o.amount_due_ntd>0 "
         "ORDER BY o.assignment_id,o.obligation_identity FOR UPDATE", (facts.case_no,),
     )
     obligations = tuple(cursor.fetchall())
-    if not obligations or len({row["assignment_id"] for row in obligations}) != len(obligations):
+    writable = tuple(
+        row for row in obligations
+        if mutability.decision(row["obligation_identity"]).mutable
+        and f"assignment:{row['assignment_id']}" in assignments
+    )
+    if len({row["assignment_id"] for row in writable}) != len(writable):
         return False
-    pending_roots = []
-    pending_portions = []
-    for row in obligations:
-        if (row["payout_evidence"] or f"assignment:{row['assignment_id']}" not in assignments
-                or (row["due_date"] != due_date and not _is_projectable_due_date(row["due_date"]))):
-            return False
+    plans = []
+    for row in writable:
         identity = row["obligation_identity"]
-        cursor.execute(
-            "SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
-            "WHERE obligation_identity=%s AND amount_ntd>0 ORDER BY funding_kind FOR UPDATE", (identity,),
-        )
-        portions = tuple(cursor.fetchall())
-        if portions and sum(part["amount_ntd"] for part in portions) != row["amount_due_ntd"]:
+        portions = mutability.installments.get(identity, ())
+        if portions and sum(part.amount_ntd for part in portions) != row["effective_total"]:
             return False
+        parts = []
         for part in portions:
-            kind = part["funding_kind"]
-            if kind == "subsidy" and scheme != "split":
+            kind = part.funding_kind
+            if kind not in {"client", "subsidy"} or (kind == "subsidy" and scheme != "split"):
                 return False
-            if kind not in {"client", "subsidy"}:
-                return False
+            if not part.decision.mutable or part.amount_ntd <= 0:
+                continue
             portion_due = (
                 funding_due_date(completed_on, directly_subsidized=kind == "subsidy")
                 if completed_on is not None else None
             )
             if portion_due is None:
                 return False
-            if part["due_date"] != portion_due:
-                if not _is_projectable_due_date(part["due_date"]):
-                    return False
-                pending_portions.append((identity, kind, portion_due))
-        if row["due_date"] != due_date:
-            pending_roots.append(identity)
-    for identity in pending_roots:
-        _update_unpaid_completion_payable_due_date(cursor, facts.case_no, identity, due_date)
-    for identity, kind, portion_due in pending_portions:
-        cursor.execute(
-            "UPDATE staff_obligation_installments i JOIN staff_obligations o "
-            "ON o.obligation_identity=i.obligation_identity SET i.due_date=%s "
-            "WHERE i.obligation_identity=%s AND i.funding_kind=%s AND o.status='open' "
-            "AND (i.due_date IS NULL OR DAY(i.due_date)=15) "
-            f"AND NOT ({staff_payout_evidence_sql('o')})", (portion_due, identity, kind),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("staff_obligation_frozen")
-    if advance_version and (pending_roots or pending_portions):
+            if part.due_date is None:
+                parts.append((part.amount_ntd, portion_due, kind))
+        root_due = due_date if row["due_date"] is None else None
+        if root_due is not None or parts:
+            plans.append((row, root_due, parts))
+    for row, root_due, parts in plans:
+        writer.maintain(row, due_date=root_due, installments=parts)
+    if advance_version and plans:
         cursor.execute(
             "UPDATE payroll_case_accounts SET aggregate_version=aggregate_version+1 "
             "WHERE case_no=%s AND aggregate_version=%s", (facts.case_no, facts.payroll_version),
@@ -815,56 +797,22 @@ def _replace_unpaid_obligation(cursor, persistence, action, ordinal, *, checked_
         before_amount=action.before_amount.amount,
         after_amount=action.after_amount.amount,
     )
-    status = "open" if action.after_amount.amount > 0 else "cancelled"
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=%s,due_date=%s,status=%s,"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        + ("" if checked_detail_correction else "AND payout_history_exists=0"),
-        (
-            action.after_amount.amount,
-            action.due_date,
-            status,
-            event_id,
-            persistence.receipt.payroll_version,
-            action.obligation_identity,
-            persistence.request.case_no,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import replace_staff_service_projection
+
+    replace_staff_service_projection(
+        cursor, action.obligation_identity, persistence.request.case_no, action.after_amount.amount,
+        action.due_date, event_id, persistence.receipt.payroll_version,
+        verified_detail=checked_detail_correction,
     )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
 
 
 def _set_historical_missing_due_date(cursor, persistence, action):
     owner = _obligation_owner(cursor, action.obligation_identity)
     if owner["due_date"] is not None:
         raise ValueError("staff_obligation_due_date_already_established")
-    _fill_open_payable_due_date(cursor, persistence.request.case_no, action.obligation_identity, action.due_date)
+    from infrastructure.mysql.staff_payable_refresh_writer import fill_unpaid_staff_projection_due_date
 
-
-def _update_unpaid_completion_payable_due_date(cursor, case_no, obligation_identity, due_date):
-    from infrastructure.mysql.accounting_due_date import staff_payout_evidence_sql
-
-    cursor.execute(
-        "UPDATE staff_obligations SET due_date=%s "
-        "WHERE obligation_identity=%s AND case_no=%s AND status='open' "
-        "AND (due_date IS NULL OR DAY(due_date)=15) "
-        f"AND NOT ({staff_payout_evidence_sql('staff_obligations')})",
-        (due_date, obligation_identity, case_no),
-    )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
-
-
-def _fill_open_payable_due_date(cursor, case_no, obligation_identity, due_date):
-    cursor.execute(
-        "UPDATE staff_obligations SET due_date=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND due_date IS NULL AND payout_history_exists=0 AND status='open'",
-        (due_date, obligation_identity, case_no),
-    )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
+    fill_unpaid_staff_projection_due_date(cursor, action.obligation_identity, persistence.request.case_no, action.due_date)
 
 
 def _replace_missing_due_date(cursor, persistence, action, ordinal, *, installments=()):
@@ -886,20 +834,12 @@ def _replace_missing_due_date(cursor, persistence, action, ordinal, *, installme
         after_amount=0,
         idempotency_purpose="due-date-close-event",
     )
-    cursor.execute(
-        "UPDATE staff_obligations SET amount_due_ntd=0,status='cancelled',"
-        "current_event_id=%s,payroll_version=%s "
-        "WHERE obligation_identity=%s AND case_no=%s "
-        "AND due_date IS NULL AND payout_history_exists=0 AND status='open'",
-        (
-            closed_event_id,
-            persistence.receipt.payroll_version,
-            action.obligation_identity,
-            persistence.request.case_no,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import close_unpaid_staff_projection
+
+    close_unpaid_staff_projection(
+        cursor, action.obligation_identity, persistence.request.case_no, closed_event_id,
+        persistence.receipt.payroll_version, missing_due_date=True,
     )
-    if int(cursor.rowcount) != 1:
-        raise ValueError("staff_obligation_frozen")
 
     successor_identity = _due_date_successor_identity(persistence, action)
     successor_owner = _assignment_owner(cursor, action.assignment_identity)
@@ -1028,21 +968,21 @@ def _insert_projection(
     amount_due,
     event_id,
 ):
-    cursor.execute(
-        _PROJECTION_INSERT_SQL,
-        (
-            obligation_identity,
-            owner["assignment_id"],
-            persistence.request.case_no,
-            owner["staff_id"],
-            obligation_kind,
-            direction,
-            source_identity,
-            amount_due,
-            owner["due_date"],
-            event_id,
-            persistence.receipt.payroll_version,
-        ),
+    from infrastructure.mysql.staff_payable_refresh_writer import insert_open_staff_obligation
+
+    insert_open_staff_obligation(
+        cursor,
+        obligation_identity,
+        owner["assignment_id"],
+        persistence.request.case_no,
+        owner["staff_id"],
+        obligation_kind,
+        direction,
+        source_identity,
+        amount_due,
+        owner["due_date"],
+        event_id,
+        persistence.receipt.payroll_version,
     )
 
 
@@ -1376,13 +1316,6 @@ _EVENT_INSERT_SQL = (
     "after_amount_ntd,due_date,payroll_fingerprint,expected_payroll_version,"
     "resulting_payroll_version,idempotency_key,actor,reason) "
     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-)
-_PROJECTION_INSERT_SQL = (
-    "INSERT INTO staff_obligations "
-    "(obligation_identity,assignment_id,case_no,staff_id,obligation_kind,"
-    "direction,source_obligation_identity,amount_due_ntd,due_date,status,"
-    "current_event_id,payroll_version,payout_history_exists) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s,0)"
 )
 _RECEIPT_INSERT_SQL = (
     "INSERT INTO payroll_apply_receipts "

@@ -1820,6 +1820,8 @@ def test_manual_split_validates_each_staff_allocation_with_mock_db(monkeypatch, 
                     "obligation_identity": item.identity, "due_date": dates["client"],
                     "has_installments": item.identity in existing,
                 } for item in staff_items)
+            elif "AS effective_total" in sql:
+                self.rows = ({"effective_total": next(item.expected_ntd for item in staff_items if item.identity == identity)},)
             elif "AS service_days" in sql:
                 self.rows = (
                     {"obligation_identity": "staff:first", "staff_id": 1, "service_days": 10, "service_hours": 40},
@@ -3123,6 +3125,9 @@ def test_protected_advance_refund_only_changes_the_unposted_subsidy_branch(monke
     )
     workspace.query = lambda *_a, **_kw: fact
     cursor = Mock()
+    cursor.fetchone.side_effect = lambda: (
+        {"retained": 36000} if "AS retained" in cursor.execute.call_args.args[0] else {"effective_total": 36000}
+    )
     cursor.fetchall.return_value = ()
     cursor.rowcount = 1
     connection = SimpleNamespace(cursor=lambda: nullcontext(cursor))

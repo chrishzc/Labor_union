@@ -102,6 +102,7 @@ def test_payment_history_uses_canonical_links_even_when_cached_flag_is_not_set_o
                 obligation_identity TEXT, payout_event_id INTEGER, allocated_amount_ntd INTEGER
             );
             CREATE TABLE staff_payout_events (id INTEGER, event_type TEXT);
+            CREATE TABLE historical_staff_payout_obligation_links (obligation_identity TEXT);
             CREATE TABLE historical_staff_payout_projections (
                 obligation_identity TEXT, amount_snapshot_ntd INTEGER, obligation_payroll_version INTEGER
             );

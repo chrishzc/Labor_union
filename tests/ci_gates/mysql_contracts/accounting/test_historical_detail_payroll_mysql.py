@@ -68,12 +68,15 @@ def _seed_case(connection, seed_historical_case, mode):
     modes = (
         "open", "refresh", "paid", "paid_refresh", "manual", "root", "payout_race", "reversed",
         "unfunded_first", "completed_backfill", "completed_backfill_paid", "legacy_work_date_pointer",
+        "amount_correction_open", "amount_correction_paid",
     )
-    case_no = str(int(_CASE_PREFIX) * 10 + modes.index(mode))
+    index = modes.index(mode)
+    case_no = str(int(_CASE_PREFIX) * 10 + index)
     start = date(2026, 8, 3)
     first_days = 6 if mode == "completed_backfill_paid" else 2
     total_days = first_days + 2
-    original_amount = 19200 if mode == "completed_backfill_paid" else _BEFORE
+    original_amount = (19200 if mode == "completed_backfill_paid" else
+                       12000 if mode.startswith("amount_correction_") else _BEFORE)
     with connection.cursor() as cursor:
         _, staff = seed_historical_case(
             cursor, case_no=case_no, client_name="Synthetic payroll adjustment",
@@ -141,7 +144,7 @@ def _seed_case(connection, seed_historical_case, mode):
             "VALUES(%s,%s,%s,%s)",
             ((identity, "client", original_amount // 2, _DUE), (identity, "subsidy", original_amount // 2, _DUE)),
         )
-        if mode in {"paid", "paid_refresh", "completed_backfill_paid"}:
+        if mode in {"paid", "paid_refresh", "completed_backfill_paid", "amount_correction_paid"}:
             _post_original_payout(cursor, identity, a["staff_id"], case_no, amount=original_amount)
         elif mode == "manual":
             cursor.execute(

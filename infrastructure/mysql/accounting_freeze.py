@@ -60,13 +60,17 @@ def staff_principal_control_predicate(alias: str) -> str:
 
 def has_staff_principal_control(cursor: DictCursor, obligation_identity: str, *, lock: bool) -> bool:
     """Re-read and lock controls for the exact obligation about to be changed."""
+    return any(_staff_amount_control(cursor, obligation_identity, lock=lock))
+
+
+def _staff_amount_control(cursor: DictCursor, identity: str, *, lock: bool) -> tuple[bool, bool]:
     cursor.execute(
         "SELECT c.amount_mode,c.settlement_base_ntd FROM payroll_amount_controls c "
         "WHERE c.obligation_identity=%s" + (" FOR UPDATE" if lock else ""),
-        (obligation_identity,),
+        (identity,),
     )
     control = cursor.fetchone()
-    return control is not None and (control["amount_mode"] == "manual" or control["settlement_base_ntd"] is not None)
+    return (control["amount_mode"] == "manual", control["settlement_base_ntd"] is not None) if control else (False, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,8 +111,8 @@ def staff_detail_mutability(
     """Decide mutability for one principal or funding segment, not its case."""
     reason = (
         "payroll_root_accounting_closed" if root_closed else
-        "payroll_amount_controlled" if controlled else
-        "payroll_detail_reconciled" if paid_ntd != 0 or posted_history else None
+        "payroll_detail_reconciled" if paid_ntd != 0 or posted_history else
+        "payroll_amount_controlled" if controlled else None
     )
     return StaffDetailMutability(reason, paid_ntd)
 
@@ -151,10 +155,10 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
         historical_payment = bool(row.get("historical_payment_exists"))
         unmatched_flag = (bool(obligation["payout_history_exists"]) or row.get("status") == "settled") and not direct_links
         total_paid = max(sum(paid.values()), detail_paid.get(identity, 0), int(row.get("paid", 0)))
-        controlled = has_staff_principal_control(cursor, identity, lock=lock)
+        controlled, settlement_base = _staff_amount_control(cursor, identity, lock=lock)
         principal = staff_detail_mutability(
             root_closed=root_closed, controlled=controlled, paid_ntd=total_paid,
-            posted_history=bool(direct_links or linked_elsewhere or historical_payment or unmatched_flag),
+            posted_history=bool(direct_links or linked_elsewhere or historical_payment or unmatched_flag or settlement_base),
         )
         principals[identity] = principal
 
@@ -165,7 +169,7 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
         portions = tuple(cursor.fetchall())
         unexplained = (
             unclassified or None in posted_kinds or linked_elsewhere or historical_payment
-            or unmatched_flag or total_paid != sum(paid.values())
+            or unmatched_flag or settlement_base or total_paid != sum(paid.values())
         )
         installments[identity] = tuple(
             StaffInstallmentMutability(

@@ -1690,8 +1690,10 @@ def _upsert_projection(cursor, row, version) -> None:
     obligation = int(row["obligation_amount_ntd"])
     net_paid = int(row["net_paid_ntd"])
     status = _projection_status(row)
-    cursor.execute(
-        _PROJECTION_UPSERT_SQL,
+    from infrastructure.mysql.staff_payable_refresh_writer import write_posted_staff_payable_projection
+
+    write_posted_staff_payable_projection(
+        cursor,
         (
             str(row["obligation_identity"]),
             int(row["staff_id"]),
@@ -2009,19 +2011,6 @@ _LINK_INSERT_SQL = (
     "INSERT INTO staff_payout_obligation_links "
     "(payout_event_id,obligation_identity,allocated_amount_ntd,"
     "allocation_ordinal) VALUES (%s,%s,%s,%s)"
-)
-_PROJECTION_UPSERT_SQL = (
-    "INSERT INTO staff_payable_projections "
-    "(obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,"
-    "balance_ntd,status,aggregate_version,current_event_id) "
-    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
-    "ON DUPLICATE KEY UPDATE "
-    "staff_id=VALUES(staff_id),"
-    "obligation_amount_ntd=VALUES(obligation_amount_ntd),"
-    "net_paid_ntd=VALUES(net_paid_ntd),"
-    "balance_ntd=VALUES(balance_ntd),status=VALUES(status),"
-    "aggregate_version=VALUES(aggregate_version),"
-    "current_event_id=VALUES(current_event_id)"
 )
 _OUTBOX_INSERT_SQL = (
     "INSERT INTO staff_payables_outbox "

@@ -86,8 +86,8 @@ _HISTORICAL_ROSTER = """
           WHERE sa.case_no=o.case_no AND a.status IN ('planned','active','completed')
       ))
 """
-_MISSING_HISTORICAL_PAYROLL = f"""
-    ({_HISTORICAL_ROSTER} AND EXISTS (
+_MISSING_FORMAL_PAYROLL = f"""
+    (o.status IN ('服務中','訂單完成','歷史訂單－服務完成','歷史訂單－帳務完成') AND EXISTS (
         SELECT 1 FROM scheduling_aggregates sa
         JOIN case_staff_assignments a ON a.generation_id=sa.effective_generation_id AND a.case_no=sa.case_no
         JOIN staff_schedule d ON d.assignment_id=a.id AND d.generation_id=a.generation_id
@@ -102,7 +102,7 @@ _CANDIDATE = f"""
 (
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
     OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
-    OR {_MISSING_HISTORICAL_PAYROLL}
+    OR {_MISSING_FORMAL_PAYROLL}
     OR {_MISSING_ADVANCE}
     OR {_STALE_FUNDING}
     OR (
@@ -197,7 +197,7 @@ class MySqlOpenAccountingRefreshRepository:
                 cursor.execute(
                     f"SELECT {_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
                     f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical,"
-                    f"{_LAST_SCHEME} AS saved_scheme "
+                    f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
@@ -219,7 +219,7 @@ class MySqlOpenAccountingRefreshRepository:
                 staff_review: list[str] = []
                 # Coverage can settle the receivable without repricing its principal.
                 # A formal historical roster still has its independent payroll work.
-                if formal_historical or ((facts["client_open"] or facts["staff_open"]) and not (
+                if formal_historical or facts.get("missing_formal_payroll") or ((facts["client_open"] or facts["staff_open"]) and not (
                     coverage_eligible and subsidy_coverage_is_ready(self.connection, case_no=case_no)
                 )):
                     recomputed = MySqlUnsettledAccountingAdjustment(self.connection).refresh_in_transaction(
