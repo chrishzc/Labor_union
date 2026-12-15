@@ -118,7 +118,7 @@ def drive_session_path(location):
     return f"{url.path}?{url.query}"
 
 
-def upload_drive(archive, drive_id, folder_id, name, token, connect):
+def upload_drive(archive, drive_id, folder_id, name, token, connect=http.client.HTTPSConnection):
     require(is_drive_id(drive_id) and is_drive_id(folder_id), "invalid Shared Drive or folder ID")
     endpoint = DRIVE_UPLOAD + "?" + urlencode({
         "uploadType": "resumable", "supportsAllDrives": "true",
@@ -244,6 +244,12 @@ def fetch_media(bucket, name, generation, size, digest, token, target, connect):
     stream_download(HOST, endpoint, "GCS", size, digest, token, target, connect)
 
 
+def fetch_drive_media(file_id, size, digest, token, target, connect):
+    require(is_drive_id(file_id), "invalid Drive file ID")
+    endpoint = f"/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
+    stream_download(DRIVE_HOST, endpoint, "Drive", size, digest, token, target, connect)
+
+
 def stream_download(host, endpoint, label, size, digest, token, target, connect):
     connection = connect(host, 443, timeout=120)
     try:
@@ -296,8 +302,7 @@ def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection, drive=N
         if drive is None:
             fetch_media(args.bucket, name, generation, size, digest, token, snapshot, connect)
         else:
-            endpoint = f"/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
-            stream_download(DRIVE_HOST, endpoint, "Drive", size, digest, token, snapshot, connect)
+            fetch_drive_media(file_id, size, digest, token, snapshot, connect)
         try:
             backend["verify"](snapshot, key)
         except Exception:

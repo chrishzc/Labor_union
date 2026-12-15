@@ -58,7 +58,7 @@ def sa():
                                rsa.generate_private_key(public_exponent=65537, key_size=2048))
 
 
-@pytest.mark.parametrize("purpose", ["restore", "upload"])
+@pytest.mark.parametrize("purpose", ["restore", "upload", "drive_upload"])
 def test_rs256_and_fixed_endpoint(sa, purpose):
     req = []
     connect = connector(200, b'{"token_type":"Bearer","expires_in":3599,"access_token":"mock-token"}', req)
@@ -69,6 +69,8 @@ def test_rs256_and_fixed_endpoint(sa, purpose):
     assert json.loads(decode(h)) == {"alg": "RS256", "typ": "JWT", "kid": "keyid"}
     claims = json.loads(decode(c))
     assert claims == {"iss": sa.email, "iat": 42, "exp": 342, "aud": auth.TOKEN_URL, "scope": auth.SCOPES[purpose]}
+    if purpose == "drive_upload":
+        assert claims["scope"] == "https://www.googleapis.com/auth/drive.file"
     sa.key.public_key().verify(decode(sig), (h + "." + c).encode(), padding.PKCS1v15(), hashes.SHA256())
 
 

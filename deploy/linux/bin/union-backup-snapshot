@@ -30,6 +30,7 @@ RETENTION = Path("/etc/union/backup-retention")
 KEY = Path("/etc/union/secrets/backup.key")
 REMOTE = Path("/etc/union/backup-remote.json")
 SA = KEY.with_name("gcs-backup-sa.json")
+DRIVE_SA = KEY.with_name("gdrive-backup-sa.json")
 REDIS_KEY = KEY.with_name("reg-backup-redis-pass")
 RDB = Path("/var/lib/redis-registration/dump.rdb")
 STORAGE = Path("/var/lib/union/storage")
@@ -117,13 +118,17 @@ class Native:
             client.ping()
             client.lastsave()
             client.info("persistence")
-        remote_exists, account_exists = (os.path.lexists(p) for p in (REMOTE, SA))
-        if remote_exists != account_exists:
-            raise RuntimeError("remote configuration and dedicated upload account are both required")
-        if remote_exists:
-            self.destination = self.remote["remote_settings"](REMOTE, None, None, self.local)
-            self.account = load_service_account(SA)
-        return remote_exists
+        present = {path for path in (SA, DRIVE_SA) if os.path.lexists(path)}
+        if not os.path.lexists(REMOTE):
+            if present:
+                raise RuntimeError("remote configuration required with an upload account")
+            return False
+        self.provider, self.destination = self.remote["remote_destination"](REMOTE, None, None, self.local)
+        credential = DRIVE_SA if self.provider == "gdrive" else SA
+        if present != {credential}:
+            raise RuntimeError("remote configuration requires exactly one upload account for its provider")
+        self.account = load_service_account(credential)
+        return True
 
     @contextmanager
     def quiesce_writers(self):
@@ -230,9 +235,12 @@ class Native:
         return archive
 
     def upload_verified(self, archive):
+        # Reuse the provider's create-only upload and receipt checks. The token
+        # must not be exported in argv or retained after the call.
+        if self.provider == "gdrive":
+            return self.remote["upload_drive"](archive, *self.destination, archive.name,
+                access_token(self.account, purpose="drive_upload"))
         bucket, prefix = self.destination
-        # Reuse the existing create-only upload and certificate/receipt checks.
-        # The token must not be exported in argv or retained after the call.
         return self.remote["upload"](archive, bucket, f"{prefix}/{archive.name}",
                                      access_token(self.account, purpose="upload"))
 
@@ -339,7 +347,7 @@ def cli(argv=None):
                         native.validate_configuration()
                         retention(native)
                     except Exception:
-                        print("Backup timer not enabled: check root 0600 backup.key, storage, dedicated native registration-backup Redis ACL, and paired GCS configuration.", file=sys.stderr)
+                        print("Backup timer not enabled: check root 0600 backup.key, storage, dedicated native registration-backup Redis ACL, and matching remote upload credentials.", file=sys.stderr)
                         return 1
                     systemctl("enable", "--now", TIMER)
                 elif args.command == "off":

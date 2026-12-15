@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -103,6 +104,30 @@ class BackupTests(unittest.TestCase):
             snapshot(fake, self.root, self.stage, keep=1)
         self.assertEqual(fake.events, [])
         self.assertTrue(self.old.is_file())
+
+    def test_drive_receipt_is_verified_and_published_before_rotation(self):
+        class Drive(Fake):
+            def upload_verified(self, archive):
+                raw = archive.read_bytes()
+                return {"status": "verified_upload", "provider": "gdrive", "archive": archive.name,
+                        "drive_id": "shared-drive-0001", "folder_id": "backup-folder-001", "file_id": "drive-file-00001",
+                        "bytes": len(raw), "local_sha256": hashlib.sha256(raw).hexdigest(),
+                        "md5_hex": hashlib.md5(raw, usedforsecurity=False).hexdigest()}
+
+        class InvalidDrive(Drive):
+            def upload_verified(self, archive):
+                return {**super().upload_verified(archive), "md5_hex": "0" * 32}
+
+        with self.assertRaisesRegex(RuntimeError, "remote verification"):
+            snapshot(InvalidDrive(self.root), self.root, self.stage, keep=1)
+        self.assertTrue(self.old.is_file())
+        self.assertEqual(list((self.root / "receipts").iterdir()), [])
+        working = Drive(self.root)
+        archive = snapshot(working, self.root, self.stage, keep=1)
+        receipt = self.root / "receipts" / f"{archive.name}.receipt.json"
+        self.assertFalse(self.old.exists())
+        self.assertEqual(json.loads(receipt.read_bytes()), working.upload_verified(archive))
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
     def test_redis_same_second_fresh_inode_only(self):
         before = SaveState(False, True, 123, (1, 15))

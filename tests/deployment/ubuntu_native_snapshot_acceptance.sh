@@ -18,6 +18,7 @@ test -z "$(find /var/lib/union/backups -maxdepth 1 -name '*.backup' -print -quit
 test -z "$(find /var/lib/union/backup-staging -mindepth 1 -print -quit)"
 remote=/etc/union/backup-remote.json
 sa=/etc/union/secrets/gcs-backup-sa.json
+drive_sa=/etc/union/secrets/gdrive-backup-sa.json
 retention=/etc/union/backup-retention
 backups=/var/lib/union/backups
 dropin_dir=/run/systemd/system/union-backup.service.d
@@ -28,12 +29,13 @@ stage=source-local-backup
 deny4=0
 deny6=0
 test ! -e "$dropin"
+test ! -e "$drive_sa"
 test ! -e "$backups/receipts"
 cleanup() {
     if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
     if [[ $deny6 == 1 ]]; then ip6tables -D OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT; fi
     if [[ $deny4 == 1 ]]; then iptables -D OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT; fi
-    rm -f -- "$dropin" "$remote" "$sa" "$retention"
+    rm -f -- "$dropin" "$remote" "$sa" "$drive_sa" "$retention"
     rmdir "$dropin_dir" 2>/dev/null || true
     if [[ -n "$work" ]]; then rm -rf -- "$work"; fi
     # Empty/no receipts were prerequisites; all matching outputs belong to this test.
@@ -91,16 +93,16 @@ iptables -C OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT
 ip6tables -C OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT
 work=$(mktemp -d /run/union-ci-gcs.XXXXXX)
 cp /etc/hosts "$work/hosts"
-printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com\n' >> "$work/hosts"
+printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com www.googleapis.com\n' >> "$work/hosts"
 sed 's/^hosts:.*/hosts: files/' /etc/nsswitch.conf > "$work/nsswitch.conf"
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -batch \
     -subj '/CN=storage.googleapis.com' \
-    -addext 'subjectAltName=DNS:storage.googleapis.com,DNS:oauth2.googleapis.com' \
+    -addext 'subjectAltName=DNS:storage.googleapis.com,DNS:oauth2.googleapis.com,DNS:www.googleapis.com' \
     -keyout "$work/tls.key" -out "$work/tls.pem" >/dev/null 2>&1
 cat > "$work/loopback-probe.py" <<'PY'
 import socket
 
-for name in ("oauth2.googleapis.com", "storage.googleapis.com"):
+for name in ("oauth2.googleapis.com", "storage.googleapis.com", "www.googleapis.com"):
     if {entry[4][0] for entry in socket.getaddrinfo(name, 443)} != {"127.0.0.1"}:
         raise SystemExit("provider endpoint is not restricted to loopback")
 PY
@@ -172,3 +174,34 @@ assert parsed == (archive.name, f"fixture/{archive.name}", "51", archive.stat().
 assert parsed[1:] == (received["name"], received["generation"], int(received["size"]), received["sha256"])
 PY
 printf '%s\n' 'Native backup HTTPS: signed OAuth, create-only checksum, same-parser pinned receipt, and failure-safe retention passed.'
+stage=source-drive-verified-upload
+mv -- "$sa" "$drive_sa"
+printf '%s\n' '{"provider":"gdrive","drive_id":"snapshot_fixture_drive","folder_id":"snapshot_fixture_folder"}' > "$remote"
+touch "$work/drive-mode"
+"$ctl" backup run
+test "$(writer_status)" = "$prior"
+test ! -e "$work/invalid-request"
+printf '%s\n' oauth upload-rejected oauth upload-verified drive-oauth drive-session drive-verified | cmp - "$work/requests"
+mapfile -t drive_archives < <(find "$backups" -maxdepth 1 -type f -name '*.backup' -print)
+test "${#drive_archives[@]}" = 1
+test "${drive_archives[0]}" != "${archives[0]}"
+"$driver" - "$work" "${drive_archives[0]}" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import stat
+import sys
+
+work, archive = map(Path, sys.argv[1:])
+uploaded = json.loads((work / "drive-received.json").read_text())
+receipt = archive.parent / "receipts" / (archive.name + ".receipt.json")
+assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
+uploader = runpy.run_path("/opt/union/current/deploy/linux/bin/union-backup-upload")
+parsed = uploader["verified_drive_receipt"](uploader["load_backup"](), receipt, uploaded["driveId"], uploaded["parents"][0])
+with archive.open("rb") as stream:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+assert parsed == (archive.name, uploaded["id"], archive.stat().st_size, digest)
+assert uploaded["sha256"] == digest
+PY
+printf '%s\n' 'Native Workspace backup HTTPS: signed OAuth, resumable upload, Drive receipt and local rotation passed.'

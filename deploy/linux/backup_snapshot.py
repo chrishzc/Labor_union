@@ -12,6 +12,7 @@ import tempfile
 from typing import Protocol
 
 ARCHIVE_NAME = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup\Z")
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}\Z")
 
 
 class SnapshotFailure(RuntimeError):
@@ -61,19 +62,31 @@ def sync_directory(path: Path) -> None:
 
 def publish_receipt(folder: Path, archive: Path, receipt: dict) -> None:
     private_directory(folder)
+    is_drive = receipt.get("provider") == "gdrive"
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         size = os.fstat(stream.fileno()).st_size
-    name = receipt.get("object")
-    generation = receipt.get("generation")
-    if (receipt.get("status") != "verified_upload" or not isinstance(name, str) or name.rsplit("/", 1)[-1] != archive.name
-            or not isinstance(receipt.get("bucket"), str) or not receipt["bucket"]
-            or not isinstance(generation, str) or len(generation) > 20 or not generation.isascii()
-            or not generation.isdecimal() or generation.startswith("0")
-            or type(receipt.get("bytes")) is not int or receipt["bytes"] != size
+        if is_drive:
+            stream.seek(0)
+            md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+    if (receipt.get("status") != "verified_upload" or type(receipt.get("bytes")) is not int or receipt["bytes"] != size
             or receipt.get("local_sha256") != digest):
         raise RuntimeError("verified upload receipt does not match archive")
-    record = {key: receipt[key] for key in ("status", "bucket", "object", "generation", "bytes", "local_sha256")}
+    if is_drive:
+        ids = ("drive_id", "folder_id", "file_id")
+        if (receipt.get("archive") != archive.name or receipt.get("md5_hex") != md5
+                or not all(isinstance(receipt.get(key), str) and DRIVE_ID.fullmatch(receipt[key]) for key in ids)):
+            raise RuntimeError("verified Drive upload receipt does not match archive")
+        fields = ("provider", *ids, "archive", "md5_hex")
+    else:
+        name, generation = receipt.get("object"), receipt.get("generation")
+        if (receipt.get("provider", "gcs") != "gcs"
+                or not isinstance(name, str) or name.rsplit("/", 1)[-1] != archive.name
+                or not isinstance(receipt.get("bucket"), str) or not receipt["bucket"]
+                or not isinstance(generation, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", generation)):
+            raise RuntimeError("verified GCS upload receipt does not match archive")
+        fields = ("bucket", "object", "generation")
+    record = {key: receipt[key] for key in ("status", *fields, "bytes", "local_sha256")}
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
         temporary = Path(stream.name)
         try:

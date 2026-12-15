@@ -15,18 +15,30 @@ BUCKET = "disposable-restore"
 OBJECT = "acceptance/" + ARCHIVE.name
 GENERATION = "314159"
 TOKEN = "fixture-short-lived-read-token"
+DRIVE_ID = "restore_fixture_drive"
+FOLDER_ID = "restore_fixture_folder"
+FILE_ID = "restore_fixture_backup_file"
 
 
 def write_inputs():
     with ARCHIVE.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
     receipt = {"status": "verified_upload", "bucket": BUCKET, "object": OBJECT,
                "generation": GENERATION, "bytes": ARCHIVE.stat().st_size, "local_sha256": digest}
+    drive_receipt = {"status": "verified_upload", "provider": "gdrive", "drive_id": DRIVE_ID,
+                     "folder_id": FOLDER_ID, "file_id": FILE_ID, "archive": ARCHIVE.name, "bytes": ARCHIVE.stat().st_size,
+                     "md5_hex": md5, "local_sha256": digest}
     for name, content in {
         "remote.json": {"bucket": BUCKET, "prefix": "acceptance"},
         "receipt.json": receipt,
         "wrong-generation.json": {**receipt, "generation": "271828"},
         "wrong-digest.json": {**receipt, "local_sha256": "0" * 64},
+        "drive-remote.json": {"provider": "gdrive", "drive_id": DRIVE_ID, "folder_id": FOLDER_ID},
+        "drive-receipt.json": drive_receipt,
+        "drive-wrong-file.json": {**drive_receipt, "file_id": "wrong_fixture_file"},
+        "drive-wrong-digest.json": {**drive_receipt, "local_sha256": "0" * 64},
         "read-sa.json": {"type": "service_account", "client_email": "restore@example.iam.gserviceaccount.com",
                          "private_key_id": "disposable_fixture", "token_uri": "https://oauth2.googleapis.com/token",
                          "private_key": (ROOT / "fixture-sa.pem").read_text()},
@@ -34,6 +46,9 @@ def write_inputs():
         path = ROOT / name
         path.write_text(json.dumps(content))
         path.chmod(0o600)
+    read_token = ROOT / "drive-read-token"
+    read_token.write_text(TOKEN + "\n")
+    read_token.chmod(0o600)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -65,14 +80,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if self.headers["Host"] != "storage.googleapis.com" or (
-                unquote(url.path) != f"/storage/v1/b/{BUCKET}/o/{OBJECT}"):
+        host = self.headers["Host"]
+        if host == "www.googleapis.com" and url.path == f"/drive/v3/files/{FILE_ID}":
+            query = {"alt": ["media"], "supportsAllDrives": ["true"]}
+        elif host == "storage.googleapis.com" and unquote(url.path) == f"/storage/v1/b/{BUCKET}/o/{OBJECT}":
+            query = {"alt": ["media"], "ifGenerationMatch": [GENERATION], "generation": [GENERATION]}
+        else:
             self.send_json(404, {})
             return
         if self.headers["Authorization"] != "Bearer " + TOKEN:
             self.send_json(403, {})
             return
-        query = {"alt": ["media"], "ifGenerationMatch": [GENERATION], "generation": [GENERATION]}
         if parse_qs(url.query) != query:
             self.send_json(412, {})
             return

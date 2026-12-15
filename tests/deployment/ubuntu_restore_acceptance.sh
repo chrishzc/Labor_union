@@ -97,11 +97,11 @@ sudo install -d -m 0700 /var/tmp/ci-gcs-restore
 gcs=/var/tmp/ci-gcs-restore
 # Dedicated synthetic keys and CA for the disposable second Ubuntu VM only.
 sudo sh -c 'umask 077; openssl genrsa -out "$1/fixture-sa.pem" 2048 2>/dev/null;
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=discardable-gcs-fixture       -addext "subjectAltName=DNS:oauth2.googleapis.com,DNS:storage.googleapis.com"       -keyout "$1/fixture-tls.pem" -out "$1/fixture.crt" >/dev/null 2>&1' sh "$gcs"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=discardable-gcs-fixture       -addext "subjectAltName=DNS:oauth2.googleapis.com,DNS:storage.googleapis.com,DNS:www.googleapis.com"       -keyout "$1/fixture-tls.pem" -out "$1/fixture.crt" >/dev/null 2>&1' sh "$gcs"
 sudo install -m 0644 "$gcs/fixture.crt" /usr/local/share/ca-certificates/ci-gcs-restore.crt
 sudo update-ca-certificates >/dev/null
-printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com\n' | sudo tee -a /etc/hosts >/dev/null
-for host in oauth2.googleapis.com storage.googleapis.com; do
+printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com www.googleapis.com\n' | sudo tee -a /etc/hosts >/dev/null
+for host in oauth2.googleapis.com storage.googleapis.com www.googleapis.com; do
   test "$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)" = 127.0.0.1
 done
 sudo python3 ubuntu_gcs_restore_fixture.py "$gcs" "$admitted_backup" prepare
@@ -138,8 +138,24 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
 fi
 grep -F 'backup authenticity, database receipt and Redis RDB gate' gcs-negative.log
 readonly_gate
-stage=target-confirmed-gcs-restore
-if ! sudo ./linux/install.sh "${gcs_args[@]}" --confirm-restore 'RESTORE union_db' \
+drive_args=(--restore --restore-receipt "$gcs/drive-receipt.json" --remote-config "$gcs/drive-remote.json"
+            --gdrive-read-token-file "$gcs/drive-read-token" "${args[@]:5}")
+stage=target-drive-zero-write-preview
+sudo ./linux/install.sh "${drive_args[@]}" | grep -F '"status": "gdrive_plan_only"'
+readonly_gate
+stage=target-drive-negative-id-digest
+for path in drive-wrong-file.json drive-wrong-digest.json; do
+  negative=("${drive_args[@]}")
+  negative[2]="$gcs/$path"
+  if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' \
+      --root-password-file ci-restore-source/synthetic-root-password > drive-negative.log 2>&1; then
+    echo 'Incorrect Drive file ID or digest admitted' >&2; exit 1
+  fi
+  grep -F 'backup authenticity, database receipt and Redis RDB gate' drive-negative.log
+  readonly_gate
+done
+stage=target-confirmed-drive-restore
+if ! sudo ./linux/install.sh "${drive_args[@]}" --confirm-restore 'RESTORE union_db' \
      --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'; then
   sudo python3 - <<'RESTORE_DIAGNOSTICS'
 from pathlib import Path
@@ -194,4 +210,4 @@ for unit in mysql.service redis-server@main.service redis-server@registration.se
 done
 sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py target ci-restore-source
 GUEST
-printf 'Fresh second Ubuntu VM recovered original authenticated data from an exact synthetic GCS generation and survived reboot.\n'
+printf 'Fresh second Ubuntu VM recovered original authenticated data from an exact synthetic Workspace Drive file and survived reboot.\n'

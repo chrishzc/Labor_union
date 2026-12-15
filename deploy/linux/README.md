@@ -52,6 +52,10 @@ sudo unionctl backup fetch <receipt.json> --remote-config /etc/union/backup-driv
 
 請把收據另存於可信位置，保留原檔案 ID、大小、SHA-256。取回要求原收據的共用硬碟及資料夾吻合；下載後驗證位元組、雜湊和 AES-GCM 內部清單，不覆寫本機檔案，不自動還原。如果雲端檔案被修改，會因位元組或雜湊不符而拒絕，不會改抓其他版本。這兩個 CLI 不會設定排程或換取 token。
 
+選用原生自動備份時，把相同的 Drive 目的地設定存於 `/etc/union/backup-remote.json`，將公司允許的獨立上傳服務帳號 JSON 放在 root 持有的 `0600` `/etc/union/secrets/gdrive-backup-sa.json`。這是 `backup run`／timer 內部的短效換 token 憑證，不是 `backup upload --token-file` 的輸入。授予專用共用硬碟的 Contributor，不做全網域委派；只要求 `drive.file` scope。共用硬碟政策或資料夾未放行時，先用手動 `sudo unionctl backup run` 驗證，不擴大 scope。設定與憑證需配對，不可與 GCS 上傳憑證同時存在。手動備份、GCS 相容性及本機保留原則不變：`sudo unionctl backup schedule set 02:30` 設時間，`sudo unionctl backup schedule on` 明確開啟，遠端失敗不清理舊本機備份、不刪雲端檔。
+
+在空的新主機上，原生安裝器 `--restore --restore-receipt <receipt.json> --remote-config <backup-drive.json> --gdrive-read-token-file <viewer-token-file>` 先列出唯讀計畫。另備妥下節的簽章發版、原金鑰與最高管理員私有密碼檔。只有輸入 `--confirm-restore 'RESTORE union_db'` 才下載指定 Drive 檔案，核對通過才進入同一套私有 MySQL 相容驗證與空機還原；不會自動套用到已有資料的主機。
+
 ### Google Cloud Storage（GCS）相容路徑
 
 - 可把 GCS 的非機密設定集中在操作員持有的 JSON，例如 `{"bucket":"union-backups","prefix":"union-encrypted"}`，避免上傳與取回使用不同目的地。遠端設定檔只接受這兩欄，不存憑證、不指定其他端點。

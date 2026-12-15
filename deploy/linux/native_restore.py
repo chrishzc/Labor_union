@@ -31,7 +31,8 @@ KEY_RE = re.compile(rb"[A-Za-z0-9_-]{43}")
 ROOT_MYSQL = ["mysql", "--no-defaults", "--protocol=socket", "--user=root", "--batch"]
 KEY_ARGS = ("backup_key_file", "totp_key_file", "receipt_hmac_key_file", "receipt_hmac_sha256")
 GCS_ARGS = ("restore_receipt", "remote_config", "gcs_read_sa_file", "gcs_read_token_file")
-ARGS = ("backup_file", "archive_sha256", *KEY_ARGS, *GCS_ARGS, "confirm_restore")
+REMOTE_ARGS = (*GCS_ARGS, "gdrive_read_token_file")
+ARGS = ("backup_file", "archive_sha256", *KEY_ARGS, *REMOTE_ARGS, "confirm_restore")
 RESTORE_WRITES = ("MySQL", "storage", "registration Redis", "native installation and services")
 
 
@@ -47,11 +48,12 @@ def require(safe, message):
 def add_restore_arguments(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--backup-file", type=Path, help="exact local encrypted backup")
-    source.add_argument("--restore-receipt", type=Path, help="trusted upload receipt for an exact GCS generation")
-    parser.add_argument("--remote-config", type=Path, help="GCS bucket and object prefix for receipt restore")
+    source.add_argument("--restore-receipt", type=Path, help="trusted upload receipt for an exact GCS generation or Drive file")
+    parser.add_argument("--remote-config", type=Path, help="GCS or Workspace Shared Drive destination for receipt restore")
     credential = parser.add_mutually_exclusive_group()
     credential.add_argument("--gcs-read-sa-file", type=Path, help="independent root-owned 0600 read-only GCS service account")
     credential.add_argument("--gcs-read-token-file", type=Path, help="root-owned 0600 short-lived read-only GCS access token")
+    credential.add_argument("--gdrive-read-token-file", type=Path, help="root-owned 0600 short-lived Shared Drive Viewer access token")
     parser.add_argument("--archive-sha256", help="archive SHA-256 from the trusted receipt")
     parser.add_argument("--backup-key-file", type=Path)
     parser.add_argument("--totp-key-file", type=Path, help="original offline native totp-key")
@@ -62,7 +64,7 @@ def add_restore_arguments(parser):
 
 
 def validate_restore_mode(args):
-    require(args.restore or not any(getattr(args, key) is not None for key in (*ARGS, "root_password_file")),
+    require(args.restore or not any(getattr(args, key, None) is not None for key in (*ARGS, "root_password_file")),
             "restore：復原專用參數不可作為安裝或設定選項。")
 
 
@@ -82,6 +84,23 @@ def gcs_plan(args, installer):
 def gcs_identity(plan):
     return {"bucket": plan.bucket, "object": plan.object_name, "generation": plan.generation,
             "bytes": plan.size, "sha256": plan.sha256}
+
+
+def drive_plan(args, installer):
+    from gcs_restore_stage import drive_plan as read_plan
+
+    uploader = runpy.run_path(str(installer.HERE / "bin/union-backup-upload"))
+    backend = uploader["load_backup"]()
+    try:
+        return read_plan(receipt=args.restore_receipt, remote_config=args.remote_config,
+                         token_path=args.gdrive_read_token_file, uploader=uploader, backend=backend)
+    except (ValueError, OSError, uploader["UploadError"], backend["Blocked"]):
+        raise RestoreBlocked("restore：無法核對共用雲端硬碟收據、遠端設定或唯讀憑證權限／格式。") from None
+
+
+def drive_identity(plan):
+    return {"provider": "gdrive", "drive_id": plan.drive_id, "folder_id": plan.folder_id,
+            "file_id": plan.file_id, "archive": plan.archive, "bytes": plan.size, "sha256": plan.sha256}
 
 
 def absent(path):
@@ -143,17 +162,22 @@ keypath, target, tools = map(Path, sys.argv[1:4])
 source = json.loads(sys.argv[4])
 module = runpy.run_path("deploy/linux/bin/union-backup")
 with ExitStack() as cleanup:
-    if "bucket" in source:
+    if "bucket" in source or source.get("provider") == "gdrive":
         # The tools below are from the invoking installer, not from the archive.
         sys.path.insert(0, str(tools))
-        from gcs_restore_stage import plan, staged_archive
+        from gcs_restore_stage import drive_plan, plan, staged_archive
         uploader = runpy.run_path(str(tools / "bin/union-backup-upload"))
-        remote = plan(receipt=Path(source["receipt"]), remote_config=Path(source["config"]),
-                      service_account_path=Path(source["sa"]) if source["sa"] else None,
-                      token_path=Path(source["token"]) if source["token"] else None,
-                      uploader=uploader, backend=module)
-        assert (remote.bucket, remote.object_name, remote.generation, remote.size, remote.sha256) == (
-            source["bucket"], source["object"], source["generation"], source["bytes"], source["sha256"])
+        remote_args = dict(receipt=Path(source["receipt"]), remote_config=Path(source["config"]),
+                           token_path=Path(source["token"]) if source["token"] else None,
+                           uploader=uploader, backend=module)
+        if source.get("provider") == "gdrive":
+            remote = drive_plan(**remote_args)
+            assert (remote.drive_id, remote.folder_id, remote.file_id, remote.archive, remote.size, remote.sha256) == (
+                source["drive_id"], source["folder_id"], source["file_id"], source["archive"], source["bytes"], source["sha256"])
+        else:
+            remote = plan(**remote_args, service_account_path=Path(source["sa"]) if source["sa"] else None)
+            assert (remote.bucket, remote.object_name, remote.generation, remote.size, remote.sha256) == (
+                source["bucket"], source["object"], source["generation"], source["bytes"], source["sha256"])
         # Authentication and internal manifest checks run in staged_restore below.
         pinned = cleanup.enter_context(staged_archive(remote, staging_root=target,
                                      backup_key_file=keypath, uploader=uploader, backend=module,
@@ -188,6 +212,9 @@ with ExitStack() as cleanup:
     py, env = runtime(package)
     if remote is None:
         source = {"backup": str(args.backup_file.absolute()), "sha256": args.archive_sha256}
+    elif getattr(args, "gdrive_read_token_file", None) is not None:
+        source = {**drive_identity(remote), "receipt": str(args.restore_receipt.absolute()),
+                  "config": str(args.remote_config.absolute()), "token": str(args.gdrive_read_token_file.absolute())}
     else:
         source = {**gcs_identity(remote), "receipt": str(args.restore_receipt.absolute()),
                   "config": str(args.remote_config.absolute()),
@@ -517,16 +544,18 @@ def restore(args, values, installer):
     remote = None
     if args.restore_receipt is not None:
         require(args.archive_sha256 is None and args.remote_config is not None,
-                "restore：GCS 來源需要遠端設定，SHA-256 必須來自收據，不接受 --archive-sha256。")
-        remote = gcs_plan(args, installer)
+                "restore：遠端來源需要遠端設定，SHA-256 必須來自收據，不接受 --archive-sha256。")
+        drive = getattr(args, "gdrive_read_token_file", None) is not None
+        remote = drive_plan(args, installer) if drive else gcs_plan(args, installer)
         if args.confirm_restore is None:
-            print(json.dumps({"status": "gcs_plan_only", "target": "union_db", "source": gcs_identity(remote),
+            print(json.dumps({"status": "gdrive_plan_only" if drive else "gcs_plan_only", "target": "union_db",
+                              "source": drive_identity(remote) if drive else gcs_identity(remote),
                               "writes": RESTORE_WRITES, "download_verified": False, "restored": False}))
             return
     else:
-        require(not any(getattr(args, key) is not None for key in GCS_ARGS)
+        require(not any(getattr(args, key, None) is not None for key in REMOTE_ARGS)
                 and args.backup_file is not None and args.archive_sha256 is not None,
-                "restore：指定本機備份與 SHA-256，或使用 GCS 收據與唯讀憑證。")
+                "restore：指定本機備份與 SHA-256，或使用遠端收據與對應唯讀憑證。")
     require(all(getattr(args, value) is not None for value in KEY_ARGS),
             "restore：需要原備份加密金鑰、原登入金鑰與回執金鑰／獨立指紋。")
     require(all(shutil.which(tool) for tool in ("redis-cli", "redis-check-rdb", "unshare", "mount")),

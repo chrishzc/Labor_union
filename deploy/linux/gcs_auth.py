@@ -22,6 +22,7 @@ TOKEN_URL = f"https://{TOKEN_HOST}{TOKEN_PATH}"
 SCOPES = {
     "upload": "https://www.googleapis.com/auth/devstorage.read_write",
     "restore": "https://www.googleapis.com/auth/devstorage.read_only",
+    "drive_upload": "https://www.googleapis.com/auth/drive.file",
 }
 _LIMIT = 65536
 

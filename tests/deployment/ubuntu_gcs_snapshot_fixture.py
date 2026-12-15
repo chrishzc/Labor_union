@@ -15,6 +15,12 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 TOKEN_HOST = "oauth2.googleapis.com"
 STORAGE_HOST = "storage.googleapis.com"
+DRIVE_HOST = "www.googleapis.com"
+DRIVE_ID = "snapshot_fixture_drive"
+FOLDER_ID = "snapshot_fixture_folder"
+FILE_ID = "snapshot_fixture_uploaded_file"
+DRIVE_UPLOAD = "/upload/drive/v3/files"
+DRIVE_SESSION = DRIVE_UPLOAD + "?uploadType=resumable&upload_id=disposable-fixture"
 EMAIL = "upload@union-test.invalid"
 KEY_ID = "synthetic-ubuntu-acceptance"
 BEARER = "fixture-write-token"
@@ -65,7 +71,33 @@ def serve(work, address=("127.0.0.1", 443)):
                 # Never dump authorization, request contents, or exception details.
                 (work / "invalid-request").touch()
                 status, payload = 400, {"error": "invalid synthetic request"}
-            self.reply(status, payload)
+            if status is not None:
+                self.reply(status, payload)
+
+        def do_PUT(self):
+            try:
+                assert self.headers["Host"] == DRIVE_HOST and self.path == DRIVE_SESSION
+                assert self.headers["Authorization"] == f"Bearer {BEARER}"
+                assert self.headers["Content-Type"] == "application/octet-stream"
+                request = json.loads((work / "drive-session.json").read_text())
+                remaining = int(self.headers["Content-Length"])
+                assert remaining == request["length"]
+                md5, digest = hashlib.md5(usedforsecurity=False), hashlib.sha256()
+                while remaining:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    assert chunk
+                    md5.update(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                metadata = {"id": FILE_ID, "name": request["name"], "driveId": DRIVE_ID,
+                            "parents": [FOLDER_ID], "size": str(request["length"]), "md5Checksum": md5.hexdigest()}
+                with (work / "drive-received.json").open("x") as target:
+                    json.dump({**metadata, "sha256": digest.hexdigest()}, target)
+                self.record("drive-verified")
+                self.reply(201, metadata)
+            except Exception:
+                (work / "invalid-request").touch()
+                self.reply(400, {})
 
         def dispatch(self):
             host = self.headers["Host"]
@@ -85,11 +117,34 @@ def serve(work, address=("127.0.0.1", 443)):
                 claims = json.loads(decode(body))
                 assert set(claims) == {"iss", "scope", "aud", "iat", "exp"}
                 assert claims["iss"] == EMAIL
-                assert claims["scope"] == "https://www.googleapis.com/auth/devstorage.read_write"
+                drive = (work / "drive-mode").exists()
+                assert claims["scope"] == ("https://www.googleapis.com/auth/drive.file" if drive
+                                           else "https://www.googleapis.com/auth/devstorage.read_write")
                 assert claims["aud"] == f"https://{TOKEN_HOST}/token"
                 assert abs(time.time() - claims["iat"]) < 60 and claims["exp"] - claims["iat"] == 300
-                self.record("oauth")
+                self.record("drive-oauth" if drive else "oauth")
                 return 200, {"access_token": BEARER, "token_type": "Bearer", "expires_in": 3600}
+            if host == DRIVE_HOST:
+                assert parts.path == DRIVE_UPLOAD
+                assert parse_qs(parts.query, strict_parsing=True) == {"uploadType": ["resumable"],
+                    "supportsAllDrives": ["true"], "fields": ["id,name,driveId,parents,size,md5Checksum"]}
+                assert self.headers["Authorization"] == f"Bearer {BEARER}"
+                assert self.headers["Content-Type"] == "application/json; charset=UTF-8"
+                assert self.headers["X-Upload-Content-Type"] == "application/octet-stream"
+                assert length <= 1024
+                data = json.loads(self.rfile.read(length))
+                assert re.fullmatch(r"union-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.backup", data["name"])
+                assert data == {"name": data["name"], "parents": [FOLDER_ID]}
+                size = int(self.headers["X-Upload-Content-Length"])
+                assert 0 < size <= 256 * 1024 * 1024
+                with (work / "drive-session.json").open("x") as session:
+                    json.dump({"name": data["name"], "length": size}, session)
+                self.record("drive-session")
+                self.send_response(200)
+                self.send_header("Location", f"https://{DRIVE_HOST}{DRIVE_SESSION}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None, None
             assert host == STORAGE_HOST
             assert parts.path == "/upload/storage/v1/b/fixture-backups/o"
             assert self.headers["Authorization"] == f"Bearer {BEARER}"

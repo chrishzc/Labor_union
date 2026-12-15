@@ -121,7 +121,8 @@ def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_pat
         assert record.exists()
 
 
-def test_remote_upload_passes_token_only_in_memory_and_pins_approved_prefix(monkeypatch):
+@pytest.mark.parametrize("provider", ["gcs", "gdrive"])
+def test_remote_upload_passes_token_only_in_memory_and_pins_approved_destination(monkeypatch, provider):
     entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
     function = entry["Native"].upload_verified
     credentials = object()
@@ -129,7 +130,7 @@ def test_remote_upload_passes_token_only_in_memory_and_pins_approved_prefix(monk
     seen = []
 
     def access_token(account, purpose):
-        assert account is credentials and purpose == "upload"
+        assert account is credentials and purpose == ("upload" if provider == "gcs" else "drive_upload")
         return token
 
     def upload(archive, bucket, name, credential):
@@ -137,12 +138,54 @@ def test_remote_upload_passes_token_only_in_memory_and_pins_approved_prefix(monk
         seen.append((archive, bucket, name))
         return {"status": "verified_upload"}
 
+    def upload_drive(archive, drive, folder, name, credential):
+        assert credential == token
+        seen.append((archive, drive, folder, name))
+        return {"status": "verified_upload", "provider": "gdrive"}
+
     monkeypatch.setitem(function.__globals__, "access_token", access_token)
-    ports = SimpleNamespace(destination=("fixture-bucket", "prefix/subdir"), account=credentials,
-                            remote={"upload": upload})
+    destination = ("fixture-bucket", "prefix/subdir") if provider == "gcs" else ("fixture_drive1", "fixture_folder1")
+    ports = SimpleNamespace(provider=provider, destination=destination, account=credentials,
+                            remote={"upload": upload, "upload_drive": upload_drive})
     path = Path("/synthetic/union-20261215T023000Z-000000000001.backup")
-    assert function(ports, path) == {"status": "verified_upload"}
-    assert seen == [(path, "fixture-bucket", f"prefix/subdir/{path.name}")]
+    if provider == "gcs":
+        assert function(ports, path) == {"status": "verified_upload"}
+        assert seen == [(path, "fixture-bucket", f"prefix/subdir/{path.name}")]
+    else:
+        assert function(ports, path) == {"status": "verified_upload", "provider": "gdrive"}
+        assert seen == [(path, *destination, path.name)]
+
+
+@pytest.mark.parametrize(("config_type", "accounts", "result"), [
+    (None, (), False), (None, ("gdrive",), None), ("gdrive", (), None),
+    ("gdrive", ("gcs",), None), ("gdrive", ("gdrive", "gcs"), None),
+    ("gdrive", ("gdrive",), True), ("gcs", ("gcs",), True),
+])
+def test_timer_configuration_requires_only_the_matching_provider_identity(tmp_path, monkeypatch, config_type, accounts, result):
+    from contextlib import nullcontext
+
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    validate = entry["Native"].validate_configuration
+    runtime = validate.__globals__
+    calls = []
+    paths = {"REMOTE": tmp_path / "remote.json", "SA": tmp_path / "gcs", "DRIVE_SA": tmp_path / "gdrive"}
+    for name, path in paths.items():
+        monkeypatch.setitem(runtime, name, path)
+    if config_type:
+        paths["REMOTE"].touch()
+    for account in accounts:
+        (tmp_path / account).touch()
+    monkeypatch.setitem(runtime, "load_service_account", lambda path: calls.append(path.name) or object())
+    redis = SimpleNamespace(ping=lambda: None, lastsave=lambda: None, info=lambda *_: None)
+    native = SimpleNamespace(private=lambda p: b"key", redis=lambda: nullcontext(redis),
+                             local={"read_key": lambda p: b"key", "checked_path": lambda p, **k: p},
+                             remote={"remote_destination": lambda *args: (config_type, ("dest-12345", "folder-12345"))})
+    if result is None:
+        with pytest.raises(RuntimeError, match="configuration"):
+            validate(native)
+    else:
+        assert validate(native) is result
+    assert calls == ([config_type] if result is True else [])
 
 
 @pytest.mark.parametrize(("arguments", "expected"), [
