@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - deploy/linux/**
+      - scripts/build_react_admin_artifact.py
+      - tests/test_react_admin_artifact_build.py
+      - tests/test_react_admin_artifact_rollback.py
       - docker-compose.yml
       - tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_docker_compose_local_security.py
       - .github/workflows/release-linux.yml
@@ -55,6 +58,14 @@ jobs:
         with:
           node-version: "24"
       - uses: astral-sh/setup-uv@v7
+      - name: Resolve effective release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG_REF" && "$PUBLISH" != true ]]; then RELEASE_VERSION="${TAG_REF#v}"; fi
+          [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$PUBLISH" == true ]]; then [[ "$TAG_REF" == "v$RELEASE_VERSION" ]]; fi
+          printf 'RELEASE_VERSION=%s\n' "$RELEASE_VERSION" >> "$GITHUB_ENV"
       - name: Prepare slim runtime with managed Python
         shell: bash
         run: |
@@ -66,7 +77,7 @@ jobs:
           printf 'PYTHON_BIN=%s\nPYTHON_RUNTIME=%s\n' "$portable" "$runtime" >> "$GITHUB_ENV"
           grep -Ev '^(chromadb|playwright|pytest|pyyaml|schemathesis)==' requirements.txt > "$RUNNER_TEMP/union-linux-pins.txt"
           uv pip install --python "$portable" --target "$RUNNER_TEMP/union-vendor" -r "$RUNNER_TEMP/union-linux-pins.txt"
-          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-test-deps" --constraint requirements.txt pytest pyyaml
+          uv pip install --python "$portable" --target "$RUNNER_TEMP/union-test-deps" --constraint requirements.txt pytest pyyaml 'httpx==0.28.1'
       - name: Build checked React artifact
         shell: bash
         env:
@@ -77,7 +88,8 @@ jobs:
           revision="$("$PYTHON_BIN" -c 'import json; print(json.load(open("config/react_admin_api_compatibility.registry.json"))["active_revision"])')"
           export PYTHONPATH="$RUNNER_TEMP/union-vendor"
           "$PYTHON_BIN" -m scripts.build_react_admin_artifact --build --output "$RUNNER_TEMP/union-frontend" \
-            --source-ref "$GITHUB_SHA" --api-compatibility-revision "$revision"
+            --source-ref "$GITHUB_SHA" --api-compatibility-revision "$revision" \
+            --linux-release-version "$RELEASE_VERSION"
       - name: Run Linux release and installer contracts
         shell: bash
         run: |
@@ -85,6 +97,7 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/union-vendor:$RUNNER_TEMP/union-test-deps"
           bash -n deploy/linux/install.sh
           "$PYTHON_BIN" -m pytest -vv \
+            tests/test_react_admin_artifact_build.py tests/test_react_admin_artifact_rollback.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_docker_compose_local_security.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_ubuntu_runtime.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_package.py \
@@ -99,7 +112,6 @@ jobs:
           TRUST_KEY: ${{ vars.UNION_LINUX_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          if [[ -n "$TAG_REF" && "$PUBLISH" != true ]]; then RELEASE_VERSION="${TAG_REF#v}"; fi
           keydir="$(mktemp -d "$RUNNER_TEMP/union-keys.XXXXXX")"
           trap 'rm -f -- "$keydir/private.pem" "$keydir/public.pem"; rmdir -- "$keydir"' EXIT
           umask 077

@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 UI_ROOT = PROJECT_ROOT / "ui_react"
 DEFAULT_DIST = UI_ROOT / "dist"
 VITE_MANIFEST_RELATIVE_PATH = ".vite/manifest.json"
+_LINUX_RELEASE_VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 _ALLOWED_VITE_BUILD_ENV_KEYS = frozenset(
     {"VITE_PUBLIC_PATH_PREFIX", "VITE_ACCESS_CONTROL_PROFILE"}
 )
@@ -46,6 +48,7 @@ def build_artifact(
     *,
     source: Path = DEFAULT_DIST,
     source_ref: str | None = None,
+    linux_release_version: str | None = None,
     api_compatibility_revision: str | None = None,
     run_frontend_build: bool = False,
     production: bool = False,
@@ -54,6 +57,11 @@ def build_artifact(
     output_path = output.resolve(strict=False)
     if output_path.exists():
         raise ReactAdminArtifactError("react admin artifact output already exists")
+    if linux_release_version is not None and (
+        not isinstance(linux_release_version, str)
+        or not _LINUX_RELEASE_VERSION.fullmatch(linux_release_version)
+    ):
+        raise ReactAdminArtifactError("Linux release version must be canonical x.y.z")
     if run_frontend_build:
         with tempfile.TemporaryDirectory(prefix="react-admin-frontend-build-") as directory:
             generated_source = Path(directory)
@@ -62,6 +70,7 @@ def build_artifact(
                 output,
                 source=generated_source,
                 source_ref=source_ref,
+                linux_release_version=linux_release_version,
                 api_compatibility_revision=api_compatibility_revision,
                 production=production,
                 compatibility_registry=compatibility_registry,
@@ -108,10 +117,18 @@ def build_artifact(
         immutable_assets = _extract_immutable_assets(
             source_root, {str(row["path"]) for row in inventory}
         )
-        content_identity = _digest_bytes(_canonical_json(inventory))[:16]
+        content_digest = _digest_bytes(_canonical_json(inventory))
+        artifact_version = f"react-admin-{content_digest[:16]}"
+        if linux_release_version is not None:
+            release_digest = _digest_bytes(_canonical_json({
+                "release_version": linux_release_version,
+                "content_digest": content_digest,
+            }))
+            artifact_version = f"react-admin-linux-{release_digest}"
+        artifact_version = validate_closed_identity(artifact_version, "artifact version")
         manifest: dict[str, object] = {
             "contract": "react-admin-artifact/v1",
-            "artifact_version": f"react-admin-{content_identity}",
+            "artifact_version": artifact_version,
             "source_ref": source_identity,
             "build_tools": _build_tool_versions(),
             "api_compatibility_revision": api_revision,
@@ -299,6 +316,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--artifact", type=Path)
     parser.add_argument("--source", type=Path, default=DEFAULT_DIST)
     parser.add_argument("--source-ref")
+    parser.add_argument("--linux-release-version", help="stable Linux release version (x.y.z)")
     parser.add_argument("--api-compatibility-revision")
     parser.add_argument("--skip-frontend-build", action="store_true")
     return parser
@@ -314,12 +332,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.output,
                 source=arguments.source,
                 source_ref=arguments.source_ref,
+                linux_release_version=arguments.linux_release_version,
                 api_compatibility_revision=arguments.api_compatibility_revision,
                 run_frontend_build=not arguments.skip_frontend_build,
                 production=True,
             )
         else:
-            if arguments.artifact is None or arguments.output is not None:
+            if (
+                arguments.artifact is None
+                or arguments.output is not None
+                or arguments.linux_release_version is not None
+            ):
                 raise ReactAdminArtifactError("--check requires only --artifact")
             result = validate_react_admin_artifact(
                 arguments.artifact, workspace_root=PROJECT_ROOT
