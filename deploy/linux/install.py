@@ -392,14 +392,24 @@ def probe_core() -> None:
         registration_redis.probe(6380, registration_redis.ADMIN, admin)
     except registration_redis.RedisReadinessError as exc:
         raise InstallBlocked(f"readiness：{exc}。") from None
-    try:
-        with socket.create_connection(("127.0.0.1", 8081), timeout=2):
-            pass
-    except OSError:
-        raise InstallBlocked("readiness：本機登記驗證器未就緒。") from None
-    for target, address in (("主站健康端點", "http://127.0.0.1:8000/health"),
-                            ("登記服務健康端點", "http://127.0.0.1:8080/health"),
-                            ("管理入口", "http://127.0.0.1:8000/admin/")):
+    probe_writer_endpoints(CORE_UNITS)
+
+
+def probe_writer_endpoints(active) -> None:
+    """Check local endpoints only for the set of services expected to run."""
+    if "union-reg-verifier.service" in active:
+        try:
+            with socket.create_connection(("127.0.0.1", 8081), timeout=2):
+                pass
+        except OSError:
+            raise InstallBlocked("readiness：本機登記驗證器未就緒。") from None
+    for unit, target, address in (
+        ("union-app.service", "主站健康端點", "http://127.0.0.1:8000/health"),
+        ("union-reg-intake.service", "登記服務健康端點", "http://127.0.0.1:8080/health"),
+        ("union-app.service", "管理入口", "http://127.0.0.1:8000/admin/"),
+    ):
+        if unit not in active:
+            continue
         try:
             with HTTP.open(address, timeout=2) as response:
                 if response.status != 200:

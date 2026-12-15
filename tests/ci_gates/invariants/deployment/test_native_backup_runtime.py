@@ -54,6 +54,11 @@ def test_capture_restores_only_previously_active_managed_writers(tmp_path, monke
 
     monkeypatch.setitem(runtime, "WORK", tmp_path)
     monkeypatch.setitem(runtime, "systemctl", systemctl)
+    def verify_ready(active):
+        assert set(active) == running == previously_running
+        assert (tmp_path / "previously-active.json").exists()
+
+    monkeypatch.setitem(runtime, "wait_for_writer_health", verify_ready)
     port = SimpleNamespace(mysql=SimpleNamespace(connect=Connection))
 
     def do_capture():
@@ -76,6 +81,44 @@ def test_capture_restores_only_previously_active_managed_writers(tmp_path, monke
         assert statements[-2:] == ["UNLOCK TABLES", "close"]
     elif failure == "sql_lock":
         assert statements[-1] == "close"
+
+
+@pytest.mark.parametrize("becomes_healthy", [True, False])
+def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_path, becomes_healthy):
+    import json
+
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    import install
+
+    recovery = entry["resume_writers"]
+    runtime = recovery.__globals__
+    active = ["union-app.service"]
+    record = tmp_path / "previously-active.json"
+    record.write_text(json.dumps(active))
+    calls = []
+    now = [0.0]
+
+    def probe(units):
+        assert units == active
+        assert record.exists()
+        calls.append(now[0])
+        if not becomes_healthy or len(calls) == 1:
+            raise install.InstallBlocked("synthetic HTTP listener not ready")
+
+    monkeypatch.setitem(runtime, "WORK", tmp_path)
+    monkeypatch.setitem(runtime, "systemctl", lambda *_, **__: "active")
+    monkeypatch.setitem(runtime, "time", SimpleNamespace(monotonic=lambda: now[0],
+                         sleep=lambda second: now.__setitem__(0, now[0] + second)))
+    monkeypatch.setattr(install, "probe_writer_endpoints", probe)
+    if becomes_healthy:
+        recovery()
+        assert calls == [0, 1]
+        assert not record.exists()
+    else:
+        with pytest.raises(RuntimeError, match="health check did not pass"):
+            recovery()
+        assert calls[-1] == 30
+        assert record.exists()
 
 
 def test_remote_upload_passes_token_only_in_memory_and_pins_approved_prefix(monkeypatch):

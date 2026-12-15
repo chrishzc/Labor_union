@@ -246,6 +246,23 @@ def retention(native):
     return int(raw)
 
 
+def wait_for_writer_health(active):
+    from install import InstallBlocked, probe_writer_endpoints
+
+    # Type=simple can be active before the HTTP socket exists. Treat this as
+    # recovery-in-progress; never rotate or report success before readiness.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            probe_writer_endpoints(active)
+            return
+        except (InstallBlocked, OSError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("restarted writer health check did not pass") from None
+            time.sleep(min(1, remaining))
+
+
 def resume_writers():
     record = WORK / "previously-active.json"
     if not record.exists():
@@ -260,6 +277,7 @@ def resume_writers():
         systemctl("start", *ordered)
         if any(systemctl("is-active", unit, ok=(0, 3)) != "active" for unit in active):
             raise RuntimeError("writer restart failed")
+        wait_for_writer_health(active)
     record.unlink()
 
 
