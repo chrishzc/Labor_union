@@ -85,6 +85,12 @@ case "$action" in
   rollback) [[ $# -eq 0 ]]; delegate update rollback ;;
   backup)
     if [[ "${1:-}" == upload ]]; then shift; delegate backup-upload "$@"; fi
+    if [[ "${1:-}" == fetch ]]; then
+      shift
+      [[ $# -ge 1 ]] || { echo "用法：unionctl backup fetch <upload-receipt> [options]" >&2; exit 2; }
+      receipt="$1"; shift
+      delegate backup-upload --fetch-receipt "$receipt" "$@"
+    fi
     if [[ $# -eq 0 ]]; then delegate backup list; else delegate backup "$@"; fi ;;
   schedule)
     case "${1:-status}" in
