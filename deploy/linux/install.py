@@ -21,6 +21,7 @@ from urllib.request import ProxyHandler, build_opener
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cloudflare  # noqa: E402
 import registration_redis  # noqa: E402
 CORE_UNITS = (
     "mysql.service", "redis-server@main.service", "redis-server@registration.service",
@@ -32,12 +33,14 @@ HOSTNAME = re.compile(
 )
 VERSION = re.compile(r"v?((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))")
 VALUE = re.compile(r"[A-Za-z0-9_.:/?=%@,+~-]*")
+SENSITIVE_EXTERNAL_VALUES = frozenset({"LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN", "GOOGLE_MAPS_ROUTES_API_KEY"})
 EXTERNAL_VALUES = {
     "ALLOWED_ORIGINS", "LINE_PUBLIC_BASE_URL", "LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN",
     "LINE_LIFF_ID", "LINE_LOGIN_CHANNEL_ID", "CLIENT_DEPOSIT_BANK_CODE", "GOOGLE_MAPS_ROUTES_API_KEY",
     "LINE_STAFF_SCHEDULE_LIFF_ID", "LINE_STAFF_ENTRY_LIFF_ID", "LINE_STAFF_APPLICATION_LIFF_ID",
 }
-PINNED_PACKAGES = ("mysql-server", "redis-server", "cloudflared")
+HOST_TOOLS = ("systemctl", "mysql", "mysqld", "redis-server", "getent", "useradd", "ss", "openssl")
+REQUIRED_PACKAGES = ("python3", "mysql-server", "redis-server", "iproute2", "openssl")
 HTTP = build_opener(ProxyHandler({}))
 DB_SQL = """
 SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
@@ -122,7 +125,7 @@ def origin(value: str) -> str:
 def external_config(values: dict[str, str]) -> dict[str, str]:
     if values.keys() - EXTERNAL_VALUES:
         raise InstallBlocked("configuration：匯入檔不得覆寫資料庫、本機綁定、認證或服務設定。")
-    values = values.copy()
+    values = {key: value for key, value in values.items() if value}
     if values.get("LINE_PUBLIC_BASE_URL"):
         values["LINE_PUBLIC_BASE_URL"] = origin(values["LINE_PUBLIC_BASE_URL"])
     if values.get("ALLOWED_ORIGINS"):
@@ -132,6 +135,22 @@ def external_config(values: dict[str, str]) -> dict[str, str]:
     if values.get("CLIENT_DEPOSIT_BANK_CODE") and not re.fullmatch(r"[0-9]{3}", values["CLIENT_DEPOSIT_BANK_CODE"]):
         raise InstallBlocked("configuration：銀行代碼須為三位數。")
     return values
+
+
+def print_config_plan(values: dict[str, str]) -> None:
+    print("設定預覽：管理認證及本機綁定由安裝器固定；所有匯入欄位皆選填。")
+    for key in sorted(EXTERNAL_VALUES):
+        value = values.get(key)
+        if value:
+            shown = "<已設定，已遮罩>" if key in SENSITIVE_EXTERNAL_VALUES else value
+        else:
+            shown = "<未設定>"
+        print(f"{key}={shown}")
+    if line_url := values.get("LINE_PUBLIC_BASE_URL"):
+        host = urlsplit(line_url).hostname
+        assert host
+        print(cloudflare.review_ingress(host), end="")
+    print("不會建立或啟用公開 Tunnel。")
 
 
 def secret(root: Path, name: str) -> str:
@@ -214,8 +233,9 @@ def prepare(root: Path, external: dict[str, str]) -> None:
         create_file(root, "opt/union/bin/" + name, (HERE / "bin" / name).read_bytes(), 0o755)
     if external.get("LINE_PUBLIC_BASE_URL"):
         host = urlsplit(external["LINE_PUBLIC_BASE_URL"]).hostname
-        template = (HERE / "configs/cloudflared.yml.tmpl").read_text()
-        create_file(root, "etc/union/cloudflared.yml.review", template.replace("@LINE_HOST@", host).encode(), 0o640)
+        assert host
+        review = "# Review only: no Tunnel has been activated.\n" + cloudflare.review_ingress(host)
+        create_file(root, "etc/union/cloudflared.yml.review", review.encode(), 0o640)
 
 
 def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None) -> str:
@@ -241,9 +261,10 @@ def host_preflight() -> None:
     ram = re.search(r"^MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
     if not ram or int(ram[1]) < 2 * 1024 * 1024:
         raise InstallBlocked("host preflight：實體記憶體須至少有 2 GiB（僅前置檢查，非效能保證）。")
-    for tool in ("systemctl", "mysql", "mysqld", "redis-server", "getent", "useradd", "ss", "openssl"):
-        if not shutil.which(tool):
-            raise InstallBlocked(f"host preflight：缺少 {tool}；先從已信任套件庫安裝必要套件。")
+    missing_tools = [tool for tool in HOST_TOOLS if not shutil.which(tool)]
+    if missing_tools:
+        missing = "、".join(missing_tools)
+        raise InstallBlocked(f"host preflight：缺少 {missing}；先從已信任的 Ubuntu 套件庫安裝必要套件。")
     version = run("mysql version", ["mysqld", "--version"], capture=True)
     if not re.search(r"\b8\.0\.\d+\b", version) or "mariadb" in version.lower():
         raise InstallBlocked("host preflight：需要 MySQL 8.0；不支援 MariaDB 或未核可版本。")
@@ -257,7 +278,7 @@ def host_preflight() -> None:
         if port.isdecimal() and int(port) in FIXED_PORTS and address != "127.0.0.1:3306":
             raise InstallBlocked(f"host preflight：埠 {port} 已佔用；不接管既有服務。")
     schemas = run("mysql existing database inventory",
-                  ["mysql", "--protocol=socket", "--batch", "--skip-column-names", "--user=root"],
+                  ["mysql", "--no-defaults", "--protocol=socket", "--batch", "--skip-column-names", "--user=root"],
                   capture=True, input_text=DB_SQL).splitlines()
     if schemas != ["0"]:
         raise InstallBlocked("host preflight：MySQL 已有其他業務 schema 或 union_app；不接管、不重新初始化。")
@@ -390,15 +411,21 @@ def verify_release_runtime(release: Path) -> None:
         ) from None
 
 
+def first_install_preflight() -> None:
+    """Check the same read-only host and first-install boundaries for both entry points."""
+    host_preflight()
+    opt = Path("/opt/union")
+    if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
+        raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
+
+
 def apply(arguments, values) -> None:
     if not arguments.release or not arguments.previous_release or not arguments.public_key:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
     if arguments.confirm_fresh != "INSTALL union_db":
         raise InstallBlocked("database：明確確認 --confirm-fresh 'INSTALL union_db' 才允許空庫寫入。")
-    host_preflight()
+    first_install_preflight()
     opt = Path("/opt/union")
-    if any((opt / name).exists() or (opt / name).is_symlink() for name in ("current", "previous")):
-        raise InstallBlocked("release：已有 current/previous，不適用首次安裝；改由 unionctl update 或受控復原處理。")
     bound_mkdir(Path("/"), "opt/union", 0o755)
     releases = bound_mkdir(Path("/"), "opt/union/releases", 0o755)
     with tempfile.TemporaryDirectory(dir=releases, prefix=".bootstrap-") as tmp:
@@ -460,25 +487,33 @@ def apply(arguments, values) -> None:
 def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-host", action="store_true", help="check fresh-install host requirements without writes")
+    mode.add_argument("--plan-config", action="store_true", help="show validated, masked configuration without writes")
     mode.add_argument("--prepare-only", action="store_true", help="populate a disposable FHS prefix without using systemd")
     mode.add_argument("--apply", action="store_true", help="explicitly provision a newly prepared dedicated Ubuntu host")
     mode.add_argument("--restore", action="store_true", help="reserved for the reviewed recovery workflow")
     parser.add_argument("--root", type=Path, help="existing isolated prefix; only used by --prepare-only")
-    config_mode = parser.add_mutually_exclusive_group()
-    config_mode.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
-    config_mode.add_argument("--wizard", action="store_true", help="prompt for HTTPS origins without logging credentials")
+    parser.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
+    parser.add_argument("--wizard", action="store_true", help="prompt for optional HTTPS origins; read other settings from --config")
     parser.add_argument("--release", type=Path, help="signed local release bundle directory")
     parser.add_argument("--previous-release", type=Path, help="distinct previous signed bundle directory")
     parser.add_argument("--public-key", type=Path, help="operator's established offline trust anchor")
     parser.add_argument("--confirm-fresh")
     args = parser.parse_args(argv)
     try:
+        if args.check_host:
+            if any(value is not None for value in (args.root, args.config, args.release, args.previous_release,
+                                                    args.public_key, args.confirm_fresh)) or args.wizard:
+                raise InstallBlocked("host preflight：--check-host 不可搭配安裝或設定選項。")
+            first_install_preflight()
+            print("主機前置檢查通過；未寫入設定或資料、未啟動服務，尚未驗證簽章套件。")
+            return 0
         if args.restore:
             raise InstallBlocked("restore：未以安裝器執行復原；請使用已審閱的復原工具與離線金鑰。")
         supplied = parse_config(args.config)
         if args.wizard:
-            if not (args.prepare_only or args.apply):
-                raise InstallBlocked("wizard：需選擇 --prepare-only 或 --apply；未開始安裝。")
+            if not (args.plan_config or args.prepare_only or args.apply):
+                raise InstallBlocked("wizard：需選擇 --plan-config、--prepare-only 或 --apply；未開始安裝。")
             try:
                 admin = input("管理端 HTTPS origin（可空白，保留本機）：").strip()
                 line = input("LINE HTTPS origin（可空白，不配置公開登記）：").strip()
@@ -489,6 +524,12 @@ def cli(argv=None):
             if line:
                 supplied["LINE_PUBLIC_BASE_URL"] = line
         values = external_config(supplied)
+        if args.plan_config:
+            if any(value is not None for value in (args.root, args.release, args.previous_release,
+                                                    args.public_key, args.confirm_fresh)):
+                raise InstallBlocked("plan：--plan-config 不接受安裝或目標選項。")
+            print_config_plan(values)
+            return 0
         if args.prepare_only:
             if args.root is None or args.root.is_symlink() or not args.root.is_dir() or args.root.resolve() == Path("/"):
                 raise InstallBlocked("plan：--prepare-only 需要非系統根目錄的獨立資料夾。")
@@ -497,10 +538,12 @@ def cli(argv=None):
         elif args.apply:
             if args.root is not None:
                 raise InstallBlocked("apply：不接受 prefix；測試請用 --prepare-only。")
+            if args.wizard or args.config is not None:
+                print_config_plan(values)
             apply(args, values)
         else:
             print("計畫：Ubuntu LTS + MySQL 8.0、雙 Redis、包內 Python/React、systemd；不使用 Docker、Node、uv。")
-            print("必要套件：" + ", ".join(PINNED_PACKAGES))
+            print("常用前置套件：" + ", ".join(REQUIRED_PACKAGES) + "；公開 Tunnel 不在首裝範圍。")
             print("驗收端口：" + ", ".join(map(str, FIXED_PORTS)) + "，限本機。")
             print("正式啟動前需要兩個不同已簽版本、可信公鑰、專用空 MySQL 與明確 apply 確認。")
             print("此模式零變更，沒有連線、部署、發送告警或啟用排程。")

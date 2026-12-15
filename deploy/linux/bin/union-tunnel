@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Opt-in local connector setup; never creates a Tunnel or DNS record."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from urllib.parse import urlsplit
+from uuid import UUID
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from install import InstallBlocked, cloudflare, create_file, local_path, origin, parse_config, probe_core  # noqa: E402
+
+ROOT = Path("/")
+UNIT = "union-cloudflared.service"
+UNIT_PATH = f"etc/systemd/system/{UNIT}"
+CONFIG = "etc/union/cloudflared.yml"
+CREDENTIAL = "etc/union/secrets/cloudflared-tunnel.json"
+CLOUDFLARED = "/usr/bin/cloudflared"
+UNIT_CONTENT = b"""[Unit]
+Description=Labor Union public registration connector
+After=network-online.target union-reg-intake.service
+Wants=network-online.target
+Requires=union-reg-intake.service
+StartLimitIntervalSec=300s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=ingress.yml:/etc/union/cloudflared.yml
+LoadCredential=tunnel.json:/etc/union/secrets/cloudflared-tunnel.json
+ExecStart=/usr/bin/cloudflared tunnel --config %d/ingress.yml --no-autoupdate run
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _run(*args: str, check=True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args, check=check, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        timeout=35, env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"},
+    )
+
+
+def _credentials(path: Path) -> tuple[str, bytes]:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise InstallBlocked("tunnel：憑證必須是操作者持有的私有一般檔（0600）。")
+        data = json.loads(handle.read(16385))
+        if not isinstance(data, dict):
+            raise ValueError("invalid credentials")
+        tunnel_id = str(UUID(data["TunnelID"]))
+        tag = data["AccountTag"]
+        secret = data["TunnelSecret"]
+        if (
+            not isinstance(tag, str) or len(tag) != 32 or any(c not in "0123456789abcdefABCDEF" for c in tag)
+            or not isinstance(secret, str) or len(base64.b64decode(secret, validate=True)) != 32
+        ):
+            raise ValueError("invalid credentials")
+        limited = {"AccountTag": tag, "TunnelID": tunnel_id, "TunnelSecret": secret}
+        return tunnel_id, (json.dumps(limited) + "\n").encode()
+
+
+def _verify_fragment(*, installed: bool) -> None:
+    result = _run(
+        "systemctl", "show", UNIT, "--all", "--property=LoadState", "--property=FragmentPath",
+        "--property=DropInPaths", check=False,
+    )
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    expected = str(ROOT / UNIT_PATH)
+    unloaded = fields.get("LoadState") == "not-found" and not installed
+    if (
+        (result.returncode != 0 and not unloaded)
+        or fields.get("FragmentPath") not in ({expected} if installed else {"", expected})
+        or fields.get("DropInPaths") != ""
+        or (installed and fields.get("LoadState") != "loaded")
+    ):
+        raise InstallBlocked("tunnel：既有 systemd 來源或覆寫不受本工具管理，未變更。")
+    path = local_path(ROOT, UNIT_PATH)
+    if path.exists():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or path.read_bytes() != UNIT_CONTENT:
+            raise InstallBlocked("tunnel：既有服務不受本工具管理，未變更。")
+    elif installed:
+        raise InstallBlocked("tunnel：缺少本工具管理的服務，未變更。")
+
+
+def _host() -> str:
+    external = parse_config(local_path(ROOT, "etc/union/union.env"))
+    value = external.get("LINE_PUBLIC_BASE_URL")
+    if not value:
+        raise InstallBlocked("tunnel：尚未設定 LINE_PUBLIC_BASE_URL，本機服務維持私有。")
+    host = urlsplit(origin(value)).hostname
+    assert host
+    return host
+
+
+def _enable(host: str, args: argparse.Namespace) -> None:
+    if args.confirm != f"ENABLE TUNNEL {host}" or not args.credentials:
+        raise InstallBlocked("tunnel：需要專用 Tunnel 憑證及對應 hostname 的明確確認。")
+    if not os.access(CLOUDFLARED, os.X_OK):
+        raise InstallBlocked("tunnel：請先以受信任來源安裝 cloudflared 至 /usr/bin/cloudflared。")
+    probe_core()
+    _verify_fragment(installed=False)
+    tunnel_id, credentials = _credentials(args.credentials)
+    runtime_credential = f"/run/credentials/{UNIT}/tunnel.json"
+    config = (f"tunnel: {tunnel_id}\ncredentials-file: {runtime_credential}\n"
+              + cloudflare.review_ingress(host)).encode()
+    for name, data, mode in ((CREDENTIAL, credentials, 0o600), (CONFIG, config, 0o600),
+                             (UNIT_PATH, UNIT_CONTENT, 0o644)):
+        create_file(ROOT, name, data, mode)
+    _run(CLOUDFLARED, "tunnel", "--config", str(ROOT / CONFIG), "ingress", "validate")
+    _run("systemctl", "daemon-reload")
+    _verify_fragment(installed=True)
+    try:
+        _run("systemctl", "enable", "--now", UNIT)
+        _run("systemctl", "is-active", "--quiet", UNIT)
+    except (subprocess.SubprocessError, OSError):
+        _run("systemctl", "disable", "--now", UNIT)
+        raise
+    print("已啟用本機登記連接器。未建立或修改 Cloudflare Tunnel、DNS 或其他服務。")
+    print("本機程序已啟動；是否能從外部存取仍須由操作者驗證。")
+
+
+def cli(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("plan")
+    enable = commands.add_parser("enable")
+    enable.add_argument("--credentials", type=Path)
+    enable.add_argument("--confirm")
+    commands.add_parser("disable")
+    args = parser.parse_args(argv)
+    try:
+        if os.geteuid() != 0:
+            raise InstallBlocked("tunnel：請以 sudo 執行。")
+        if args.action == "disable":
+            _verify_fragment(installed=True)
+            _run("systemctl", "disable", "--now", UNIT)
+            print("已停用本機登記連接器並取消開機自啟；保留配置及既有 Cloudflare 資源。")
+        elif args.action == "enable":
+            _enable(_host(), args)
+        else:
+            print(cloudflare.review_ingress(_host()), end="")
+            print("唯讀；未啟用連接器、未查詢或修改 Cloudflare。")
+    except InstallBlocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        print("tunnel：本機健康、憑證或連接器設定無法核對；未確認啟用。", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

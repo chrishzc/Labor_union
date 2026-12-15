@@ -49,7 +49,7 @@ wait_boot() {
 wait_boot
 guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:24.04; test "$(ps -p 1 -o comm=)" = systemd; python3 -V'
 guest 'mkdir -m 700 acceptance'
-scp -q -P 22133 "${options[@]}" -r deploy/linux "$root/current" "$root/previous" "$root/public.pem" ubuntu@127.0.0.1:acceptance/
+scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_remote_backup_acceptance.sh tests/deployment/ubuntu_tunnel_acceptance.sh "$root/current" "$root/previous" "$root/public.pem" ubuntu@127.0.0.1:acceptance/
 guest bash -se <<'GUEST'
 set -euo pipefail
 cd acceptance
@@ -79,18 +79,36 @@ test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE S
 # Root must verify against a root-owned trust anchor; SCP copied the test key
 # under the SSH user for the standalone non-root signature controls above.
 sudo install -o root -g root -m 0644 public.pem /root/union-test-public.pem
+(
+  umask 077
+  printf '%s\n' 'ALLOWED_ORIGINS=https://portal.example.test' 'LINE_PUBLIC_BASE_URL=https://line.example.test' \
+    'LINE_LOGIN_CHANNEL_ID=1000000000' 'LINE_CHANNEL_SECRET=isolated-line-secret-no-log' > operator.env
+)
+printf '\n\n' | ./linux/install.sh --wizard --plan-config --config operator.env > config-plan.log
+grep -Fq 'LINE_CHANNEL_SECRET=<已設定，已遮罩>' config-plan.log
+if grep -Fq 'isolated-line-secret-no-log' config-plan.log; then echo 'Configuration plan leaked a synthetic secret' >&2; exit 1; fi
+[[ ! -e /etc/union && ! -e /opt/union ]]
 wizard() {
-  printf '\n\n' | sudo ./linux/install.sh --wizard --apply --release current --previous-release previous \
+  printf '\n\n' | sudo ./linux/install.sh --wizard --apply --config operator.env --release current --previous-release previous \
     --public-key /root/union-test-public.pem --confirm-fresh 'INSTALL union_db'
 }
 # Empty ports isolate the existing-database admission check from the
 # separate occupied-port refusal after a successful install.
 mysql_local -e 'CREATE DATABASE lu_test_ubuntu_existing; CREATE TABLE lu_test_ubuntu_existing.sentinel (id INT PRIMARY KEY); INSERT INTO lu_test_ubuntu_existing.sentinel VALUES (41);'
+if sudo ./linux/install.sh --check-host > host-existing.log 2>&1; then
+  echo 'Host check admitted an existing MySQL database' >&2; exit 1
+fi
+grep -F '不接管、不重新初始化' host-existing.log
+test "$(mysql_local -e 'SELECT id FROM lu_test_ubuntu_existing.sentinel;')" = 41
+[[ ! -e /etc/union && ! -e /opt/union ]]
 if wizard > preexisting.log 2>&1; then echo 'Existing MySQL database was admitted' >&2; exit 1; fi
 grep -F '不接管、不重新初始化' preexisting.log
 test "$(mysql_local -e 'SELECT id FROM lu_test_ubuntu_existing.sentinel;')" = 41
 [[ ! -e /etc/union && ! -e /opt/union ]]
 mysql_local -e 'DROP DATABASE lu_test_ubuntu_existing;'
+sudo ./linux/install.sh --check-host | grep -F '主機前置檢查通過'
+[[ ! -e /etc/union && ! -e /opt/union ]]
+test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');")" = 0
 if ! wizard; then
   sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
     mysql.service redis-server@main.service redis-server@registration.service \
@@ -140,6 +158,8 @@ test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0
 PROBE
 bash verify-runtime
+sudo bash ubuntu_remote_backup_acceptance.sh
+sudo bash ubuntu_tunnel_acceptance.sh before-reboot
 cat > read-installed-state <<'STATE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -219,4 +239,5 @@ guest 'cd acceptance; for i in {1..90}; do if bash verify-runtime; then bash rea
 ssh "${options[@]}" -p 22133 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:127.0.0.1:8000 ubuntu@127.0.0.1 &
 tunnel_pid=$!
 verify_browser
+guest "cd acceptance; sudo bash ubuntu_tunnel_acceptance.sh after-reboot"
 printf 'Native Ubuntu wizard, service readiness, safe rerun, browser, and reboot passed.\n'
