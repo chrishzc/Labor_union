@@ -24,10 +24,15 @@ dropin_dir=/run/systemd/system/union-backup.service.d
 dropin="$dropin_dir/90-ci-gcs-fixture.conf"
 server=
 work=
+stage=source-local-backup
+deny4=0
+deny6=0
 test ! -e "$dropin"
 test ! -e "$backups/receipts"
 cleanup() {
     if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
+    if [[ $deny6 == 1 ]]; then ip6tables -D OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT; fi
+    if [[ $deny4 == 1 ]]; then iptables -D OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT; fi
     rm -f -- "$dropin" "$remote" "$sa" "$retention"
     rmdir "$dropin_dir" 2>/dev/null || true
     if [[ -n "$work" ]]; then rm -rf -- "$work"; fi
@@ -40,6 +45,7 @@ cleanup() {
     systemctl daemon-reload
 }
 trap cleanup EXIT
+trap 'printf "Snapshot acceptance failed: stage=%s line=%s\n" "$stage" "$LINENO" >&2; systemctl show union-backup.service -p Result -p ExecMainStatus; journalctl -u union-backup.service --no-pager -n 35 -o cat | grep -E "^(Native backup|union-backup.service:)" || true' ERR
 
 if systemctl is-enabled --quiet union-backup.timer; then exit 1; fi
 if "$ctl" backup schedule on; then exit 1; fi
@@ -73,12 +79,17 @@ test -z "$(find /var/lib/union/backup-staging -mindepth 1 -print -quit)"
 test ! -e /run/union-backup/previously-active.json
 printf '%s\n' 'Native backup: real source services, valid canonical encrypted archive, schedule and writer recovery passed.'
 
-# Stub the real HTTPS endpoints using service-private name resolution and trust.
-# Gate the systemd service on a non-loopback deny probe to fail closed if address
-# filtering is unsupported. The probe addresses this guest, not an outside host.
+# The disposable source VM needs loopback for the provider and the established
+# SSH connection for this test. Block all new network egress before the fixture
+# can use either pinned Google endpoint, as on the disposable restore target.
+stage=source-gcs-loopback-isolation
+iptables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+deny4=1
+ip6tables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+deny6=1
+iptables -C OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT
+ip6tables -C OUTPUT ! -o lo -m conntrack --ctstate NEW -j REJECT
 work=$(mktemp -d /run/union-ci-gcs.XXXXXX)
-guest_ip=$(ip -o -4 addr show scope global | awk 'NR == 1 {split($4, a, "/"); print a[1]}')
-test -n "$guest_ip"
 cp /etc/hosts "$work/hosts"
 printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com\n' >> "$work/hosts"
 sed 's/^hosts:.*/hosts: files/' /etc/nsswitch.conf > "$work/nsswitch.conf"
@@ -86,16 +97,9 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -batch \
     -subj '/CN=storage.googleapis.com' \
     -addext 'subjectAltName=DNS:storage.googleapis.com,DNS:oauth2.googleapis.com' \
     -keyout "$work/tls.key" -out "$work/tls.pem" >/dev/null 2>&1
-cat > "$work/deny-probe.py" <<'PY'
-import errno
+cat > "$work/loopback-probe.py" <<'PY'
 import socket
-import sys
 
-# Require an explicit access denial, not mere absence of a listening socket.
-with socket.socket() as peer:
-    peer.settimeout(2)
-    if peer.connect_ex((sys.argv[1], 443)) not in {errno.EPERM, errno.EACCES}:
-        raise SystemExit("non-loopback egress restriction is not active")
 for name in ("oauth2.googleapis.com", "storage.googleapis.com"):
     if {entry[4][0] for entry in socket.getaddrinfo(name, 443)} != {"127.0.0.1"}:
         raise SystemExit("provider endpoint is not restricted to loopback")
@@ -105,9 +109,7 @@ cat > "$dropin" <<EOF
 [Service]
 BindReadOnlyPaths=$work/hosts:/etc/hosts $work/nsswitch.conf:/etc/nsswitch.conf
 Environment=SSL_CERT_FILE=$work/tls.pem
-IPAddressDeny=any
-IPAddressAllow=localhost
-ExecStartPre=/usr/bin/python3 -I $work/deny-probe.py $guest_ip
+ExecStartPre=/usr/bin/python3 -I $work/loopback-probe.py
 EOF
 systemctl daemon-reload
 fixture="$(dirname -- "$0")/ubuntu_gcs_snapshot_fixture.py"
@@ -127,8 +129,10 @@ done
 test -e "$work/ready"
 
 old_digest=$(sha256sum "${archives[0]}")
+stage=source-gcs-rejected-upload
 touch "$work/reject-upload"
 if "$ctl" backup run; then exit 1; fi
+printf '%s\n' oauth upload-rejected | cmp - "$work/requests"
 test "$old_digest" = "$(sha256sum "${archives[0]}")"
 test "$(find "$backups" -maxdepth 1 -type f -name '*.backup' | wc -l)" = 2
 test -z "$(find "$backups" -name '*.receipt.json' -print -quit)"
@@ -136,6 +140,7 @@ test "$(writer_status)" = "$prior"
 test ! -e /run/union-backup/previously-active.json
 test -z "$(find /var/lib/union/backup-staging -mindepth 1 -print -quit)"
 rm "$work/reject-upload"
+stage=source-gcs-verified-upload
 "$ctl" backup run
 test "$(writer_status)" = "$prior"
 test ! -e /run/union-backup/previously-active.json
