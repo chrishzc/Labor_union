@@ -383,7 +383,7 @@ def install_database(release: Path, values: dict[str, str]) -> None:
 
 def probe_core() -> None:
     for unit in CORE_UNITS:
-        run("systemd local units", ["systemctl", "is-active", "--quiet", unit])
+        run("systemd readiness " + unit, ["systemctl", "is-active", "--quiet", unit])
     try:
         intake, admin = registration_redis.credentials(registration_redis.SECRET_DIR)
         registration_redis.probe(6379)
@@ -391,17 +391,22 @@ def probe_core() -> None:
         registration_redis.probe(6380, registration_redis.ADMIN, admin)
     except registration_redis.RedisReadinessError as exc:
         raise InstallBlocked(f"readiness：{exc}。") from None
-    with socket.create_connection(("127.0.0.1", 8081), timeout=2):
-        pass
-    with HTTP.open("http://127.0.0.1:8000/health", timeout=2) as response:
-        if response.status != 200:
-            raise InstallBlocked("readiness：主站健康端點異常。")
-    with HTTP.open("http://127.0.0.1:8080/health", timeout=2) as response:
-        if response.status != 200:
-            raise InstallBlocked("readiness：登記服務健康端點異常。")
-    with HTTP.open("http://127.0.0.1:8000/admin/", timeout=2) as response:
-        if response.status != 200 or b'id="root"' not in response.read(262144):
-            raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
+    try:
+        with socket.create_connection(("127.0.0.1", 8081), timeout=2):
+            pass
+    except OSError:
+        raise InstallBlocked("readiness：本機登記驗證器未就緒。") from None
+    for target, address in (("主站健康端點", "http://127.0.0.1:8000/health"),
+                            ("登記服務健康端點", "http://127.0.0.1:8080/health"),
+                            ("管理入口", "http://127.0.0.1:8000/admin/")):
+        try:
+            with HTTP.open(address, timeout=2) as response:
+                if response.status != 200:
+                    raise InstallBlocked(f"readiness：{target}異常。")
+                if target == "管理入口" and b'id="root"' not in response.read(262144):
+                    raise InstallBlocked("readiness：管理入口沒有有效 React 內容。")
+        except OSError:
+            raise InstallBlocked(f"readiness：無法連到本機{target}。") from None
 
 
 def verify_release_runtime(release: Path) -> None:
@@ -470,9 +475,10 @@ def activate_local(*, verify_recovery=None) -> None:
             try:
                 probe_core()
                 break
-            except (InstallBlocked, OSError):
+            except (InstallBlocked, OSError) as error:
                 if time.monotonic() >= deadline:
-                    raise InstallBlocked("readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。") from None
+                    reason = str(error) if isinstance(error, InstallBlocked) else type(error).__name__
+                    raise InstallBlocked(f"readiness：本機服務未在限時內通過探測；未啟用開機自動啟動。{reason}") from None
                 time.sleep(1)
         if verify_recovery is not None:
             verify_recovery()

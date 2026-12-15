@@ -88,7 +88,34 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
 fi
 readonly_gate
 stage=target-confirmed-restore
-sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'
+if ! sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' \
+     --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'; then
+  sudo python3 - <<'RESTORE_DIAGNOSTICS'
+from pathlib import Path
+import re
+import subprocess
+
+units = ("union-app.service", "union-worker.service", "union-reg-intake.service", "union-reg-verifier.service",
+         "redis-server@registration.service", "redis-server@main.service", "mysql.service")
+secret_dir = Path("/etc/union/secrets")
+redact = [p.read_text().strip() for p in secret_dir.glob("*") if p.is_file()]
+for p in Path("ci-restore-source").glob("*"):
+    if p.is_file() and p.suffix != ".backup":
+        redact.append(p.read_text().strip())
+for unit in units:
+    state = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus", unit],
+                           capture_output=True, text=True, timeout=5).stdout.strip()
+    print(f"Restore unit: {unit}\n{state}", flush=True)
+    lines = subprocess.run(["journalctl", "--no-pager", "-b", "-u", unit, "-n", "28", "-o", "cat"],
+                           capture_output=True, text=True, timeout=5).stdout
+    for secret in redact:
+        if secret:
+            lines = lines.replace(secret, "<redacted>")
+    lines = re.sub(r"(?i)(password|secret|token|authorization)\s*[=:]\s*\S+", r"\1=<redacted>", lines)
+    print(lines, flush=True)
+RESTORE_DIAGNOSTICS
+  exit 1
+fi
 # The installer proved one real sign-in before enabling boot. The external
 # acceptance check observes an independent valid TOTP, not the consumed code.
 sleep 31
