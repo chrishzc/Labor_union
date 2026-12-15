@@ -1,9 +1,12 @@
 """Ubuntu recovery bundle uses only isolated files; no running DB or provider."""
+import argparse
 import gzip
+from io import BytesIO
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import zipfile
@@ -127,3 +130,64 @@ def test_verify_rejects_tampered_envelope_without_done_receipt(local_backup, cau
     assert result.returncode == 1
     assert not result.stdout
     assert list(root.iterdir()) == [path]
+
+
+def test_remote_fetch_round_trip_uses_real_encrypted_backup_verifier(local_backup, tmp_path):
+    root, key, _, _, _, call, create = local_backup
+    created = create("--quiesced")
+    assert created.returncode == 0, created.stderr
+    filename = json.loads(created.stdout)["archive"]
+    encrypted = (root / filename).read_bytes()
+    (root / filename).unlink()
+    receipt = tmp_path / "upload.json"
+    receipt.write_text(json.dumps({
+        "status": "verified_upload", "bucket": "fixture-backups", "object": f"fixture/{filename}",
+        "generation": "51", "bytes": len(encrypted), "local_sha256": sha(encrypted),
+    }))
+    token_file = tmp_path / "token"
+    token_file.write_text("fixture-read-token")
+    token_file.chmod(0o600)
+
+    class ReadOnlyProvider:
+        def __init__(self):
+            self.media = BytesIO(encrypted)
+
+        def request(self, method, _endpoint, *, headers):
+            assert method == "GET" and headers["Authorization"] == "Bearer fixture-read-token"
+
+        def getresponse(self):
+            return self
+
+        def close(self):
+            pass
+
+        status = 200
+
+        def read(self, maximum):
+            return self.media.read(maximum)
+
+    app = runpy.run_path(str(CLI.with_name("union-backup-upload")))
+    args = argparse.Namespace(
+        root=root, key_file=key, token_file=token_file,
+        bucket="fixture-backups", prefix="fixture", fetch_receipt=receipt,
+    )
+    assert app["run_fetch"](args, connect=lambda *_args, **_kwargs: ReadOnlyProvider())["restored"] is False
+    assert (root / filename).read_bytes() == encrypted
+    assert json.loads(call("verify", filename).stdout)["source_database"] == "lu_test_source"
+
+
+def test_restore_plan_authenticates_all_components_before_admitting_backup(local_backup):
+    root, _, _, _, _, call, create = local_backup
+    created = create("--quiesced")
+    assert created.returncode == 0, created.stderr
+    name = json.loads(created.stdout)["archive"]
+    # Re-run the actual restore-plan entry after the destination's RDB checker
+    # rejects the same file (e.g. the target Redis version cannot load it).
+    checker = root.parent / "bin" / "redis-check-rdb"
+    checker.write_text("#!/bin/sh\nexit 1\n")
+    result = call("restore-plan", name, "--target-db", "lu_test_new")
+    assert result.returncode == 1
+    assert "RDB" in result.stderr
+    # Verification/inspection stays separate from admission for restoration.
+    assert call("verify", name).returncode == 0
+    assert [p.name for p in root.iterdir()] == [name]

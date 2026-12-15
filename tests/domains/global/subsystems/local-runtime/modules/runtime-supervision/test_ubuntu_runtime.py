@@ -353,3 +353,72 @@ def test_signed_candidate_acl_rejects_old_disk_rules_before_contacting_redis(tmp
     acl.write_bytes(expected)
     redis.require_candidate_acl(tmp_path, acl, secrets)
     assert checks == [(6380, redis.INTAKE), (6380, redis.ADMIN)]
+
+
+def test_host_check_reports_missing_system_python_at_shell_entry(tmp_path):
+    dirname = Path("/usr/bin/dirname")
+    (tmp_path / "dirname").symlink_to(dirname)
+    result = subprocess.run(
+        [LINUX / "install.sh", "--check-host"],
+        env={**os.environ, "PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "缺少系統 python3" in result.stderr
+    assert "未執行安裝" in result.stderr
+
+
+def test_host_check_lists_all_missing_tools_before_running_commands(monkeypatch, capsys):
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(Path, "read_text", lambda path: (
+        "ID=ubuntu\nVERSION=24.04 LTS\n" if path == Path("/etc/os-release") else "MemTotal: 3000000 kB\n"
+    ))
+    monkeypatch.setattr(installer.shutil, "disk_usage", lambda _: type("Disk", (), {"free": 3 * 1024**3})())
+    missing = {"mysql", "mysqld", "redis-server"}
+    monkeypatch.setattr(installer.shutil, "which", lambda name: None if name in missing else f"/bin/{name}")
+    monkeypatch.setattr(installer, "run", lambda *_args, **_kw: pytest.fail("must not run commands after missing tools"))
+    assert installer.cli(["--check-host"]) == 1
+    error = capsys.readouterr().err
+    assert "mysql、mysqld、redis-server" in error
+
+
+def test_host_check_uses_only_read_only_probes_and_does_not_read_release(monkeypatch, capsys):
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(Path, "read_text", lambda path: (
+        "ID=ubuntu\nVERSION=24.04 LTS\n" if path == Path("/etc/os-release") else "MemTotal: 3000000 kB\n"
+    ))
+    monkeypatch.setattr(installer.shutil, "disk_usage", lambda _: type("Disk", (), {"free": 3 * 1024**3})())
+    monkeypatch.setattr(installer.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(installer, "apply", lambda *_args: pytest.fail("host check must never provision"))
+    monkeypatch.setattr(installer, "prepare", lambda *_args: pytest.fail("host check must not write configuration"))
+    probes = []
+
+    def check_probe(phase, argv, **kwargs):
+        probes.append(phase)
+        if phase == "mysql version":
+            assert argv == ["mysqld", "--version"]
+            return "mysqld Ver 8.0.46\n"
+        if phase == "loopback ports":
+            assert argv == ["ss", "-ltnH"]
+            return "LISTEN 0 70 127.0.0.1:3306 0.0.0.0:*\n"
+        if phase == "mysql existing database inventory":
+            assert argv[:3] == ["mysql", "--no-defaults", "--protocol=socket"]
+            sql = kwargs["input_text"]
+            assert [statement.strip().split()[0] for statement in sql.split(";") if statement.strip()] == [
+                "SELECT", "SELECT"
+            ]
+            return "0\n"
+        pytest.fail(f"unexpected host operation: {phase}")
+
+    monkeypatch.setattr(installer, "run", check_probe)
+    assert installer.cli(["--check-host"]) == 0
+    assert probes == ["mysql version", "loopback ports", "mysql existing database inventory"]
+    notice = capsys.readouterr().out
+    assert "未寫入" in notice and "尚未驗證簽章套件" in notice
+
+
+def test_host_check_rejects_provisioning_options(monkeypatch, capsys):
+    monkeypatch.setattr(installer, "host_preflight", lambda: pytest.fail("do not probe mixed-mode invocation"))
+    assert installer.cli(["--check-host", "--release", "/unused"]) == 1
+    assert "不可搭配安裝或設定選項" in capsys.readouterr().err

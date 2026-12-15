@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 from uuid import uuid4
+import zipfile
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -229,7 +231,8 @@ def directory_fd(path):
         os.close(fd)
 
 
-def verify(path, key):
+@contextmanager
+def authenticated_plaintext(path, key):
     with readonly(path) as source, tempfile.TemporaryFile(dir=path.parent) as plaintext:
         header = source.read(len(MAGIC) + 28)
         size = os.fstat(source.fileno()).st_size
@@ -248,10 +251,16 @@ def verify(path, key):
             remaining -= len(block)
         plaintext.write(cipher.finalize())
         plaintext.seek(0)
+
+        yield plaintext
+
+
+def verify(path, key):
+    with authenticated_plaintext(path, key) as plaintext:
         return read_manifest(plaintext)
 
 
-def read_manifest(plaintext):
+def read_manifest(plaintext, *, staging=None):
     actual, manifest, seen = {}, None, set()
     with tarfile.open(fileobj=plaintext, mode="r|gz") as archive:
         for member in archive:
@@ -264,7 +273,18 @@ def read_manifest(plaintext):
                 manifest = json.load(stream)
             else:
                 require(archive_name_is_safe(name), "備份內含不安全路徑")
-                actual[name] = {"bytes": member.size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+                if staging is not None:
+                    target = staging / name
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "wb") as dest:
+                        reader = HashReader(stream)
+                        shutil.copyfileobj(reader, dest, CHUNK)
+                        require(dest.tell() == member.size, "快照檔案長度不正確")
+                    digest = reader.sha.hexdigest()
+                else:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                actual[name] = {"bytes": member.size, "sha256": digest}
     require(
         isinstance(manifest, dict) and manifest.get("format") == "union-linux-backup/v1"
         and isinstance(manifest.get("source_database"), str) and SAFE_DB.fullmatch(manifest["source_database"])
@@ -272,6 +292,40 @@ def read_manifest(plaintext):
         "備份內容或檢查碼不符",
     )
     return manifest
+
+
+@contextmanager
+def staged_restore(path, key):
+    """Admit one authenticated snapshot into a private, temporary workspace."""
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=path.parent) as directory:
+        root = Path(directory)
+        with authenticated_plaintext(path, key) as plaintext:
+            manifest = read_manifest(plaintext, staging=root)
+        raw_sql = root / "mysql.zip"
+        # Recover the canonical basename from the bounded name, not from an
+        # archive path or a supplied destination, and delegate receipt checks.
+        with zipfile.ZipFile(raw_sql) as archive:
+            names = archive.namelist()
+        require(len(names) == 3, "SQL ZIP 必須包含固定三個檔案")
+        stamps = [match.group(1) for name in names
+                  if (match := re.fullmatch(r"union_db_(\d{8}_\d{6})\.sql\.gz", name))]
+        require(len(stamps) == 1, "SQL ZIP 缺少 canonical 內容")
+        stamp = stamps[0]
+        month = root / (stamp[:4] + "-" + stamp[4:6])
+        month.mkdir(mode=0o700)
+        sql = month / f"union_db_{stamp}.zip"
+        raw_sql.rename(sql)
+        source, digest = check_sql(sql)
+        require(source == manifest["source_database"] and digest == manifest["files"]["mysql.zip"]["sha256"],
+                "SQL ZIP 與外層備份清單不一致")
+        rdb = root / "registration.rdb"
+        require(check_rdb(rdb) == manifest["files"]["registration.rdb"]["sha256"],
+                "Redis RDB 與外層備份清單不一致")
+        storage = root / "storage"
+        storage.mkdir(mode=0o700, exist_ok=True)
+        require(set(storage_files(storage)) == {name for name in manifest["files"] if name.startswith("storage/")},
+                "業務檔案與備份清單不一致")
+        yield manifest, sql, rdb, storage
 
 
 def main():
@@ -305,7 +359,11 @@ def main():
             print(json.dumps({"status": "verified_local", "archive": path.name}))
         else:
             require(BACKUP_NAME.fullmatch(args.archive), "僅接受備份根目錄內的完整檔名")
-            manifest = verify(root / args.archive, key)
+            if args.mode == "restore-plan":
+                with staged_restore(root / args.archive, key) as (manifest, _, _, _):
+                    pass
+            else:
+                manifest = verify(root / args.archive, key)
             output = {"status": "verified_local", "source_database": manifest["source_database"]}
             if args.mode == "restore-plan":
                 target = args.target_db
@@ -317,7 +375,7 @@ def main():
         return 0
     except Blocked as error:
         print(f"備份已停止：{error}", file=sys.stderr)
-    except (InvalidTag, ValueError, EOFError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+    except (InvalidTag, ValueError, EOFError, OSError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         print(f"備份已停止：{type(error).__name__}；未完成", file=sys.stderr)
     return 1
 

@@ -7,6 +7,8 @@ from pymysql import MySQLError
 from pymysql.cursors import DictCursor
 
 from domains.client_finance.difference_resolution import ClientDifferenceConflict
+from domains.orders.lifecycle import OrderLifecycleStatus
+from infrastructure.mysql.accounting_read_predicates import (root_accounting_marker_exists_sql, latest_subsidy_plan_field_sql, lifecycle_statuses_sql)
 from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
 from infrastructure.mysql.accounting_freeze import has_only_verified_self_pay_funding
 from infrastructure.mysql.client_subsidy_obligation_writer import (
@@ -33,8 +35,11 @@ from subsystems.finance_import.open_accounting_refresh import (
 from subsystems.finance_import.accounting_workspace import AccountingConflict
 from subsystems.payroll.rebuild_workflow import PayrollRebuildError
 
-_COMPLETED = "('訂單完成','歷史訂單－服務完成','歷史訂單－帳務完成')"
-_LAST_SCHEME = "(SELECT p.scheme FROM finance_case_subsidy_plan_events p WHERE p.case_no=o.case_no ORDER BY p.version DESC LIMIT 1)"
+_COMPLETED = lifecycle_statuses_sql((
+    OrderLifecycleStatus.COMPLETED, OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
+    OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+))
+_LAST_SCHEME = latest_subsidy_plan_field_sql("o", "scheme")
 _MISSING_ADVANCE = f"""
     (o.status IN {_COMPLETED} AND {_LAST_SCHEME} = 'advance'
      AND NOT EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no
@@ -134,7 +139,7 @@ class MySqlOpenAccountingRefreshRepository:
             cursor.execute(
                 f"""
                 SELECT COUNT(*) AS skipped FROM orders o
-                WHERE EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)
+                WHERE {root_accounting_marker_exists_sql('o')}
                    OR (
                        (EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='settled')
                         OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='settled'))
@@ -148,7 +153,7 @@ class MySqlOpenAccountingRefreshRepository:
         with MySqlUnitOfWork(self.connection), self.connection.cursor() as cursor:
             cursor.execute(
                 f"SELECT o.case_no FROM orders o WHERE o.case_no>%s AND {_CANDIDATE} "
-                "AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no) "
+                f"AND NOT {root_accounting_marker_exists_sql('o')} "
                 "ORDER BY o.case_no LIMIT %s",
                 (after, limit),
             )
