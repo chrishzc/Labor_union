@@ -423,6 +423,13 @@ def verify_release_runtime(release: Path) -> None:
             "套件相容性：無法載入隨附 Python 依賴；請確認 x86-64-v2 CPU 與套件相容。未建立資料庫或啟動服務。"
         ) from None
 
+    # Databases with an existing root read this tracked catalog at every app
+    # startup. A clean DB alone cannot exercise or validate that dependency.
+    run("bundled startup QA catalog", [str(python), "-c",
+        "from api.dependencies.line_ai_qa_catalog import load_line_ai_qa_catalog;"
+        "assert load_line_ai_qa_catalog()",
+    ], cwd=release, env={"PYTHONPATH": str(release / "vendor"), "PYTHONDONTWRITEBYTECODE": "1"}, capture=True)
+
 
 def first_install_preflight() -> None:
     """Check the same read-only host and first-install boundaries for both entry points."""

@@ -16,14 +16,15 @@ import tempfile
 from urllib.parse import urlsplit
 
 
+BUILTIN_LINE_QA = "document/line/AI客服QA題庫.jsonl"
 TRACKED_ROOTS = (
     "api", "config", "db", "deploy/linux", "deploy/registration", "deployment",
     "domains", "infrastructure", "line", "scripts", "shared_kernel", "subsystems",
-    "pyproject.toml", "requirements.txt",
+    "pyproject.toml", "requirements.txt", BUILTIN_LINE_QA,
 )
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 SECRET_SUFFIXES = {".key", ".p12", ".pfx", ".tfstate"}
-MANDATORY = ("VERSION", "api/main.py", "runtime/bin/python3", "ui_react/dist/index.html")
+MANDATORY = ("VERSION", "api/main.py", "runtime/bin/python3", "ui_react/dist/index.html", BUILTIN_LINE_QA)
 
 
 def allowed_path(name: str, *, vendor: bool = False) -> bool:
