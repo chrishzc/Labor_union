@@ -23,6 +23,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cloudflare  # noqa: E402
 import registration_redis  # noqa: E402
+import wizard_input  # noqa: E402
+import wizard_settings  # noqa: E402
 CORE_UNITS = (
     "mysql.service", "redis-server@main.service", "redis-server@registration.service",
     "union-app.service", "union-worker.service", "union-reg-verifier.service", "union-reg-intake.service",
@@ -168,6 +170,27 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
     create_file(root, "etc/union/" + name, contents.encode(), mode)
 
 
+NATIVE_SECRET_NAMES = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
+                       "internal-shared-key", "totp-key", "account-receipt-hmac-key", "reg-backup-redis-pass")
+NATIVE_CONFIG_FILES = (
+        ("99-union-mysql.cnf", "etc/mysql/mysql.conf.d/99-union-mysql.cnf"),
+        ("redis-main.conf", "etc/redis/redis-main.conf"),
+        ("journald-union.conf", "etc/systemd/journald.conf.d/80-union.conf"),
+        ("registration-hosts", "etc/union/registration-hosts"),
+    )
+
+
+def wizard_native_files():
+    return (
+        "/etc/union/union.env 0600", "/etc/union/worker.env 0600", "/etc/union/registration.env 0640",
+        *(f"/etc/union/secrets/{name} 0600（自動產生）" for name in NATIVE_SECRET_NAMES),
+        *(f"/{target} 0644" for _, target in NATIVE_CONFIG_FILES),
+        "/etc/redis/union-registration-users.acl 0640", "/etc/redis/redis-registration.conf 0644",
+        *(f"/etc/systemd/system/{unit.name} 0644" for unit in sorted((HERE / "systemd").iterdir())),
+        "/opt/union/bin/unionctl 0755", "/opt/union/bin/union-runtime 0755",
+    )
+
+
 def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None:
     for name, mode in (
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
@@ -176,11 +199,9 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         ("var/lib/union/backups", 0o700), ("var/lib/union/backup-staging", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
     ):
         bound_mkdir(root, name, mode)
-    names = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
-             "internal-shared-key", "totp-key", "account-receipt-hmac-key", "reg-backup-redis-pass")
     recovery_keys = recovery_keys or {}
     private = {}
-    for name in names:
+    for name in NATIVE_SECRET_NAMES:
         if name in recovery_keys:
             value = recovery_keys[name]
             create_file(root, "etc/union/secrets/" + name, value.encode("ascii"), 0o600)
@@ -221,12 +242,7 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "APP_ENV": "production", "LINE_LOGIN_CHANNEL_ID": external.get("LINE_LOGIN_CHANNEL_ID", ""),
         "REGISTRATION_REDIS_HOST": "127.0.0.1", "REGISTRATION_REDIS_PORT": "6380",
     }, 0o640)
-    for name, destination in (
-        ("99-union-mysql.cnf", "etc/mysql/mysql.conf.d/99-union-mysql.cnf"),
-        ("redis-main.conf", "etc/redis/redis-main.conf"),
-        ("journald-union.conf", "etc/systemd/journald.conf.d/80-union.conf"),
-        ("registration-hosts", "etc/union/registration-hosts"),
-    ):
+    for name, destination in NATIVE_CONFIG_FILES:
         create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
     acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
     acl_text = registration_redis.render_acl(
@@ -350,8 +366,26 @@ def set_runtime_ownership() -> None:
     redis = pwd.getpwnam("redis")
     for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
         os.chown(path, app.pw_uid, app.pw_gid)
-    for path in ("/var/lib/redis-main", "/var/lib/redis-registration", "/etc/redis/union-registration-users.acl"):
-        os.chown(path, redis.pw_uid if path.startswith("/var") else 0, redis.pw_gid)
+    for path in ("/var/lib/redis-main", "/var/lib/redis-registration"):
+        os.chown(path, redis.pw_uid, redis.pw_gid)
+    set_registration_acl_group(Path("/etc/redis/union-registration-users.acl"), redis.pw_gid)
+
+
+def set_registration_acl_group(path: Path, group: int) -> None:
+    # /etc/redis may be Redis-owned on Ubuntu. Never follow a replaceable
+    # name for privileged ownership changes, and keep publisher mode checks.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o640):
+                raise InstallBlocked("filesystem：Redis ACL 權限不符，未啟動服務。")
+            os.fchown(fd, 0, group)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise InstallBlocked("filesystem：無法安全核對 Redis ACL，未啟動服務。") from None
 
 
 def install_database(release: Path, values: dict[str, str]) -> None:
@@ -511,7 +545,7 @@ def activate_local(*, verify_recovery=None) -> None:
     run("local core boot registration", ["systemctl", "enable", *CORE_UNITS])
 
 
-def apply(arguments, values) -> None:
+def apply(arguments, values, *, wizard_plan=None) -> None:
     if not arguments.release or not arguments.previous_release or not arguments.public_key:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
     if arguments.confirm_fresh != "INSTALL union_db":
@@ -522,18 +556,57 @@ def apply(arguments, values) -> None:
     releases = bound_mkdir(Path("/"), "opt/union/releases", 0o755)
     with tempfile.TemporaryDirectory(dir=releases, prefix=".bootstrap-") as tmp:
         staged = verified_releases(arguments, Path(tmp), opt)
-        prepare(Path("/"), values)
+        if wizard_plan is None:
+            prepare(Path("/"), values)
+        else:
+            wizard_settings.publish(Path("/"), values, wizard_plan, sys.modules[__name__])
         prod = parse_config(Path("/etc/union/union.env"))
         set_runtime_ownership()
         run("mysql native configuration", ["systemctl", "restart", "mysql.service"])
         install_database(staged[1], prod)
         publish_releases(opt, staged)
     activate_local()
-    print("本機核心就緒：http://127.0.0.1:8000/admin/。未啟用公開 Tunnel、SSH 變更或維運排程。")
-    print("請將 /etc/union/secrets 中的 TOTP／回執金鑰安全離線保存；不會列印值。")
+    print("本機核心就緒：http://127.0.0.1:8000/admin/。未啟用公開 Tunnel 或變更 SSH。")
+    if wizard_plan and wizard_plan.backup and wizard_plan.backup.enable_schedule:
+        try:
+            run("backup schedule verification and enable", ["/opt/union/bin/unionctl", "backup", "schedule", "on"])
+        except InstallBlocked:
+            raise InstallBlocked("本機安裝已完成；備份排程未能確認啟用。請執行 unionctl backup schedule status 核對，勿重裝。") from None
+        print("每日備份排程已通過設定檢查並啟用。")
+    print("下一步：執行 unionctl status，並在本機驗證首次最高管理員登入。")
+    print("離線保存 /etc/union/secrets 的 totp-key、account-receipt-hmac-key 及 backup.key（如有）；不會列印金鑰。")
+    if wizard_plan and wizard_plan.update:
+        print("更新排程仍停用；可在通過 unionctl update --check 後執行 unionctl schedule on。")
 
 
-def cli(argv=None):
+def wizard_restore(args, supplied, io):
+    from native_restore import RESTORE_WRITES, drive_identity, drive_plan, keys_for, restore
+    paths = ("backup_file", "backup_key_file", "totp_key_file", "receipt_hmac_key_file",
+             "restore_receipt", "remote_config", "gcs_read_sa_file", "gcs_read_token_file", "gdrive_read_token_file")
+    if any(getattr(args, key) is not None for key in
+           (*paths, "archive_sha256", "receipt_hmac_sha256", "confirm_restore")):
+        raise InstallBlocked("restore：互動復原不可混用來源、金鑰或預先確認參數。")
+    installer = sys.modules[__name__]
+    mode, entries = wizard_input.collect_restore(io)
+    for key, value in entries.items():
+        setattr(args, key, Path(value) if key in paths else value)
+    keys_for(args)
+    wizard_settings.backup_key(args.backup_key_file)
+    source = drive_identity(drive_plan(args, installer)) if mode == "1" else {"sha256": args.archive_sha256}
+    io.say(json.dumps({"status": "configuration_preview", "source": "gdrive" if mode == "1" else "local",
+                       **source, "target": "union_db", "writes": RESTORE_WRITES,
+                       "download_verified": False, "restored": False}, ensure_ascii=False))
+    if not wizard_input.confirm(io, "RESTORE union_db"):
+        io.say("已取消；未寫入設定或資料。")
+        return
+    if args.root_password_file is None:
+        args.root_password_file = Path(io.ask("原最高管理員密碼檔", "/offline/root-password（0600）",
+                                             normalize=wizard_input.private_file))
+    args.confirm_restore = "RESTORE union_db"
+    restore(args, supplied, installer)
+
+
+def cli(argv=None, *, wizard_io=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-host", action="store_true", help="check fresh-install host requirements without writes")
@@ -543,7 +616,7 @@ def cli(argv=None):
     mode.add_argument("--restore", action="store_true", help="verify or restore an encrypted backup on a dedicated blank host")
     parser.add_argument("--root", type=Path, help="existing isolated prefix; only used by --prepare-only")
     parser.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
-    parser.add_argument("--wizard", action="store_true", help="prompt for optional HTTPS origins; read other settings from --config")
+    parser.add_argument("--wizard", action="store_true", help="interactively plan native configuration or restore")
     parser.add_argument("--release", type=Path, help="signed local release bundle directory")
     parser.add_argument("--previous-release", type=Path, help="distinct previous signed bundle directory")
     parser.add_argument("--public-key", type=Path, help="operator's established offline trust anchor")
@@ -561,48 +634,67 @@ def cli(argv=None):
             print("主機前置檢查通過；未寫入設定或資料、未啟動服務，尚未驗證簽章套件。")
             return 0
         supplied = parse_config(args.config)
+        installer = sys.modules[__name__]
+        io = wizard_io or wizard_input.Input(read=input)
+        plan = None
+        if args.wizard and args.restore:
+            if args.root is not None or args.confirm_fresh is not None:
+                raise InstallBlocked("restore：不接受 prefix 或首裝確認。")
+            wizard_restore(args, external_config(supplied), io)
+            return 0
         if args.wizard:
             if not (args.plan_config or args.prepare_only or args.apply):
                 raise InstallBlocked("wizard：需選擇 --plan-config、--prepare-only 或 --apply；未開始安裝。")
-            try:
-                admin = input("管理端 HTTPS origin（可空白，保留本機）：").strip()
-                line = input("LINE HTTPS origin（可空白，不配置公開登記）：").strip()
-            except (EOFError, KeyboardInterrupt):
-                raise InstallBlocked("wizard：未完成輸入；未開始安裝。") from None
-            if admin:
-                supplied["ALLOWED_ORIGINS"] = admin
-            if line:
-                supplied["LINE_PUBLIC_BASE_URL"] = line
+            plan = wizard_input.collect_install(io, supplied, installer, wizard_settings)
+            supplied = plan.external
         values = external_config(supplied)
+        if args.plan_config and any(value is not None for value in
+                                    (args.root, args.release, args.previous_release, args.public_key, args.confirm_fresh)):
+            raise InstallBlocked("plan：--plan-config 不接受安裝或目標選項。")
+        target = Path("/")
+        if args.prepare_only:
+            if args.root is None or args.root.is_symlink() or not args.root.is_dir() or args.root.resolve() == Path("/"):
+                raise InstallBlocked("plan：--prepare-only 需要非系統根目錄的獨立資料夾。")
+            target = args.root.resolve()
+        if args.apply and args.root is not None:
+            raise InstallBlocked("apply：不接受 prefix；測試請用 --prepare-only。")
+        if plan is not None:
+            if not args.plan_config:
+                wizard_settings.preflight(target, plan, installer)
+            io.say(wizard_input.render_install_plan(plan, cloudflare.registration_routes(),
+                                                   wizard_native_files(), wizard_settings.destinations(plan)))
+            if args.plan_config:
+                return 0
+            if not wizard_input.confirm(io, "INSTALL union_db"):
+                io.say("已取消；未寫入設定或資料。")
+                return 0
+            if args.apply:
+                args.confirm_fresh = "INSTALL union_db"
         if args.plan_config:
-            if any(value is not None for value in (args.root, args.release, args.previous_release,
-                                                    args.public_key, args.confirm_fresh)):
-                raise InstallBlocked("plan：--plan-config 不接受安裝或目標選項。")
             print_config_plan(values)
             return 0
         if args.restore:
             if args.root is not None or args.confirm_fresh is not None:
                 raise InstallBlocked("restore：不接受 prefix 或首裝確認。")
-            restore(args, values, sys.modules[__name__])
+            restore(args, values, installer)
         elif args.prepare_only:
-            if args.root is None or args.root.is_symlink() or not args.root.is_dir() or args.root.resolve() == Path("/"):
-                raise InstallBlocked("plan：--prepare-only 需要非系統根目錄的獨立資料夾。")
-            prepare(args.root.resolve(), values)
+            if plan is None:
+                prepare(target, values)
+            else:
+                wizard_settings.publish(target, values, plan, installer)
             print("已準備隔離配置；未安裝系統套件、未連線、未啟服務。")
         elif args.apply:
-            if args.root is not None:
-                raise InstallBlocked("apply：不接受 prefix；測試請用 --prepare-only。")
-            if args.wizard or args.config is not None:
+            if plan is None and args.config is not None:
                 print_config_plan(values)
-            apply(args, values)
+            apply(args, values, wizard_plan=plan)
         else:
             print("計畫：Ubuntu LTS + MySQL 8.0、雙 Redis、包內 Python/React、systemd；不使用 Docker、Node、uv。")
             print("常用前置套件：" + ", ".join(REQUIRED_PACKAGES) + "；公開 Tunnel 不在首裝範圍。")
             print("驗收端口：" + ", ".join(map(str, FIXED_PORTS)) + "，限本機。")
             print("正式啟動前需要兩個不同已簽版本、可信公鑰、專用空 MySQL 與明確 apply 確認。")
             print("此模式零變更，沒有連線、部署、發送告警或啟用排程。")
-    except (InstallBlocked, RestoreBlocked, OSError, ValueError) as error:
-        print(str(error) if isinstance(error, (InstallBlocked, RestoreBlocked)) else "本機檔案、設定或連線無法核對；已停止。", file=sys.stderr)
+    except (InstallBlocked, RestoreBlocked, wizard_input.WizardAborted, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(str(error) if isinstance(error, (InstallBlocked, RestoreBlocked, wizard_input.WizardAborted)) else "本機檔案、設定或連線無法核對；已停止。", file=sys.stderr)
         return 1
     return 0
 

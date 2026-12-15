@@ -59,7 +59,7 @@ cd acceptance
 ./linux/install.sh | grep -F '此模式零變更'
 [[ ! -e /etc/union && ! -e /opt/union ]]
 mkdir -m 700 preview rejected
-printf '\n\n' | ./linux/install.sh --wizard --prepare-only --root preview
+printf '\n\n\n\n\n\n\nINSTALL union_db\n' | ./linux/install.sh --wizard --prepare-only --root preview
 test -f preview/etc/union/union.env
 if printf 'http://invalid.example\n\n' | ./linux/install.sh --wizard --prepare-only --root rejected; then
   echo 'Wizard accepted an insecure public origin' >&2; exit 1
@@ -86,13 +86,53 @@ sudo install -o root -g root -m 0644 public.pem /root/union-test-public.pem
   printf '%s\n' 'ALLOWED_ORIGINS=https://portal.example.test' 'LINE_PUBLIC_BASE_URL=https://line.example.test' \
     'LINE_LOGIN_CHANNEL_ID=1000000000' 'LINE_CHANNEL_SECRET=isolated-line-secret-no-log' > operator.env
 )
-printf '\n\n' | ./linux/install.sh --wizard --plan-config --config operator.env > config-plan.log
-grep -Fq 'LINE_CHANNEL_SECRET=<已設定，已遮罩>' config-plan.log
+printf '\n\n\n\n\n' | ./linux/install.sh --wizard --plan-config --config operator.env > config-plan.log
+grep -Fq 'LINE_CHANNEL_SECRET=***（已設定）' config-plan.log
 if grep -Fq 'isolated-line-secret-no-log' config-plan.log; then echo 'Configuration plan leaked a synthetic secret' >&2; exit 1; fi
 [[ ! -e /etc/union && ! -e /opt/union ]]
+# Configure the full wizard for real on Ubuntu, with an isolated write prefix.
+mkdir -m 700 full-preview credentials
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out credentials/synthetic-rsa.key 2>/dev/null
+python3 -c 'import json, pathlib; print(json.dumps({"type":"service_account","token_uri":"https://oauth2.googleapis.com/token","client_email":"synthetic@example.test","private_key_id":"test-only","private_key":pathlib.Path("credentials/synthetic-rsa.key").read_text()}))' > credentials/write-sa.json
+sudo chown root:root credentials/write-sa.json operator.env full-preview
+sudo chmod 0600 credentials/write-sa.json
+printf '%s\n' 'synthetic-update-credential-not-for-use' | sudo install -o root -g root -m 0600 /dev/stdin /root/union-test-download.key
+{
+  printf '\n\ny\nunion-wizard-fixture\nunion-private-folder\n1\n%s\ny\n03:45\n' "$PWD/credentials/write-sa.json"
+  printf 'y\nhttps://updates.example.test\nstable\n%s\n%s\n01:15\ny\nINSTALL union_db\n' \
+    '/root/union-test-public.pem' '/root/union-test-download.key'
+} | sudo ./linux/install.sh --wizard --prepare-only --root full-preview --config operator.env > full-preview.log
+sudo python3 - <<'PYTHON'
+from pathlib import Path
+import json
+import stat
+
+root = Path("full-preview")
+etc = root / "etc/union"
+assert json.loads((etc / "backup-remote.json").read_text()) == {
+    "provider": "gdrive", "drive_id": "union-wizard-fixture", "folder_id": "union-private-folder",
+}
+updater = json.loads((etc / "updater.conf").read_text())
+assert updater["mode"] == "notify"
+assert updater["download_key_file"] == "/etc/union/secrets/update-download.key"
+copied = root / updater["download_key_file"].lstrip("/")
+assert copied.read_bytes() == Path("/root/union-test-download.key").read_bytes()
+assert copied.stat().st_uid == 0 and stat.S_IMODE(copied.stat().st_mode) == 0o600
+assert copied.read_text().strip() not in Path("full-preview.log").read_text()
+assert len(bytes.fromhex((etc / "secrets/backup.key").read_text())) == 32
+for name in ("union.env", "backup-remote.json", "updater.conf", "secrets/backup.key", "secrets/gdrive-backup-sa.json"):
+    assert stat.S_IMODE((etc / name).stat().st_mode) == 0o600
+systemd = root / "etc/systemd/system"
+assert "03:45:00 Asia/Taipei" in (systemd / "union-backup.timer.d/10-schedule.conf").read_text()
+assert "01:15:00 Asia/Taipei" in (systemd / "union-updater.timer.d/10-schedule.conf").read_text()
+assert not list(systemd.glob("*.wants"))
+assert not (etc / "cloudflared.yml").exists()
+assert "isolated-line-secret-no-log" not in Path("full-preview.log").read_text()
+PYTHON
+[[ ! -e /etc/union && ! -e /opt/union ]]
 wizard() {
-  printf '\n\n' | sudo ./linux/install.sh --wizard --apply --config operator.env --release current --previous-release previous \
-    --public-key /root/union-test-public.pem --confirm-fresh 'INSTALL union_db'
+  printf '\n\n\n\n\nINSTALL union_db\n' | sudo ./linux/install.sh --wizard --apply --config operator.env --release current --previous-release previous \
+    --public-key /root/union-test-public.pem
 }
 # Empty ports isolate the existing-database admission check from the
 # separate occupied-port refusal after a successful install.
@@ -111,6 +151,9 @@ mysql_local -e 'DROP DATABASE lu_test_ubuntu_existing;'
 sudo ./linux/install.sh --check-host | grep -F '主機前置檢查通過'
 [[ ! -e /etc/union && ! -e /opt/union ]]
 test "$(mysql_local -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys');")" = 0
+package_redis_directory=$(sudo stat -c '%U:%G %a' /etc/redis)
+package_redis_config=$(sudo sha256sum /etc/redis/redis.conf)
+printf 'Native Redis package configuration directory: %s\n' "$package_redis_directory"
 if ! wizard; then
   sudo systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
     mysql.service redis-server@main.service redis-server@registration.service \
@@ -139,6 +182,9 @@ for unit in units:
 DIAGNOSTICS
   exit 1
 fi
+test "$(sudo stat -c '%U:%G %a' /etc/redis)" = "$package_redis_directory"
+test "$(sudo sha256sum /etc/redis/redis.conf)" = "$package_redis_config"
+printf 'Preserved Ubuntu Redis package directory permissions and redis.conf.\n'
 /opt/union/current/runtime/bin/python3 -V
 test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0
@@ -214,7 +260,7 @@ assert any(row[4] for row in new), "no CHECK clauses compared"
 PYMYSQL
 bash read-installed-state > before
 if wizard > rerun.log 2>&1; then echo 'Non-empty reinstall unexpectedly succeeded' >&2; exit 1; fi
-grep -E '不接管、不重新初始化|不接管既有服務' rerun.log
+grep -E '不接管、不重新初始化|不接管既有服務|已有 union.env，不覆寫設定' rerun.log
 bash read-installed-state > after
 cmp before after
 GUEST

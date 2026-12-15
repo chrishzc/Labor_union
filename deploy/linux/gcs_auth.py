@@ -54,9 +54,11 @@ def _private_read(path):
     return raw
 
 
-def _service_account_fields(path):
+def service_account_contents(path):
+    """Return exactly the bytes validated for the credential installer."""
     try:
-        data = json.loads(_private_read(path))
+        raw = _private_read(path)
+        data = json.loads(raw)
         if (not isinstance(data, dict) or data.get("type") != "service_account"
                 or data.get("token_uri") != TOKEN_URL):
             raise ValueError
@@ -68,21 +70,21 @@ def _service_account_fields(path):
         if not re.fullmatch(rb"-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----\r?\n"
                             rb"[A-Za-z0-9+/=\r\n]+-----END \1-----\r?\n?", pem):
             raise ValueError
-        return email, key_id, pem
+        return raw, email, key_id, pem
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise CredentialsError("invalid service account file; expected root-owned regular 0600 service account JSON") from None
 
 
 def validate_service_account_file(path):
     """Validate file permissions and credential envelope without exposing or loading the signing key."""
-    _service_account_fields(path)
+    service_account_contents(path)
 
 
 def load_service_account(path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    email, key_id, pem = _service_account_fields(path)
+    _, email, key_id, pem = service_account_contents(path)
     try:
         key = serialization.load_pem_private_key(pem, password=None)
         if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048:

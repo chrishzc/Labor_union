@@ -143,6 +143,16 @@ drive_args=(--restore --restore-receipt "$gcs/drive-receipt.json" --remote-confi
 stage=target-drive-zero-write-preview
 sudo ./linux/install.sh "${drive_args[@]}" | grep -F '"status": "gdrive_plan_only"'
 readonly_gate
+wizard_restore() {
+  {
+    printf '1\n%s\n%s\n%s\n' "$gcs/drive-receipt.json" "$gcs/drive-remote.json" "$gcs/drive-read-token"
+    printf '%s\n%s\n%s\n%s\n%s\n' ci-restore-source/pack-key ci-restore-source/source-totp \
+      ci-restore-source/source-hmac "$(sudo sha256sum ci-restore-source/source-hmac | cut -d ' ' -f 1)" "$1"
+  } | sudo ./linux/install.sh --wizard --restore --release current --previous-release previous \
+      --public-key public.pem --root-password-file ci-restore-source/synthetic-root-password
+}
+wizard_restore 'no' | grep -F '"status": "configuration_preview"'
+readonly_gate
 stage=target-drive-negative-id-digest
 for path in drive-wrong-file.json drive-wrong-digest.json; do
   negative=("${drive_args[@]}")
@@ -155,8 +165,7 @@ for path in drive-wrong-file.json drive-wrong-digest.json; do
   readonly_gate
 done
 stage=target-confirmed-drive-restore
-if ! sudo ./linux/install.sh "${drive_args[@]}" --confirm-restore 'RESTORE union_db' \
-     --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'; then
+if ! wizard_restore 'RESTORE union_db' | grep -F '"status": "restored"'; then
   sudo python3 - <<'RESTORE_DIAGNOSTICS'
 from pathlib import Path
 import re
