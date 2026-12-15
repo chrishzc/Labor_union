@@ -7,6 +7,7 @@ import { sessionClient } from '../api/auth/session_client';
 import {
   createStaffDirectoryClient,
   loadAllStaffDirectoryPages,
+  staffDirectoryClient,
 } from '../api/staff_directory/staff_directory_client';
 import {
   StaffDirectoryUnauthenticatedError,
@@ -224,5 +225,35 @@ describe('staff directory client', () => {
       createStaffDirectoryClient().queryPage({}, { signal: controller.signal })
     ).rejects.toBeInstanceOf(StaffDirectoryAbortedError);
     expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('downloads staff roster xlsx with bearer token and validates response', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(new Blob(['xlsx']), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': 'attachment; filename="staff-roster.xlsx"',
+      },
+    }));
+
+    const artifact = await staffDirectoryClient.downloadStaffRoster();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/v1/staff/export/roster',
+      { method: 'GET', headers: { Authorization: 'Bearer staff-token-1' } },
+    );
+    expect(artifact.filename).toBe('staff-roster.xlsx');
+    expect(artifact.blob.size).toBeGreaterThan(0);
+
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('fail', { status: 500 }));
+    await expect(staffDirectoryClient.downloadStaffRoster()).rejects.toThrow('月嫂名冊匯出失敗（HTTP 500）。');
+
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('json', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await expect(staffDirectoryClient.downloadStaffRoster()).rejects.toThrow('月嫂名冊匯出回應不是 Excel 檔案。');
+
+    sessionClient.clearSession();
+    await expect(staffDirectoryClient.downloadStaffRoster()).rejects.toBeInstanceOf(StaffDirectoryUnauthenticatedError);
   });
 });

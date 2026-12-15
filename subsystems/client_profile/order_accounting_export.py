@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -107,12 +107,13 @@ class ClientRegistryOrderAccountingExportApplication:
         )
 
 
-def build_order_accounting_workbook(
+def populate_order_accounting_worksheet(
+    worksheet: Any,
     rows: Sequence[OrderAccountingExportRow],
-) -> bytes:
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = "訂單帳務"
+    *,
+    title: str = "訂單帳務",
+) -> None:
+    worksheet.title = title
     worksheet.append(HEADERS)
     for row in rows:
         worksheet.append((
@@ -195,6 +196,12 @@ def build_order_accounting_workbook(
             if isinstance(cell.value, str):
                 cell.data_type = "s"
 
+
+def build_order_accounting_workbook(
+    rows: Sequence[OrderAccountingExportRow],
+) -> bytes:
+    workbook = Workbook()
+    populate_order_accounting_worksheet(workbook.active, rows, title="訂單帳務")
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -252,4 +259,5 @@ __all__ = [
     "OrderAccountingExportRow",
     "XLSX_MEDIA_TYPE",
     "build_order_accounting_workbook",
+    "populate_order_accounting_worksheet",
 ]

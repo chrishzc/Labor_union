@@ -6,7 +6,7 @@ Description: 提供管理員會話保護的 bounded Staff 摘要 cursor 查詢�
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel
 from domains.staff.retirement import StaffLifecycleState
 from pymysql.err import OperationalError, ProgrammingError
@@ -17,8 +17,9 @@ from api.dependencies.staff_case_preference_summary import (
 )
 from api.dependencies.staff_summary import get_staff_summary_application
 from api.dependencies.staff_profile import get_staff_profile_application
+from api.dependencies.staff_roster_export import get_staff_roster_export_application
 from api.dependencies.controlled_files import get_controlled_file_workflow
-from api.error_contracts import internal_query_error, typed_http_error
+from api.error_contracts import internal_query_error, query_correlation_id, typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.staff_case_preference_summary import StaffCasePreferenceSummaryView
 from api.schemas.staff_summary import StaffSummaryPageView, StaffSummaryView
@@ -42,6 +43,10 @@ from subsystems.staff.profile_query import (
     StaffProfileContractError,
     StaffProfileNotFound,
     StaffProfileQueryApplication,
+)
+from subsystems.staff.staff_roster_export import (
+    StaffRosterExportApplication,
+    XLSX_MEDIA_TYPE,
 )
 
 router = APIRouter(prefix="/api/v1/staff", tags=["Staff 服務人員/月嫂名冊"])
@@ -78,6 +83,37 @@ def get_staff_roster(
     except (OperationalError, ProgrammingError) as error:
         raise internal_query_error("staff_roster_database_error", "月嫂完整主檔清單查詢失敗。", correlation) from error
     return BaseResponse(data=StaffRosterPageView.model_validate(page, from_attributes=True), message="成功取得月嫂完整主檔清單")
+
+
+@router.get(
+    "/export/roster",
+    response_class=Response,
+    responses={200: {"content": {XLSX_MEDIA_TYPE: {}}}},
+)
+def export_staff_roster(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_registry_reader),
+    application: StaffRosterExportApplication = Depends(get_staff_roster_export_application),
+) -> Response:
+    """Export all active and retired staff records as an XLSX workbook."""
+    del principal
+    correlation = query_correlation_id(request)
+    try:
+        content = application.export()
+        return Response(
+            content=content,
+            media_type=XLSX_MEDIA_TYPE,
+            headers={
+                "Content-Disposition": 'attachment; filename="staff-roster.xlsx"',
+                "Cache-Control": "no-store",
+            },
+        )
+    except Exception as error:
+        raise internal_query_error(
+            "staff_roster_export_internal_error",
+            "月嫂名冊匯出失敗。",
+            correlation,
+        ) from error
 
 
 @router.get("/{staff_id}/profile", response_model=BaseResponse[StaffProfileView])

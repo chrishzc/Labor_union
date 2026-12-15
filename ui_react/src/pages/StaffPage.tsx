@@ -589,6 +589,9 @@ const StaffRosterPage: React.FC = () => {
   });
   const [applicationId, setApplicationId] = useState(() => staffHashQuery().get('id'));
   const [pendingApplicationCount, setPendingApplicationCount] = useState<number | null>(null);
+  const [exportingRoster, setExportingRoster] = useState(false);
+  const [rosterExportMessage, setRosterExportMessage] = useState<string | null>(null);
+  const [rosterExportError, setRosterExportError] = useState<string | null>(null);
   const showWebProfiles = specialTab === 'web';
   const showApplications = canReviewStaff && specialTab === 'applications';
   useEffect(() => {
@@ -1358,6 +1361,27 @@ const StaffRosterPage: React.FC = () => {
   useUnsavedDraft('月嫂任職狀態', { '狀態生效日': lifecycleEffectiveAt, '狀態原因': lifecycleReasonCode }, { enabled: selectedStaff !== null, busy: interactionLocked, resetKey: lifecycleAction.phase === 'observed' ? lifecycleAction.receipt : null, discard: () => { setLifecycleEffectiveAt(''); setLifecycleReasonCode(''); } });
 
 
+  const exportStaffRoster = async () => {
+    if (exportingRoster) return;
+    setExportingRoster(true);
+    setRosterExportMessage(null);
+    setRosterExportError(null);
+    try {
+      const artifact = await staffDirectoryClient.downloadStaffRoster();
+      const objectUrl = URL.createObjectURL(artifact.blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = artifact.filename;
+      anchor.click();
+      URL.revokeObjectURL(objectUrl);
+      setRosterExportMessage('月嫂名冊 Excel 已下載。');
+    } catch (caught) {
+      setRosterExportError(caught instanceof Error ? caught.message : '月嫂名冊匯出失敗。');
+    } finally {
+      setExportingRoster(false);
+    }
+  };
+
   return (
     <div data-surface-id="staff.page">
       <ManagementPageHeader title="👥 服務人員與工會成員名冊" description="即時搜尋月嫂、檢視資格主檔、設定接案偏好、維護長假留停與辦理人事異動。" />
@@ -1411,7 +1435,17 @@ const StaffRosterPage: React.FC = () => {
               ✕ 清除搜尋
             </button>
           )}
+          <button
+            type="button"
+            className="staff-clear-btn"
+            disabled={exportingRoster}
+            onClick={() => void exportStaffRoster()}
+          >
+            {exportingRoster ? '匯出中…' : '匯出月嫂名冊'}
+          </button>
         </div>
+        {rosterExportMessage && <div className="staff-directory-message" role="status">{rosterExportMessage}</div>}
+        {rosterExportError && <div className="staff-directory-message error" role="alert">{rosterExportError}</div>}
         <span className="staff-directory-count" role="status">
           {searchQuery.trim()
             ? directorySearch.status === 'loading' || directorySearch.status === 'idle'
