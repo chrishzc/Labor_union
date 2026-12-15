@@ -10,7 +10,6 @@ import re
 import runpy
 import secrets
 import stat
-import subprocess
 import sys
 import tempfile
 
@@ -34,22 +33,97 @@ MFA_VERSION = "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION"
 MFA_KEYS = "ACCESS_CONTROL_TOTP_KEYRING"
 RECEIPT_KEY = "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY"
 KEY = re.compile(rb"[A-Za-z0-9_-]{43}\Z")
-# An output .backup is portable; the source ACL and filesystem are not.
-ACL = r"""
-$ErrorActionPreference = 'Stop'
-$a = Get-Acl -LiteralPath $env:UNION_MIGRATION_INSPECT
-$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$ok = @($me, 'S-1-5-18', 'S-1-5-32-544')
-$s = [System.Security.Principal.SecurityIdentifier]
-if ($ok -notcontains ($a.GetOwner($s).Value)) { exit 11 }
-$d = [System.Security.AccessControl.RawSecurityDescriptor]::new(
-    $a.GetSecurityDescriptorBinaryForm(), 0)
-if ($null -eq $d.DiscretionaryAcl) { exit 12 }
-foreach ($r in $a.GetAccessRules($true, $true, $s)) {
-    if ($r.AccessControlType -eq 'Allow' -and $ok -notcontains ($r.IdentityReference.Value)) { exit 13 }
-}
-'PRIVATE_OK'
-"""
+def windows_acl_status(path):
+    """Inspect numeric SIDs and ordinary NTFS DACL entries, independent of locale."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    ptr = c.c_void_p
+    out = c.POINTER(ptr)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    security = c.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.GetDriveTypeW.argtypes = [w.LPCWSTR]
+    kernel.GetDriveTypeW.restype = w.UINT
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    kernel.LocalFree.argtypes = [ptr]
+    kernel.LocalFree.restype = ptr
+    security.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, out]
+    security.OpenProcessToken.restype = w.BOOL
+    security.GetTokenInformation.argtypes = [w.HANDLE, w.DWORD, ptr, w.DWORD, c.POINTER(w.DWORD)]
+    security.GetTokenInformation.restype = w.BOOL
+    security.GetNamedSecurityInfoW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, out, out, out, out, out]
+    security.GetNamedSecurityInfoW.restype = w.DWORD
+    security.ConvertSidToStringSidW.argtypes = [ptr, out]
+    security.ConvertSidToStringSidW.restype = w.BOOL
+    security.GetAce.argtypes = [ptr, w.DWORD, out]
+    security.GetAce.restype = w.BOOL
+
+    class ACLHeader(c.Structure):
+        _fields_ = [("revision", c.c_ubyte), ("reserved", c.c_ubyte),
+                    ("size", c.c_ushort), ("count", c.c_ushort), ("reserved2", c.c_ushort)]
+
+    class ACEHeader(c.Structure):
+        _fields_ = [("kind", c.c_ubyte), ("flags", c.c_ubyte), ("size", c.c_ushort)]
+
+    def sid_string(sid):
+        value = ptr()
+        if not sid or not security.ConvertSidToStringSidW(sid, c.byref(value)):
+            return None
+        try:
+            return c.wstring_at(value)
+        finally:
+            kernel.LocalFree(value)
+
+    # Private handoff/key files must live on a local fixed filesystem.
+    if kernel.GetDriveTypeW(path.anchor) != 3:
+        return "non-local"
+    token = ptr()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, c.byref(token)):  # TOKEN_QUERY
+        return "token"
+    try:
+        length = w.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, c.byref(length))  # TokenUser
+        if not 0 < length.value <= 65536:
+            return "token"
+        data = c.create_string_buffer(length.value)
+        if not security.GetTokenInformation(token, 1, data, length, c.byref(length)):
+            return "token"
+        user = sid_string(ptr.from_buffer(data).value)
+        if user is None:
+            return "token"
+    finally:
+        kernel.CloseHandle(token)
+
+    owner, acl, descriptor = ptr(), ptr(), ptr()
+    # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+    error = security.GetNamedSecurityInfoW(str(path), 1, 5, c.byref(owner), None,
+                                           c.byref(acl), None, c.byref(descriptor))
+    if error:
+        return "acl-check"
+    try:
+        if not acl:
+            return "missing-dacl"
+        allowed = {user, "S-1-5-18", "S-1-5-32-544"}
+        if sid_string(owner) not in allowed:
+            return "owner"
+        for index in range(ACLHeader.from_address(acl.value).count):
+            ace = ptr()
+            if not security.GetAce(acl, index, c.byref(ace)) or not ace:
+                return "ace"
+            header = ACEHeader.from_address(ace.value)
+            if header.kind == 1:  # ACCESS_DENIED_ACE_TYPE confers no access.
+                continue
+            if header.kind != 0 or header.size < 16:
+                return "ace"
+            # Ordinary ACCESS_ALLOWED_ACE: 4-byte header, 4-byte mask, then SID.
+            if sid_string(ace.value + 8) not in allowed:
+                return "extra-principal"
+        return "ok"
+    finally:
+        kernel.LocalFree(descriptor)
 
 
 def checked(path, *, directory=False):
@@ -83,14 +157,8 @@ def readonly(path):
 def private(path, *, directory=False):
     path = checked(path, directory=directory)
     if os.name == "nt":
-        shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        encoded = base64.b64encode(ACL.encode("utf-16-le")).decode("ascii")
-        process = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 env={**os.environ, "UNION_MIGRATION_INSPECT": str(path)}, timeout=15, check=False)
-        status = {11: "owner", 12: "missing-dacl", 13: "extra-principal"}.get(process.returncode, "acl-check")
-        require(process.returncode == 0 and process.stdout.strip() == b"PRIVATE_OK",
-                f"Windows NTFS 私有權限未通過（{status}）；只允許本人、SYSTEM 和 Administrators")
+        status = windows_acl_status(path)
+        require(status == "ok", f"Windows NTFS 私有權限未通過（{status}）；只允許本人、SYSTEM 和 Administrators")
     else:
         info = path.lstat()
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o077, "請使用本人持有的 0600 檔案／0700 目錄")
