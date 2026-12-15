@@ -67,6 +67,7 @@ def given(tmp_path):
         (storage / name).mkdir(parents=True)
     (storage / migration.STORAGE[0] / "合約.txt").write_bytes(b"local only")
     (storage / "_staging" / "excluded.txt").write_bytes(b"do not copy")
+    (storage / migration.STORAGE[0] / ".catalog.lock").write_bytes(b"0")
     rdb = tmp_path / "dump.rdb"
     rdb.write_bytes(b"REDIS0009\xff" + bytes(8))
     sql = source_zip(tmp_path)

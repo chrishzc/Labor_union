@@ -12,6 +12,7 @@ import secrets
 import stat
 import sys
 import tempfile
+from zoneinfo import ZoneInfoNotFoundError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -210,6 +211,11 @@ def storage_entries(root):
         pending = [start]
         while pending:
             for path in pending.pop().iterdir():
+                if label == ORDERS_DIRECTORY and path.name == ".catalog.lock":
+                    # The contract template writer creates this transient lock
+                    # (not a document); keep all other hidden content rejected.
+                    require(checked(path).lstat().st_nlink == 1, "合約鎖檔不可是硬連結")
+                    continue
                 require(not path.name.startswith(".") and path.name.casefold() not in PRIVATE_NAMES,
                         "業務快照含隱藏或金鑰／設定路徑")
                 info = path.lstat()
@@ -305,6 +311,9 @@ def main(argv=None):
         print(json.dumps(execute(args), ensure_ascii=False))
     except Blocked as exc:
         print(str(exc), file=sys.stderr)
+        return 1
+    except ZoneInfoNotFoundError:
+        print("缺少 Asia/Taipei 時區資料；請使用已安裝 tzdata 的專案 Python 環境。", file=sys.stderr)
         return 1
     except Exception:
         print("離線打包失敗；請核對來源、權限與可用容量，未使用雲端或修改舊站。", file=sys.stderr)
