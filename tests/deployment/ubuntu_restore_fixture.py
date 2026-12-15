@@ -94,7 +94,9 @@ def source():
                         "--key-file", str(ROOT / "pack-key"), "now", "--quiesced", "--mysql-backup", str(dump),
                         "--storage", str(copied), "--redis-rdb", str(rdb / "dump.rdb")], env=env, check=True)
 
-    pack(ROOT, sql)
+    compatible = ROOT / "compatible"
+    compatible.mkdir(mode=0o700)
+    pack(compatible, sql)
     # Authentic encryption and canonical ZIP, but not current-release schema.
     with NativeSocketBackup().connect("union_db") as conn, conn.cursor() as cursor:
         cursor.execute("ALTER TABLE admin_totp_factors DROP COLUMN seed_ciphertext")

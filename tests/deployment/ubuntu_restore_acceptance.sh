@@ -36,7 +36,7 @@ sudo chmod 0700 ci-restore-source
 sudo chmod 0600 ci-restore-source/*key ci-restore-source/source-*
 sudo chmod 0644 public.pem
 mysql_local() { sudo mysql --protocol=socket --batch --skip-column-names --user=root "$@"; }
-admitted_backup="$(sudo find ci-restore-source -maxdepth 1 -name '*.backup' -type f)"
+admitted_backup="$(sudo find ci-restore-source/compatible -maxdepth 1 -name '*.backup' -type f)"
 args=(--restore --backup-file "$admitted_backup" --archive-sha256 "$(sudo sha256sum "$admitted_backup" | cut -d ' ' -f1)" --backup-key-file ci-restore-source/pack-key
       --totp-key-file ci-restore-source/source-totp --receipt-hmac-key-file ci-restore-source/source-hmac
       --receipt-hmac-sha256 "$(sudo sha256sum ci-restore-source/source-hmac | cut -d ' ' -f 1)"
