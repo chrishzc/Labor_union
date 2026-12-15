@@ -12,7 +12,7 @@ from typing import Any
 from domains.client_finance.obligation_planning import refund_due_date
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.payroll.tiered_rates import funding_due_date
-from infrastructure.mysql.client_ledger_allocation_sql import REFUND_PAYOUT_HISTORY_TYPES_SQL
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter, classify_client_obligation_mutability
 
 
 def _identifier(alias: str) -> str:
@@ -37,6 +37,8 @@ def staff_payout_evidence_sql(obligation_alias: str) -> str:
         f"({row}.status='settled' OR {row}.payout_history_exists=1 "
         "OR EXISTS (SELECT 1 FROM staff_payout_obligation_links due_link "
         f"WHERE due_link.obligation_identity={row}.obligation_identity) "
+        "OR EXISTS (SELECT 1 FROM historical_staff_payout_obligation_links due_historical_link "
+        f"WHERE due_historical_link.obligation_identity={row}.obligation_identity) "
         "OR EXISTS (SELECT 1 FROM historical_staff_payout_projections due_historical "
         f"WHERE due_historical.obligation_identity={row}.obligation_identity) "
         "OR EXISTS (SELECT 1 FROM payroll_amount_controls due_control "
@@ -189,59 +191,47 @@ def _sync_staff_dates(
     cursor: Any, order: Mapping[str, Any], end: date, projected_root_due: date | None,
     *, only_missing: bool, dry_run: bool,
 ) -> tuple[int, int, int]:
-    case_no = order["case_no"]
-    cursor.execute(
-        "SELECT p.obligation_identity,p.due_date,p.status,"
-        f"{staff_payout_evidence_sql('p')} AS paid "
-        "FROM staff_obligations p WHERE p.case_no=%s AND p.direction='payable_to_staff' "
-        "ORDER BY p.obligation_identity FOR UPDATE",
-        (case_no,),
-    )
-    roots = tuple(cursor.fetchall())
-    from infrastructure.mysql.accounting_freeze import (
-        is_staff_payroll_accounting_frozen,
+    from infrastructure.mysql.staff_payable_refresh_writer import (
+        StaffObligationWriter,
+        lock_staff_payable_refresh_roots,
     )
 
-    if (any(row["paid"] for row in roots)
-            or is_staff_payroll_accounting_frozen(cursor, case_no, lock=True)):
-        # Client receipts alone do not freeze payroll dates; staff-side
-        # overrides, frozen holiday totals and payout evidence do.
-        return 0, 0, 0
+    case_no = order["case_no"]
+    roots, mutability = lock_staff_payable_refresh_roots(cursor, case_no)
+    writer = StaffObligationWriter(cursor, mutability)
     client_due = funding_due_date(end, directly_subsidized=False)
     subsidy_due = funding_due_date(end, directly_subsidized=True)
-    due = (projected_root_due if projected_root_due is not None and projected_root_due in (client_due, subsidy_due)
-           else _formal_staff_date(cursor, order, end))
-    orders = int(_needs_due_date(order["staff_payment_due_date"], due, only_missing=only_missing))
-    if orders and not dry_run:
-        cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (due, case_no))
+    can_move_case_projection = not mutability.root_closed and (
+        not mutability.obligations or any(
+            row["funding_not_held"] and mutability.decision(row["obligation_identity"]).mutable for row in roots
+        )
+    )
+    due = None
+    if can_move_case_projection:
+        due = (projected_root_due if projected_root_due in (client_due, subsidy_due)
+               else _formal_staff_date(cursor, order, end))
+    orders = int(due is not None and _needs_due_date(order["staff_payment_due_date"], due,
+                                                     only_missing=only_missing))
     staff = installments = 0
     for root in roots:
-        if root["status"] != "open":
-            continue
         key = root["obligation_identity"]
-        if _needs_due_date(root["due_date"], due, only_missing=only_missing):
-            staff += 1
-            if not dry_run:
-                cursor.execute(
-                    "UPDATE staff_obligations SET due_date=%s WHERE obligation_identity=%s AND status='open'",
-                    (due, key),
-                )
-        cursor.execute(
-            "SELECT funding_kind,due_date FROM staff_obligation_installments "
-            "WHERE obligation_identity=%s AND amount_ntd>0 ORDER BY funding_kind FOR UPDATE",
-            (key,),
-        )
-        for portion in cursor.fetchall():
-            kind = portion["funding_kind"]
-            portion_due = subsidy_due if kind == "subsidy" else client_due
-            if _needs_due_date(portion["due_date"], portion_due, only_missing=only_missing):
-                installments += 1
-                if not dry_run:
-                    cursor.execute(
-                        "UPDATE staff_obligation_installments SET due_date=%s "
-                        "WHERE obligation_identity=%s AND funding_kind=%s",
-                        (portion_due, key, kind),
-                    )
+        if not root["funding_not_held"]:
+            continue
+        principal = mutability.decision(key)
+        root_due = due if principal.mutable and due is not None and _needs_due_date(
+            root["due_date"], due, only_missing=only_missing,
+        ) else None
+        parts = []
+        for part in mutability.installments.get(key, ()):
+            target = subsidy_due if part.funding_kind == "subsidy" else client_due
+            if (part.decision.mutable and part.amount_ntd > 0
+                    and _needs_due_date(part.due_date, target, only_missing=only_missing)):
+                parts.append((part.amount_ntd, target, part.funding_kind))
+        writer.maintain(root, due_date=root_due, installments=parts, dry_run=dry_run)
+        staff += int(root_due is not None)
+        installments += len(parts)
+    if orders and not dry_run:
+        cursor.execute("UPDATE orders SET staff_payment_due_date=%s WHERE case_no=%s", (due, case_no))
     return orders, staff, installments
 
 
@@ -254,6 +244,8 @@ def _sync_general_refunds(
     account = cursor.fetchone()
     if account is None:
         return 0
+    mutability = classify_client_obligation_mutability(cursor, case_no, lock=True)
+    writer = ClientObligationWriter(cursor)
     refund_types = "('refund', 'subsidy_return')" if include_subsidy_refunds else "('refund')"
     cursor.execute(
         "SELECT r.obligation_identity,r.source_obligation_identity,r.due_date,r.current_event_id,r.obligation_type,"
@@ -262,10 +254,7 @@ def _sync_general_refunds(
         "'$.cancellation_settlement.obligation_identity'))=r.obligation_identity) AS cancellation_refund "
         "FROM client_obligations r JOIN client_obligation_events e ON e.id=r.current_event_id "
         f"WHERE r.case_no=%s AND r.obligation_type IN {refund_types} AND r.direction='payable_to_client' "
-        "AND r.status='open' AND NOT EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
-        "JOIN client_ledger_entries cash ON cash.id=a.ledger_entry_id "
-        "WHERE a.obligation_identity=r.obligation_identity AND cash.entry_type IN "
-        f"({REFUND_PAYOUT_HISTORY_TYPES_SQL})) "
+        "AND r.status='open' "
         "ORDER BY r.obligation_identity FOR UPDATE",
         (case_no,),
     )
@@ -273,6 +262,8 @@ def _sync_general_refunds(
     changes = 0
     for row in rows:
         key = row["obligation_identity"]
+        if not mutability.permits_repricing(key):
+            continue
         obligation_type = row["obligation_type"]
         if obligation_type == "subsidy_return":
             if end is None:
@@ -299,11 +290,5 @@ def _sync_general_refunds(
             (key, case_no, obligation_type, amount, amount, row["due_date"], due, event_key, row["source_obligation_identity"],
              int(account["aggregate_version"]), event_key, actor, "服務日期更新，重算未付退款預計日"),
         )
-        cursor.execute(
-            "UPDATE client_obligations SET due_date=%s,current_event_id=%s "
-            "WHERE obligation_identity=%s AND status='open' AND current_event_id=%s",
-            (due, int(cursor.lastrowid), key, row["current_event_id"]),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("client_refund_due_date_conflict")
+        writer.replace_refund_due_date(key, due, int(cursor.lastrowid), row["current_event_id"])
     return changes

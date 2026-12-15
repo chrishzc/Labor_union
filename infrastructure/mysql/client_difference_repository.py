@@ -17,12 +17,11 @@ from domains.client_finance.difference_resolution import (
     require_client_disposition, plan_client_amount_change,
 )
 from domains.client_finance.obligation_planning import refund_due_date
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.client_ledger_allocation_sql import ALLOCATION_ENTRY_TYPES_SQL, ALLOCATION_REVERSAL_TYPES_SQL
 from subsystems.client_finance.difference_resolution import (
     ClientDifferenceItem, ClientDifferenceView, ClientDifferenceEvent,
 )
-
-
 def _today():
     return datetime.now(ZoneInfo('Asia/Taipei')).date()
 
@@ -102,9 +101,7 @@ def correct_unpaid_subsidy_return(cursor, case_no, identity, latest_ntd, expecte
         "confirmed-advance-refund:" + key, actor, "依現行服務資料確認更新未出款補助退款",
         version, None,
     )
-    cursor.execute(
-        "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s "
-        "WHERE case_no=%s AND obligation_identity=%s AND current_event_id=%s",
+    ClientObligationWriter(cursor).replace_unpaid_subsidy_return(
         (latest_ntd, "open" if latest_ntd else "cancelled", event, version, case_no, identity, expected_event_id),
     )
     if cursor.rowcount != 1:
@@ -264,8 +261,7 @@ def persist_historical_source_amounts(connection, plan, actor, reason, key):
                 event = _obligation_event(cursor, {'case_no': plan.case_no, 'due_date': due_date},
                     item.identity, 'deposit', direction, 0, item.effective, child, actor, reason,
                     version, None, establishing=True)
-                cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,status,current_event_id,projection_version) '
-                    "VALUES(%s,%s,'deposit',%s,%s,%s,'open',%s,%s)",
+                ClientObligationWriter(cursor).establish_historical_deposit(
                     (item.identity, plan.case_no, direction, item.effective, due_date, event, version))
             else:
                 cursor.execute(
@@ -607,9 +603,7 @@ def reconcile_completed_case_refund(
                 nominal, nominal + added, key + ':merged', actor, reason, version,
                 candidate['source_obligation_identity'],
             )
-            cursor.execute(
-                "UPDATE client_obligations SET amount_due_ntd=%s,status='open',current_event_id=%s,projection_version=%s "
-                "WHERE obligation_identity=%s",
+            ClientObligationWriter(cursor).replace_open_refund_amount(
                 (desired_pending, event, version, candidate['obligation_identity']),
             )
             current_pending = desired_pending
@@ -622,8 +616,7 @@ def reconcile_completed_case_refund(
         child = 'client-correction:' + sha256((case_no + ':' + key + ':merged-refund').encode()).hexdigest()
         due = _refund_due_date(formal_end_date)
         event = _obligation_event(cursor, {**source, 'due_date': due}, child, 'refund', 'payable_to_client', 0, amount, key, actor, reason, version, source_id)
-        cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
-            "VALUES(%s,%s,'refund','payable_to_client',%s,%s,%s,'open',%s,%s)", (child, case_no, source_id, amount, due, event, version))
+        ClientObligationWriter(cursor).establish_service_refund((child, case_no, source_id, amount, due, event, version))
         cursor.execute('INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) '
             "SELECT %s,case_no,bank_code,bank_account,'amount_correction' FROM client_refund_recipient_snapshots WHERE refund_obligation_identity=%s", (child, source_id))
         if cursor.rowcount == 0:
@@ -638,7 +631,7 @@ def reconcile_completed_case_refund(
             reduced = min(excess, int(item['amount_due_ntd']))
             remaining = int(item['amount_due_ntd']) - reduced
             event = _obligation_event(cursor, item, item['obligation_identity'], 'refund', 'payable_to_client', int(item['nominal']), int(item['nominal']) - reduced, key + ':merged', actor, reason, version, item['source_obligation_identity'])
-            cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',
+            ClientObligationWriter(cursor).replace_adjusted_detail(
                 (remaining, 'open' if remaining else 'cancelled', event, version, item['obligation_identity']))
             excess -= reduced
     delta_total = merged_after - merged_before
@@ -667,8 +660,7 @@ def reconcile_completed_case_refund(
         source_id = source['obligation_identity']
         child = 'client-correction:' + sha256((case_no + ':' + key + ':merged-receivable').encode()).hexdigest()
         event = _obligation_event(cursor, source, child, 'adjustment', 'receivable_from_client', 0, receivable, key, actor, reason, version, source_id)
-        cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
-            "VALUES(%s,%s,'adjustment','receivable_from_client',%s,%s,%s,'open',%s,%s)", (child, case_no, source_id, receivable, source['due_date'], event, version))
+        ClientObligationWriter(cursor).establish_service_receivable((child, case_no, source_id, receivable, source['due_date'], event, version))
     return reconciled
 
 
@@ -710,8 +702,7 @@ def _reduce_completed_adjustments(cursor, adjustments, amount, key, actor, reaso
             key + ':merged', actor, reason, version, row['source_obligation_identity'],
         )
         status = 'open' if remaining else 'settled' if cash else 'cancelled'
-        cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s '
-            'WHERE obligation_identity=%s', (remaining, status, event, version, identity))
+        ClientObligationWriter(cursor).replace_adjusted_detail((remaining, status, event, version, identity))
         cursor.execute("UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s "
             "WHERE obligation_identity=%s AND amount_mode='automatic'", (before - reduced, before - reduced, identity))
         amount -= reduced
@@ -839,7 +830,7 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
         return
     if not frozen:
         event=_obligation_event(cursor,row,identity,row['obligation_type'],row['direction'],int(row['nominal']),effective,key,actor,reason,version,None)
-        cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',
+        ClientObligationWriter(cursor).replace_adjusted_detail(
             (plan.remaining_ntd,'open' if plan.remaining_ntd else 'settled',event,version,identity))
     if cash_refund_only and defer_case_refund:
         return
@@ -853,8 +844,7 @@ def _set_client_amount(cursor,case_no,identity,effective,before,key,actor,reason
             # The child is a new payable; do not inherit the settled receivable date.
             row = {**row, 'due_date': projected_refund_due_date}
         event=_obligation_event(cursor,row,child,kind,plan.separate_direction,0,amount,key,actor,reason,version,identity)
-        cursor.execute('INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
-            "VALUES(%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)",(child,case_no,kind,plan.separate_direction,identity,amount,row['due_date'],event,version))
+        ClientObligationWriter(cursor).establish_correction_detail((child,case_no,kind,plan.separate_direction,identity,amount,row['due_date'],event,version))
         if kind=='refund':
             cursor.execute('INSERT INTO client_refund_recipient_snapshots(refund_obligation_identity,case_no,bank_code,bank_account,source_kind) '
                 "SELECT %s,case_no,bank_code,bank_account,'amount_correction' FROM client_refund_recipient_snapshots WHERE refund_obligation_identity=%s",(child,identity))
@@ -880,7 +870,7 @@ def _correct_unpaid_opposite(cursor,source,direction,amount,key,actor,reason,ver
             break
         corrected=min(amount,int(row['amount_due_ntd']));remaining=int(row['amount_due_ntd'])-corrected
         event=_obligation_event(cursor,row,row['obligation_identity'],row['obligation_type'],row['direction'],int(row['nominal']),int(row['nominal'])-corrected,key+':pending',actor,reason,version,row['source_obligation_identity'])
-        cursor.execute('UPDATE client_obligations SET amount_due_ntd=%s,status=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',
+        ClientObligationWriter(cursor).replace_adjusted_detail(
             (remaining,'open' if remaining else 'cancelled',event,version,row['obligation_identity']))
         cursor.execute("UPDATE client_finance_amount_controls SET computed_ntd=%s,effective_ntd=%s WHERE obligation_identity=%s AND amount_mode='automatic'",(int(row['nominal'])-corrected,int(row['nominal'])-corrected,row['obligation_identity']))
         amount-=corrected
@@ -941,6 +931,6 @@ def persist_controlled_client_amount(cursor,command,kind,computed,due_date=None,
         date_key=key+':due'
         cursor.execute('INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,source_event_identity,source_obligation_identity,expected_account_version,idempotency_key,actor,reason) '
             "VALUES(%s,%s,%s,%s,'adjusted',%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s)",(identity,source['case_no'],source['obligation_type'],source['direction'],int(source['nominal']),int(source['nominal']),source['due_date'],due_date,date_key,command.candidate.expected_account_version,date_key,command.actor.actor_id,command.reason))
-        cursor.execute('UPDATE client_obligations SET due_date=%s,current_event_id=%s,projection_version=%s WHERE obligation_identity=%s',(due_date,int(cursor.lastrowid),command.candidate.resulting_account_version,identity))
+        ClientObligationWriter(cursor).replace_due_date_and_version((due_date,int(cursor.lastrowid),command.candidate.resulting_account_version,identity))
         changed=True
     return True,changed

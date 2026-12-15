@@ -147,6 +147,7 @@ class UnsettledAdjustmentAmountRow(PricingModel):
 class UnsettledClientAdjustmentRow(UnsettledAdjustmentAmountRow):
     after_ntd: int
     payment_stage: str
+    action: Literal["unchanged", "adjust_unpaid", "protected"] = "unchanged"
 
 
 class UnsettledPayrollAdjustmentRow(UnsettledAdjustmentAmountRow):

@@ -981,38 +981,53 @@ def test_baseline_counts_holiday_addition_once_and_ignores_adjustments():
     assert candidate.total_payable == MoneyNTD(5800)
 
 
-def test_completion_rebases_unpaid_root_and_split_portions_together():
+def test_completion_fills_missing_dates_without_rewriting_existing_dates_or_protected_roots(monkeypatch):
+    from infrastructure.mysql import accounting_freeze
+    from infrastructure.mysql.accounting_freeze import (
+        StaffDetailMutability, StaffInstallmentMutability, StaffObligationMutability,
+    )
+
+    existing = date(2026, 11, 15)
+    writable = StaffDetailMutability()
+    protected = StaffDetailMutability("payroll_detail_reconciled")
+    facts_by_root = StaffObligationMutability(
+        False, {"root": writable, "protected": protected},
+        {"root": (
+            StaffInstallmentMutability("client", 1800, existing, writable),
+            StaffInstallmentMutability("subsidy", 600, None, writable),
+        )}, {},
+    )
+    monkeypatch.setattr(accounting_freeze, "classify_staff_obligation_mutability", lambda *_a, **_kw: facts_by_root)
+
     class Cursor:
+        rowcount = 1
+
         def __init__(self):
             self.statements = []
-            self.rowcount = 1
 
         def execute(self, statement, parameters):
             self.statements.append((statement, parameters))
 
         def fetchall(self):
-            if "FROM staff_obligations o WHERE" in self.statements[-1][0]:
-                return ({"obligation_identity": "root", "assignment_id": 6, "amount_due_ntd": 2400,
-                         "due_date": date(2026, 11, 15), "payout_evidence": False},)
             return (
-                {"funding_kind": "client", "amount_ntd": 1800, "due_date": date(2026, 11, 15)},
-                {"funding_kind": "subsidy", "amount_ntd": 600, "due_date": date(2026, 12, 15)},
+                {"obligation_identity": "root", "assignment_id": 6, "effective_total": 2400, "due_date": existing},
+                {"obligation_identity": "protected", "assignment_id": 7, "effective_total": 2400, "due_date": None},
             )
 
     cursor = Cursor()
     facts = SimpleNamespace(
-        case_no="completion-rebase", payroll_version=4, existing_obligations=(),
-        service_facts=(SimpleNamespace(assignment_identity="assignment:6", effective=True),),
+        case_no="completion-fill", payroll_version=4,
+        service_facts=tuple(SimpleNamespace(assignment_identity=f"assignment:{n}", effective=True) for n in (6, 7)),
     )
     assert mysql_rebuild._complete_unpaid_service_dates(
-        cursor, facts, (), date(2026, 12, 15), "split", date(2026, 11, 4), advance_version=True,
+        cursor, facts, date(2026, 12, 15), "split", date(2026, 11, 4), advance_version=True,
     )
-    root, client, subsidy, version = tuple((sql, params) for sql, params in cursor.statements if sql.startswith("UPDATE"))
-    assert root[1] == (date(2026, 12, 15), "root", "completion-rebase")
-    assert client[1] == (date(2026, 12, 15), "root", "client")
-    assert subsidy[1] == (date(2027, 1, 15), "root", "subsidy")
-    assert version[1] == ("completion-rebase", 4)
-    assert all("historical_staff_payout_projections" in sql for sql, _ in (root, client, subsidy))
+    updates = [(sql, params) for sql, params in cursor.statements if sql.startswith("UPDATE")]
+    assert len(updates) == 2
+    assert "staff_obligation_installments" in updates[0][0]
+    assert updates[0][1] == (600, date(2027, 1, 15), "root", "subsidy")
+    assert "payroll_case_accounts" in updates[1][0]
+    assert updates[1][1] == ("completion-fill", 4)
 
 
 @pytest.mark.parametrize(

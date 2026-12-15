@@ -8,6 +8,11 @@ function amount(value: number | bigint | null | undefined): string {
   return value == null ? '未取得' : `NT$ ${value.toLocaleString('zh-TW')}`;
 }
 
+function isProtectedClientRow(row: UnsettledAdjustment['client_rows'][number]): boolean {
+  return row.action === 'protected'
+    || (row.action === undefined && row.remaining_after_ntd == null && row.before_ntd !== row.after_ntd);
+}
+
 export type AdjustmentStatus = { status: UnsettledAdjustment['status']; reasonCode: string | null };
 
 function adjustmentReason(code: string | null, status: UnsettledAdjustment['status']): string {
@@ -211,11 +216,18 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
         <div><dt>已入帳月嫂實付</dt><dd>{amount(reviewed.payroll_paid_ntd)}</dd></div>
       </dl>
       {(reviewed.client_rows.length > 0 || reviewed.payroll_rows.length > 0) && <ul aria-label="逐筆帳務差額">
-        {reviewed.client_rows.map(row => <li key={`client:${row.obligation_identity}`}>
-          {row.payment_stage === 'deposit' ? '訂金' : row.payment_stage === 'first' ? '第一期' : row.payment_stage === 'second' ? '第二期' : '客戶期款'}：
-          本金 {amount(row.before_ntd)} → {amount(row.after_ntd)}；已入帳 {amount(row.paid_ntd)}；
-          未結清 {amount(row.remaining_before_ntd)} → {amount(row.remaining_after_ntd)}
-        </li>)}
+        {reviewed.client_rows.map(row => {
+          const isProtected = isProtectedClientRow(row);
+          return <li key={`client:${row.obligation_identity}`}>
+            {row.payment_stage === 'deposit' ? '訂金' : row.payment_stage === 'first' ? '第一期' : row.payment_stage === 'second' ? '第二期' : '客戶期款'}：
+            {isProtected && <strong>已有保護，原帳不覆寫；</strong>}
+            本金 {amount(row.before_ntd)}{isProtected
+              ? `（維持原帳，參考試算 ${amount(row.after_ntd)}）` : ` → ${amount(row.after_ntd)}`}；已入帳 {amount(row.paid_ntd)}；
+            未結清 {isProtected
+              ? `${row.remaining_before_ntd == null ? '待核對' : amount(row.remaining_before_ntd)}（維持原帳）`
+              : `${amount(row.remaining_before_ntd)} → ${amount(row.remaining_after_ntd)}`}
+          </li>;
+        })}
         {reviewed.payroll_rows.map(row => <li key={`staff:${row.obligation_identity}:${row.assignment_id ?? row.staff_id}`}>
           {staffIdentity.label(row.staff_id)}：
           {(row.service_days != null || row.service_hours != null) &&
@@ -231,6 +243,8 @@ export function UnsettledAccountingAdjustment({ caseNo, revision, disabled, onBu
       <p>{preview
         ? '僅更正符合條件的未結清帳款，原收付款紀錄不變。客戶扣除補助後的淨負擔以「客戶帳務」為準。'
         : '這些差額僅供核對，不能套用更正，原帳及收付款紀錄不變。'}</p>
+      {preview && reviewed.client_rows.some(isProtectedClientRow) &&
+        <p>部分客戶期款已核銷或受人工鎖定，將維持原帳，僅更正其餘未核銷期款。</p>}
       {preview && <>
       <label>帳務更正原因
         <input value={reason} maxLength={500} disabled={disabled || busy}

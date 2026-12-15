@@ -91,17 +91,68 @@ def _readback(config):
         return tuple(cursor.fetchall())
 
 
-@pytest.mark.parametrize("adjustment", [0, 500], ids=["dates-only", "approved-unpaid-amount"])
-def test_bulk_refresh_keeps_manual_rows_and_updates_the_uncontrolled_peer(disposable_database, adjustment):
+@pytest.mark.parametrize("adjustment", [0, 500], ids=["dates-only", "stale-manual-installment"])
+def test_bulk_refresh_repairs_unpaid_manual_funding_and_keeps_manual_dates(disposable_database, adjustment):
     _seed_unpaid_pair(disposable_database, adjustment=adjustment)
     before = _readback(disposable_database)
     assert len(before) == 2
     assert all(row["principal_due"] == row["installment_due"] == _OLD for row in before)
     with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT * FROM orders WHERE case_no=%s FOR UPDATE", (_CASE,))
-        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (0, 1, 1, int(adjustment > 0), 0)
+        assert refresh_open_staff_payables(cursor, cursor.fetchone(), _END, _NEW, dry_run=False) == (
+            0, 1, 1, int(adjustment > 0), 0,
+        )
         connection.commit()
     assert _readback(disposable_database) == (
         {**before[0], "amount_ntd": _NTD + adjustment},
         {**before[1], "principal_due": _NEW, "installment_due": _NEW},
     )
+
+
+def test_funding_replacement_checks_principal_before_writing_any_segment(disposable_database):
+    """Payroll §3.2: only a complete split conserving the effective principal may be written."""
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql.staff_payable_refresh_writer import (
+        SettlementReviewRequired,
+        write_complete_staff_funding_projection,
+    )
+
+    _seed_unpaid_pair(disposable_database, adjustment=0)
+    before = _readback(disposable_database)
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (_CASE,))
+        cursor.execute(
+            "SELECT o.obligation_identity FROM staff_obligations o "
+            "JOIN case_staff_assignments a ON a.id=o.assignment_id WHERE o.case_no=%s AND a.assignment_sequence=2",
+            (_CASE,),
+        )
+        identity = cursor.fetchone()["obligation_identity"]
+        with pytest.raises(SettlementReviewRequired, match="staff_installment_total_mismatch"):
+            write_complete_staff_funding_projection(cursor, identity, (
+                PayrollInstallment("client", 4200, _NEW),
+                PayrollInstallment("subsidy", 2999, _NEW),
+            ), replace=True)
+        # Read in the failing transaction first: rollback alone could hide a partial mutation.
+        cursor.execute(
+            "SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
+            "WHERE obligation_identity=%s", (identity,),
+        )
+        assert cursor.fetchall() == [{"funding_kind": "client", "amount_ntd": _NTD, "due_date": _OLD}]
+        connection.rollback()
+    assert _readback(disposable_database) == before
+
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (_CASE,))
+        write_complete_staff_funding_projection(cursor, identity, (
+            PayrollInstallment("client", 4200, _NEW),
+            PayrollInstallment("subsidy", 3000, _NEW),
+        ), replace=True)
+        connection.commit()
+        cursor.execute(
+            "SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments "
+            "WHERE obligation_identity=%s ORDER BY funding_kind", (identity,),
+        )
+        assert cursor.fetchall() == [
+            {"funding_kind": "client", "amount_ntd": 4200, "due_date": _NEW},
+            {"funding_kind": "subsidy", "amount_ntd": 3000, "due_date": _NEW},
+        ]

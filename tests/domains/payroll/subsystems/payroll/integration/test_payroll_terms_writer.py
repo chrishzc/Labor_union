@@ -66,7 +66,13 @@ class InstallmentCursor:
         self.statement = statement
         self.calls.append((statement, parameters))
 
+    def executemany(self, statement, parameters):
+        for row in parameters:
+            self.execute(statement, row)
+
     def fetchone(self):
+        if "AS effective_total" in self.statement:
+            return {"effective_total": 5800}
         if "AS effective_end_date" in self.statement:
             return {"effective_end_date": date(2026, 10, 2)}
         return None

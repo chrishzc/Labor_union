@@ -125,6 +125,57 @@ it('現行方案二縮短服務：保留原本金及已收訂金，僅在重新�
   expect(onChanged).toHaveBeenCalledTimes(1);
 });
 
+it.each(['typed', 'legacy'] as const)('客戶混合期款：受保護原帳不覆寫、僅更正未核銷期款（%s）', async (format) => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({ ...facts(), historical_stages: false });
+  const { accountingPricingClient: actual } = await vi.importActual<typeof import('../../../../../../../api/client_finance/accounting_pricing_client')>('../../../../../../../api/client_finance/accounting_pricing_client');
+  const locked = {
+    obligation_identity: 'client:first', payment_stage: 'first', before_ntd: 12000, after_ntd: 11000,
+    paid_ntd: 12000, remaining_before_ntd: 0, remaining_after_ntd: null,
+  };
+  const editable = {
+    obligation_identity: 'client:second', payment_stage: 'second', before_ntd: 12000, after_ntd: 11000,
+    paid_ntd: 0, remaining_before_ntd: 12000, remaining_after_ntd: 11000,
+  };
+  const wire = {
+    ...modernAdjustment, client_before_ntd: 24000, client_after_ntd: 23000, client_paid_ntd: 12000, payroll_rows: [],
+    client_rows: format === 'typed'
+      ? [{ ...locked, action: 'protected' }, { ...editable, action: 'adjust_unpaid' }] : [locked, editable],
+  };
+  const token = vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic-contract-token');
+  const get = vi.spyOn(transport, 'get').mockResolvedValue({ success: true, message: 'ok', data: wire });
+  const post = vi.spyOn(transport, 'post').mockResolvedValue({ success: true, message: 'ok', data: unchangedAdjustment });
+  const check = vi.mocked(accountingPricingClient.unsettledAdjustment)
+    .mockImplementation((...args) => actual.unsettledAdjustment(...args));
+  vi.mocked(accountingPricingClient.applyUnsettledAdjustment).mockImplementation((...args) => actual.applyUnsettledAdjustment(...args));
+  try {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    fireEvent.click(await screen.findByRole('button', { name: '預覽帳務更正' }));
+    const preview = await screen.findByLabelText('帳務更正預覽');
+    expect(within(preview).getByText('原 NT$ 24,000 → 試算 NT$ 23,000')).toBeVisible();
+    const rows = within(within(preview).getByLabelText('逐筆帳務差額')).getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('已有保護，原帳不覆寫');
+    expect(rows[0]).toHaveTextContent('本金 NT$ 12,000（維持原帳，參考試算 NT$ 11,000）');
+    expect(rows[0]).toHaveTextContent('未結清 NT$ 0（維持原帳）');
+    expect(rows[0]).not.toHaveTextContent(/未取得|本金 NT\$ 12,000 → NT\$ 11,000/);
+    expect(rows[1]).toHaveTextContent('本金 NT$ 12,000 → NT$ 11,000');
+    expect(rows[1]).toHaveTextContent('未結清 NT$ 12,000 → NT$ 11,000');
+    expect(preview).toHaveTextContent('部分客戶期款已核銷或受人工鎖定，將維持原帳，僅更正其餘未核銷期款');
+    fireEvent.change(within(preview).getByLabelText('帳務更正原因'), { target: { value: '核對第二期款項' } });
+    fireEvent.click(within(preview).getByRole('button', { name: '確認更正未結清帳務' }));
+    await waitFor(() => expect(post).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/\/unsettled-adjustment\/apply$/),
+      { preview_fingerprint: 'a'.repeat(64), reason: '核對第二期款項' },
+      expect.objectContaining({ headers: { 'Idempotency-Key': expect.stringMatching(/\S/) } }),
+    ));
+    await waitFor(() => expect(check.mock.calls.length).toBeGreaterThanOrEqual(2));
+  } finally {
+    post.mockRestore();
+    get.mockRestore();
+    token.mockRestore();
+  }
+});
+
 it('有假日差額但正式收付款阻擋時，主動提示並不開放確認更正', async () => {
   vi.mocked(financeAccountingClient.query).mockResolvedValue({ ...facts(), historical_stages: false });
   const check = vi.mocked(accountingPricingClient.unsettledAdjustment).mockResolvedValue({

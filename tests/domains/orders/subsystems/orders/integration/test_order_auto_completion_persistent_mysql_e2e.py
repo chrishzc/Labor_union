@@ -372,9 +372,11 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             "WHERE case_no=%s AND obligation_kind='service_pay'", (case_no,),
         )
         payables = cursor.fetchall()
+        # Payroll §3.2.1: a completion fills blanks; it does not change an
+        # established principal/funding date or write a date for protected-only pay.
         expected_due = (
             None if scenario in {"manual", "root", "missing-rate"}
-            else original_date if scenario == "paid" else date(2026, 9, 15)
+            else original_date if scenario in {"paid", "prefilled-portion"} else date(2026, 9, 15)
         )
         if scenario in {"root", "missing-rate"}:
             assert not payables

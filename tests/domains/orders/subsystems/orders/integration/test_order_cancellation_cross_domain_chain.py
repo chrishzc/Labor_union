@@ -491,10 +491,10 @@ def test_cancellation_posts_one_cash_difference_for_partial_receipt(monkeypatch,
     monkeypatch.setattr(receipts, "_insert_refund_recipient_snapshot", lambda *_, **__: True)
     monkeypatch.setattr(government, "synchronize_government_case_amount", lambda *_: None)
     writer.persist_client_finance_terms_impact(cursor, command)
-    closed, = [params for sql, params in statements if sql == writer._PROJECTION_UPDATE_SQL]
+    closed, = [params for sql, params in statements if sql.startswith("UPDATE client_obligations SET amount_due_ntd")]
     assert closed[:3] == (0, date(2026, 8, 1), "settled")
     assert closed[-2] == "old:first"
-    inserted, = [params for sql, params in statements if sql == writer._PROJECTION_INSERT_SQL]
+    inserted, = [params for sql, params in statements if sql.startswith("INSERT INTO client_obligations ")]
     assert inserted[2:6] == (kind, direction, "old:first", amount)
 
 
