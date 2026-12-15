@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - deploy/linux/**
+      - scripts/build_react_admin_artifact.py
       - scripts/windows_migration_backup.py
       - tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
       - scripts/migrate_preserved_database_additive_schema.py
@@ -41,10 +42,14 @@ jobs:
       - name: Run offline packaging with real Windows file permissions
         shell: pwsh
         run: |
-          $pins = Get-Content requirements.txt | Select-String '^(pytest|cryptography|pymysql|python-dotenv)=='
+          $pins = Get-Content requirements.txt | Select-String '^(pytest|cryptography|pymysql|python-dotenv|starlette|uvicorn|httpx)=='
           python -m pip install ($pins.Line) 'tzdata==2025.3'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m pytest -q --strict-markers tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
+
+      - name: Verify Windows remote frontend replacement
+        shell: pwsh
+        run: python -m pytest -q --strict-markers tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_windows_frontend_update.py
 
   fresh-install:
     strategy:
@@ -85,11 +90,13 @@ jobs:
           make_bundle() (
             cd "$1"
             local output="$2" version="$3" revision
+            local -a react_release_args=()
+            if [[ "$output" == current ]]; then react_release_args=(--linux-release-version "$version"); fi
             export VITE_ACCESS_CONTROL_PROFILE=production PYTHONPATH="$root/vendor"
             npm ci --prefix ui_react --ignore-scripts
             revision="$("$python" -c 'import json; print(json.load(open("config/react_admin_api_compatibility.registry.json"))["active_revision"])')"
             "$python" -m scripts.build_react_admin_artifact --build --output "$root/$output-frontend" \
-              --source-ref "$(git rev-parse HEAD)" --api-compatibility-revision "$revision"
+              --source-ref "$(git rev-parse HEAD)" --api-compatibility-revision "$revision" "${react_release_args[@]}"
             "$python" "$GITHUB_WORKSPACE/deploy/linux/package_release.py" --repo "$PWD" --runtime "$runtime" \
               --vendor "$root/vendor" --frontend "$root/$output-frontend" --output "$root/$output" \
               --version "$version" --min-compatible-version 1.0.0 --origin https://updates.example.invalid \

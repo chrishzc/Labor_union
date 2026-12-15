@@ -12,6 +12,7 @@ import pytest
 
 from infrastructure.runtime.react_admin_artifact import (
     ReactAdminArtifactError,
+    load_react_admin_runtime_from_environment,
     validate_react_admin_artifact,
 )
 from scripts import build_react_admin_artifact as artifact_builder
@@ -286,3 +287,54 @@ def test_validation_rejects_invalid_immutable_asset_entries(
 
     with pytest.raises(ReactAdminArtifactError, match="immutable asset"):
         validate_react_admin_artifact(output, workspace_root=tmp_path)
+
+
+def test_linux_release_identity_preserves_windows_and_supports_identical_frontends(
+    tmp_path: Path,
+) -> None:
+    source = _source(tmp_path)
+    old = tmp_path / "legacy-old"
+    other = tmp_path / "legacy-other"
+    previous = tmp_path / "linux-previous"
+    current = tmp_path / "linux-current"
+    rebuilt = tmp_path / "linux-rebuilt"
+    # Two releases may have the exact same Git SHA as well as the same assets.
+    opts = {"source": source, "source_ref": "same-source"}
+    old_result = build_artifact(old, **opts)
+    other_result = build_artifact(other, source=source, source_ref="another-source")
+    assert old_result["artifact_version"] == other_result["artifact_version"]
+    assert old_result["artifact_digest"] != other_result["artifact_digest"]
+    previous_result = build_artifact(previous, linux_release_version="1.2.3", **opts)
+    current_result = build_artifact(current, linux_release_version="1.2.4", **opts)
+    assert current_result == build_artifact(rebuilt, linux_release_version="1.2.4", **opts)
+
+    def load(first: Path, second: Path, selector: str = "current"):
+        return load_react_admin_runtime_from_environment({
+            "APP_ENV": "production",
+            "REACT_ADMIN_CURRENT_ARTIFACT_DIR": str(first),
+            "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": str(second),
+            "REACT_ADMIN_ACTIVE_SELECTOR": selector,
+        })
+
+    with pytest.raises(ReactAdminArtifactError, match="identities must differ"):
+        load(old, other)
+    with pytest.raises(ReactAdminArtifactError, match="identities must differ"):
+        load(current, rebuilt)
+    mixed = load(current, old)
+    assert mixed is not None and mixed.current.files == mixed.previous.files
+    runtime = load(current, previous, "previous")
+    assert runtime is not None
+    assert runtime.active.artifact_version == previous_result["artifact_version"]
+    assert runtime.current.artifact_version == current_result["artifact_version"]
+    assert runtime.current.files == runtime.previous.files
+    (previous / "assets/index-abcdefgh.js").write_text("tampered", encoding="utf-8")
+    with pytest.raises(ReactAdminArtifactError, match="does not match its manifest"):
+        load(current, previous)
+
+
+@pytest.mark.parametrize("version", ["", "v1.2.3", "01.2.3", "1.2.3\nNEXT=value", "1.2.3-rc1"])
+def test_linux_release_identity_rejects_invalid_versions_before_build(tmp_path, version) -> None:
+    target = tmp_path / "artifact"
+    with pytest.raises(ReactAdminArtifactError, match="canonical x.y.z"):
+        build_artifact(target, run_frontend_build=True, linux_release_version=version)
+    assert not target.exists()
