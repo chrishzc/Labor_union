@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.client_receipt_reconciliation_repository import (
     _ALLOCATION_INSERT_SQL,
     _LEDGER_INSERT_SQL,
@@ -19,8 +20,6 @@ from infrastructure.mysql.client_service_end_receipt_preview import (
     preview_client_service_end_receipt,
 )
 from shared_kernel.identities import ActorContext, IdempotencyKey
-
-
 _TERMINAL_REFUND_EVENT_INSERT_SQL = (
     "INSERT INTO client_obligation_events "
     "(obligation_identity,case_no,obligation_type,direction,event_type,"
@@ -29,12 +28,6 @@ _TERMINAL_REFUND_EVENT_INSERT_SQL = (
     "idempotency_key,actor,reason) "
     "VALUES (%s,%s,'refund','payable_to_client','established',0,%s,NULL,%s,"
     "%s,%s,%s,%s,%s,%s)"
-)
-_TERMINAL_REFUND_PROJECTION_INSERT_SQL = (
-    "INSERT INTO client_obligations "
-    "(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,"
-    "amount_due_ntd,due_date,status,current_event_id,projection_version) "
-    "VALUES (%s,%s,'refund','payable_to_client',%s,%s,%s,'open',%s,%s)"
 )
 
 
@@ -112,10 +105,7 @@ def apply_client_service_end_receipt(
         for ordinal, (item, amount) in enumerate(allocations, start=1):
             cursor.execute(_ALLOCATION_INSERT_SQL, (entry_id, item.identity, amount, ordinal))
             remaining = item.amount_ntd - amount
-            cursor.execute(
-                "UPDATE client_obligations SET amount_due_ntd=%s,status=%s,projection_version=%s "
-                "WHERE case_no=%s AND obligation_identity=%s AND status='open' "
-                "AND current_event_id=%s AND amount_due_ntd=%s",
+            ClientObligationWriter(cursor).apply_terminal_receipt(
                 (remaining, "open" if remaining else "settled", version,
                  preview.case_no, item.identity, item.event_id, item.amount_ntd),
             )
@@ -132,8 +122,7 @@ def apply_client_service_end_receipt(
             refund_event_id = int(cursor.lastrowid or 0)
             if refund_event_id <= 0:
                 raise RuntimeError("late_service_end_refund_event_missing")
-            cursor.execute(
-                _TERMINAL_REFUND_PROJECTION_INSERT_SQL,
+            ClientObligationWriter(cursor).establish_terminal_refund(
                 (refund, preview.case_no, source, surplus, preview.refund_due_date, refund_event_id, version),
             )
             _insert_refund_recipient_snapshot(cursor, refund, preview.case_no, "amount_correction",

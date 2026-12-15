@@ -11,6 +11,7 @@ from domains.client_finance.obligation_planning import (
 from domains.client_finance.reconciliation import PaymentStage
 from domains.payroll.calculation import OfficialAssignmentServiceFacts, PayrollPolicyKind, PayrollTerms, rate_snapshot
 from infrastructure.mysql import unsettled_accounting_adjustment as adjustment
+from infrastructure.mysql.client_obligation_writer import ClientObligationMutability
 from infrastructure.mysql.accounting_freeze import (
     StaffInstallmentMutability, StaffObligationMutability, staff_detail_mutability,
 )
@@ -117,6 +118,12 @@ def situation(monkeypatch):
               for assignment in staff), PayrollTerms(8, 8, MoneyNTD(0)), (), roots, DUE,
     )
     conn.items_extra = {}
+    conn.client_protection = {}
+    monkeypatch.setattr(adjustment, "classify_client_obligation_mutability", lambda *_a, **_kw:
+        ClientObligationMutability(conn.accounting_closed, {
+            row.obligation_identity: conn.client_protection.get(row.obligation_identity)
+            for row in conn.finance.existing_obligations
+        }))
 
     def items(*args, **kw):
         result = tuple(ClientAccountingItem(
@@ -166,7 +173,6 @@ def situation(monkeypatch):
     monkeypatch.setattr(government, "query_case_subsidy_amount",
                         lambda *_a, **_k: SimpleNamespace(amount_ntd=conn.split_subsidy_ntd))
     monkeypatch.setattr(adjustment, "query_subsidy_completion_date", lambda *_a, **_k: DAYS[-1])
-    monkeypatch.setattr(adjustment, "_has_separate_correction", lambda *_args: False)
     monkeypatch.setattr(adjustment, "_holiday_default_facts",
                         lambda *_args, **_kw: ((DAYS[-1].isoformat(), conn.holiday_default),))
     monkeypatch.setattr(adjustment, "MySqlPayrollRebuildRepository", lambda *_a, **_k: SimpleNamespace(
@@ -350,6 +356,7 @@ def test_authenticated_http_preview_apply_returns_rows_and_rejects_missing_key(s
         review = response.json()["data"]
         assert [row["staff_id"] for row in review["payroll_rows"]] == [1, 2]
         assert review["client_rows"][1]["remaining_after_ntd"] == 5200
+        assert review["client_rows"][1]["action"] == "adjust_unpaid"
         body = {"preview_fingerprint": review["preview_fingerprint"], "reason": "approved at review"}
         assert caller.post(f"{url}/apply", json=body).status_code == 422
         applied = caller.post(f"{url}/apply", json=body, headers={"Idempotency-Key": "new-http-request"})
@@ -527,8 +534,6 @@ def test_bulk_refresh_reuses_single_case_unpaid_principal_writer(situation, monk
     opening_cash = tuple(row.net_receipt_amount for row in conn.finance.existing_obligations)
     opening_ids = tuple(row.obligation_identity for row in conn.finance.existing_obligations)
     paid_flags = {
-        "has_client_manual_override": False,
-        "has_settled_subsidy_return": False,
     }
     for symbol, value in paid_flags.items():
         monkeypatch.setattr(adjustment, symbol, lambda *_a, value=value, **_k: value)
@@ -733,3 +738,96 @@ def test_current_payroll_correction_holds_ambiguous_formal_lineage(situation, mo
     assert (view.status, view.reason_code) == ("blocked", "payroll_backfill_original_obligation_conflict")
     assert view.preview_fingerprint is None
     assert not conn.changed
+
+
+@pytest.mark.parametrize("protected_kind", ["posted", "reversed", "manual"])
+def test_client_adjustment_preserves_protected_stage_in_preview_apply_and_replay(situation, monkeypatch, protected_kind):
+    """DIFF-CORRECT-01: a reversed original and an independent unpaid stage are separate details."""
+    conn, service = situation
+    from domains.client_finance.obligation_planning import ClientObligationActionKind
+
+    deposit, first = conn.finance.existing_obligations
+    original_paid = 12000 if protected_kind == "posted" else 0
+    old = replace(
+        deposit, obligation_identity="first-protected", payment_stage=PaymentStage.FIRST,
+        contracted_amount=MoneyNTD(12000), net_receipt_amount=MoneyNTD(original_paid),
+        net_settled_amount=MoneyNTD(original_paid),
+        manual_amount=MoneyNTD(12000) if protected_kind == "manual" else None,
+    )
+    peer = replace(
+        first, obligation_identity="second-unpaid", payment_stage=PaymentStage.SECOND,
+        contracted_amount=MoneyNTD(12000), net_receipt_amount=MoneyNTD(0),
+        net_settled_amount=MoneyNTD(0), formal_history_exists=False,
+    )
+    finance = replace(conn.finance, existing_obligations=(old, peer))
+    stages = tuple(SimpleNamespace(
+        payment_stage=row.payment_stage, amount=MoneyNTD(row.contracted_amount.amount - 1000), due_date=START,
+    ) for row in (old, peer))
+    actions = tuple(SimpleNamespace(
+        action=ClientObligationActionKind.REPLACE_OPEN, payment_stage=stage.payment_stage,
+        obligation_identity=row.obligation_identity, after_amount=stage.amount,
+    ) for stage, row in zip(stages, (old, peer), strict=True))
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Candidate:
+        stage_plans: tuple
+        actions: tuple
+        payment_terms: object = None
+        blockers: tuple = ()
+
+    # Reuse actual immutable dataclasses when assembling the filtered apply plan.
+    @dataclass(frozen=True)
+    class Change:
+        action: object
+        payment_stage: object
+        obligation_identity: str
+        after_amount: MoneyNTD
+        after_due_date: date | None = None
+
+    @dataclass(frozen=True)
+    class Stage:
+        payment_stage: object
+        amount: MoneyNTD
+        due_date: date
+
+    candidate = Candidate(
+        tuple(Stage(**vars(stage)) for stage in stages),
+        tuple(Change(**vars(action)) for action in actions),
+    )
+    monkeypatch.setattr(adjustment, 'build_client_finance_terms_candidate', lambda *_: candidate)
+    applied, view = adjustment._client_plan(
+        finance, "unpaid-refresh", {row.payment_stage: row for row in (old, peer)},
+        {row.obligation_identity: ClientAccountingItem(
+            row.obligation_identity, "receivable", "stage", "synthetic",
+            row.contracted_amount.amount, row.net_settled_amount.amount, False, "1", None,
+        ) for row in (old, peer)}, (), adjustment.UnsettledAdjustmentView("not_needed"),
+        ClientObligationMutability(False, {
+            old.obligation_identity: "amount_controlled" if protected_kind == "manual" else "posted_cash_history",
+            peer.obligation_identity: None,
+        }),
+    )
+    assert [change.obligation_identity for change in applied.actions] == [peer.obligation_identity]
+    assert [stage.payment_stage for stage in applied.stage_plans] == [peer.payment_stage]
+    assert (view.client_before_ntd, view.client_after_ntd) == (24000, 23000)
+    protected, editable = view.client_rows
+    assert (protected.before_ntd, protected.after_ntd, protected.action) == (12000, 11000, "protected")
+    assert protected.remaining_after_ntd is None
+    assert (editable.action, editable.remaining_after_ntd) == ("adjust_unpaid", 11000)
+
+    key, fingerprint, reason, actor = "mixed-stages", "a" * 64, "checked against formal receipt", "clerk"
+    preview = replace(view, status="ready", preview_fingerprint=fingerprint)
+    monkeypatch.setattr(service, "_plan", lambda *_args, **_kwargs: adjustment._Plan(preview, client=applied))
+    result = service.apply(CASE, fingerprint, reason, actor, key)
+    assert result.client_rows[0] == protected
+    assert (result.client_rows[1].before_ntd, result.client_rows[1].action) == (11000, "unchanged")
+    assert service.apply(CASE, fingerprint, reason, actor, key) == result
+
+    receipt = next(iter(conn.receipts.values()))
+    legacy = json.loads(receipt["result_snapshot"])
+    for row in legacy["adjustment"]["client_rows"]:
+        row.pop("action")
+    receipt["result_snapshot"] = json.dumps(legacy)
+    replay = service.apply(CASE, fingerprint, reason, actor, key)
+    assert [row.action for row in replay.client_rows] == ["unchanged", "unchanged"]
+    assert len(conn.changed) == 1

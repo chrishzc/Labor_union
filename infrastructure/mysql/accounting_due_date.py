@@ -12,7 +12,7 @@ from typing import Any
 from domains.client_finance.obligation_planning import refund_due_date
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.payroll.tiered_rates import funding_due_date
-from infrastructure.mysql.client_ledger_allocation_sql import REFUND_PAYOUT_HISTORY_TYPES_SQL
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter, classify_client_obligation_mutability
 
 
 def _identifier(alias: str) -> str:
@@ -244,6 +244,8 @@ def _sync_general_refunds(
     account = cursor.fetchone()
     if account is None:
         return 0
+    mutability = classify_client_obligation_mutability(cursor, case_no, lock=True)
+    writer = ClientObligationWriter(cursor)
     refund_types = "('refund', 'subsidy_return')" if include_subsidy_refunds else "('refund')"
     cursor.execute(
         "SELECT r.obligation_identity,r.source_obligation_identity,r.due_date,r.current_event_id,r.obligation_type,"
@@ -252,10 +254,7 @@ def _sync_general_refunds(
         "'$.cancellation_settlement.obligation_identity'))=r.obligation_identity) AS cancellation_refund "
         "FROM client_obligations r JOIN client_obligation_events e ON e.id=r.current_event_id "
         f"WHERE r.case_no=%s AND r.obligation_type IN {refund_types} AND r.direction='payable_to_client' "
-        "AND r.status='open' AND NOT EXISTS (SELECT 1 FROM client_ledger_obligation_allocations a "
-        "JOIN client_ledger_entries cash ON cash.id=a.ledger_entry_id "
-        "WHERE a.obligation_identity=r.obligation_identity AND cash.entry_type IN "
-        f"({REFUND_PAYOUT_HISTORY_TYPES_SQL})) "
+        "AND r.status='open' "
         "ORDER BY r.obligation_identity FOR UPDATE",
         (case_no,),
     )
@@ -263,6 +262,8 @@ def _sync_general_refunds(
     changes = 0
     for row in rows:
         key = row["obligation_identity"]
+        if not mutability.permits_repricing(key):
+            continue
         obligation_type = row["obligation_type"]
         if obligation_type == "subsidy_return":
             if end is None:
@@ -289,11 +290,5 @@ def _sync_general_refunds(
             (key, case_no, obligation_type, amount, amount, row["due_date"], due, event_key, row["source_obligation_identity"],
              int(account["aggregate_version"]), event_key, actor, "服務日期更新，重算未付退款預計日"),
         )
-        cursor.execute(
-            "UPDATE client_obligations SET due_date=%s,current_event_id=%s "
-            "WHERE obligation_identity=%s AND status='open' AND current_event_id=%s",
-            (due, int(cursor.lastrowid), key, row["current_event_id"]),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("client_refund_due_date_conflict")
+        writer.replace_refund_due_date(key, due, int(cursor.lastrowid), row["current_event_id"])
     return changes

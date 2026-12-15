@@ -1,4 +1,5 @@
 """Observable refund amounts and dates with an isolated SQL fixture."""
+import json
 import re
 import sqlite3
 from datetime import date
@@ -29,12 +30,21 @@ def refunds_db():
     with sqlite3.connect(":memory:") as db:
         db.row_factory = lambda cursor, row: dict(zip((col[0] for col in cursor.description), row))
         db.create_function("JSON_UNQUOTE", 1, lambda value: value)
+        db.create_function("CONCAT", 2, lambda a, b: a + b)
+        db.create_function("JSON_CONTAINS", 2, lambda array, item: bool(
+            array and any(
+                set(json.loads(item).items()) <= set(row.items()) for row in json.loads(array)
+            )
+        ))
+
         db.executescript("""
+            CREATE TABLE finance_case_accounting_markers(case_no TEXT);
+            CREATE TABLE historical_client_payment_obligation_links(obligation_identity TEXT);
             CREATE TABLE client_finance_accounts(case_no TEXT, aggregate_version INTEGER);
             CREATE TABLE client_finance_apply_receipts(case_no TEXT, result_snapshot TEXT);
             CREATE TABLE client_finance_amount_controls(obligation_identity TEXT, amount_mode TEXT,
                 computed_ntd INTEGER, effective_ntd INTEGER);
-            CREATE TABLE client_finance_noncash_events(target_identity TEXT, amount_ntd INTEGER);
+            CREATE TABLE client_finance_noncash_events(target_identity TEXT, amount_ntd INTEGER, case_no TEXT);
             CREATE TABLE client_obligation_events(id INTEGER PRIMARY KEY, obligation_identity TEXT,
                 case_no TEXT, obligation_type TEXT, direction TEXT, event_type TEXT,
                 before_amount_ntd INTEGER, after_amount_ntd INTEGER, before_due_date TEXT,

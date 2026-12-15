@@ -13,6 +13,7 @@ import { staffApplicationContractBindings } from './openapi_staff_application_bi
 import { LineIdentityRuntimeConfigSchema } from '../../api/line_identity/line_identity_runtime_config_client';
 import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { responseSamples } from './openapi_response_samples';
+import { UnsettledClientAdjustmentRowSchema } from '../../api/client_finance/accounting_pricing_client';
 
 type Binding = {
   method: string;
@@ -220,4 +221,25 @@ it('rejects an injected unknown field in the actual-start production decoder', (
   const mutated = { ...record(sample.value, 'date-only sample'), __undeclared_contract_field: true };
   expect(consumerIssues(binding, { label: 'injected field', value: mutated }).join('\n'))
     .toContain('__undeclared_contract_field');
+});
+
+it('keeps client adjustment actions aligned with the OpenAPI producer and accepts older rows', () => {
+  const schemas = record(record(document.components, 'OpenAPI components').schemas, 'OpenAPI schemas');
+  const view = record(schemas.UnsettledClientAdjustmentRow, 'client adjustment row');
+  const properties = record(view.properties, 'client adjustment properties');
+  const action = record(properties.action, 'client adjustment action');
+  expect(action.enum).toEqual(['unchanged', 'adjust_unpaid', 'protected']);
+  expect(action.default).toBe('unchanged');
+  expect(view.required).not.toContain('action');
+
+  const row = {
+    obligation_identity: 'client:first', payment_stage: 'first', before_ntd: 12000, after_ntd: 11000,
+    paid_ntd: 12000, remaining_before_ntd: 0, remaining_after_ntd: null,
+  };
+  for (const value of action.enum as string[]) {
+    expect(UnsettledClientAdjustmentRowSchema.parse({ ...row, action: value }).action).toBe(value);
+  }
+  expect(UnsettledClientAdjustmentRowSchema.parse(row).action).toBeUndefined();
+  expect(UnsettledClientAdjustmentRowSchema.safeParse({ ...row, action: 'create_missing' }).success).toBe(false);
+  expect(UnsettledClientAdjustmentRowSchema.safeParse({ ...row, undeclared: true }).success).toBe(false);
 });
