@@ -13,8 +13,8 @@
 - `infrastructure/mysql/client_profile_repository.py`
 - `api/dependencies/client_profile.py`
 - `subsystems/client_profile/registry_query.py`
-- `subsystems/client_profile/case_inspection_export.py` — 案件總覽及固定關聯明細 XLSX，保留明細 grain，不重算 owner facts。
-- `infrastructure/mysql/client_case_inspection_repository.py` — 以名冊篩選取得案件，固定欄位關聯 Query，無 writer。
+- `subsystems/client_profile/client_roster_export.py` — 全庫客戶名冊雙分頁 XLSX（`個人資料` 31 欄整併 HCM／單筆有效 BeClass／有效世代派案月嫂＋歷史認領月嫂與 `訂單資訊` 38 欄），無篩選參數、完整輸出個資與退款帳號並強制字串型別防公式注入。
+- `subsystems/client_profile/order_accounting_export.py` — 提供客戶名冊匯出 `訂單資訊` 分頁共用的 38 欄投影與組表邏輯。
 - `infrastructure/mysql/client_registry_query_repository.py`
 - 名冊摘要與訂單帳務 XLSX 的「本案補助金額」共用 Government Subsidy 單案 S，獨立於方案與應退義務；「客戶補助待退金額」及退款日期仍讀正式 Client Finance 義務，未知不當零。一般／歷史同用此口徑，不改月付款清冊格式。
 - 名冊帳務摘要重用 Client Finance 的可計價服務日唯讀 facts；歷史訂單與無逐日排班案件依歷史義務或服務天數事實投影，不強制要求常規排班三期切分。尚未排班之正常案件使用既有約定日期，不建立 Scheduling facts 或付款義務。
@@ -66,11 +66,10 @@
 
 ## Entrypoints
 - `GET /api/v1/admin/registries/clients` — bounded selector with optional query, BeClass effective multi-birth-count, order-status, cooking and allowlisted sort filters; the merged roster uses offset pagination across all supported sorts, with case／field deep links querying the selected detail independently of the current page.
-- `GET /api/v1/admin/registries/clients/filter-options` — authenticated, paginated distinct values for allowlisted roster columns, including saved `clients.identity_status`. Typed column filters share the same server predicate across roster pagination and both exports.
+- `GET /api/v1/admin/registries/clients/filter-options` — authenticated, paginated distinct values for allowlisted roster columns, including saved `clients.identity_status`.
 - `GET /api/v1/admin/registries/clients/{case_no}` — 一般詳情遮蔽客戶退款帳號，案件編輯與帳務抽屜以 `include_refund_account` 要求完整帳號，由既有 `data_browser.write` 驗證後提供。
 - `GET /api/v1/admin/registries/clients/{case_no}/change-history` — 依時間／流程順序讀取主要人工變更事件保存的原因，不重複列出同次操作的衍生 projection events。
-- `GET /api/v1/admin/registries/clients/export/order-accounting` — 依客戶名冊 current filters 匯出每案件一列的 HCM／Orders／Client Finance XLSX。
-- `GET /api/v1/admin/registries/clients/export/case-inspection` — 同名冊 filters 的全部案件；九個工作表分別保存案件摘要、保存資料、派案、排班、客戶義務／流水／分配、月嫂義務／付款分配。authenticated registry reader，固定欄位、不提供 raw table export。
+- `GET /api/v1/admin/registries/clients/export/roster` — `require_registry_reader` 保護，不收篩選參數、永遠全庫匯出 `個人資料`（31 欄）與 `訂單資訊`（38 欄）兩分頁 XLSX（`Cache-Control: no-store`）。
 - `POST /api/v1/admin/registries/clients/{case_no}/profile/{preview|apply}`
 - Client registry case mapping enters through canonical `orders.case_no -> clients.id`; Client Profile remains the only writer.
 

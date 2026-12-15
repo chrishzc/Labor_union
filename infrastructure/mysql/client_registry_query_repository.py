@@ -334,7 +334,10 @@ class MySqlClientRegistryQueryRepository:
                 cursor.execute(
                     "SELECT a.case_no,s.name FROM case_staff_assignments a "
                     "JOIN staff s ON s.id=a.staff_id "
+                    "LEFT JOIN scheduling_aggregates g ON g.case_no=a.case_no "
                     f"WHERE a.case_no IN ({placeholders}) AND a.status NOT IN ('cancelled','replaced') "
+                    "AND ((a.generation_id IS NULL AND g.effective_generation_id IS NULL) "
+                    "OR a.generation_id=g.effective_generation_id) "
                     "ORDER BY a.case_no,a.assignment_sequence,a.id",
                     chunk,
                 )
@@ -353,6 +356,44 @@ class MySqlClientRegistryQueryRepository:
                 for row in cursor.fetchall() or ():
                     bound_case_no = str(row["bound_case_no"])
                     beclass_groups.setdefault(bound_case_no, []).append(row)
+
+            historical_statuses = {
+                "歷史訂單－未服務",
+                "歷史訂單－服務中",
+                "歷史訂單－服務完成",
+                "歷史訂單－帳務完成",
+            }
+            historical_fallback_cases = tuple(
+                order_row.case_no
+                for order_row in order_rows
+                if not staff_names_by_case[order_row.case_no]
+                and _first_text(
+                    client_rows_by_case.get(order_row.case_no, {}).get("order_status"),
+                    order_row.order_status,
+                ) in historical_statuses
+            )
+            for chunk in _chunk_values(historical_fallback_cases, 500):
+                placeholders = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    "SELECT r.case_no,s.name "
+                    "FROM historical_order_adoption_receipts r "
+                    "JOIN historical_order_pairing_evidence p ON p.receipt_id=r.id "
+                    "JOIN staff s ON s.id=p.staff_id "
+                    f"WHERE r.case_no IN ({placeholders}) "
+                    "AND r.id=("
+                    "SELECT MAX(lr.id) FROM historical_order_adoption_receipts lr "
+                    "WHERE lr.case_no=r.case_no AND lr.outcome='adopted'"
+                    ") "
+                    "AND p.staff_id IS NOT NULL "
+                    "AND p.resolution IN ('evidence_only','assignment_candidate','assignment_reused') "
+                    "ORDER BY r.case_no,p.caregiver_ordinal,p.id",
+                    chunk,
+                )
+                for row in cursor.fetchall() or ():
+                    case_no = str(row["case_no"])
+                    staff_name = _clean_text(row.get("name"))
+                    if staff_name and staff_name not in staff_names_by_case[case_no]:
+                        staff_names_by_case[case_no].append(staff_name)
 
             single_bound_records = {
                 case_no: records[0]

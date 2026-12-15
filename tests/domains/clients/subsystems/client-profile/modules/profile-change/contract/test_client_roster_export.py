@@ -204,9 +204,19 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
             actual_end_date TEXT, staff_payment_due_date TEXT
         );
         CREATE TABLE staff(id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE scheduling_aggregates(
+            case_no TEXT PRIMARY KEY, effective_generation_id INTEGER
+        );
         CREATE TABLE case_staff_assignments(
-            id INTEGER PRIMARY KEY, case_no TEXT, staff_id INTEGER,
+            id INTEGER PRIMARY KEY, case_no TEXT, generation_id INTEGER, staff_id INTEGER,
             assignment_sequence INTEGER, status TEXT
+        );
+        CREATE TABLE historical_order_adoption_receipts(
+            id INTEGER PRIMARY KEY, case_no TEXT, outcome TEXT
+        );
+        CREATE TABLE historical_order_pairing_evidence(
+            id INTEGER PRIMARY KEY, receipt_id INTEGER, staff_id INTEGER,
+            caregiver_ordinal INTEGER, resolution TEXT
         );
         CREATE TABLE beclass_records(
             id INTEGER PRIMARY KEY, bound_case_no TEXT, name TEXT, email TEXT,
@@ -229,6 +239,8 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
              "補助市民", "09:00-17:00", "2026/11", "2026/11/01", None, 15, "透天", "剖腹產", "連續服務", "男寶", None),
             (3, 3, "CASE-3", "2026-09-03 10:00:00", "重複陳", "女", "0933333333", "c@test", "新竹市", "北區", "北大路3號",
              "一般市民", "09:00-17:00", "2026/12", "2026/12/01", None, 26, "公寓", "自然產", "週休2日", "雙寶", None),
+            (4, 4, "CASE-4", "2026-09-04 10:00:00", "歷史林", "女", "0944444444", "d@test", "新竹市", "香山", "中華路4號",
+             "一般市民", "09:00-17:00", "2025/05", "2025/05/01", None, 26, "透天", "自然產", "週休2日", "男寶", None),
         ],
     )
     sqlite_conn.executemany(
@@ -237,18 +249,32 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
             ("CASE-1", 1, "服務中", 20, 8, 1, 0, "2026-10-01", "2026-10-25", None, None, None),
             ("CASE-2", 2, "訂單成立", 15, 8, 0, 0, "2026-11-01", "2026-11-18", None, None, None),
             ("CASE-3", 3, "訂單成立", 26, 8, 1, 0, "2026-12-01", "2026-12-30", None, None, None),
+            ("CASE-4", 4, "歷史訂單－服務完成", 26, 8, 1, 0, "2025-05-01", "2025-05-30", None, None, None),
         ],
     )
-    sqlite_conn.executemany("INSERT INTO staff VALUES (?,?)", [(10, "月嫂甲"), (11, "月嫂乙"), (12, "已替換月嫂"), (13, "已取消月嫂")])
     sqlite_conn.executemany(
-        "INSERT INTO case_staff_assignments VALUES (?,?,?,?,?)",
+        "INSERT INTO staff VALUES (?,?)",
+        [(10, "月嫂甲"), (11, "月嫂乙"), (12, "已替換月嫂"), (13, "已取消月嫂"), (14, "舊世代月嫂"), (15, "歷史月嫂")],
+    )
+    sqlite_conn.execute("INSERT INTO scheduling_aggregates VALUES (?,?)", ("CASE-1", 2))
+    sqlite_conn.executemany(
+        "INSERT INTO case_staff_assignments VALUES (?,?,?,?,?,?)",
         [
-            (1, "CASE-1", 12, 1, "replaced"),
-            (2, "CASE-1", 10, 2, "active"),
-            (3, "CASE-1", 11, 3, "planned"),
-            (4, "CASE-1", 10, 4, "completed"),
-            (5, "CASE-1", 13, 5, "cancelled"),
+            (1, "CASE-1", 1, 14, 1, "active"),
+            (2, "CASE-1", 2, 12, 1, "replaced"),
+            (3, "CASE-1", 2, 10, 2, "active"),
+            (4, "CASE-1", 2, 11, 3, "planned"),
+            (5, "CASE-1", 2, 10, 4, "completed"),
+            (6, "CASE-1", 2, 13, 5, "cancelled"),
         ],
+    )
+    sqlite_conn.executemany(
+        "INSERT INTO historical_order_adoption_receipts VALUES (?,?,?)",
+        [(1, "CASE-4", "adopted"), (2, "CASE-4", "adopted"), (3, "CASE-4", "rejected")],
+    )
+    sqlite_conn.executemany(
+        "INSERT INTO historical_order_pairing_evidence VALUES (?,?,?,?,?)",
+        [(1, 1, 14, 1, "evidence_only"), (2, 2, 15, 1, "evidence_only"), (3, 3, 14, 1, "evidence_only")],
     )
     sqlite_conn.executemany(
         "INSERT INTO beclass_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -291,15 +317,21 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
     monkeypatch.setattr(
         repo,
         "query_order_accounting_rows",
-        lambda _selection: (_order_row("CASE-1", "單綁王"), _order_row("CASE-2", "未綁李"), _order_row("CASE-3", "重複陳")),
+        lambda _selection: (
+            _order_row("CASE-1", "單綁王"),
+            _order_row("CASE-2", "未綁李"),
+            _order_row("CASE-3", "重複陳"),
+            _order_row("CASE-4", "歷史林"),
+        ),
     )
 
     data = repo.query_client_roster_export()
-    assert [row.case_no for row in data.personal_rows] == ["CASE-1", "CASE-2", "CASE-3"]
-    assert [row.case_no for row in data.order_accounting_rows] == ["CASE-1", "CASE-2", "CASE-3"]
+    assert [row.case_no for row in data.personal_rows] == ["CASE-1", "CASE-2", "CASE-3", "CASE-4"]
+    assert [row.case_no for row in data.order_accounting_rows] == ["CASE-1", "CASE-2", "CASE-3", "CASE-4"]
 
-    c1, c2, c3 = data.personal_rows
+    c1, c2, c3, c4 = data.personal_rows
     assert c1.assigned_staff_names == ("月嫂甲", "月嫂乙")
+    assert c4.assigned_staff_names == ("歷史月嫂",)
     assert c1.birth_date == "1992-03-10"
     assert c1.tel == "035559999"
     assert c1.ext == "88"
@@ -327,11 +359,12 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
 
     content = build_client_roster_workbook(data, as_of=date(2026, 6, 15))
     wb = load_workbook(BytesIO(content))
-    assert wb["個人資料"].max_row == 4
-    assert wb["訂單資訊"].max_row == 4
+    assert wb["個人資料"].max_row == 5
+    assert wb["訂單資訊"].max_row == 5
     assert wb["個人資料"]["G2"].value == 34
     assert wb["個人資料"]["G4"].value is None
     assert wb["個人資料"]["AB2"].value == "000111222333"
+    assert wb["個人資料"]["D5"].value == "歷史月嫂"
 
 
 def test_route_requires_auth_returns_headers_and_removes_legacy_exports(monkeypatch):
