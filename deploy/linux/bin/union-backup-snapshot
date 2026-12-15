@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Fixed native snapshot entry; no shell, host, or data paths supplied by CLI."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parents[2]))
+from backup_snapshot import SaveState, SnapshotFailure, fresh_rdb, snapshot
+from backup_schedule import timer_override, write_timer_override
+from gcs_auth import access_token, load_service_account
+
+ROOT = Path("/var/lib/union/backups")
+WORK = Path("/run/union-backup")
+STAGE = Path("/var/lib/union/backup-staging")
+RETENTION = Path("/etc/union/backup-retention")
+KEY = Path("/etc/union/secrets/backup.key")
+REMOTE = Path("/etc/union/backup-remote.json")
+SA = KEY.with_name("gcs-backup-sa.json")
+DRIVE_SA = KEY.with_name("gdrive-backup-sa.json")
+REDIS_KEY = KEY.with_name("reg-backup-redis-pass")
+RDB = Path("/var/lib/redis-registration/dump.rdb")
+STORAGE = Path("/var/lib/union/storage")
+UNITS = ("union-worker.service", "union-reg-intake.service", "union-reg-verifier.service", "union-app.service")
+TIMER = "union-backup.timer"
+DROPIN = Path("/etc/systemd/system/union-backup.timer.d")
+CAPTURE_SECONDS = 600
+
+
+def systemctl(*args, ok=(0,)):
+    result = subprocess.run(["/usr/bin/systemctl", *args], check=False, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
+    if result.returncode not in ok:
+        raise RuntimeError("systemd command failed")
+    return result.stdout.strip()
+
+
+@contextmanager
+def lock_file(path):
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        details = os.fstat(fd)
+        if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o600:
+            raise RuntimeError("untrusted maintenance lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def capture_deadline():
+    def expired(*_):
+        raise TimeoutError("native backup exceeded maintenance window")
+
+    old = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, CAPTURE_SECONDS)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+class NativeSocketBackup:
+    host, port, user, password = "localhost", 3306, "root", ""
+
+    def client_prefix(self, executable):
+        return ["/usr/bin/" + executable, "--no-defaults", "--protocol=socket",
+                "--socket=/run/mysqld/mysqld.sock"]
+
+    def connect(self, database=None):
+        import pymysql
+        return pymysql.connect(user="root", unix_socket="/run/mysqld/mysqld.sock", database=database,
+                               cursorclass=pymysql.cursors.DictCursor, connect_timeout=5, read_timeout=90)
+
+
+class Native:
+    def __init__(self):
+        self.local = runpy.run_path(str(HERE / "union-backup"))
+        self.remote = runpy.run_path(str(HERE / "union-backup-upload"))
+        self.mysql = NativeSocketBackup()
+
+    def private(self, path):
+        with self.local["readonly"](path) as stream:
+            metadata = os.fstat(stream.fileno())
+            if metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) != 0o600:
+                raise RuntimeError("secret requires root 0600")
+            value = stream.read(4097)
+            if not 0 < len(value) <= 4096:
+                raise RuntimeError("invalid secret length")
+            return value
+
+    def redis(self):
+        import redis
+        return redis.Redis(host="127.0.0.1", port=6380, username="registration-backup",
+                           password=self.private(REDIS_KEY), socket_timeout=5, socket_connect_timeout=5,
+                           protocol=2, lib_name=None, lib_version=None)
+
+    def validate_configuration(self):
+        self.private(KEY)
+        self.local["read_key"](KEY)
+        self.local["checked_path"](STORAGE, directory=True)
+        with self.redis() as client:
+            client.ping()
+            client.lastsave()
+            client.info("persistence")
+        present = {path for path in (SA, DRIVE_SA) if os.path.lexists(path)}
+        if not os.path.lexists(REMOTE):
+            if present:
+                raise RuntimeError("remote configuration required with an upload account")
+            return False
+        self.provider, self.destination = self.remote["remote_destination"](REMOTE, None, None, self.local)
+        credential = DRIVE_SA if self.provider == "gdrive" else SA
+        if present != {credential}:
+            raise RuntimeError("remote configuration requires exactly one upload account for its provider")
+        self.account = load_service_account(credential)
+        return True
+
+    @contextmanager
+    def quiesce_writers(self):
+        # This host is dedicated. Service-managed writers are stopped; direct SQL
+        # writers are blocked by a server global read lock during the capture.
+        from backup_snapshot import sync_directory
+        recovery = WORK / "previously-active.json"
+        states = {unit: systemctl("is-active", unit, ok=(0, 3)) for unit in UNITS}
+        if any(state not in {"active", "inactive"} for state in states.values()):
+            raise RuntimeError("unexpected writer state")
+        active = [unit for unit in UNITS if states[unit] == "active"]
+        fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(active, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync_directory(WORK)
+        try:
+            with capture_deadline():
+                if active:
+                    systemctl("stop", *active)
+                if any(systemctl("is-active", unit, ok=(0, 3)) != "inactive" for unit in UNITS):
+                    raise RuntimeError("writer did not stop")
+                with self.mysql.connect() as connection, connection.cursor() as cursor:
+                    cursor.execute("SET SESSION lock_wait_timeout=30")
+                    cursor.execute("FLUSH TABLES WITH READ LOCK")
+                    try:
+                        yield
+                        cursor.execute("SELECT 1")
+                    finally:
+                        cursor.execute("UNLOCK TABLES")
+        finally:
+            resume_writers()
+
+    def capture_canonical_mysql(self, directory):
+        from scripts import nas_database_maintenance as nas
+        return nas.backup({"database": "union_db"}, operation_root=directory, transport=self.mysql)
+
+    def validate_canonical_mysql(self, archive):
+        database, _ = self.local["check_sql"](archive)
+        if database != "union_db":
+            raise RuntimeError("non-canonical database")
+
+    def capture_storage(self, destination):
+        source = self.local["checked_path"](STORAGE, directory=True)
+        listed = self.local["storage_files"](source)
+        def fingerprints():
+            return {name: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                    for name, p in self.local["storage_files"](source).items()
+                    if stat.S_ISREG((s := p.lstat()).st_mode)}
+        destination.mkdir(mode=0o700)
+        before = fingerprints()
+        if before.keys() != listed.keys():
+            raise RuntimeError("controlled storage inventory changed")
+        for name, source_path in sorted(listed.items()):
+            if source_path.lstat().st_nlink != 1:
+                raise RuntimeError("controlled storage contains a linked file")
+            target = destination / Path(name).relative_to("storage")
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with self.local["readonly"](source_path) as inp, target.open("xb") as out:
+                shutil.copyfileobj(inp, out, 1024 * 1024)
+        if before != fingerprints():
+            raise RuntimeError("controlled storage changed during capture")
+
+    def capture_fresh_redis(self, target):
+        def state(client):
+            info = client.info("persistence")
+            try:
+                entry = RDB.lstat()
+            except FileNotFoundError:
+                inode = None
+            else:
+                if not stat.S_ISREG(entry.st_mode):
+                    raise RuntimeError("unexpected Redis RDB path")
+                inode = (entry.st_dev, entry.st_ino)
+            return SaveState(bool(info["rdb_bgsave_in_progress"]), info["rdb_last_bgsave_status"] == "ok",
+                             int(client.lastsave().timestamp()), inode)
+        with self.redis() as client:
+            # BGSAVE forks Redis's consistent in-memory state. All supported
+            # registration writers are quiesced until after the SQL/file capture.
+            before = state(client)
+            if before.busy or client.bgsave() is not True:
+                raise RuntimeError("cannot initiate dedicated background save")
+            deadline = time.monotonic() + 120
+            while True:
+                after = state(client)
+                if fresh_rdb(before, after, accepted=True):
+                    with self.local["readonly"](RDB) as inp, target.open("xb") as out:
+                        metadata = os.fstat(inp.fileno())
+                        if (metadata.st_dev, metadata.st_ino) != after.inode:
+                            raise RuntimeError("Redis snapshot replaced after validation")
+                        shutil.copyfileobj(inp, out, 1024 * 1024)
+                    self.local["check_rdb"](target)
+                    return
+                if not after.busy or time.monotonic() >= deadline:
+                    raise RuntimeError("Redis did not publish a fresh RDB")
+                time.sleep(0.25)
+
+    def encrypt_and_verify(self, mysql, storage, redis):
+        args = SimpleNamespace(key_file=KEY, mysql_backup=mysql, storage=storage, redis_rdb=redis, quiesced=True)
+        key = self.local["read_key"](KEY)
+        archive = self.local["create"](args, ROOT, key)
+        self.local["verify"](archive, key)
+        return archive
+
+    def upload_verified(self, archive):
+        # Reuse the provider's create-only upload and receipt checks. The token
+        # must not be exported in argv or retained after the call.
+        if self.provider == "gdrive":
+            return self.remote["upload_drive"](archive, *self.destination, archive.name,
+                access_token(self.account, purpose="drive_upload"))
+        bucket, prefix = self.destination
+        return self.remote["upload"](archive, bucket, f"{prefix}/{archive.name}",
+                                     access_token(self.account, purpose="upload"))
+
+
+def retention(native):
+    if not os.path.lexists(RETENTION):
+        return 14
+    raw = native.private(RETENTION).strip()
+    if not raw.isdigit() or len(raw) > 3 or not 1 <= int(raw) <= 365:
+        raise RuntimeError("backup-retention must be a value between 1 and 365")
+    return int(raw)
+
+
+def wait_for_writer_health(active):
+    from install import InstallBlocked, probe_writer_endpoints
+
+    # Type=simple can be active before the HTTP socket exists. Treat this as
+    # recovery-in-progress; never rotate or report success before readiness.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            probe_writer_endpoints(active)
+            return
+        except (InstallBlocked, OSError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("restarted writer health check did not pass") from None
+            time.sleep(min(1, remaining))
+
+
+def resume_writers():
+    record = WORK / "previously-active.json"
+    if not record.exists():
+        return
+    with record.open("rb") as stream:
+        active = json.load(stream)
+    if (not isinstance(active, list) or any(unit not in UNITS for unit in active)
+            or len(set(active)) != len(active)):
+        raise RuntimeError("invalid writer recovery record")
+    if active:
+        ordered = [unit for unit in reversed(UNITS) if unit in active]
+        systemctl("start", *ordered)
+        if any(systemctl("is-active", unit, ok=(0, 3)) != "active" for unit in active):
+            raise RuntimeError("writer restart failed")
+        wait_for_writer_health(active)
+    record.unlink()
+
+
+def update_schedule(hour):
+    replacement = timer_override(hour)
+    target = DROPIN / "10-schedule.conf"
+    previous = None
+    if os.path.lexists(target):
+        local = runpy.run_path(str(HERE / "union-backup"))
+        with local["readonly"](target) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("untrusted previous timer configuration")
+            previous = stream.read(4097)
+            if len(previous) > 4096:
+                raise RuntimeError("unexpected previous timer configuration size")
+    prior_active = systemctl("is-active", TIMER, ok=(0, 3)) == "active"
+    write_timer_override(DROPIN, replacement)
+    try:
+        systemctl("daemon-reload")
+        if prior_active:
+            systemctl("restart", TIMER)
+    except Exception:
+        write_timer_override(DROPIN, previous)
+        systemctl("daemon-reload")
+        if prior_active:
+            systemctl("restart", TIMER)
+        raise
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("capture", "recover", "run", "status", "on", "off", "set"))
+    parser.add_argument("hour", nargs="?")
+    args = parser.parse_args(argv)
+    if (args.command == "set") != (args.hour is not None):
+        parser.error("set requires one HH:MM; other commands take no arguments")
+    os.umask(0o077)
+    try:
+        if args.command == "status":
+            print(systemctl("list-timers", "--all", TIMER))
+            return 0
+        if os.geteuid() != 0:
+            raise RuntimeError("requires root")
+        if args.command == "recover":
+            resume_writers()
+        elif args.command == "run":
+            systemctl("start", "union-backup.service")
+        elif args.command == "capture":
+            with lock_file(Path("/opt/union/.update.lock")), lock_file(Path("/run/lock/union-native-restore.lock")):
+                native = Native()
+                archive = snapshot(native, ROOT, STAGE, keep=retention(native))
+                print(json.dumps({"status": "verified", "archive": archive.name}))
+        else:
+            with lock_file(Path("/run/lock/union-backup-schedule.lock")):
+                if args.command == "on":
+                    native = Native()
+                    try:
+                        native.validate_configuration()
+                        retention(native)
+                    except Exception:
+                        print("Backup timer not enabled: check root 0600 backup.key, storage, dedicated native registration-backup Redis ACL, and matching remote upload credentials.", file=sys.stderr)
+                        return 1
+                    systemctl("enable", "--now", TIMER)
+                elif args.command == "off":
+                    systemctl("disable", "--now", TIMER)
+                else:
+                    update_schedule(args.hour)
+        return 0
+    except SnapshotFailure as error:
+        print(f"Native backup failed: {error}; no successful backup reported.", file=sys.stderr)
+        return 1
+    except Exception:
+        # Dependencies can include credential material in error strings; only
+        # fixed, non-sensitive failure diagnostics are emitted.
+        print(f"Native backup {args.command} failed; no successful backup reported.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

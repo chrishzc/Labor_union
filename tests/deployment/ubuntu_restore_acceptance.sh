@@ -22,7 +22,7 @@ qemu-system-x86_64 -machine "pc,accel=$accel" -cpu "$cpu" -smp 2 -m 2560 -displa
 qemu_pid=$!
 wait_boot
 guest 'set -e; cloud-init status --wait; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:24.04; mkdir -m 700 acceptance'
-scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_restore_fixture.py \
+scp -q -P 22133 "${options[@]}" -r deploy/linux tests/deployment/ubuntu_restore_fixture.py tests/deployment/ubuntu_gcs_restore_fixture.py \
   "$root/current" "$root/previous" "$root/public.pem" "$root/ci-restore-source" ubuntu@127.0.0.1:acceptance/
 guest bash -se <<'GUEST'
 set -Eeuo pipefail
@@ -30,7 +30,7 @@ stage=target-native-packages
 trap 'printf "Recovery target failed: stage=%s line=%s\n" "$stage" "$LINENO" >&2' ERR
 cd acceptance
 sudo apt-get -qq -o Acquire::Languages=none update
-sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends mysql-server redis-server
+sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends mysql-server redis-server iptables
 sudo systemctl disable --now redis-server.service
 sudo systemctl start mysql.service
 stage=target-private-inputs
@@ -87,8 +87,75 @@ if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db'
   echo 'Tampered GCM accepted with changed outer digest' >&2; exit 1
 fi
 readonly_gate
-stage=target-confirmed-restore
-if ! sudo ./linux/install.sh "${args[@]}" --confirm-restore 'RESTORE union_db' \
+stage=target-gcs-private-https-provider
+# This disposable target needs loopback only. Established inbound SSH stays
+# usable; any new non-loopback connection (including to real Google) is denied.
+sudo iptables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+sudo ip6tables -I OUTPUT 1 ! -o lo -m conntrack --ctstate NEW -j REJECT
+sudo cp /etc/hosts /var/tmp/ci-gcs-restore-original-hosts
+sudo install -d -m 0700 /var/tmp/ci-gcs-restore
+gcs=/var/tmp/ci-gcs-restore
+# Dedicated synthetic keys and CA for the disposable second Ubuntu VM only.
+sudo sh -c 'umask 077; openssl genrsa -out "$1/fixture-sa.pem" 2048 2>/dev/null;
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=discardable-gcs-fixture       -addext "subjectAltName=DNS:oauth2.googleapis.com,DNS:storage.googleapis.com,DNS:www.googleapis.com"       -keyout "$1/fixture-tls.pem" -out "$1/fixture.crt" >/dev/null 2>&1' sh "$gcs"
+sudo install -m 0644 "$gcs/fixture.crt" /usr/local/share/ca-certificates/ci-gcs-restore.crt
+sudo update-ca-certificates >/dev/null
+printf '\n127.0.0.1 oauth2.googleapis.com storage.googleapis.com www.googleapis.com\n' | sudo tee -a /etc/hosts >/dev/null
+for host in oauth2.googleapis.com storage.googleapis.com www.googleapis.com; do
+  test "$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)" = 127.0.0.1
+done
+sudo python3 ubuntu_gcs_restore_fixture.py "$gcs" "$admitted_backup" prepare
+sudo systemd-run --quiet --unit=union-ci-gcs-fixture \
+  -p IPAddressDeny=any -p IPAddressAllow=localhost /usr/bin/python3 \
+  "$PWD/ubuntu_gcs_restore_fixture.py" "$gcs" "$PWD/$admitted_backup" serve
+for _ in {1..40}; do
+  if sudo test -e "$gcs/ready"; then break; fi
+  sleep .25
+done
+sudo test -e "$gcs/ready"
+gcs_args=(--restore --restore-receipt "$gcs/receipt.json" --remote-config "$gcs/remote.json"
+          --gcs-read-sa-file "$gcs/read-sa.json" "${args[@]:5}")
+stage=target-gcs-zero-write-preview
+sudo ./linux/install.sh "${gcs_args[@]}" | grep -F '"status": "gcs_plan_only"'
+readonly_gate
+stage=target-gcs-negative-generation-digest-key
+for path in wrong-generation.json wrong-digest.json; do
+  negative=("${gcs_args[@]}")
+  negative[2]="$gcs/$path"
+  if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' \
+      --root-password-file ci-restore-source/synthetic-root-password > gcs-negative.log 2>&1; then
+    echo 'Incorrect GCS generation or digest admitted' >&2; exit 1
+  fi
+  grep -F 'backup authenticity, database receipt and Redis RDB gate' gcs-negative.log
+  readonly_gate
+done
+sudo sh -c 'umask 077; openssl rand -hex 32 > "$1"' sh "$gcs/wrong-key"
+negative=("${gcs_args[@]}")
+negative[8]="$gcs/wrong-key"
+if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' \
+    --root-password-file ci-restore-source/synthetic-root-password > gcs-negative.log 2>&1; then
+  echo 'Incorrect GCS backup key admitted' >&2; exit 1
+fi
+grep -F 'backup authenticity, database receipt and Redis RDB gate' gcs-negative.log
+readonly_gate
+drive_args=(--restore --restore-receipt "$gcs/drive-receipt.json" --remote-config "$gcs/drive-remote.json"
+            --gdrive-read-token-file "$gcs/drive-read-token" "${args[@]:5}")
+stage=target-drive-zero-write-preview
+sudo ./linux/install.sh "${drive_args[@]}" | grep -F '"status": "gdrive_plan_only"'
+readonly_gate
+stage=target-drive-negative-id-digest
+for path in drive-wrong-file.json drive-wrong-digest.json; do
+  negative=("${drive_args[@]}")
+  negative[2]="$gcs/$path"
+  if sudo ./linux/install.sh "${negative[@]}" --confirm-restore 'RESTORE union_db' \
+      --root-password-file ci-restore-source/synthetic-root-password > drive-negative.log 2>&1; then
+    echo 'Incorrect Drive file ID or digest admitted' >&2; exit 1
+  fi
+  grep -F 'backup authenticity, database receipt and Redis RDB gate' drive-negative.log
+  readonly_gate
+done
+stage=target-confirmed-drive-restore
+if ! sudo ./linux/install.sh "${drive_args[@]}" --confirm-restore 'RESTORE union_db' \
      --root-password-file ci-restore-source/synthetic-root-password | grep -F '"status": "restored"'; then
   sudo python3 - <<'RESTORE_DIAGNOSTICS'
 from pathlib import Path
@@ -116,6 +183,10 @@ for unit in units:
 RESTORE_DIAGNOSTICS
   exit 1
 fi
+sudo systemctl stop union-ci-gcs-fixture
+sudo cp /var/tmp/ci-gcs-restore-original-hosts /etc/hosts
+sudo rm -- /usr/local/share/ca-certificates/ci-gcs-restore.crt
+sudo update-ca-certificates --fresh >/dev/null
 # The installer proved one real sign-in before enabling boot. The external
 # acceptance check observes an independent valid TOTP, not the consumed code.
 sleep 31
@@ -139,4 +210,4 @@ for unit in mysql.service redis-server@main.service redis-server@registration.se
 done
 sudo env PYTHONPATH=/opt/union/current:/opt/union/current/vendor /opt/union/current/runtime/bin/python3 ubuntu_restore_fixture.py target ci-restore-source
 GUEST
-printf 'Fresh second Ubuntu VM recovered original authenticated data and survived actual reboot.\n'
+printf 'Fresh second Ubuntu VM recovered original authenticated data from an exact synthetic Workspace Drive file and survived reboot.\n'

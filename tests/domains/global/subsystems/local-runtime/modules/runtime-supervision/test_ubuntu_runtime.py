@@ -46,7 +46,11 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert stat.S_IMODE((root / "secrets").stat().st_mode) == 0o700
     names = sorted((root / "secrets").iterdir())
     secret_values = {p.name: p.read_bytes() for p in names}
-    assert len(secret_values) == len(set(secret_values.values())) == 6
+    assert sorted(secret_values) == [
+        "account-receipt-hmac-key", "db-password", "internal-shared-key", "reg-admin-redis-pass",
+        "reg-backup-redis-pass", "reg-intake-redis-pass", "totp-key",
+    ]
+    assert len(set(secret_values.values())) == len(secret_values)
     for path in names:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert path.read_text() not in first.stdout + first.stderr
@@ -361,7 +365,8 @@ def test_signed_candidate_acl_rejects_old_disk_rules_before_contacting_redis(tmp
     secrets.mkdir()
     (secrets / "reg-intake-redis-pass").write_bytes(b"fake-intake")
     (secrets / "reg-admin-redis-pass").write_bytes(b"fake-admin")
-    expected = redis.render_acl(template.read_bytes(), b"fake-intake", b"fake-admin")
+    (secrets / "reg-backup-redis-pass").write_bytes(b"fake-backup")
+    expected = redis.render_acl(template.read_bytes(), b"fake-intake", b"fake-admin", b"fake-backup")
     acl = tmp_path / "users.acl"
     acl.write_bytes(expected.replace(b" +time ~staff_application:*", b" ~registration:legacy:*"))
     checks = []

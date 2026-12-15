@@ -84,6 +84,12 @@ case "$action" in
   update) delegate update update "$@" ;;
   rollback) [[ $# -eq 0 ]]; delegate update rollback ;;
   backup)
+    case "${1:-}" in
+      run) shift; delegate backup-snapshot run "$@" ;;
+      schedule) shift; [[ $# -ge 1 ]] || exit 2; delegate backup-snapshot "$@" ;;
+      _capture) shift; delegate backup-snapshot capture "$@" ;;
+      _recover) shift; delegate backup-snapshot recover "$@" ;;
+    esac
     if [[ "${1:-}" == upload ]]; then shift; delegate backup-upload "$@"; fi
     if [[ "${1:-}" == fetch ]]; then
       shift

@@ -90,7 +90,7 @@ jobs:
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_package.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_release.py \
             tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_backup.py \
-            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_gcs_upload.py
+            tests/domains/global/subsystems/local-runtime/modules/runtime-supervision/test_union_linux_*_upload.py
       - name: Assemble package and verify signature, contents, and relocatable entrypoint
         shell: bash
         env:

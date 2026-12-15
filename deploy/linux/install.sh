@@ -6,4 +6,4 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-exec python3 "$here/install.py" "$@"
+exec python3 -B "$here/install.py" "$@"

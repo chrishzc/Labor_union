@@ -30,6 +30,34 @@
 
 ## 遠端備份取回與復原進度
 
+### Google Workspace 共用雲端硬碟
+
+以下命令只上傳已驗證的加密 `.backup`，不傳原始附件資料夾或密鑰。目的地是 Workspace **共用雲端硬碟**內的私人備份資料夾，不是個人「我的雲端硬碟」。例如 `/etc/union/backup-drive.json`：
+
+```json
+{"provider":"gdrive","drive_id":"Shared_Drive_ID","folder_id":"Private_Backup_Folder_ID"}
+```
+
+設定檔須為執行者持有且其他群組／帳號不可寫入；只允許這三欄，不放憑證或 URL，不與 `--bucket`／`--prefix` 混用。既有 GCS `{"bucket":"...","prefix":"..."}` 格式維持相容。
+
+- 上傳身分使用 **Contributor**，可新增檔案但不可刪除；Drive 的角色本身仍可編輯部分內容，這支工具只執行新增，不更新或刪除既有檔案。
+- 取回身分使用 **Viewer**（唯讀，且組織管理規則須允許下載）。兩端各自提供執行者持有的 `0600` 短效 OAuth2 access token 檔，不接受服務帳號 JSON。不要把 token 或備份解密金鑰寫進收據。
+
+```sh
+sudo unionctl backup upload <archive.backup> --remote-config /etc/union/backup-drive.json \
+  --key-file /etc/union/secrets/backup.key --token-file <write-token-file> > <receipt.json>
+sudo unionctl backup fetch <receipt.json> --remote-config /etc/union/backup-drive.json \
+  --key-file /root/recovery/backup.key --token-file <read-token-file>
+```
+
+請把收據另存於可信位置，保留原檔案 ID、大小、SHA-256。取回要求原收據的共用硬碟及資料夾吻合；下載後驗證位元組、雜湊和 AES-GCM 內部清單，不覆寫本機檔案，不自動還原。如果雲端檔案被修改，會因位元組或雜湊不符而拒絕，不會改抓其他版本。這兩個 CLI 不會設定排程或換取 token。
+
+選用原生自動備份時，把相同的 Drive 目的地設定存於 `/etc/union/backup-remote.json`，將公司允許的獨立上傳服務帳號 JSON 放在 root 持有的 `0600` `/etc/union/secrets/gdrive-backup-sa.json`。這是 `backup run`／timer 內部的短效換 token 憑證，不是 `backup upload --token-file` 的輸入。授予專用共用硬碟的 Contributor，不做全網域委派；只要求 `drive.file` scope。共用硬碟政策或資料夾未放行時，先用手動 `sudo unionctl backup run` 驗證，不擴大 scope。設定與憑證需配對，不可與 GCS 上傳憑證同時存在。手動備份、GCS 相容性及本機保留原則不變：`sudo unionctl backup schedule set 02:30` 設時間，`sudo unionctl backup schedule on` 明確開啟，遠端失敗不清理舊本機備份、不刪雲端檔。
+
+在空的新主機上，原生安裝器 `--restore --restore-receipt <receipt.json> --remote-config <backup-drive.json> --gdrive-read-token-file <viewer-token-file>` 先列出唯讀計畫。另備妥下節的簽章發版、原金鑰與最高管理員私有密碼檔。只有輸入 `--confirm-restore 'RESTORE union_db'` 才下載指定 Drive 檔案，核對通過才進入同一套私有 MySQL 相容驗證與空機還原；不會自動套用到已有資料的主機。
+
+### Google Cloud Storage（GCS）相容路徑
+
 - 可把 GCS 的非機密設定集中在操作員持有的 JSON，例如 `{"bucket":"union-backups","prefix":"union-encrypted"}`，避免上傳與取回使用不同目的地。遠端設定檔只接受這兩欄，不存憑證、不指定其他端點。
 - 上傳時用只准新增物件的短效憑證，將成功回傳的 JSON 收據存到另一個可取得的安全位置（避免主機毀損後只剩備份、找不到版本）。例如：
   `unionctl backup upload <archive> --remote-config <remote.json> --token-file <write-token> > <upload-receipt.json>`。
@@ -40,7 +68,25 @@
 
 ### 乾淨主機的一鍵復原
 
-先按上節以可信的遠端收據取回指定備份。新主機準備兩份已驗簽發版、離線信任公鑰、原備份金鑰、原 `totp-key` 和原 `account-receipt-hmac-key`。將離線金鑰放在 root 持有的 0600 檔案，備份放在 root 持有的 0700 目錄；不要把金鑰寫進指令、備份或部署設定。回執金鑰的 SHA-256 須來自獨立保管的原值，不要拿未知來源的檔案即時計算來代替身分核對。
+可直接從備份收據復原，不必先手動下載。將下方指令的 `--backup-file` 與
+`--archive-sha256` 改為以下來源選項，其餘離線金鑰與簽章發版參數相同：
+
+```sh
+--restore-receipt /root/recovery/upload-receipt.json \
+--remote-config /root/recovery/backup-remote.json \
+--gcs-read-sa-file /root/recovery/gcs-read-sa.json
+```
+
+還原服務帳號只授予該 Bucket 的 `roles/storage.objectViewer`，與只持有
+`roles/storage.objectCreator` 的上傳帳號分開。也可用
+`--gcs-read-token-file` 取代唯讀服務帳號，兩種憑證都須由 root 持有且為 `0600`。
+收據和原金鑰應異地保存，不要將存取 token 或私鑰放進指令、日誌或收據。
+GCS 模式未帶確認時只檢查本機收據、設定與憑證格式／權限，列出固定 generation
+及預期 SHA-256，不換 token、不連 GCS、不啟動服務。確認後才經 HTTPS 固定
+generation 下載，比對檔案長度、SHA-256 與加密內容，再接同一套唯讀資料庫驗證
+及正式復原；核對失敗不會寫入目標。
+
+若選擇本機來源，先按上節以可信的遠端收據取回指定備份。新主機準備兩份已驗簽發版、離線信任公鑰、原備份金鑰、原 `totp-key` 和原 `account-receipt-hmac-key`。將離線金鑰放在 root 持有的 0600 檔案，備份放在 root 持有的 0700 目錄；不要把金鑰寫進指令、備份或部署設定。回執金鑰的 SHA-256 須來自獨立保管的原值，不要拿未知來源的檔案即時計算來代替身分核對。
 
 ```sh
 sudo deploy/linux/install.sh --restore \
@@ -54,7 +100,7 @@ sudo deploy/linux/install.sh --restore \
   --public-key /root/keys/public.pem
 ```
 
-不加確認時只讀主機清冊、驗簽和驗備份，並在無 TCP 監聽的臨時 MySQL 驗證實際匯入及結構；不改目標資料庫或管理設定、不啟動服務。正式套用會重做同一關卡。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db' --root-password-file /root/keys/root-password` 才套用。密碼檔只在套用時需要，由 root 以 0600 保存原最高管理員密碼，復原後按維運規則移除。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務與本機管理頁就緒後，安裝精靈會用原密碼和原 TOTP 做一次本機登入並登出；通過才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
+本機來源不加確認時只讀主機清冊、驗簽和驗備份，並在無 TCP 監聽的臨時 MySQL 驗證實際匯入及結構；不改目標資料庫或管理設定、不啟動服務。正式套用會重做同一關卡。核對目標後，同一指令加上 `--confirm-restore 'RESTORE union_db' --root-password-file /root/keys/root-password` 才套用。密碼檔只在套用時需要，由 root 以 0600 保存原最高管理員密碼，復原後按維運規則移除。僅接受原生 `union_db` 的 canonical 資料快照、無事件排程、可通過目前發版結構，且有可核對原 TOTP 的最高管理員。復原會建立一個新資料庫，還原受控附件及登記 Redis；不執行資料遷移、不開 Tunnel、不改排程。服務與本機管理頁就緒後，安裝精靈會用原密碼和原 TOTP 做一次本機登入並登出；通過才啟用開機自啟。完畢後用原管理員認證登入、抽核原資料並重開主機查核。
 
 只適用空的專用 Ubuntu。若碰到舊資料、舊設定或上一次未完成的操作，工具會拒絕，原樣保留。若寫入後中斷，核對 `/var/lib/union/restore-*.json` 記錄；未出現 completed 不能視作可用。不得原地清空重跑，另用一台乾淨 Ubuntu 或由維護人員按受管復原紀錄處理。
 
@@ -65,3 +111,33 @@ sudo deploy/linux/install.sh --restore \
 - 安裝不接觸 Cloudflare。設定 LINE HTTPS origin 時只產生唯讀的登記路徑預覽。`sudo unionctl tunnel plan` 列出同一 hostname、四個既有登記路徑和本機 8080 目標；管理員頁面、其他 API、健康端點、資料庫和 SSH 均未公開，未匹配一律 404。
 - 如已另外取得專用的 locally-managed Tunnel、已核可 hostname/DNS、root 持有的 0600 Tunnel JSON 憑證及信任來源安裝的 `/usr/bin/cloudflared`，可在本機健康通過後執行 `sudo unionctl tunnel enable --credentials /path/to/tunnel.json --confirm 'ENABLE TUNNEL line.example.test'`。此命令只管理專用的 `union-cloudflared.service`，不修改 Cloudflare 帳戶、DNS 或其他既有連接器。程序成功啟動不代表外部已可達，請獨立驗證所核可的登記路徑。
 - `sudo unionctl tunnel disable` 僅停用該專用連接器及其開機自啟，保留本機設定與其他服務，也不刪除 Cloudflare 資源或 DNS。工具不替換既有不同的憑證或服務設定；換憑證須另行安排。
+
+### 原生備份排程
+
+先將具 32 bytes 隨機熵的獨立備份金鑰（建議 64 個十六進位 ASCII 字元）以 root
+持有、`0600` 安裝於 `/etc/union/secrets/backup.key`，另行離線保存且不放入快照。
+`sudo unionctl backup run` 手動走同一個 systemd 快照服務；`unionctl backup schedule status`
+查詢，`sudo unionctl backup schedule set 02:30` 設台北時間，`on` 驗證本機前置再啟用，
+`off` 停用。新安裝不自動開啟。預設保存最新 14 份本機備份；需要調整時，以 root
+持有的 `0600` 純文字 `/etc/union/backup-retention` 設 1–365。上傳錯誤不刪舊檔，
+排程不刪任何 GCS 物件。排程以 `union-alert@union-backup.service` 留下本機錯誤事件，
+不對外傳送訊息。
+
+要啟用 GCS 上傳，同時提供 `/etc/union/backup-remote.json`（只有
+`{"bucket":"example-backups","prefix":"union"}`）及 root 持有、`0600` 的
+`/etc/union/secrets/gcs-backup-sa.json`。上傳帳號只在該 Bucket 配
+`roles/storage.objectCreator`；另用獨立唯讀帳號 `roles/storage.objectViewer` 還原。
+下載時使用對應的可信收據；請將 `backups/receipts/` 內收據另接受控、異機保存，
+並與備份金鑰分開。成功收據含件名、generation、長度及 SHA-256，可固定讀取同一版。
+
+部署邊界：只支援專用原生主機。快照停止已啟動的 app、worker、intake、verifier，
+只在明確啟用備份排程或手動執行時暫停服務，當下管理 API 與登記可能短暫不可用；
+設定預覽及 GCS 上傳不暫停服務。以同機 MySQL 管理 socket 的全域讀鎖阻擋其他 SQL
+寫入，最後在原生登記 Redis 取得
+新鮮且通過驗證的 RDB。快照階段預算 10 分鐘，超時不發布並恢復先前服務；
+大型資料集請先驗證可在維護時間窗內完成。不允許其他工具修改受控業務目錄、直接寫登記 Redis，
+或與備份同時直接操作 systemd；不能保證這些未受協調的外部寫入者符合跨儲存一致性。
+備份後先恢復原運行的服務，再做加密、GCS 傳輸與本機輪替。
+老主機不可只換應用程式版本；若尚無更新的本機 `unionctl`、systemd 單元、
+簽章版 Redis ACL 與獨立 `registration-backup` 憑證，快照不得啟用。
+不得用 `registration-admin` 代替；請先透過受控主機維護完成原生配置同步。

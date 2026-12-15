@@ -14,10 +14,14 @@ import shutil
 import stat
 import sys
 import tempfile
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 
 HOST = "storage.googleapis.com"
+DRIVE_HOST = "www.googleapis.com"
+DRIVE_UPLOAD = "/upload/drive/v3/files"
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}\Z")
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 BUCKET = re.compile(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]\Z")
 PREFIX = re.compile(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\Z")
 TOKEN = re.compile(rb"[A-Za-z0-9._~+/-]+=*\Z")
@@ -97,11 +101,79 @@ def upload(archive, bucket, name, token, connect=http.client.HTTPSConnection):
             "generation": receipt["generation"], "bytes": size, "local_sha256": local_sha}
 
 
-def run(args, *, backup=None, connect=http.client.HTTPSConnection):
+def is_drive_id(value):
+    return isinstance(value, str) and DRIVE_ID.fullmatch(value) is not None
+
+
+def drive_session_path(location):
+    require(isinstance(location, str) and len(location) <= 8192
+            and re.fullmatch(r"[\x21-\x7e]+", location) and "#" not in location,
+            "invalid Drive resumable session URL")
+    try:
+        url = urlsplit(location)
+    except ValueError:
+        raise UploadError("invalid Drive resumable session URL") from None
+    require(url.scheme == "https" and url.netloc == DRIVE_HOST and url.path == DRIVE_UPLOAD and url.query,
+            "invalid Drive resumable session URL")
+    return f"{url.path}?{url.query}"
+
+
+def upload_drive(archive, drive_id, folder_id, name, token, connect=http.client.HTTPSConnection):
+    require(is_drive_id(drive_id) and is_drive_id(folder_id), "invalid Shared Drive or folder ID")
+    endpoint = DRIVE_UPLOAD + "?" + urlencode({
+        "uploadType": "resumable", "supportsAllDrives": "true",
+        "fields": "id,name,driveId,parents,size,md5Checksum",
+    })
+    credentials = {"Authorization": "Bearer " + token}
+    with archive.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        require(size > 0, "empty backup snapshot")
+        md5 = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+        stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        metadata = json.dumps({"name": name, "parents": [folder_id]}).encode("utf-8")
+        connection = connect(DRIVE_HOST, 443, timeout=120)
+        try:
+            connection.request("POST", endpoint, body=metadata, headers={**credentials,
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": "application/octet-stream", "X-Upload-Content-Length": str(size),
+            })
+            response = connection.getresponse()
+            require(response.status == 200, f"Drive returned HTTP {response.status}; upload session not created")
+            session = drive_session_path(response.getheader("Location"))
+        finally:
+            connection.close()
+        connection = connect(DRIVE_HOST, 443, timeout=120)
+        try:
+            connection.request("PUT", session, body=stream, headers={**credentials,
+                "Content-Type": "application/octet-stream", "Content-Length": str(size),
+            })
+            response = connection.getresponse()
+            require(response.status in {200, 201}, f"Drive returned HTTP {response.status}; upload not verified")
+            raw = response.read(MAX_RESPONSE + 1)
+            require(len(raw) <= MAX_RESPONSE, "oversized upload receipt")
+            try:
+                receipt = json.loads(raw)
+            except (UnicodeError, ValueError):
+                raise UploadError("invalid upload receipt") from None
+            require(isinstance(receipt, dict) and is_drive_id(receipt.get("id"))
+                    and receipt.get("name") == name and receipt.get("driveId") == drive_id
+                    and receipt.get("parents") == [folder_id] and receipt.get("size") == str(size)
+                    and receipt.get("md5Checksum") == md5,
+                    "Drive destination, name, length or checksum differs; file may exist, no verified receipt")
+        finally:
+            connection.close()
+    return {"status": "verified_upload", "provider": "gdrive", "drive_id": drive_id, "folder_id": folder_id,
+            "file_id": receipt["id"], "archive": name, "bytes": size, "md5_hex": md5, "local_sha256": digest}
+
+
+def run(args, *, backup=None, connect=http.client.HTTPSConnection, drive=None):
     backend = backup if backup is not None else load_backup()
     require(backend["BACKUP_NAME"].fullmatch(args.archive), "use an archive name from the backup root")
-    require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
-    require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
+    if drive is None:
+        require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
+        require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
     root = backend["checked_path"](args.root, directory=True)
     info = root.stat()
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
@@ -118,10 +190,12 @@ def run(args, *, backup=None, connect=http.client.HTTPSConnection):
         except Exception:
             raise UploadError("local encrypted backup verification failed; no upload attempted") from None
         token = read_token(backend, args.token_file)
+        if drive is not None:
+            return upload_drive(snapshot, *drive, args.archive, token, connect)
         return upload(snapshot, args.bucket, f"{args.prefix}/{args.archive}", token, connect)
 
 
-def verified_receipt(backend, path, bucket, prefix):
+def read_receipt(backend, path):
     with backend["readonly"](path) as stream:
         info = os.fstat(stream.fileno())
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o022,
@@ -129,9 +203,13 @@ def verified_receipt(backend, path, bucket, prefix):
         raw = stream.read(MAX_RESPONSE + 1)
     require(len(raw) <= MAX_RESPONSE, "oversized upload receipt")
     try:
-        receipt = json.loads(raw)
+        return json.loads(raw)
     except (UnicodeError, ValueError):
         raise UploadError("invalid upload receipt") from None
+
+
+def verified_receipt(backend, path, bucket, prefix):
+    receipt = read_receipt(backend, path)
     require(isinstance(receipt, dict) and receipt.get("status") == "verified_upload"
             and receipt.get("bucket") == bucket, "receipt does not match the configured bucket")
     name = receipt.get("object")
@@ -146,16 +224,40 @@ def verified_receipt(backend, path, bucket, prefix):
     return archive, name, generation, size, digest
 
 
+def verified_drive_receipt(backend, path, drive_id, folder_id):
+    require(is_drive_id(drive_id) and is_drive_id(folder_id), "invalid Shared Drive or folder ID")
+    receipt = read_receipt(backend, path)
+    require(isinstance(receipt, dict) and receipt.get("status") == "verified_upload"
+            and receipt.get("provider") == "gdrive" and receipt.get("drive_id") == drive_id
+            and receipt.get("folder_id") == folder_id, "receipt does not match the configured Shared Drive and folder")
+    archive, file_id = receipt.get("archive"), receipt.get("file_id")
+    size, digest = receipt.get("bytes"), receipt.get("local_sha256")
+    require(isinstance(archive, str) and backend["BACKUP_NAME"].fullmatch(archive) and is_drive_id(file_id)
+            and type(size) is int and size > 0 and isinstance(digest, str) and SHA256.fullmatch(digest),
+            "invalid archive, Drive file ID, length or SHA-256 in receipt")
+    return archive, file_id, size, digest
+
+
 def fetch_media(bucket, name, generation, size, digest, token, target, connect):
     query = urlencode({"alt": "media", "generation": generation, "ifGenerationMatch": generation})
     endpoint = f"/storage/v1/b/{quote(bucket, safe='')}/o/{quote(name, safe='')}?{query}"
-    connection = connect(HOST, 443, timeout=120)
+    stream_download(HOST, endpoint, "GCS", size, digest, token, target, connect)
+
+
+def fetch_drive_media(file_id, size, digest, token, target, connect):
+    require(is_drive_id(file_id), "invalid Drive file ID")
+    endpoint = f"/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
+    stream_download(DRIVE_HOST, endpoint, "Drive", size, digest, token, target, connect)
+
+
+def stream_download(host, endpoint, label, size, digest, token, target, connect):
+    connection = connect(host, 443, timeout=120)
     try:
         connection.request("GET", endpoint, headers={
             "Authorization": "Bearer " + token, "Accept-Encoding": "identity",
         })
         response = connection.getresponse()
-        require(response.status == 200, f"GCS returned HTTP {response.status}; download not verified")
+        require(response.status == 200, f"{label} returned HTTP {response.status}; download not verified")
         hasher = hashlib.sha256()
         remaining = size
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -174,16 +276,22 @@ def fetch_media(bucket, name, generation, size, digest, token, target, connect):
         connection.close()
 
 
-def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection):
-    """Retrieve exactly the generation in the receipt. Verify before making it visible."""
+def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection, drive=None):
+    """Retrieve the recorded source and verify before making it visible."""
     backend = backup if backup is not None else load_backup()
-    require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
-    require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
+    if drive is None:
+        require(BUCKET.fullmatch(args.bucket), "invalid GCS bucket name")
+        require(PREFIX.fullmatch(args.prefix), "invalid GCS prefix")
     root = backend["checked_path"](args.root, directory=True)
     info = root.stat()
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
             "backup root must be an owned 0700 directory")
-    archive, name, generation, size, digest = verified_receipt(backend, args.fetch_receipt, args.bucket, args.prefix)
+    if drive is None:
+        archive, name, generation, size, digest = verified_receipt(backend, args.fetch_receipt, args.bucket, args.prefix)
+        identity = {"generation": generation}
+    else:
+        archive, file_id, size, digest = verified_drive_receipt(backend, args.fetch_receipt, *drive)
+        identity = {"provider": "gdrive", "file_id": file_id}
     destination = root / archive
     require(not destination.exists() and not destination.is_symlink(), "local backup already exists; never overwritten")
     require(size <= shutil.disk_usage(root).free // 2, "insufficient disk space to download and verify the backup")
@@ -191,7 +299,10 @@ def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection):
     token = read_token(backend, args.token_file)
     with tempfile.TemporaryDirectory(prefix=".fetch-", dir=root) as work:
         snapshot = Path(work) / archive
-        fetch_media(args.bucket, name, generation, size, digest, token, snapshot, connect)
+        if drive is None:
+            fetch_media(args.bucket, name, generation, size, digest, token, snapshot, connect)
+        else:
+            fetch_drive_media(file_id, size, digest, token, snapshot, connect)
         try:
             backend["verify"](snapshot, key)
         except Exception:
@@ -200,14 +311,29 @@ def run_fetch(args, *, backup=None, connect=http.client.HTTPSConnection):
             os.link(snapshot, destination, follow_symlinks=False)
         except FileExistsError:
             raise UploadError("local backup already exists; never overwritten") from None
-    return {"status": "verified_download", "archive": archive, "generation": generation,
+    return {"status": "verified_download", "archive": archive, **identity,
             "local_sha256": digest, "restored": False}
 
 
 def remote_settings(path, bucket, prefix, backend):
+    """Legacy GCS-only adapter used by native GCS snapshot and restore."""
+    provider, settings = remote_destination(path, bucket, prefix, backend)
+    require(provider == "gcs", "select a GCS destination for this operation")
+    return settings
+
+
+def unique_config_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate remote config key")
+        result[key] = value
+    return result
+
+
+def remote_destination(path, bucket, prefix, backend):
     if path is None:
         require(bool(bucket), "a GCS bucket or remote config is required")
-        return bucket, "union-encrypted" if prefix is None else prefix
+        return "gcs", (bucket, "union-encrypted" if prefix is None else prefix)
     require(bucket is None and prefix is None, "remote config cannot be combined with bucket or prefix arguments")
     with backend["readonly"](path) as stream:
         info = os.fstat(stream.fileno())
@@ -216,33 +342,44 @@ def remote_settings(path, bucket, prefix, backend):
         raw = stream.read(4097)
     require(len(raw) <= 4096, "oversized remote config")
     try:
-        values = json.loads(raw)
+        values = json.loads(raw, object_pairs_hook=unique_config_keys)
     except (UnicodeError, ValueError):
         raise UploadError("invalid remote config") from None
-    require(isinstance(values, dict) and values.keys() == {"bucket", "prefix"}
+    require(isinstance(values, dict), "invalid remote config")
+    provider = values.pop("provider", "gcs")
+    if provider == "gdrive":
+        require(values.keys() == {"drive_id", "folder_id"}
+                and is_drive_id(values["drive_id"]) and is_drive_id(values["folder_id"]),
+                "remote config only accepts a Shared Drive ID and folder ID")
+        return provider, (values["drive_id"], values["folder_id"])
+    require(provider == "gcs" and values.keys() == {"bucket", "prefix"}
             and isinstance(values["bucket"], str) and BUCKET.fullmatch(values["bucket"])
             and isinstance(values["prefix"], str) and PREFIX.fullmatch(values["prefix"]),
             "remote config only accepts a GCS bucket and object prefix")
-    return values["bucket"], values["prefix"]
+    return provider, (values["bucket"], values["prefix"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", help="encrypted archive basename for upload")
-    parser.add_argument("--fetch-receipt", type=Path, help="verified upload receipt for an exact GCS generation")
+    parser.add_argument("--fetch-receipt", type=Path, help="verified upload receipt for an exact GCS generation or Drive file")
     parser.add_argument("--root", type=Path, default=Path("/var/lib/union/backups"))
     parser.add_argument("--key-file", type=Path, default=Path("/etc/union/secrets/backup-passphrase"))
     parser.add_argument("--bucket")
     parser.add_argument("--prefix")
-    parser.add_argument("--remote-config", type=Path, help="owned JSON with only bucket and prefix")
+    parser.add_argument("--remote-config", type=Path, help="owned JSON with a GCS or Shared Drive destination")
     parser.add_argument("--token-file", type=Path, required=True, help="owned 0600 short-lived OAuth access token file")
     args = parser.parse_args()
     mode = "download" if args.fetch_receipt else "upload"
     try:
         require(bool(args.archive) != bool(args.fetch_receipt), "provide exactly one upload archive or fetch receipt")
         backend = load_backup()
-        args.bucket, args.prefix = remote_settings(args.remote_config, args.bucket, args.prefix, backend)
-        result = run_fetch(args, backup=backend) if args.fetch_receipt else run(args, backup=backend)
+        provider, settings = remote_destination(args.remote_config, args.bucket, args.prefix, backend)
+        drive = settings if provider == "gdrive" else None
+        if drive is None:
+            args.bucket, args.prefix = settings
+        operation = run_fetch if args.fetch_receipt else run
+        result = operation(args, backup=backend, drive=drive)
         print(json.dumps(result))
         return 0
     except UploadError as error:

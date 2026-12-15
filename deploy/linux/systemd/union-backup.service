@@ -1,10 +1,15 @@
 [Unit]
 Description=Labor Union backup
-ConditionPathIsExecutable=/etc/union/backup-snapshot
-OnFailure=union-alert@%n.service
+OnFailure=union-alert@union-backup.service
 
 [Service]
 Type=oneshot
-ExecStart=/etc/union/backup-snapshot
+TimeoutStartSec=150min
+TimeoutStopSec=3min
+ExecStart=/opt/union/bin/unionctl backup _capture
+ExecStopPost=/opt/union/bin/unionctl backup _recover
+RuntimeDirectory=union-backup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 PrivateTmp=true
 NoNewPrivileges=yes
