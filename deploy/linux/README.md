@@ -30,6 +30,30 @@
 
 ## 遠端備份取回與復原進度
 
+### Google Workspace 共用雲端硬碟
+
+以下命令只上傳已驗證的加密 `.backup`，不傳原始附件資料夾或密鑰。目的地是 Workspace **共用雲端硬碟**內的私人備份資料夾，不是個人「我的雲端硬碟」。例如 `/etc/union/backup-drive.json`：
+
+```json
+{"provider":"gdrive","drive_id":"Shared_Drive_ID","folder_id":"Private_Backup_Folder_ID"}
+```
+
+設定檔須為執行者持有且其他群組／帳號不可寫入；只允許這三欄，不放憑證或 URL，不與 `--bucket`／`--prefix` 混用。既有 GCS `{"bucket":"...","prefix":"..."}` 格式維持相容。
+
+- 上傳身分使用 **Contributor**，可新增檔案但不可刪除；Drive 的角色本身仍可編輯部分內容，這支工具只執行新增，不更新或刪除既有檔案。
+- 取回身分使用 **Viewer**（唯讀，且組織管理規則須允許下載）。兩端各自提供執行者持有的 `0600` 短效 OAuth2 access token 檔，不接受服務帳號 JSON。不要把 token 或備份解密金鑰寫進收據。
+
+```sh
+sudo unionctl backup upload <archive.backup> --remote-config /etc/union/backup-drive.json \
+  --key-file /etc/union/secrets/backup.key --token-file <write-token-file> > <receipt.json>
+sudo unionctl backup fetch <receipt.json> --remote-config /etc/union/backup-drive.json \
+  --key-file /root/recovery/backup.key --token-file <read-token-file>
+```
+
+請把收據另存於可信位置，保留原檔案 ID、大小、SHA-256。取回要求原收據的共用硬碟及資料夾吻合；下載後驗證位元組、雜湊和 AES-GCM 內部清單，不覆寫本機檔案，不自動還原。如果雲端檔案被修改，會因位元組或雜湊不符而拒絕，不會改抓其他版本。這兩個 CLI 不會設定排程或換取 token。
+
+### Google Cloud Storage（GCS）相容路徑
+
 - 可把 GCS 的非機密設定集中在操作員持有的 JSON，例如 `{"bucket":"union-backups","prefix":"union-encrypted"}`，避免上傳與取回使用不同目的地。遠端設定檔只接受這兩欄，不存憑證、不指定其他端點。
 - 上傳時用只准新增物件的短效憑證，將成功回傳的 JSON 收據存到另一個可取得的安全位置（避免主機毀損後只剩備份、找不到版本）。例如：
   `unionctl backup upload <archive> --remote-config <remote.json> --token-file <write-token> > <upload-receipt.json>`。
