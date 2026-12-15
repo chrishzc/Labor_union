@@ -416,8 +416,6 @@ GRANT {IMPORT_GRANTS} ON `union_db`.* TO {account};
     installer.create_file(scratch, ini.name, f"[client]\nuser=union_app\npassword={password}\n".encode(), 0o600)
     py, env = runtime(package)
     command = r'''
-from scripts.nas_database_maintenance import validate_backup
-from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
 import re, signal, subprocess, sys
 from pathlib import Path
 sql, defaults, socket, wait_budget = Path(sys.argv[1]), *sys.argv[2:]
@@ -425,6 +423,10 @@ wait_budget = int(wait_budget)
 def timed_out(_signum, _frame):
     raise TimeoutError("scoped MySQL import exceeded its budget")
 signal.signal(signal.SIGALRM, timed_out)
+# Bound startup validation, pipe writes and the client wait on one budget.
+signal.alarm(wait_budget)
+from scripts.nas_database_maintenance import validate_backup
+from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
 receipt = validate_backup(sql)
 assert re.fullmatch(r"[A-Za-z0-9_]{1,64}", receipt["database"])
 assert receipt["database"].casefold() not in {"mysql", "sys", "performance_schema", "information_schema"}
@@ -439,9 +441,6 @@ directive = re.compile(rb"^(?P<prefix>(?:(?:/\*!\d{5} CREATE\*/ )?/\*!\d{5} |CRE
 with _open_decompressed_dump_stream(sql) as dump:
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        # Bound pipe writes as well as wait so a stalled client cannot
-        # outlive its Python wrapper and the temporary import grants.
-        signal.alarm(wait_budget)
         for line in dump:
             line = directive.sub(rb"\g<prefix>DEFINER=CURRENT_USER", line, count=1)
             process.stdin.write(line)
@@ -458,7 +457,8 @@ with _open_decompressed_dump_stream(sql) as dump:
         installer.run("scoped MySQL import", [
             py, "-c", command, str(sql), str(ini), str(staging_socket or ""), str(SCOPED_MYSQL_IMPORT_TIMEOUT),
         ], cwd=package, env={**env, **prod}, capture=True,
-            timeout=SCOPED_MYSQL_IMPORT_TIMEOUT + SCOPED_MYSQL_IMPORT_CLEANUP_GRACE)
+            timeout=SCOPED_MYSQL_IMPORT_TIMEOUT + SCOPED_MYSQL_IMPORT_CLEANUP_GRACE,
+            kill_group_on_timeout=True)
     finally:
         ini.unlink(missing_ok=True)
         # Do not retain schema DROP/CREATE TABLE privileges after this phase,

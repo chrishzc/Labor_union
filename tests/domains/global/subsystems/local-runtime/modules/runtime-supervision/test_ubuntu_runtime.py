@@ -624,7 +624,8 @@ def test_scoped_restore_import_alone_gets_longer_budget_and_revokes_grants(tmp_p
         if phase == "scoped MySQL import":
             assert argv[-2:] == [str(socket or ""), "1800"]
             assert "process.wait(timeout=wait_budget)" in argv[2]
-            assert "signal.alarm(wait_budget)" in argv[2]
+            assert argv[2].index("signal.alarm(wait_budget)") < argv[2].index("validate_backup(sql)")
+            assert kwargs["kill_group_on_timeout"] is True
             assert (tmp_path / "mysql.cnf").is_file()
             raise installer.InstallBlocked("synthetic import failure")
         return ""
@@ -685,3 +686,30 @@ def test_scoped_import_stalled_pipe_is_bounded_and_client_reaped(tmp_path, monke
             SimpleNamespace(run=run, create_file=installer.create_file),
             tmp_path, {"DB_PASSWORD": "a" * 43}, sql, tmp_path,
         )
+
+
+
+def test_outer_import_timeout_terminates_worker_and_client(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    worker = """
+import pathlib, subprocess, sys, time
+client = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path(sys.argv[1]).write_text(str(client.pid))
+time.sleep(60)
+"""
+    with pytest.raises(installer.InstallBlocked, match="逾時"):
+        installer.run("scoped MySQL import", [sys.executable, "-c", worker, str(pid_file)],
+                      timeout=1, capture=True, kill_group_on_timeout=True)
+    # A child without a parent may briefly remain a zombie until PID 1 reaps
+    # it; either gone or a zombie means it can no longer access the scope.
+    client_stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
+    deadline = monotonic() + 2
+    while client_stat.exists():
+        try:
+            if client_stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                break
+        except FileNotFoundError:
+            break
+        if monotonic() >= deadline:
+            pytest.fail("mysql client is still running after wrapper timed out")
+        sleep(0.01)

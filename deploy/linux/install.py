@@ -10,6 +10,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -278,13 +279,31 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         create_file(root, "etc/union/cloudflared.yml.review", review.encode(), 0o640)
 
 
-def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None, timeout=300) -> str:
+def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None,
+        timeout=300, kill_group_on_timeout=False) -> str:
     child_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "HOME") if key in os.environ}
     if env is not None:
         child_env.update(env)
+    options = dict(text=True, stdout=subprocess.PIPE if capture else None,
+                   stderr=subprocess.PIPE, cwd=cwd, env=child_env)
     try:
-        proc = subprocess.run(args, input=input_text, text=True, stdout=subprocess.PIPE if capture else None,
-                             stderr=subprocess.PIPE, cwd=cwd, env=child_env, timeout=timeout, check=False)
+        if kill_group_on_timeout:
+            # The scoped importer spawns a mysql client. An outer timeout
+            # must not leave that client alive after the temporary grant revocation.
+            with subprocess.Popen(args, **options, start_new_session=True,
+                                  stdin=subprocess.PIPE if input_text is not None else None) as worker:
+                try:
+                    stdout, stderr = worker.communicate(input=input_text, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    worker.communicate()
+                    raise
+                proc = subprocess.CompletedProcess(args, worker.returncode, stdout, stderr)
+        else:
+            proc = subprocess.run(args, **options, input=input_text, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise InstallBlocked(phase + "：無法執行或逾時。") from None
     if proc.returncode:
