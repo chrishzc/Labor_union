@@ -114,6 +114,7 @@ jobs:
           export LIFF_REQUIRE_ID_TOKEN=true
           export LINE_CHANNEL_SECRET="$(openssl rand -hex 24)"
           export LINE_LOGIN_CHANNEL_ID="2000000001"
+          export LINE_LIFF_ID="2000000001-ciReady01"
           export LIFF_GATEWAY_ID="2000000001-ciReady01"
           export DB_HOST="127.0.0.1"
           export DB_PORT="3306"
