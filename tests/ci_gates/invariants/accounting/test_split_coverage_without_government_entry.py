@@ -117,7 +117,7 @@ def test_receipt_decoder_accepts_legacy_positive_id_and_both_encodings_of_absenc
     (False, 0, 11_999, False),
     (False, 0, 12_000, True),
 ])
-def test_split_leaves_ongoing_only_after_proven_staff_subsidy(historical, gross, coverage, reconciled_payout, expected):
+def test_split_requires_source_appropriate_payroll_proof(historical, gross, coverage, reconciled_payout, expected):
     items = (ClientAccountingItem(
         "first:A", "receivable", "", "", 48_000 if gross else 36_000, 36_000, True, "", None,
         payment_stage="first", subsidy_covered_ntd=coverage,
@@ -133,7 +133,9 @@ def test_split_leaves_ongoing_only_after_proven_staff_subsidy(historical, gross,
             items, terms, has_client_cash=True, staff_total=48_000, subsidy=12_000, gross_total=48_000,
             evidence=evidence, arrangement=None, plan=plan,
         )
-        assert result.ongoing_completed is expected
+        assert result.ongoing_completed is (expected and not historical)
+        if historical:
+            assert "staff_payroll_unverified" in result.ongoing_blocking_reasons
 
 
 

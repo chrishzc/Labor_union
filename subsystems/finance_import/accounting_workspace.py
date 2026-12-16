@@ -610,7 +610,8 @@ class AccountingWorkspace:
         if (terms.historical_stages and cancellation_settlement is None
                 and historical_obligations_mismatch(client_items, collection, gross_total)):
             settlement_review.append("historical_client_obligations_total_mismatch")
-        if include_sources and saved_scheme == "split" and self.subsidy_coverage_pending_reason is not None:
+        if (include_sources and saved_scheme == "split" and not collection.historical_split_review
+                and self.subsidy_coverage_pending_reason is not None):
             coverage_reason = self.subsidy_coverage_pending_reason(case_no)
             if coverage_reason is not None:
                 settlement_review.append(coverage_reason)

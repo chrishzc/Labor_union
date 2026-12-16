@@ -200,7 +200,7 @@ class MySqlOpenAccountingRefreshRepository:
                     # Even an incomplete marker retains the due-date writer's existing freeze.
                     return CaseRefreshResult(root_settled=root_accounting_is_closed(self.connection, case_no))
                 cursor.execute(
-                    f"SELECT {_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
+                    f"SELECT o.status AS order_status,{_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
                     f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical,"
                     f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
@@ -208,6 +208,12 @@ class MySqlOpenAccountingRefreshRepository:
                 facts = cursor.fetchone()
                 if facts is None:
                     return CaseRefreshResult()
+                if facts.get("saved_scheme") == "split" and (facts.get("order_status") or "").startswith("歷史訂單"):
+                    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
+
+                    settlement = query_case_list_accounting(self.connection, case_no, facts["order_status"])
+                    if not settlement.accounting_read_failed and settlement.accounting.ongoing_completed:
+                        return CaseRefreshResult()
                 recomputed = False
                 formal_historical = bool(facts.get("formal_historical"))
                 client_review = False
