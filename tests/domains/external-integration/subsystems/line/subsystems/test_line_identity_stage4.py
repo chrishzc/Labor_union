@@ -6,6 +6,7 @@ Description: 驗證 webhook identity entry、verified platform root、flow 與�
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -367,6 +368,61 @@ def test_review_approval_requires_capability_and_binds_in_one_uow() -> None:
     denied = _approve_command()
     with pytest.raises(LineCapabilityDeniedError):
         application.decide(denied)
+
+
+@pytest.mark.parametrize("decision,expected_count", [
+    (LineReviewDecision.APPROVE, 1),
+    (LineReviewDecision.REJECT, 0),
+])
+def test_customer_binding_notification_is_in_review_transaction_and_exact_replay_is_quiet(decision, expected_count):
+    from domains.line.review import build_review_decision_candidate
+    from domains.line.delivery import LineRecipientType
+
+    snapshot = replace(_pending_staff_review(), review_type=LineReviewType.CLIENT_REBIND,
+                       subject_type=LineBindingSubjectType.CUSTOMER, line_user_id=LineUserId("U-mother"))
+    actor = ActorContext("admin:7", (LineCapability.IDENTITY_REVIEW.value,))
+    candidate = build_review_decision_candidate(snapshot, decision, expected_version=snapshot.version,
+                                               actor=actor, reason="資料核對完成")
+    command = DecideLineReviewCommand(snapshot.request_id, decision, snapshot.version, actor,
+        "資料核對完成", candidate.fingerprint, IdempotencyKey("customer-review:41"), CorrelationId("review:41"))
+
+    class Identities(ApprovalIdentityRepository):
+        def get(self, _, subject_type=None):
+            return self.pending
+
+        def revoke(self, *_):
+            pass
+
+    class Receipts(RecordingRepository):
+        def get(self, key):
+            return next((x for x in self.items if x.key == key), None)
+
+    class Delivery(RecordingRepository):
+        def enqueue(self, item):
+            assert reviews.decided and receipts.items and not uow.committed
+            return super().enqueue(item)
+
+    reviews = ReviewDecisionRepository(snapshot)
+    receipts = Receipts()
+    delivery = Delivery()
+    uow = FakeUow(reviews=reviews, identities=Identities(snapshot),
+        customers=SimpleNamespace(bind_customer=lambda *_: None),
+        receipts=receipts, audit=RecordingRepository(), delivery_tasks=delivery, outbox=RecordingRepository())
+    service = LineIdentityReviewApplication(lambda: uow, lambda: NOW)
+
+    assert service.decide(command).outcome is LineReviewCommandOutcome.CREATED
+    assert uow.committed
+    assert service.decide(command).outcome is LineReviewCommandOutcome.EXISTING
+    assert len(delivery.items) == expected_count
+    if expected_count:
+        notice, = delivery.items
+        assert notice.recipient.recipient_type is LineRecipientType.USER
+        assert notice.recipient.identity == snapshot.line_user_id
+        assert notice.idempotency_key.value == "customer-binding-approved:41"
+        assert notice.source_aggregate_identity == "41:2"
+        assert json.loads(notice.payload_json) == {"type": "text", "text": "您的 LINE 帳號已完成工會身分綁定。"}
+    else:
+        assert not uow.identities.bound
 
 
 def test_delete_pending_review_records_audit_and_replays_without_delivery() -> None:

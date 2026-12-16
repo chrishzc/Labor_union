@@ -20,6 +20,7 @@ from domains.line.review import (
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import ActorContext, ExpectedVersion, IdempotencyKey, IdempotencyReceipt
 from subsystems.line.capabilities import LineCapability, require_line_capability
+from subsystems.line.customer_binding_approval_notifications import enqueue_customer_binding_approval
 from subsystems.line.ports import LineAuditIntent, LineUnitOfWorkPort
 from subsystems.line.review_contracts import (
     ApplyLineReviewDecisionResult,
@@ -151,21 +152,25 @@ class LineIdentityReviewApplication:
                     "LINE 審核預覽已過期，請重新預覽。",
                     code="line_review_preview_stale",
                 )
+            binding = None
             if command.decision is LineReviewDecision.APPROVE:
-                _apply_approval_with_typed_conflicts(unit_of_work, snapshot, command)
+                binding = _apply_approval_with_typed_conflicts(unit_of_work, snapshot, command)
             else:
                 _apply_rejection(unit_of_work, snapshot, command)
             unit_of_work.reviews.decide(command, candidate)
             reviewed_at = self._now()
             resulting = _resulting_snapshot(snapshot, candidate, reviewed_at)
             _append_decision_facts(unit_of_work, command, candidate, resulting)
+            enqueue_customer_binding_approval(
+                unit_of_work, resulting, binding, command.correlation_id, reviewed_at,
+            )
             unit_of_work.commit()
         return ApplyLineReviewDecisionResult(LineReviewCommandOutcome.CREATED, resulting)
 
 
 def _apply_approval_with_typed_conflicts(unit_of_work, snapshot, command):
     try:
-        _apply_approval(unit_of_work, snapshot, command)
+        return _apply_approval(unit_of_work, snapshot, command)
     except LineReviewDataConflictError:
         raise
     except RuntimeError as error:
@@ -235,6 +240,7 @@ def _apply_approval(unit_of_work, snapshot, command):
                 )
     binding = _bind_review_claim(unit_of_work, snapshot, command)
     schedule_resolved_identity_menu(unit_of_work, binding.line_user_id)
+    return binding
 
 
 def _bind_owner_projection(unit_of_work, snapshot, old_line_user_id):

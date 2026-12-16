@@ -97,6 +97,8 @@ jobs:
         run: >-
           python -m pytest -q
           tests/domains/external-integration/subsystems/line/domain/test_line_delivery_domain.py
+          tests/domains/external-integration/subsystems/line/subsystems/test_line_identity_stage4.py
+          tests/domains/external-integration/subsystems/line/integration/test_informational_reply_only.py
           tests/domains/external-integration/subsystems/line/infrastructure/test_line_provider_adapters.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_delivery_friend_regressions.py
           tests/domains/external-integration/subsystems/line/subsystems/test_line_delivery_notification_intent_state.py
