@@ -611,6 +611,32 @@ def serve(ops):
             pass  # Never repeat a command to compensate for a lost reply.
 
 
+def refresh_cli(kind, *, result=None, config=None, checked=False):
+    """Record a direct native CLI action; never interrupt it for status I/O."""
+    if os.geteuid() != 0 or not Path("/var/lib/union/ops-private").is_dir():
+        return
+    try:
+        instance = Ops()
+        with lock(instance.state / ".ops.lock"):
+            if kind == "backup":
+                instance.publish("backup-status.json", instance.backup_status())
+                return
+            if checked:
+                raw, module, _ = instance.updater_settings()
+                current = instance.active(module, "current")
+                # Do not publish a previous installation's check after a race.
+                if result and result[2] == current and config == raw:
+                    outcome, target, _ = result
+                else:
+                    outcome, target = "failed", None
+                instance.save_state(".update-check.json", {"fingerprint": instance.revision(raw, current),
+                    "status": outcome, "target_version": target, "checked_at": utcnow()})
+            instance.publish("updater-status.json", instance.updater_status())
+    except Exception:
+        # A helper-led action holds the lock and writes its own result.
+        pass
+
+
 def main():
     os.umask(0o077)
     if os.geteuid() != 0 or len(sys.argv) != 2:

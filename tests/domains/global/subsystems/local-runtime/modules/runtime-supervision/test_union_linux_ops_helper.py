@@ -186,3 +186,23 @@ def test_drive_probe_checks_shared_drive_and_does_not_follow_redirect(monkeypatc
     with pytest.raises(ops.OpsError, match="drive_unavailable"):
         ops.drive_probe(remote, None)
     assert len(calls) == 3
+
+
+def test_direct_native_check_records_only_current_generation(native, monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ops, "Ops", lambda: native)
+    monkeypatch.setattr(ops.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(Path, "is_dir", lambda _: True)
+    monkeypatch.setattr(ops, "lock", lambda *_: nullcontext())
+    monkeypatch.setattr(native, "updater_settings", lambda: (b"trusted-config", {}, {}))
+    monkeypatch.setattr(native, "active", lambda *_: "v1.0.0")
+    records = {}
+    monkeypatch.setattr(native, "save_state", lambda name, value: records.update({name: value}))
+    monkeypatch.setattr(native, "publish", lambda *_: None)
+    monkeypatch.setattr(native, "updater_status", lambda: {})
+    ops.refresh_cli("updater", result=("available", "v1.1.0", "v1.0.0"), config=b"trusted-config", checked=True)
+    assert records[".update-check.json"]["target_version"] == "v1.1.0"
+    ops.refresh_cli("updater", result=("available", "v1.1.0", "v0.9.0"), config=b"trusted-config", checked=True)
+    assert records[".update-check.json"]["target_version"] is None
+    assert records[".update-check.json"]["status"] == "failed"

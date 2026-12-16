@@ -387,10 +387,11 @@ def execute(args, config):
             installed = parse_version(current.name)
             if version <= installed:
                 print("no newer signed release")
-                return
+                return ("current", None, current.name)
             require(installed >= parse_version(data["min_compatible_version"]), "installed release is below compatibility floor")
-            print(f"signed release available: {version_name(data['version'])}")
-            return
+            target = version_name(data["version"])
+            print(f"signed release available: {target}")
+            return ("available", target, current.name)
 
     with exclusive_lock(root):
         operation_id = getattr(args, "operation_id", None)
@@ -500,6 +501,8 @@ def main():
     parser.add_argument("--public-key")
     parser.add_argument("--prepare-dir")
     args = parser.parse_args()
+    ops_outcome = None
+    ops_raw = None
     try:
         verify_args = (args.manifest, args.signature, args.artifact, args.public_key)
         if args.action == "verify":
@@ -510,7 +513,8 @@ def main():
             require(not any(verify_args) and not args.prepare_dir, "offline inputs require verify")
             config = Path(args.config)
             secure_file(config)
-            execute(args, load_json(read_small(config, MANIFEST_LIMIT)))
+            ops_raw = read_small(config, MANIFEST_LIMIT)
+            ops_outcome = execute(args, load_json(ops_raw))
     except UpdateError as exc:
         print(f"union-update: {exc}", file=sys.stderr)
         if args.operation_id is not None:
@@ -524,6 +528,13 @@ def main():
         print("union-update: release operation failed; check configuration and local service state",
               file=sys.stderr)
         return 1
+    finally:
+        if (args.action in ("update", "rollback") and Path(args.root) == NATIVE_ROOT
+                and args.config == "/etc/union/updater.conf" and args.operation_id is None):
+            # API-driven checks already hold the status lock while their worker
+            # runs. Publishing here is for direct operator execution only.
+            from native_ops import refresh_cli
+            refresh_cli("updater", result=ops_outcome, config=ops_raw, checked=args.check or (args.auto and ops_outcome is not None))
     return 0
 
 

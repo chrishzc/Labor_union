@@ -365,6 +365,8 @@ def cli(argv=None):
                     systemctl("disable", "--now", TIMER)
                 else:
                     update_schedule(args.hour)
+            from native_ops import refresh_cli
+            refresh_cli("backup")
         return 0
     except SnapshotFailure as error:
         print(f"Native backup failed: {error}; no successful backup reported.", file=sys.stderr)
