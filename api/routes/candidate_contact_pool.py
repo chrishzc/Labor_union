@@ -32,6 +32,7 @@ from api.schemas.candidate_contact_pool import (
     ManualCandidateInformationPreviewRequest,
     ManualCandidateInformationReceipt,
     SendCandidateInformationRequest,
+    SendCandidateInformationResponse,
     SendCandidateInformationResult,
     CaseInformationPreviewView,
     CaseWeeklyServicePreviewView,
@@ -236,7 +237,7 @@ def preview_candidate_weekly_dates(
 
 @router.post(
     "/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/information",
-    response_model=BaseResponse[SendCandidateInformationResult],
+    response_model=BaseResponse[SendCandidateInformationResponse],
 )
 def send_candidate_information(case_no: str, candidate_id: int, req: SendCandidateInformationRequest, principal: AdminPrincipal = Depends(require_line_matching_sender)):
     _require_actor(principal, req.actor)
@@ -246,7 +247,7 @@ def send_candidate_information(case_no: str, candidate_id: int, req: SendCandida
             resend=req.resend,
         )
         return BaseResponse(
-            data=SendCandidateInformationResult.model_validate(result),
+            data=SendCandidateInformationResult.model_validate(result).model_dump(),
             message="已建立候選月嫂的案件資訊投遞任務",
         )
     except TableImageUnavailable:

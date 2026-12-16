@@ -62,6 +62,9 @@ const envelope = <T extends z.ZodTypeAny>(schema: T) => z.object({
   success: z.boolean(), message: z.string(), data: schema.nullable(), error: z.string().nullable().optional(),
 }).passthrough();
 
+export const MatchingScheduleStateSchema = StateSchema;
+export const MatchingScheduleManualPreviewSchema = ManualPreviewSchema;
+
 export type MatchingScheduleState = z.infer<typeof StateSchema>;
 export type MatchingScheduleManualPreview = z.infer<typeof ManualPreviewSchema>;
 

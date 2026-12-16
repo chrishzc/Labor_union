@@ -213,7 +213,12 @@ function assertApplyMatchesPreview(draft: MutableDraft, request: HolidayApplyReq
   const { expected_calendar_version: _previewVersion, ...previewIdentity } = preview.command;
   const normalizedIdentity = {
     ...identity,
-    is_double_pay_default: identity.is_double_pay_default ?? false,
+    ...(previewIdentity.holiday_name === null && identity.holiday_name === undefined
+      ? { holiday_name: null }
+      : {}),
+    is_double_pay_default:
+      identity.is_double_pay_default
+      ?? (previewIdentity.is_double_pay_default === null ? null : false),
   };
   if (!sameValue(normalizedIdentity, previewIdentity)) {
     throw new HolidayFlowContractError('Apply payload identity 與 Preview request 不一致。');

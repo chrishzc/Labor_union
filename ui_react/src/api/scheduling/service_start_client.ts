@@ -15,9 +15,10 @@ export const serviceStartViewSchema = z.object({ request_id:z.number().int(),cas
   leave_dates:z.array(z.object({original_date:z.string(),new_date:z.string().nullable()})).default([]),
   conflict_message:z.string().nullable().default(null),handover_dates:z.array(z.string()).default([]) });
 export type ServiceStartView = z.infer<typeof serviceStartViewSchema>;
-const pageSchema=z.object({items:z.array(serviceStartViewSchema),total:z.number().int(),page:z.number().int(),page_size:z.number().int()});
+export const serviceStartPageSchema=z.object({items:z.array(serviceStartViewSchema),total:z.number().int(),page:z.number().int(),page_size:z.number().int()});
+const pageSchema=serviceStartPageSchema;
 export const optionsSchema=z.object({items:z.array(z.object({staff_id:z.number().int(),name:z.string()}))});
-const handoverContextSchema=z.object({case_no:z.string(),assignment_id:z.number().int(),staff_id:z.number().int(),staff_name:z.string(),
+export const handoverContextSchema=z.object({case_no:z.string(),assignment_id:z.number().int(),staff_id:z.number().int(),staff_name:z.string(),
   order_version:z.number().int(),scheduling_version:z.number().int(),service_dates:z.array(z.string()),request:serviceStartViewSchema.nullable()});
 export type HandoverContext=z.infer<typeof handoverContextSchema>;
 export interface HandoverInquiry {case_no:string;assignment_id:number;staff_id:number;expected_order_version:number;expected_scheduling_version:number;idempotency_key:string}

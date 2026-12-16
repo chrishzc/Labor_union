@@ -488,6 +488,24 @@
     }
 
     function createAction(action, opensSurveyStep = false) {
+        // Saved legacy navigation does not pin the destinations of citizen actions.
+        if (registrationGroups.citizen.actions.includes(action.id)) {
+            let incompatibleDestination = true;
+            try {
+                const destination = new URL(action.path, window.location.origin);
+                incompatibleDestination = destination.pathname.replace(/\/+$/, '') === '/line-non-citizen-registration';
+            } catch (_) {
+                // An invalid citizen target is not navigable either.
+            }
+            if (incompatibleDestination) {
+                const blocked = document.createElement('button');
+                blocked.type = 'button';
+                blocked.disabled = true;
+                blocked.className = 'option-card';
+                blocked.textContent = action.label + '（入口設定異常，請聯絡工會）';
+                return blocked;
+            }
+        }
         const card = document.createElement(studioPreview || opensSurveyStep ? 'button' : 'a');
         if (studioPreview || opensSurveyStep) {
             card.type = 'button';
