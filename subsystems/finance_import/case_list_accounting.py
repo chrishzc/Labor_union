@@ -43,6 +43,8 @@ class CaseCollectionAccounting:
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
     ongoing_blocking_reasons: tuple[str, ...] = ()
     customer_collection_and_plan_complete: bool = False
+    historical_split_review: bool = False
+    historical_split_client_verified: bool = False
 
 
 def resolve_case_collection(
@@ -204,6 +206,10 @@ def resolve_case_collection(
             )
     elif no_subsidy_required:
         pass  # An old manual selection is not a subsidy money fact.
+    elif terms.historical_stages and saved_scheme == "split":
+        # Historical confirmation is a saved decision, not a new inference
+        # from the original subsidy payout rail. Actual conflicts still apply.
+        scheme, scheme_reason = "split", None
     elif saved_source == "manual" and saved_scheme is not None:
         scheme, scheme_reason = saved_scheme, None
     elif event is not None:
@@ -249,7 +255,28 @@ def resolve_case_collection(
     # The net bill can appear paid before the original gross obligations have
     # received formal coverage. Only the owner's receipts or a proven net bill
     # together with the exact staff subsidy payout count as settlement.
+    historical_split = terms.historical_stages and saved_scheme == "split" and scheme == "split"
+    historical_evidence_blockers = (
+        *(("subsidy_evidence_ambiguous",) if evidence.ambiguous else ()),
+        *(("subsidy_payout_conflict",) if evidence.customer_refunds else ()),
+    ) if historical_split else ()
+    staff_blockers = (
+        staff_settlement_blockers(staff_settlement) if staff_settlement is not None
+        else ("staff_payroll_unverified",) if historical_split else ()
+    )
+    historical_split_cash_blocked = (
+        terms.historical_stages and saved_scheme == "split" and not historical_split
+        and eligibility is True and cash is not None and cash.unpaid_receivable_ntd > 0
+    )
+    historical_self_pay_clear = historical_split and _historical_split_self_pay_is_clear(
+        customer_items, client_items, scheme_total, subsidy, fully_received, cash if full_subsidy else None,
+    )
+    historical_client_verified = (
+        historical_self_pay_clear and not historical_evidence_blockers
+        and not any(item.remaining_ntd != 0 for item in client_items if item.direction == "payable")
+    )
     ongoing_customer_clear = (
+        historical_client_verified and not staff_blockers if historical_split else
         _split_is_settled(customer_items, evidence, scheme_total, subsidy, cash if full_subsidy else None)
         if scheme == "split" else fully_received is True
     )
@@ -277,7 +304,8 @@ def resolve_case_collection(
     blockers = resolve_ongoing_blockers(
         client_items, scheme=scheme, subsidy=subsidy, scheme_resolved=scheme_resolved,
         customer_clear=ongoing_customer_clear, scheme_reason=scheme_reason,
-    ) + (staff_settlement_blockers(staff_settlement) if staff_settlement is not None else ())
+        historical_split_self_pay_clear=historical_self_pay_clear if historical_split or historical_split_cash_blocked else None,
+    ) + historical_evidence_blockers + staff_blockers
     return CaseCollectionAccounting(
         customer_amount, customer_paid, fully_received, staff_total, subsidy,
         eligibility, full_subsidy, service_difference,
@@ -285,16 +313,21 @@ def resolve_case_collection(
         tuple(pending_reasons), progress, not blockers,
         cash, net_payable, projection, blockers,
         customer_collection_and_plan_complete=ongoing_customer_clear and scheme_resolved,
+        historical_split_review=historical_split,
+        historical_split_client_verified=historical_client_verified,
     )
 
 
 def resolve_ongoing_blockers(
     items: tuple[ClientAccountingItem, ...], *, scheme: str, subsidy: int | None,
     scheme_resolved: bool, customer_clear: bool, scheme_reason: str | None,
+    historical_split_self_pay_clear: bool | None = None,
 ) -> tuple[str, ...]:
     """Explain why collection or an independent client refund is still open."""
     reasons = []
-    if not customer_clear:
+    if historical_split_self_pay_clear is False:
+        reasons.append("client_collection_pending")
+    elif historical_split_self_pay_clear is None and not customer_clear:
         reasons.append("subsidy_coverage_pending" if scheme == "split" else "client_collection_pending")
     if not scheme_resolved:
         reasons.append(scheme_reason or "subsidy_scheme_pending")
@@ -312,6 +345,26 @@ def apply_case_review_blockers(
     """Both read surfaces display the same explicit Root closure or open blockers."""
     blockers = () if root_closed else tuple(dict.fromkeys((*collection.ongoing_blocking_reasons, *reasons)))
     return replace(collection, ongoing_completed=not blockers, ongoing_blocking_reasons=blockers)
+
+
+def _historical_split_self_pay_is_clear(
+    receivables: list[ClientAccountingItem], items: tuple[ClientAccountingItem, ...],
+    total: int | None, subsidy: int | None, fully_received: bool | None,
+    full_subsidy_cash: FullSubsidyClientCash | None,
+) -> bool:
+    """Read-side settlement only. This is not proof for posting a coverage receipt."""
+    if total is None or subsidy is None or not 0 < subsidy <= total:
+        return False
+    if full_subsidy_cash is not None:
+        return (full_subsidy_cash.reconciled and full_subsidy_cash.unpaid_receivable_ntd == 0
+                and full_subsidy_cash.open_general_refund_ntd == 0
+                and all(item.remaining_ntd == 0 for item in receivables))
+    if fully_received is not True:
+        return False
+    paid_or_recognized = sum(item.actual_ntd + item.recognized_ntd for item in receivables)
+    ordinary_refunds = sum(item.actual_ntd + item.recognized_ntd for item in items
+                           if item.direction == "payable" and item.obligation_type == "refund")
+    return paid_or_recognized - ordinary_refunds >= total - subsidy
 
 
 def _split_is_settled(
@@ -354,6 +407,11 @@ def historical_obligations_mismatch(
         if item.direction == "payable" and item.obligation_type == "refund"
     )
     scheme, subsidy = collection.scheme, collection.subsidy
+    if (collection.historical_split_client_verified
+            and subsidy is not None and collection.customer_amount in (gross_total, gross_total - subsidy)):
+        # A closed refund can put the net nominal balance between the historical
+        # gross and self-pay bases. The projection already verified the net cash.
+        return False
     if net_client_billed > gross_total:
         return True
     if subsidy == 0 or (subsidy is not None and subsidy > 0 and scheme == "advance"):
