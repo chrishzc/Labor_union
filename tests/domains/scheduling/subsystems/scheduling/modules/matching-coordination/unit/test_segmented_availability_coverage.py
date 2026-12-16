@@ -10,7 +10,8 @@ import pytest
 from domains.orders.terms import ServiceTimeTerms
 
 from domains.scheduling.matching_communication import (
-    CaregiverWillingness, CustomerMatchingDecision, MatchingDecisionNotReadyError, MatchingPlanReference,
+    CandidateMatchingError, CaregiverWillingness, CustomerMatchingDecision,
+    MatchingDecisionNotReadyError, MatchingPlanReference,
 )
 from subsystems.scheduling.matching_notification_application import (
     MatchingPlanDateMismatchError, _availability_blocker, _validate_availability,
@@ -352,3 +353,59 @@ def test_unknown_historical_candidate_time_is_not_fabricated():
     result = search_segmented_caregiver_availability("CASE-68", 1, [{"staff_id": 7}], "2026-08-01", Facts())
     conflict, = result["conflicts"]
     assert conflict["service_start_at"] is None and conflict["service_end_at"] is None
+
+
+def test_candidate_inquiry_uses_complete_saved_service_dates_and_falls_back_when_incomplete():
+    original_start, original_end, latest_end = "2026-12-30", "2027-01-15", "2027-01-08"
+
+    class Facts(_Facts):
+        def __init__(self, saved_count, end=original_end):
+            self.saved_count = saved_count
+            self.end = end
+
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            facts["order"].update(start_date=original_start, end_date=self.end, service_days=10)
+            facts["confirmed_service_dates"] = [
+                {"service_date": (date(2026, 12, 30) + timedelta(days=i)).isoformat()}
+                for i in range(self.saved_count)
+            ]
+            return facts
+
+    shortened = search_candidate_inquiry_availability(
+        "CASE-68", [], "2026-12-16", Facts(10),
+    )
+    assert shortened["planned_start_date"] == original_start
+    assert shortened["planned_end_date"] == latest_end
+    assert shortened["candidate_options"][0]["selected_segment_end"] == latest_end
+
+    for incomplete_count in (0, 9):
+        fallback = search_candidate_inquiry_availability(
+            "CASE-68", [], "2026-12-16", Facts(incomplete_count),
+        )
+        assert fallback["planned_start_date"] == original_start
+        assert fallback["planned_end_date"] == original_end
+        assert fallback["candidate_options"][0]["selected_segment_end"] == original_end
+
+    stale_draft = search_candidate_inquiry_availability(
+        "CASE-68",
+        [{"staff_id": 7, "start_date": original_start, "end_date": original_end}],
+        "2026-12-16",
+        Facts(10),
+    )
+    assert stale_draft["feasibility"] == "partial"
+
+
+def test_candidate_inquiry_rejects_complete_saved_service_dates_exceeding_60_days():
+    class Facts(_Facts):
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            facts["order"].update(start_date="2026-12-30", end_date="2027-01-08", service_days=2)
+            facts["confirmed_service_dates"] = [
+                {"service_date": "2026-12-30"},
+                {"service_date": "2027-03-01"},
+            ]
+            return facts
+
+    with pytest.raises(CandidateMatchingError, match="candidate_inquiry_dates_too_long"):
+        search_candidate_inquiry_availability("CASE-68", [], "2026-12-16", Facts())

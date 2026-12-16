@@ -46,3 +46,61 @@ it('shows independent advisory dates and keeps the candidate eligible', async ()
   expect(advisoryGroup.queryByText(/空閒/)).not.toBeInTheDocument();
   expect(advisoryGroup.getByRole('button', { name: '加入候選池（檔期提醒測試月嫂）' })).toBeEnabled();
 });
+
+it('shows shortened saved service period and updates stale synthetic inquiry period without auto-sending', async () => {
+  orderMutationFlowStore.clearAll();
+  mocks.pool.mockReset();
+  mocks.search.mockReset();
+  mocks.add.mockReset();
+  const candidate = {
+    id: 3,
+    staff_id: 7,
+    staff_name: '合成測試月嫂',
+    status: 'active',
+    willingness: 'willing',
+    service_start_date: '2026-12-30',
+    service_end_date: '2027-01-15',
+  };
+  const updated = { ...candidate, service_end_date: '2027-01-08', willingness: 'pending' };
+  const pool = { case_no: 'SYNTHETIC-614', pool_id: 1, candidates: [candidate] };
+  mocks.pool.mockResolvedValueOnce(pool).mockResolvedValue({ ...pool, candidates: [updated] });
+  mocks.add.mockResolvedValue({ pool_id: 1, candidate_ids: [3], status: 'recorded' });
+  mocks.search.mockResolvedValue({
+    case_no: 'SYNTHETIC-614',
+    planned_start_date: '2026-12-30',
+    planned_end_date: '2027-01-08',
+    conflicts: [],
+    candidate_options: [{
+      staff_id: 7,
+      staff_name: candidate.staff_name,
+      matching_conditions: {
+        region: { status: 'pending', required_value: null, staff_values: [] },
+        preferred_service_days: { status: 'pending', required_value: null, staff_values: [] },
+      },
+      segment_index: 0,
+      case_period_start: '2026-12-30',
+      case_period_end: '2027-01-08',
+      selected_segment_start: '2026-12-30',
+      selected_segment_end: '2027-01-08',
+      full_case_coverage: true,
+      supported_day_count: 10,
+      required_day_count: 10,
+    }],
+  });
+
+  render(<OrderCandidateQueryPanel caseNo="SYNTHETIC-614" presentation="workbench" includeMultiCaregiver={false} />);
+  await waitFor(() => expect(mocks.search).toHaveBeenCalled());
+
+  expect(await screen.findByText('服務期間：2026-12-30 ～ 2027-01-08')).toBeVisible();
+  expect(screen.queryByText(/2027-01-15/)).not.toBeInTheDocument();
+  expect(mocks.add).not.toHaveBeenCalled();
+
+  const update = await screen.findByRole('button', { name: '更新詢問期間（合成測試月嫂）' });
+  expect(screen.getByText(/原詢問期間與本次不同；更新後須重新記錄接案意願/)).toBeInTheDocument();
+
+  fireEvent.click(update);
+  await waitFor(() => expect(mocks.add).toHaveBeenCalledWith(expect.objectContaining({
+    candidates: [{ staff_id: 7, start_date: '2026-12-30', end_date: '2027-01-08' }],
+  })));
+  expect(await screen.findByRole('button', { name: '已加入候選池（合成測試月嫂）' })).toBeDisabled();
+});
