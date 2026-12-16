@@ -5,7 +5,9 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 from statistics import median
+from types import SimpleNamespace
 from time import perf_counter
 from typing import Any, cast
 
@@ -571,6 +573,8 @@ class _CompletedCorrectionCase(_Case):
 def test_completed_shortened_services_agree_in_list_and_single_workspace(correction, complete):
     from domains.client_finance.reconciliation import PaymentStage
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms, query_case_payment_terms_batch
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
 
     case = _CompletedCorrectionCase("115900001", "completed-correction", 1, correction)
     cases = {case.number: case.status}
@@ -589,3 +593,23 @@ def test_completed_shortened_services_agree_in_list_and_single_workspace(correct
     assert accounting.collection_progress.stage == ("scheme" if complete else "second")
     assert accounting.collection_progress.sources_complete is complete
     assert ("client_payment_stages_incomplete" in accounting.accounting_pending_reasons) is not complete
+
+    # Run the actual single-case workspace projection with the canonical terms
+    # reader. Unrelated bank, staff and persistence ports are isolation doubles.
+    items = tuple(
+        ClientAccountingItem(str(row["obligation_identity"]), "payable" if row["obligation_type"] == "refund" else "receivable",
+                             str(row["obligation_type"]), "synthetic customer", int(row["after_amount_ntd"]),
+                             int(row["allocated_ntd"]), bool(row["allocation_count"]), "v1", None,
+                             settled=row["status"] == "settled",
+                             payment_stage=None if row["obligation_type"] == "refund" else str(row["obligation_type"]))
+        for row in case.obligations() if row["status"] != "cancelled"
+    )
+    workspace = AccountingWorkspace(
+        SimpleNamespace(case_client=lambda _: "synthetic customer", dismissed=lambda *a, **kw: {}),
+        lambda *a, **kw: (items, ()), lambda *a, **kw: ((), ()),
+        payment_terms=partial(query_case_payment_terms, connection),
+        case_total=lambda _: 19200,
+    ).query(case.number)
+    assert workspace.collection_progress == accounting.collection_progress
+    assert ("client_payment_stages_incomplete" in workspace.accounting_pending_reasons) is not complete
+    assert sum(item.remaining_ntd for item in workspace.client_items if item.direction == "payable") == (correction or 0)
