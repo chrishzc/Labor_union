@@ -22,6 +22,46 @@ def _sync_unpaid_source_amount(cursor, identity, old_total, new_total, *, allow_
     return False
 
 
+def _plan_partial_split_installment_update(cursor, case_no, identity, before_ntd, after_ntd):
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+
+    cursor.execute(
+        "SELECT o.obligation_identity,COALESCE(p.net_paid_ntd,0) AS paid,c.settlement_base_ntd "
+        "FROM staff_obligations o "
+        "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
+        "LEFT JOIN payroll_amount_controls c ON c.obligation_identity=o.obligation_identity "
+        "WHERE o.obligation_identity=%s AND o.case_no=%s FOR UPDATE",
+        (identity, case_no),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    frozen = row["settlement_base_ntd"] is not None or (int(row["paid"]) >= before_ntd and before_ntd > 0)
+    if frozen:
+        return None
+    mutability = classify_staff_obligation_mutability(cursor, case_no, lock=True)
+    portions = mutability.installments.get(identity, ())
+    if not portions:
+        return None
+    adjustable = tuple(
+        part for part in portions
+        if part.decision.mutable or part.decision.reason_code == "payroll_amount_controlled"
+    )
+    fixed = tuple(
+        part for part in portions
+        if not (part.decision.mutable or part.decision.reason_code == "payroll_amount_controlled")
+    )
+    if len(adjustable) != 1:
+        raise PayrollAmountConflict("staff_subsidy_split_amount_conflict")
+    fixed_total = sum(part.amount_ntd for part in fixed)
+    remaining = after_ntd - fixed_total
+    if remaining < 0 or after_ntd < mutability.decision(identity).paid_ntd:
+        raise PayrollAmountConflict("staff_subsidy_split_amount_conflict")
+    target = adjustable[0]
+    return mutability, (PayrollInstallment(target.funding_kind, remaining, target.due_date),)
+
+
 def persist_historical_source_amounts(connection, plan, actor, reason, key):
     """Keep paid roots and cash; let Payroll create linked amount differences."""
     if not plan.payroll_changed:
@@ -221,6 +261,7 @@ class MySqlPayrollAmountRepository:
             from infrastructure.mysql.payroll_installments import has_confirmed_payroll_split, persist_payroll_installments
 
             funding_rebalanced = False
+            partial_split_plan = None
             if decision.delta_ntd and has_confirmed_payroll_split(cursor, command.case_no):
                 try:
                     funding_rebalanced = _sync_unpaid_source_amount(
@@ -228,8 +269,26 @@ class MySqlPayrollAmountRepository:
                     )
                 except ValueError as error:
                     raise PayrollAmountConflict(str(error)) from error
+                if not funding_rebalanced:
+                    partial_split_plan = _plan_partial_split_installment_update(
+                        cursor, command.case_no, item.identity, item.effective_ntd, decision.effective_ntd,
+                    )
             assignment_id = _persist_amount(self.connection,cursor,command.case_no,item.identity,decision.mode,item.computed_ntd,decision.effective_ntd,
                 item.effective_ntd,command.action,command.key,_digest(command),command.actor,command.reason,command.expected_version+1)
+            if partial_split_plan is not None:
+                from infrastructure.mysql.staff_payable_refresh_writer import (
+                    SettlementReviewRequired,
+                    StaffObligationWriter,
+                )
+
+                mutability, updated_portions = partial_split_plan
+                try:
+                    StaffObligationWriter(cursor, mutability).apply_funding(
+                        item.identity, updated_portions, allow_controlled_unpaid=True,
+                    )
+                except SettlementReviewRequired as error:
+                    raise PayrollAmountConflict(str(error)) from error
+                funding_rebalanced = True
             if not funding_rebalanced:
                 from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
                 from domains.payroll.calculation import build_case_payroll_candidate

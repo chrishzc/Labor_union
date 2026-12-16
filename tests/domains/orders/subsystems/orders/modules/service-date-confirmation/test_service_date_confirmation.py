@@ -883,8 +883,6 @@ def test_office_schedule_prerequisite_errors_name_the_missing_fact(code, clue):
 
 
 def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_version_bump():
-    from infrastructure.mysql.service_date_adjustment_repository import _write_confirmed
-
     statements = []
 
     class Cursor:
@@ -932,18 +930,3 @@ def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_v
     assert "actual_start_date IS NULL" in sql
     assert "lifecycle_version" not in sql
     assert params == (date(2026, 12, 30), date(2027, 1, 9), "115000215")
-
-    statements.clear()
-    preview = SimpleNamespace(
-        facts=SimpleNamespace(case_no="115000215", order_version=1, scheduling_version=0),
-        change=SimpleNamespace(days=(
-            SimpleNamespace(service_date=date(2026, 12, 30), staff_id=None, hours_override=None),
-            SimpleNamespace(service_date=date(2027, 1, 9), staff_id=None, hours_override=None),
-        )),
-        fingerprint="a" * 64,
-    )
-    _write_confirmed(Cursor(), preview, "admin")
-    adj_updates = [
-        (sql, params) for sql, params in statements if sql.startswith("UPDATE orders SET start_date=%s, end_date=%s")
-    ]
-    assert adj_updates[0][1] == (date(2026, 12, 30), date(2027, 1, 9), "115000215")

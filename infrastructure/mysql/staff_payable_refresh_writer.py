@@ -42,7 +42,10 @@ def lock_staff_payable_refresh_roots(
 def permits_unpaid_controlled_funding_repair(
     principal: StaffDetailMutability, portion: StaffDetailMutability,
 ) -> bool:
-    return principal.reason_code == portion.reason_code == "payroll_amount_controlled"
+    return (
+        portion.reason_code == "payroll_amount_controlled"
+        and principal.reason_code in {"payroll_amount_controlled", "payroll_detail_reconciled"}
+    )
 
 
 class StaffObligationWriter:
@@ -95,6 +98,7 @@ class StaffObligationWriter:
     def apply_funding(
         self, identity: str, portions: Sequence[PayrollInstallment], *,
         preserve_off_cycle: bool = False, closed_in_transaction: bool = False,
+        allow_controlled_unpaid: bool = False,
     ) -> None:
         """Apply the complete installment diff to one existing principal."""
         if not portions:
@@ -126,7 +130,12 @@ class StaffObligationWriter:
             if old is not None and (old.amount_ntd, old.due_date) == (part.amount, due_date):
                 continue
             decision = old.decision if old is not None else self.mutability.decision(identity)
-            if not decision.mutable:
+            if not decision.mutable and not (
+                allow_controlled_unpaid
+                and old is not None
+                and due_date == old.due_date
+                and permits_unpaid_controlled_funding_repair(self.mutability.decision(identity), old.decision)
+            ):
                 raise SettlementReviewRequired("staff_obligation_frozen")
             staged[kind] = part.amount
             writes.append((identity, kind, part.amount, due_date))
