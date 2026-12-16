@@ -807,6 +807,11 @@ def _publish_wakeup():
         get_line_wakeup_publisher().publish()
     except Exception:
         pass
+    try:
+        from api.dependencies.line_runtime import run_in_process_line_cycle_best_effort
+        run_in_process_line_cycle_best_effort()
+    except Exception:
+        pass
 
 
 def _raise_preview_error(

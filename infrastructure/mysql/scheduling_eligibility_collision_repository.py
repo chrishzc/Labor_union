@@ -326,7 +326,8 @@ class MySqlSchedulingEligibilityCollisionRepository:
         placeholders = _placeholders(staff_ids)
         cursor.execute(
             "SELECT d.id AS lock_day_id,l.id AS lock_id,d.segment_id,p.case_no,"
-            "d.staff_id,d.lock_date,o.service_start_time,o.service_end_time,o.service_end_day_offset "
+            "d.staff_id,d.lock_date,o.status AS order_status,"
+            "o.service_start_time,o.service_end_time,o.service_end_day_offset "
             "FROM caregiver_availability_lock_days d "
             "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
             "LEFT JOIN caregiver_matching_plan_segments segment ON segment.id=d.segment_id "
@@ -347,6 +348,7 @@ class MySqlSchedulingEligibilityCollisionRepository:
                 staff_id=int(row["staff_id"]),
                 lock_date=_as_date(row.get("lock_date")),
                 service_time=read_service_time_terms(row),
+                order_status=_as_optional_text(row.get("order_status")),
             )
             for row in (cursor.fetchall() or [])
         ]

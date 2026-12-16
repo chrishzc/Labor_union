@@ -37,6 +37,11 @@ def registration_maintenance_runtime():
                     publish_line_wakeup_best_effort()
             except Exception:
                 logging.getLogger(__name__).warning("staff_application_maintenance_unavailable")
+            try:
+                if has_due_menu_outbox_work():
+                    publish_line_wakeup_best_effort()
+            except Exception as error:
+                logging.getLogger(__name__).warning("line_menu_outbox_sweep_unavailable: %s", type(error).__name__)
             stopped.wait(60)
     thread = Thread(target=maintain, name="registration-maintenance", daemon=True)
     thread.start()
@@ -45,3 +50,23 @@ def registration_maintenance_runtime():
     finally:
         stopped.set()
         thread.join(timeout=10)
+
+
+def has_due_menu_outbox_work() -> bool:
+    from infrastructure.mysql.mysql_adapter import get_connection
+    from subsystems.line.outbox_contracts import IDENTITY_MENU_RESET_INTENT, RICH_MENU_BINDING_INTENT
+
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM line_domain_outbox "
+                "WHERE intent_type IN (%s,%s) AND ("
+                "(processing_status='pending' AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc<=UTC_TIMESTAMP(6))) "
+                "OR (processing_status='processing' AND lease_expires_at_utc<=UTC_TIMESTAMP(6))"
+                ") LIMIT 1",
+                (RICH_MENU_BINDING_INTENT, IDENTITY_MENU_RESET_INTENT),
+            )
+            return cursor.fetchone() is not None
+    finally:
+        connection.close()

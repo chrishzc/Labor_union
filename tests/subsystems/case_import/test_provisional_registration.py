@@ -410,3 +410,101 @@ def test_ingredient_purchase_rejects_missing_and_invalid_answers(non_citizen, an
         survey.pop("代購食材")
     with pytest.raises(ProvisionalRegistrationDomainError, match="代購食材"):
         build_provisional_registration_candidate(replace(intent, survey_details=survey))
+
+
+def test_approve_writes_identity_status_and_created_at_and_links_client_id_on_beclass():
+    connection = _ApplicationConnection()
+    repository = _pending_repository(connection)
+    candidate = build_provisional_registration_candidate(_intent(id_number=None))
+    repository.apply(candidate)
+    receipt = repository.approve(5, 1, "admin:7")
+
+    assert receipt.client_id == 17
+    assert receipt.beclass_record_id == 23
+    client_sql, client_args = next((sql, args) for sql, args in connection.statements if sql.startswith("INSERT INTO clients"))
+    assert "identity_status,created_at" in client_sql
+    assert "UTC_TIMESTAMP()" in client_sql
+    assert client_args[-1] == "一般市民"
+
+    beclass_sql, beclass_args = next((sql, args) for sql, args in connection.statements if sql.startswith("INSERT INTO beclass_records"))
+    assert "query_no,client_id,bound_case_no" in beclass_sql
+    assert beclass_args[-4:-1] == (None, 17, None)
+
+
+def test_approve_citizen_reuses_existing_formal_client_and_binds_beclass_without_orphan():
+    from subsystems.case_import.provisional_registration_types import ProvisionalRegistrationConflictError
+
+    class FormalMatchConnection(_ApplicationConnection):
+        def __init__(self, *, existing_bound_beclass: int | None = None, identity_status: str = "一般市民", existing_line_uid: str | None = None):
+            super().__init__()
+            self.existing_bound_beclass = existing_bound_beclass
+            self.existing_match = {
+                "client_id": 289,
+                "case_no": "115000216",
+                "identity_status": identity_status,
+                "line_user_id": existing_line_uid,
+                "order_status": "洽談中",
+            }
+
+        def cursor(self):
+            parent_cursor = super().cursor()
+            conn = self
+
+            class MatchCursor:
+                def __init__(self):
+                    self._last = None
+
+                @property
+                def rowcount(self):
+                    return parent_cursor.rowcount
+
+                @property
+                def lastrowid(self):
+                    return parent_cursor.lastrowid
+
+                def __enter__(self):
+                    parent_cursor.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return parent_cursor.__exit__(*args)
+
+                def execute(self, sql, args=()):
+                    self._last = sql
+                    parent_cursor.execute(sql, args)
+
+                def fetchone(self):
+                    if self._last and "FROM orders o JOIN clients c" in self._last:
+                        return dict(conn.existing_match)
+                    if self._last and "SELECT id FROM beclass_records WHERE bound_case_no=%s" in self._last:
+                        return {"id": conn.existing_bound_beclass} if conn.existing_bound_beclass else None
+                    return parent_cursor.fetchone()
+
+            return MatchCursor()
+
+    conn_clean = FormalMatchConnection(existing_bound_beclass=None, existing_line_uid=None)
+    repo_clean = _pending_repository(conn_clean)
+    repo_clean.apply(build_provisional_registration_candidate(_intent(id_number=None)))
+    receipt = repo_clean.approve(5, 1, "admin:7")
+    assert receipt.client_id == 289
+    assert receipt.case_no == "115000216"
+    assert receipt.reused_existing_client is True
+    assert receipt.existing_client_line_user_id is None
+    assert receipt.questionnaire_conflict is False
+    assert conn_clean.clients == []
+    beclass_args = conn_clean.beclass[0]
+    assert beclass_args[-4:-1] == ("115000216", 289, "115000216")
+
+    conn_conflict = FormalMatchConnection(existing_bound_beclass=99)
+    repo_conflict = _pending_repository(conn_conflict)
+    repo_conflict.apply(build_provisional_registration_candidate(_intent(id_number=None)))
+    conflict_receipt = repo_conflict.approve(5, 1, "admin:7")
+    assert conflict_receipt.questionnaire_conflict is True
+    assert conflict_receipt.beclass_record_id == 23
+    assert conn_conflict.beclass[0][-4:-1] == (None, 289, None)
+
+    conn_nc = FormalMatchConnection(identity_status="一般市民")
+    repo_nc = _pending_repository(conn_nc)
+    repo_nc.apply(build_provisional_registration_candidate(_non_citizen_intent()))
+    with pytest.raises(ProvisionalRegistrationConflictError, match="existing_citizen_case_conflict:115000216"):
+        repo_nc.approve(5, 1, "admin:7")

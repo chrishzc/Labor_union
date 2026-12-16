@@ -197,6 +197,7 @@ def apply_replacement(
     line_user_id: str,
     payload: LineIdentityReplacementRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     subject_type: LineBindingSubjectType | None = None,
     principal: AdminPrincipal = Depends(require_line_identity_binding_manager),
 ):
@@ -212,7 +213,13 @@ def apply_replacement(
     )
     result = _call(_application().replace_subject, command)
     _audit_request(request, "replace", line_user_id)
-    return BaseResponse(data=result, message="LINE 身分綁定對象已更正")
+    background_tasks.add_task(publish_line_wakeup_best_effort)
+    message = (
+        f"LINE 身分綁定對象已更正（{result.questionnaire_backfill_warning}）"
+        if getattr(result, "questionnaire_backfill_warning", None)
+        else "LINE 身分綁定對象已更正"
+    )
+    return BaseResponse(data=result, message=message)
 
 
 @router.post(
@@ -328,6 +335,7 @@ def manual_complete_revocation(
     request_id: int,
     payload: LineIdentityRevocationActionRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     principal: AdminPrincipal = Depends(require_line_identity_binding_override),
 ):
     result = _call(
@@ -337,6 +345,7 @@ def manual_complete_revocation(
         reason=payload.reason.strip(),
     )
     _audit_request(request, "manual_complete", str(request_id))
+    background_tasks.add_task(publish_line_wakeup_best_effort)
     return BaseResponse(data=result, message="身分已由 system admin 人工完成解除")
 
 

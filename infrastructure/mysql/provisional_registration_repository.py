@@ -6,9 +6,10 @@ Description: 管理 LINE 臨時登記之寫入、審核核准與可編修核准�
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from pymysql.err import IntegrityError, OperationalError
 
@@ -141,9 +142,47 @@ class MySqlProvisionalRegistrationRepository:
         if snapshot.version != expected_version or snapshot.client_id is not None or snapshot.beclass_record_id is not None:
             raise ProvisionalRegistrationConflictError("registration_application_stale")
         approved_at = self._now()
+        existing_client_line_user_id: str | None = None
+        reused_existing_client = False
+        questionnaire_conflict = False
+        case_no: str | None = None
         with _cursor(self._connection) as cursor:
-            client_id = _insert_client(cursor, candidate)
-            beclass_id = _insert_beclass_record(cursor, candidate)
+            existing = find_existing_formal_client(
+                cursor,
+                name=candidate.client_payload.get("name"),
+                phone=candidate.client_payload.get("phone"),
+                line_user_id=candidate.line_user_id,
+                lock=True,
+            )
+            if candidate.registration_kind == "non_citizen":
+                if existing is not None and str(existing.get("identity_status") or "").strip() != "非市民":
+                    raise ProvisionalRegistrationConflictError(
+                        f"existing_citizen_case_conflict:{existing['case_no']}"
+                    )
+                client_id = _insert_client(cursor, candidate)
+                beclass_id = _insert_beclass_record(cursor, candidate, client_id=client_id, bound_case_no=None)
+            elif existing is not None:
+                matched_line_uid = str(existing.get("line_user_id") or "").strip() or None
+                if matched_line_uid is not None and matched_line_uid != candidate.line_user_id:
+                    raise ProvisionalRegistrationConflictError(
+                        "registration_existing_client_bound_to_other_line"
+                    )
+                reused_existing_client = True
+                existing_client_line_user_id = matched_line_uid
+                client_id = int(existing["client_id"])
+                case_no = str(existing["case_no"])
+                cursor.execute(
+                    "SELECT id FROM beclass_records WHERE bound_case_no=%s LIMIT 1 FOR UPDATE",
+                    (case_no,),
+                )
+                if cursor.fetchone() is not None:
+                    questionnaire_conflict = True
+                    beclass_id = _insert_beclass_record(cursor, candidate, client_id=client_id, bound_case_no=None)
+                else:
+                    beclass_id = _insert_beclass_record(cursor, candidate, client_id=client_id, bound_case_no=case_no)
+            else:
+                client_id = _insert_client(cursor, candidate)
+                beclass_id = _insert_beclass_record(cursor, candidate, client_id=client_id, bound_case_no=None)
             cursor.execute("UPDATE provisional_client_registrations SET client_id=%s,beclass_record_id=%s,"
                            "application_version=application_version+1,approved_by_actor=%s,approved_at_utc=%s "
                            "WHERE id=%s AND application_version=%s AND client_id IS NULL AND beclass_record_id IS NULL",
@@ -151,9 +190,37 @@ class MySqlProvisionalRegistrationRepository:
                             registration_id, expected_version))
             if cursor.rowcount != 1:
                 raise ProvisionalRegistrationConflictError("registration_application_stale")
-        case_no = self._issue_non_citizen_case(registration_id, candidate, actor, approved_at) if candidate.registration_kind == "non_citizen" else None
-        return ProvisionalRegistrationReceipt(registration_id, client_id, beclass_id,
-                                              str(candidate.client_payload["name"]), False, False, case_no)
+        if candidate.registration_kind == "non_citizen":
+            case_no = self._issue_non_citizen_case(registration_id, candidate, actor, approved_at)
+        return ProvisionalRegistrationReceipt(
+            registration_id,
+            client_id,
+            beclass_id,
+            str(candidate.client_payload["name"]),
+            False,
+            False,
+            case_no,
+            reused_existing_client=reused_existing_client,
+            existing_client_line_user_id=existing_client_line_user_id,
+            questionnaire_conflict=questionnaire_conflict,
+        )
+
+    def find_existing_formal_client(
+        self,
+        *,
+        name: str | None,
+        phone: str | None,
+        line_user_id: str | None = None,
+        lock: bool = False,
+    ) -> dict[str, Any] | None:
+        with _cursor(self._connection) as cursor:
+            return find_existing_formal_client(
+                cursor,
+                name=name,
+                phone=phone,
+                line_user_id=line_user_id,
+                lock=lock,
+            )
 
     def _issue_non_citizen_case(self, registration_id, candidate, actor, approved_at) -> str:
         from infrastructure.mysql.case_import_repository import MySqlCaseImportRepository
@@ -238,19 +305,28 @@ def _insert_client(cursor, candidate) -> int:
     from domains.clients.profile import derive_citizen_district
 
     payload = candidate.client_payload
+    identity_status = payload.get("identity_status") or (
+        "非市民" if candidate.registration_kind == "non_citizen" else "一般市民"
+    )
     district = derive_citizen_district(
-        payload.get("city"), payload.get("address"), identity_status=payload.get("identity_status"),
+        payload.get("city"), payload.get("address"), identity_status=identity_status,
     )
     cursor.execute(
-        "INSERT INTO clients (name,phone,address,service_days,due_month,line_user_id,gender,city,district) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        "INSERT INTO clients (name,phone,address,service_days,due_month,line_user_id,gender,city,district,identity_status,created_at) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP())",
         tuple(payload[name] for name in ("name", "phone", "address", "service_days", "due_month", "line_user_id", "gender", "city"))
-        + (district,),
+        + (district, identity_status),
     )
     return _last_insert_id(cursor, "provisional_registration_client_insert_failed")
 
 
-def _insert_beclass_record(cursor, candidate) -> int:
+def _insert_beclass_record(
+    cursor,
+    candidate,
+    *,
+    client_id: int | None = None,
+    bound_case_no: str | None = None,
+) -> int:
     payload = candidate.beclass_payload
     survey = dict(payload["survey_details"])
     from domains.case_import.refund_account import REFUND_SURVEY_FIELDS
@@ -258,13 +334,81 @@ def _insert_beclass_record(cursor, candidate) -> int:
         survey.pop(field, None)
     survey["_liff_meta"] = {**dict(survey["_liff_meta"]), "submitted_at": datetime.now(timezone.utc).isoformat()}
     cursor.execute(
-        "INSERT INTO beclass_records (name,email,birth_date,phone,tel,ext,city,zip_code,address,refund_bank_code,refund_account_no,created_at,survey_details) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(),%s)",
+        "INSERT INTO beclass_records "
+        "(name,email,birth_date,phone,tel,ext,city,zip_code,address,refund_bank_code,refund_account_no,"
+        "query_no,client_id,bound_case_no,created_at,survey_details) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(),%s)",
         tuple(payload[name] for name in ("name", "email", "birth_date", "phone", "tel", "ext", "city", "zip_code", "address"))
-        + (payload.get("refund_bank_code"), payload.get("refund_account_no"),
-           json.dumps(survey, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+        + (
+            payload.get("refund_bank_code"),
+            payload.get("refund_account_no"),
+            bound_case_no,
+            client_id,
+            bound_case_no,
+            json.dumps(survey, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        ),
     )
     return _last_insert_id(cursor, "provisional_registration_beclass_insert_failed")
+
+
+def _normalize_phone_digits(value: object) -> str:
+    return re.sub(r"[\s\-()]+", "", str(value or "").strip())
+
+
+def find_existing_formal_client(
+    cursor,
+    *,
+    name: object,
+    phone: object,
+    line_user_id: str | None = None,
+    lock: bool = False,
+) -> dict[str, Any] | None:
+    clean_name = str(name or "").strip()
+    clean_phone = _normalize_phone_digits(phone)
+    clean_line_uid = str(line_user_id or "").strip() or None
+    if not clean_name and not clean_phone and not clean_line_uid:
+        return None
+    predicates: list[str] = []
+    params: list[Any] = []
+    if clean_name and clean_phone:
+        predicates.append(
+            "(TRIM(COALESCE(c.name,''))=%s AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(c.phone,''),'-',''),' ',''),'(',''),')','')=%s)"
+        )
+        params.extend((clean_name, clean_phone))
+    if clean_line_uid:
+        predicates.append(
+            "(c.line_user_id=%s OR EXISTS ("
+            "SELECT 1 FROM line_identity_role_bindings rb "
+            "WHERE rb.subject_type='customer' AND rb.binding_status='bound' "
+            "AND rb.line_user_id=%s "
+            "AND rb.subject_reference=CAST(c.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci"
+            "))"
+        )
+        params.extend((clean_line_uid, clean_line_uid))
+    if not predicates:
+        return None
+    sql = (
+        "SELECT c.id AS client_id, o.case_no AS case_no, c.identity_status AS identity_status, "
+        "c.line_user_id AS line_user_id, o.status AS order_status "
+        "FROM orders o "
+        "JOIN clients c ON c.id=o.client_id "
+        "WHERE o.case_no IS NOT NULL AND (" + " OR ".join(predicates) + ") "
+        "ORDER BY CASE WHEN o.status IN ('訂單取消','成立後未服務','歷史訂單－未服務') THEN 1 ELSE 0 END ASC, "
+        "CASE WHEN COALESCE(c.identity_status,'')<>'非市民' THEN 0 ELSE 1 END ASC, "
+        "o.id DESC LIMIT 1"
+        + (" FOR UPDATE" if lock else "")
+    )
+    cursor.execute(sql, tuple(params))
+    row = cursor.fetchone()
+    if not row or not row.get("case_no") or not row.get("client_id"):
+        return None
+    return {
+        "client_id": int(row["client_id"]),
+        "case_no": str(row["case_no"]),
+        "identity_status": row.get("identity_status"),
+        "line_user_id": row.get("line_user_id"),
+        "order_status": row.get("order_status"),
+    }
 
 
 def _complete_registration(cursor, registration_id, client_id, beclass_record_id) -> None:
@@ -329,4 +473,5 @@ __all__ = [
     "MySqlProvisionalRegistrationRepository",
     "ProvisionalRegistrationMySqlUnitOfWork",
     "ProvisionalRegistrationStorageError",
+    "find_existing_formal_client",
 ]

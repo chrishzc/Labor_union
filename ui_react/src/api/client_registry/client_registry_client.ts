@@ -7,8 +7,10 @@ import { sessionClient } from '../auth/session_client';
 import { transport } from '../shared/transport';
 import { ApiDecodeError } from '../shared/typed_errors';
 import {
+  ApprovedPendingCaseCitizensPageResponseSchema,
   ClientRegistryChangeHistoryResponseSchema, ClientRegistryDetailResponseSchema, ClientRegistryPageResponseSchema,
   RegistryMutationPreviewResponseSchema, RegistryMutationReceiptResponseSchema,
+  type ApprovedPendingCaseCitizensPage,
   type BeClassChanges, type ClientProfileChanges, type ClientRegistryChangeHistoryItem, type ClientRegistryDetail,
   type ClientRegistryPage, type ClientRegistrySortBy, type ClientRegistrySortOrder,
   type RegistryMutationPreview, type RegistryMutationReceipt,
@@ -72,6 +74,14 @@ export const clientRegistryClient = {
       token: token(), params: { field, search: search.trim() || undefined, limit: 100, offset },
     });
     return decode(ClientRegistryFilterOptionsResponseSchema, raw, '篩選選項回應結構異常');
+  },
+  async approvedPendingCase(query = '', offset = 0, limit = 25, signal?: AbortSignal): Promise<ApprovedPendingCaseCitizensPage> {
+    const raw = await transport.get('/api/v1/admin/registries/clients/approved-pending-case', {
+      token: token(),
+      signal,
+      params: { query: query.trim() || undefined, offset, limit },
+    });
+    return decode(ApprovedPendingCaseCitizensPageResponseSchema, raw, '已核准待建案市民回應結構異常');
   },
   async query(caseNo: string, signal?: AbortSignal, includeRefundAccount = false): Promise<ClientRegistryDetail> {
     const raw = await transport.get(`/api/v1/admin/registries/clients/${encodeURIComponent(caseNo)}`, {

@@ -53,7 +53,9 @@ class CoverageState(StrEnum):
 class CollisionKind(StrEnum):
     ASSIGNMENT_INTERVAL = "assignment_interval"
     OFFICIAL_SCHEDULE = "official_schedule"
+    SAME_DAY_OTHER_SHIFT = "same_day_other_shift"
     WAITING_DEPOSIT_LOCK = "waiting_deposit_lock"
+    ESTABLISHED_ORDER_LOCK = "established_order_lock"
     HISTORICAL_RESERVATION = "historical_reservation"
     SEVEN_DAY_BUFFER = "seven_day_buffer"
     STAFF_UNAVAILABILITY = "staff_unavailability"
@@ -175,6 +177,7 @@ class SchedulingLockFact:
     lock_date: date | None
     temporal_state: TemporalFactState | str = TemporalFactState.VALID
     service_time: ServiceTimeTerms | None = None
+    order_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -844,11 +847,22 @@ def _collisions(
         occupied = StaffOccupancyFact(
             staff_id, lock.lock_date, lock.case_no or "waiting_deposit_lock", service_time=lock.service_time,
         )
-        collisions.extend(replace(item, severity=CollisionSeverity.ADVISORY) for item in _shift_collisions(
-            facts.case.service_time, period, occupied,
-            CollisionKind.WAITING_DEPOSIT_LOCK, lock.case_no, None,
-            lock.lock_day_id, f"caregiver_availability_lock_days:{lock.lock_day_id}",
-        ))
+        if lock.order_status in {"訂單成立", "服務中"}:
+            for item in _shift_collisions(
+                facts.case.service_time, period, occupied,
+                CollisionKind.ESTABLISHED_ORDER_LOCK, lock.case_no, None,
+                lock.lock_day_id, f"caregiver_availability_lock_days:{lock.lock_day_id}",
+            ):
+                collisions.append(replace(
+                    item,
+                    detail=f"已成立案件檔期鎖定（尚未轉正式排班），不可重複推薦（{item.detail}）",
+                ))
+        else:
+            collisions.extend(replace(item, severity=CollisionSeverity.ADVISORY) for item in _shift_collisions(
+                facts.case.service_time, period, occupied,
+                CollisionKind.WAITING_DEPOSIT_LOCK, lock.case_no, None,
+                lock.lock_day_id, f"caregiver_availability_lock_days:{lock.lock_day_id}",
+            ))
 
     for block in facts.unavailability:
         if block.staff_id != staff_id:
@@ -942,6 +956,24 @@ def _shift_collisions(
             continue
         comparison = shift_occupancy_conflict(day, wanted_time, occupied)
         if comparison is None:
+            if kind is CollisionKind.OFFICIAL_SCHEDULE and offset == 0:
+                yield CollisionResult(
+                    CollisionKind.SAME_DAY_OTHER_SHIFT,
+                    CollisionSeverity.ADVISORY,
+                    occupied.staff_id,
+                    case_no,
+                    assignment_id,
+                    source_id,
+                    day,
+                    occupied_date,
+                    occupied_date,
+                    "Scheduling",
+                    source,
+                    "同日已有他案正式排班（不同時段），請確認通勤與轉場時間",
+                    actual_start_date=occupied.actual_start_date,
+                    service_start_at=interval[0] if interval else None,
+                    service_end_at=interval[1] if interval else None,
+                )
             continue
         if comparison is ShiftOccupancyConflict.REQUIRES_REVIEW:
             severity = CollisionSeverity.REQUIRES_REVIEW

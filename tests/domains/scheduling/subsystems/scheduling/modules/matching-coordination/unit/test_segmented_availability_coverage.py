@@ -282,7 +282,11 @@ def test_effective_shifts_block_matching_on_overlap_even_before_actual_start(cur
         assert any(item.case_no == "OTHER" and item.service_end_at == inquiry_conflict["service_end_at"]
                    for item in captured.value.conflicts)
     else:
-        assert not conflicts
+        inquiry_conflict, = conflicts
+        assert inquiry_conflict["work_date"] == "2026-08-02"
+        assert inquiry_conflict["reason_code"] == "same_day_other_shift"
+        assert inquiry_conflict["service_start_at"] == "2026-08-02T07:00:00+08:00"
+        assert inquiry_conflict["service_end_at"] == "2026-08-02T08:00:00+08:00"
         _validate_current_availability("CASE-68", segments, "2026-08-01", facts, False)
 
 
@@ -409,3 +413,139 @@ def test_candidate_inquiry_rejects_complete_saved_service_dates_exceeding_60_day
 
     with pytest.raises(CandidateMatchingError, match="candidate_inquiry_dates_too_long"):
         search_candidate_inquiry_availability("CASE-68", [], "2026-12-16", Facts())
+
+
+def test_confirmed_service_dates_override_stale_candidate_contact_bounds_in_inquiry_and_other_case_search():
+    confirmed_10_days = tuple(date(2026, 12, 30) + timedelta(days=i) for i in range(10))  # 2026-12-30 ~ 2027-01-08
+    # Simulate case 115000215 saved to 2026-12-30..2027-01-09 (10 days skipping 2027-01-01)
+    saved_dates = (
+        date(2026, 12, 30),
+        date(2026, 12, 31),
+        date(2027, 1, 2),
+        date(2027, 1, 3),
+        date(2027, 1, 4),
+        date(2027, 1, 5),
+        date(2027, 1, 6),
+        date(2027, 1, 7),
+        date(2027, 1, 8),
+        date(2027, 1, 9),
+    )
+
+    class Facts(_Facts):
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            if case_no == "115000215":
+                facts["order"].update(start_date="2026-12-30", end_date="2027-01-15", service_days=10)
+                facts["confirmed_service_dates"] = [{"service_date": d.isoformat()} for d in saved_dates]
+                return facts
+            facts["order"].update(start_date="2027-01-05", end_date="2027-01-20", service_days=16)
+            facts["candidate_contact_rows"] = [{
+                "staff_id": 7,
+                "case_no": "115000215",
+                "assigned_start_date": date(2026, 12, 30),
+                "assigned_end_date": date(2027, 1, 15),
+                "confirmed_service_dates": saved_dates,
+            }]
+            return facts
+
+    inquiry = search_candidate_inquiry_availability("115000215", [], "2026-12-20", Facts())
+    assert inquiry["planned_start_date"] == "2026-12-30"
+    assert inquiry["planned_end_date"] == "2027-01-09"
+
+    other_case = search_candidate_inquiry_availability("115000220", [], "2026-12-20", Facts())
+    contact_dates = sorted(
+        item["work_date"]
+        for item in other_case["conflicts"]
+        if item["reason_code"] == "candidate_contact_active" and item.get("case_no") == "115000215"
+    )
+    assert contact_dates == ["2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08", "2027-01-09"]
+    assert "2027-01-14" not in contact_dates
+    assert "2027-01-15" not in contact_dates
+    assert len(confirmed_10_days) == 10
+
+
+def test_established_order_waiting_lock_blocks_availability_even_when_waiting_locks_excluded():
+    class Facts(_Facts):
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            facts["order"].update(start_date="2026-12-28", end_date="2026-12-30", service_days=3)
+            facts["confirmed_service_dates"] = [
+                {"service_date": "2026-12-28"},
+                {"service_date": "2026-12-29"},
+                {"service_date": "2026-12-30"},
+            ]
+            facts["active_lock_rows"] = [{
+                "staff_id": 7,
+                "case_no": "115000206",
+                "order_status": "訂單成立",
+                "lock_date": "2026-12-29",
+                "active_marker": 1,
+                "actual_start_date": None,
+                "service_time": ServiceTimeTerms(time(8), time(12), 0),
+            }]
+            return facts
+
+    for include_waiting in (True, False):
+        inquiry = search_candidate_inquiry_availability(
+            "CASE-68", [{"staff_id": 7}], "2026-12-20", Facts(),
+            include_waiting_deposit_locks=include_waiting,
+        )
+        assert inquiry["feasibility"] == "partial"
+        assert inquiry["candidate_options"][0]["full_case_coverage"] is False
+        assert inquiry["candidate_options"][0]["uncovered_segment_dates"] == ["2026-12-29"]
+        lock_conflicts = [
+            item for item in inquiry["conflicts"]
+            if item.get("staff_id") == 7 and item["reason_code"] == "established_order_lock"
+        ]
+        conflict, = lock_conflicts
+        assert conflict["work_date"] == "2026-12-29"
+        assert conflict["case_no"] == "115000206"
+
+
+@pytest.mark.parametrize(
+    ("other_start", "other_end", "expected_reason", "expected_full_coverage"),
+    [
+        (time(9, 0), time(13, 0), "schedule", False),
+        (time(13, 0), time(17, 0), "same_day_other_shift", True),
+    ],
+)
+def test_same_day_schedule_overlap_blocks_while_disjoint_shift_warns_advisory(
+    other_start, other_end, expected_reason, expected_full_coverage,
+):
+    class Facts(_Facts):
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            facts["order"].update(
+                start_date="2027-01-14",
+                end_date="2027-01-15",
+                service_days=2,
+                service_time=ServiceTimeTerms(time(8, 30), time(12, 30), 0),
+            )
+            facts["confirmed_service_dates"] = [
+                {"service_date": "2027-01-14"},
+                {"service_date": "2027-01-15"},
+            ]
+            facts["schedule_rows"] = [{
+                "assignment_id": 153,
+                "case_no": "115000153",
+                "staff_id": 7,
+                "work_date": "2027-01-14",
+                "actual_start_date": "2027-01-01",
+                "source_confirmed": True,
+                "assigned_start_date": date(2027, 1, 1),
+                "assigned_end_date": date(2027, 1, 18),
+                "service_time": ServiceTimeTerms(other_start, other_end, 0),
+            }]
+            return facts
+
+    inquiry = search_candidate_inquiry_availability("CASE-68", [{"staff_id": 7}], "2027-01-10", Facts())
+    assert inquiry["candidate_options"][0]["full_case_coverage"] is expected_full_coverage
+    conflicts = [
+        item for item in inquiry["conflicts"]
+        if item.get("staff_id") == 7 and item.get("case_no") == "115000153"
+    ]
+    conflict, = conflicts
+    assert conflict["reason_code"] == expected_reason
+    assert conflict["work_date"] == "2027-01-14"
+    assert conflict["service_start_at"] == f"2027-01-14T{other_start.isoformat()}+08:00"
+    assert conflict["service_end_at"] == f"2027-01-14T{other_end.isoformat()}+08:00"

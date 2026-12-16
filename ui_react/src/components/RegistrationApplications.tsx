@@ -209,7 +209,13 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
       setUnknown(true);
       const result = await client.approve(submitted); setSelected(result); setUnknown(false);
       setItems(previous => previous.filter(item => item.registration_id !== result.registration_id));
-      setMessage(result.registration_kind === 'non_citizen' ? `非市民需求已核准，案件 ${result.case_no} 已建立。` : '需求申請已核准，正式客戶資料已建立。');
+      setMessage(
+        result.registration_kind === 'non_citizen'
+          ? `非市民申請已核准，已建立正式案件 ${result.case_no}。`
+          : result.case_no
+            ? `需求申請已核准，已將問卷關聯至案件 ${result.case_no}。`
+            : '需求申請已核准，已建立客戶與問卷資料（待市府匯入／建案後列入案件清單）。',
+      );
       await onCommitted?.();
     });
   };
@@ -315,7 +321,7 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
       <div className="registration-applications__queue">
         <ul className="registration-applications__list">{items.map(item => <li key={item.registration_id}>
           <button type="button" className="registration-applications__item" aria-pressed={selected?.registration_id === item.registration_id} disabled={busy} onClick={() => loadDetail(item.registration_id)}>
-            <span>申請 {item.registration_id}：{item.name}／{item.phone}{item.registration_kind === 'non_citizen' && '（非市民）'}</span>
+            <span>申請 {item.registration_id}：{item.name}／{item.phone}{item.registration_kind === 'non_citizen' && '（非市民）'}{item.matched_existing_case_no && ` · 已有案件 ${item.matched_existing_case_no}`}</span>
             <small>查看申請 <span aria-hidden="true">→</span></small>
           </button>
         </li>)}</ul>
@@ -332,6 +338,7 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
           <span className="registration-applications__badge">{statuses[selected.status]}</span>
         </header>
         {selected.registration_kind === 'non_citizen' && <p className="registration-applications__kind">非市民服務申請{selected.case_no && ` · 案件編號：${selected.case_no}`}</p>}
+        {selected.existing_match_warning && <p className="registration-applications__message" role="alert">{selected.existing_match_warning}</p>}
         <p>送出：{time(selected.submitted_at_utc)}（台北時間） · 待審到期：{time(selected.expires_at_utc)}（台北時間）</p>
         <dl className="registration-applications__fields">
           {selected.fields.map((field, index) => <div key={`${field.label}-${index}`}>

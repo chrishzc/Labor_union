@@ -315,6 +315,9 @@ class MySqlServiceDateConfirmationRepository:
                 "(idempotency_key,command_fingerprint,confirmed_version_id,actor_id) VALUES (%s,%s,%s,%s)",
                 (idempotency_key, command_fingerprint, version_id, actor),
             )
+            sync_negotiation_order_service_date_bounds(
+                cursor, candidate.case_no, candidate.service_dates,
+            )
         return ServiceDateConfirmationReceipt(
             candidate.case_no,
             version,
@@ -431,6 +434,24 @@ class MySqlServiceDateConfirmationRepository:
             for index, row in enumerate(rows, start=1)
         )
         return int(generation["generation_number"]), assignments
+
+
+def sync_negotiation_order_service_date_bounds(
+    cursor, case_no: str, service_dates: tuple,
+) -> None:
+    """Keep negotiation orders' planned bounds aligned with saved service dates."""
+    if not service_dates:
+        return
+    cursor.execute(
+        "UPDATE orders SET start_date=%s, end_date=%s "
+        "WHERE case_no=%s AND status='洽談中' AND actual_start_date IS NULL "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM scheduling_aggregates g "
+        "JOIN staff_schedule s ON s.generation_id=g.effective_generation_id "
+        "WHERE g.case_no=orders.case_no AND s.effective_marker=1 AND s.is_work_day=1"
+        ")",
+        (min(service_dates), max(service_dates), case_no),
+    )
 
 
 def _receipt(row, dates):

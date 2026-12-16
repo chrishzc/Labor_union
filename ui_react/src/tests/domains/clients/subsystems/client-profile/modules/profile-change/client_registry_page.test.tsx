@@ -16,7 +16,7 @@ vi.mock('../../../../../../../components/CaseArchitectureBootstrapRepairPanel', 
   CaseArchitectureBootstrapRepairPanel: ({ caseNo }: { caseNo: string }) => <div aria-label="案件初始資料修復">{caseNo}</div>,
 }));
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), preview: vi.fn(), apply: vi.fn(), filterOptions: vi.fn().mockResolvedValue({ values: [], next_offset: null }) }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), preview: vi.fn(), apply: vi.fn(), filterOptions: vi.fn().mockResolvedValue({ values: [], next_offset: null }), approvedPendingCase: vi.fn().mockResolvedValue({ items: [], total: 0, next_offset: null }) }));
 const completionMocks = vi.hoisted(() => ({ previewCompletion: vi.fn() }));
 vi.mock('../../../../../../../api/orders/order_intake_completion_client', async (original) => ({
   ...await original<typeof import('../../../../../../../api/orders/order_intake_completion_client')>(), orderIntakeCompletionClient: completionMocks,
@@ -1452,3 +1452,35 @@ describe('Client registry owner editing', () => {
 });
 
 vi.mock('../../../../../../../api/finance_import/finance_accounting_client', () => ({financeAccountingClient: {query: vi.fn().mockRejectedValue(new Error('synthetic unavailable summary'))}}));
+
+it('switches to 已核准待建案市民 tab and displays citizens awaiting case creation', async () => {
+  sessionClient.setSession('session-token', { id: 1, username: 'admin', display_name: 'Admin', role: 'system_admin' });
+  mocks.list.mockResolvedValue({ items: [], next_cursor: null });
+  mocks.approvedPendingCase.mockResolvedValue({
+    items: [{
+      client_id: 291,
+      registration_id: 44,
+      name: '王小美',
+      phone: '0911222333',
+      identity_status: '一般市民',
+      created_at: '2026-12-16T05:00:00Z',
+      approved_at: '2026-12-16T05:00:00Z',
+      has_questionnaire: true,
+      line_bound: true,
+    }],
+    total: 1,
+    next_offset: null,
+  });
+
+  render(
+    <UnsavedChangesProvider>
+      <AdminOperationsViewProvider>
+        <ClientRegistryPage />
+      </AdminOperationsViewProvider>
+    </UnsavedChangesProvider>,
+  );
+
+  fireEvent.click(screen.getByRole('tab', { name: '已核准待建案市民' }));
+  expect(await screen.findByText('王小美')).toBeInTheDocument();
+  expect(screen.getByText('已建問卷（待匯入建案後關聯）')).toBeInTheDocument();
+});

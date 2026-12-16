@@ -30,6 +30,7 @@ from subsystems.scheduling.eligibility_collision_query import (
     SchedulingEligibilityCollisionFacts,
     SchedulingEligibilityCollisionQuery,
     SchedulingEligibilityCollisionQueryWorkflow,
+    SchedulingLockFact,
     SchedulingPreferenceFact,
     SchedulingScheduleFact,
     SchedulingStaffFacts,
@@ -353,3 +354,127 @@ def test_public_route_is_get_only_and_response_is_strictly_typed():
         "partial_data": list(projection.partial_data),
     }
     assert SchedulingEligibilityCollisionProjectionView.model_validate(payload).case_no == "CASE-ELIG-001"
+
+
+@pytest.mark.parametrize(
+    ("order_status", "expected_kind", "expected_severity", "expected_availability"),
+    [
+        ("洽談中", CollisionKind.WAITING_DEPOSIT_LOCK, CollisionSeverity.ADVISORY, AvailabilityState.AVAILABLE),
+        ("訂單成立", CollisionKind.ESTABLISHED_ORDER_LOCK, CollisionSeverity.HARD_BLOCK, AvailabilityState.BLOCKED),
+        ("服務中", CollisionKind.ESTABLISHED_ORDER_LOCK, CollisionSeverity.HARD_BLOCK, AvailabilityState.BLOCKED),
+    ],
+)
+def test_lock_from_established_order_is_hard_block_not_advisory(
+    order_status, expected_kind, expected_severity, expected_availability,
+):
+    terms = ServiceTimeTerms(time(8, 30), time(12, 30), 0)
+    facts = SchedulingEligibilityCollisionFacts(
+        case=_case(
+            start_date=date(2026, 12, 28),
+            end_date=date(2026, 12, 30),
+            service_days=3,
+            service_time=terms,
+        ),
+        staff=(_staff(),),
+        locks=(
+            SchedulingLockFact(
+                lock_day_id=501,
+                lock_id=71,
+                segment_id=9,
+                case_no="115000206",
+                staff_id=11,
+                lock_date=date(2026, 12, 29),
+                service_time=terms,
+                order_status=order_status,
+            ),
+        ),
+    )
+    result = _workflow(facts).query(
+        SchedulingEligibilityCollisionQuery("CASE-ELIG-001", date(2026, 8, 21), staff_id=11)
+    )
+    item = result.staff[0]
+    assert item.availability is expected_availability
+    collision, = item.collisions
+    assert collision.kind is expected_kind
+    assert collision.severity is expected_severity
+    if expected_kind is CollisionKind.ESTABLISHED_ORDER_LOCK:
+        assert "已成立案件檔期鎖定（尚未轉正式排班）" in collision.detail
+        assert item.coverage.status is CoverageState.INCOMPLETE
+        assert item.coverage.missing_dates == (date(2026, 12, 29),)
+    else:
+        assert item.coverage.status is CoverageState.COMPLETE
+
+
+def test_load_locks_sql_projects_order_status():
+    cursor = _SqlCaptureCursor((
+        {
+            "lock_day_id": 1,
+            "lock_id": 2,
+            "segment_id": 3,
+            "case_no": "115000206",
+            "staff_id": 11,
+            "lock_date": date(2026, 12, 29),
+            "order_status": "訂單成立",
+            "service_start_time": time(8, 30),
+            "service_end_time": time(12, 30),
+            "service_end_day_offset": 0,
+        },
+    ))
+    locks = MySqlSchedulingEligibilityCollisionRepository._load_locks(
+        cursor, (date(2026, 12, 28), date(2026, 12, 30)), (11,),
+    )
+    assert "o.status AS order_status" in cursor.sql
+    assert locks[0].order_status == "訂單成立"
+
+
+@pytest.mark.parametrize(
+    ("other_start", "other_end", "expected_kind", "expected_severity", "expected_availability"),
+    [
+        (time(9, 0), time(13, 0), CollisionKind.OFFICIAL_SCHEDULE, CollisionSeverity.HARD_BLOCK, AvailabilityState.BLOCKED),
+        (time(13, 0), time(17, 0), CollisionKind.SAME_DAY_OTHER_SHIFT, CollisionSeverity.ADVISORY, AvailabilityState.AVAILABLE),
+    ],
+)
+def test_same_day_official_schedule_overlap_vs_non_overlapping_shift_advisory(
+    other_start, other_end, expected_kind, expected_severity, expected_availability,
+):
+    morning = ServiceTimeTerms(time(8, 30), time(12, 30), 0)
+    afternoon = ServiceTimeTerms(other_start, other_end, 0)
+    facts = SchedulingEligibilityCollisionFacts(
+        case=_case(
+            start_date=date(2027, 1, 14),
+            end_date=date(2027, 1, 15),
+            service_days=2,
+            service_time=morning,
+        ),
+        staff=(_staff(),),
+        schedules=(
+            SchedulingScheduleFact(
+                schedule_id=153,
+                case_no="115000153",
+                assignment_id=153,
+                staff_id=11,
+                work_date=date(2027, 1, 14),
+                is_work_day=True,
+                effective=True,
+                service_time=afternoon,
+                owner_known=True,
+                source_confirmed=True,
+            ),
+        ),
+    )
+    result = _workflow(facts).query(
+        SchedulingEligibilityCollisionQuery("CASE-ELIG-001", date(2026, 8, 21), staff_id=11)
+    )
+    item = result.staff[0]
+    assert item.availability is expected_availability
+    collision, = item.collisions
+    assert collision.kind is expected_kind
+    assert collision.severity is expected_severity
+    assert collision.case_no == "115000153"
+    assert collision.collision_date == date(2027, 1, 14)
+    assert collision.service_start_at is not None and collision.service_end_at is not None
+    if expected_kind is CollisionKind.SAME_DAY_OTHER_SHIFT:
+        assert "同日已有他案正式排班（不同時段）" in collision.detail
+        assert item.coverage.status is CoverageState.COMPLETE
+    else:
+        assert item.coverage.status is CoverageState.INCOMPLETE

@@ -1275,3 +1275,87 @@ def test_staff_application_todo_keeps_healthy_pending_item_when_one_content_key_
     page = response.json()["data"]
     assert page["total"] == 1
     assert [item["id"] for item in page["items"]] == [f"staff_application:{healthy_id}"]
+
+
+def test_empty_sources_never_report_has_more(monkeypatch, isolated_shared_dismissals):
+    from contextlib import nullcontext
+    from subsystems.case_import.current_import_field_issues import ImportFieldIssuePage
+    from subsystems.line.reminder_dismissal import reminder_occurrence_id
+
+    monkeypatch.setattr(query, "has_required_capability", lambda *_: True)
+    monkeypatch.setattr(query, "_allowed", lambda *_: True)
+    monkeypatch.setattr(query, "get_connection", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(query, "get_registration_review_query_application",
+                        lambda: SimpleNamespace(pending_registrations=lambda **_k: ()))
+    monkeypatch.setattr(query, "get_line_identity_review_application",
+                        lambda: SimpleNamespace(list=lambda _q: SimpleNamespace(total=0, items=())))
+    monkeypatch.setattr("api.routes.line_identity_management._application",
+                        lambda: SimpleNamespace(binding_reminders=lambda _q: SimpleNamespace(total=0, items=())))
+    monkeypatch.setattr(query, "staff_application_review",
+                        lambda: SimpleNamespace(staging=SimpleNamespace(list=lambda _s: ())))
+    monkeypatch.setattr(query, "staff_profile_change_staging",
+                        lambda: SimpleNamespace(pending=lambda *_a: ([], 1)))
+    monkeypatch.setattr(query, "build_import_field_issues_query",
+                        lambda _c: SimpleNamespace(query_page=lambda **_k: ImportFieldIssuePage((), None, 0)))
+    monkeypatch.setattr(query, "query_manual_followups",
+                        lambda *_a, **_k: SimpleNamespace(total=0, items=()))
+    unit = SimpleNamespace(
+        matching_notifications=SimpleNamespace(
+            customer_recommendation_followup_count=lambda _n: 0,
+            customer_recommendation_followups=lambda *_a, **_k: (),
+        ),
+        deposit_notifications=SimpleNamespace(
+            followups=lambda **_k: SimpleNamespace(page_total=0, items=()),
+        ),
+        anomaly_rechecks=SimpleNamespace(query_current_page=lambda *_a: ()),
+        notification_rules=SimpleNamespace(unresolved_delivery_task_ids=lambda _ids: ()),
+    )
+    monkeypatch.setattr(query, "open_line_unit_of_work", lambda: nullcontext(unit))
+    def _service_start_gen():
+        yield SimpleNamespace(todos=lambda *_a: ((), 0))
+    monkeypatch.setattr(query, "get_service_start_application", _service_start_gen)
+    monkeypatch.setattr(query, "get_payment_receipt_notifications",
+                        lambda: SimpleNamespace(list=lambda *_a: ((), 0)))
+    monkeypatch.setattr(query, "get_line_order_group_query_application",
+                        lambda: SimpleNamespace(paid_uncreated_todos=lambda *_a, **_k: SimpleNamespace(total=0, items=())))
+    monkeypatch.setattr(query, "get_payment_overdue_reminders",
+                        lambda: SimpleNamespace(list=lambda *_a: ((), 0)))
+    monkeypatch.setattr(query, "get_line_delivery_task_admin_application",
+                        lambda: SimpleNamespace(list=lambda *_a: SimpleNamespace(total=0, items=())))
+    monkeypatch.setattr(query, "runtime_monitor_state", SimpleNamespace(list_status=lambda: ()))
+
+    active_sources = (
+        NotificationSource.REGISTRATION,
+        NotificationSource.IDENTITY,
+        NotificationSource.CUSTOMER_BINDING,
+        NotificationSource.STAFF_BINDING,
+        NotificationSource.STAFF_APPLICATION,
+        NotificationSource.STAFF_PROFILE,
+        NotificationSource.IMPORT_FIELDS,
+        NotificationSource.FOLLOWUP,
+        NotificationSource.RECOMMENDATION,
+        NotificationSource.SERVICE_START,
+        NotificationSource.DEPOSIT,
+        NotificationSource.RECEIPT,
+        NotificationSource.GROUP,
+        NotificationSource.OVERDUE,
+        NotificationSource.DELIVERY,
+        NotificationSource.NOTIFICATION_FAILURE,
+        NotificationSource.RUNTIME,
+    )
+    for src in active_sources:
+        page = query.query_source(src, 0, PRINCIPAL)
+        assert page.items == [], src
+        assert page.next_cursor is None, src
+        assert page.has_more is False, src
+
+    # All-dismissed GROUP page must also clear next_cursor / has_more when effective total reaches 0.
+    dismissed_todo = SimpleNamespace(case_no="115000215", settlement_identity="s1", last_release_event_id=9)
+    monkeypatch.setattr(query, "get_line_order_group_query_application",
+                        lambda: SimpleNamespace(paid_uncreated_todos=lambda *_a, **_k: SimpleNamespace(total=1, items=(dismissed_todo,))))
+    isolated_shared_dismissals.add(reminder_occurrence_id("group", "115000215", ("s1", 9)))
+    dismissed_group_page = query.query_source(NotificationSource.GROUP, 0, PRINCIPAL)
+    assert dismissed_group_page.items == []
+    assert dismissed_group_page.total == 0
+    assert dismissed_group_page.next_cursor is None
+    assert dismissed_group_page.has_more is False

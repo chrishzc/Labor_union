@@ -880,3 +880,70 @@ def test_office_schedule_prerequisite_errors_name_the_missing_fact(code, clue):
     assert error["code"] == code
     assert error["category"] == "domain_blocked"
     assert clue in error["message"]
+
+
+def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_version_bump():
+    from infrastructure.mysql.service_date_adjustment_repository import _write_confirmed
+
+    statements = []
+
+    class Cursor:
+        lastrowid = 131
+        rowcount = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=()):
+            statements.append((sql, params))
+
+        def executemany(self, sql, params):
+            statements.append((sql, tuple(params)))
+
+        def fetchone(self):
+            return {"next_version": 1, "version": 0}
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    candidate = ConfirmedServiceDateCandidate(
+        "115000215", 1, 0,
+        (date(2026, 12, 30), date(2027, 1, 9)),
+        2,
+    )
+    receipt = MySqlServiceDateConfirmationRepository(Connection()).save(
+        candidate,
+        actor="admin",
+        reason="save planned dates",
+        idempotency_key="sync-115000215",
+        command_fingerprint="f" * 64,
+    )
+    assert receipt.order_version == 1
+    order_updates = [
+        (sql, params) for sql, params in statements if sql.startswith("UPDATE orders SET start_date=%s, end_date=%s")
+    ]
+    assert len(order_updates) == 1
+    sql, params = order_updates[0]
+    assert "status='洽談中'" in sql
+    assert "actual_start_date IS NULL" in sql
+    assert "lifecycle_version" not in sql
+    assert params == (date(2026, 12, 30), date(2027, 1, 9), "115000215")
+
+    statements.clear()
+    preview = SimpleNamespace(
+        facts=SimpleNamespace(case_no="115000215", order_version=1, scheduling_version=0),
+        change=SimpleNamespace(days=(
+            SimpleNamespace(service_date=date(2026, 12, 30), staff_id=None, hours_override=None),
+            SimpleNamespace(service_date=date(2027, 1, 9), staff_id=None, hours_override=None),
+        )),
+        fingerprint="a" * 64,
+    )
+    _write_confirmed(Cursor(), preview, "admin")
+    adj_updates = [
+        (sql, params) for sql, params in statements if sql.startswith("UPDATE orders SET start_date=%s, end_date=%s")
+    ]
+    assert adj_updates[0][1] == (date(2026, 12, 30), date(2027, 1, 9), "115000215")

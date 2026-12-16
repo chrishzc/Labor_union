@@ -620,6 +620,7 @@ def create_matching_plan_version_route(
     except _matching_plan_workflow.MatchingPlanAvailabilityConflict as error:
         labels = {
             'active_lock': '已由其他案件保留',
+            'established_order_lock': '已成立案件檔期鎖定（尚未轉正式排班）',
             'assignment': '已有其他正式排班',
             'schedule': '已有服務排程',
             'staff_unavailability': '月嫂已登記不能服務',

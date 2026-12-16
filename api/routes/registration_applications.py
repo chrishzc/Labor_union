@@ -49,6 +49,10 @@ class ApplicationView(BaseModel):
     case_no: str | None = None
     approved_at_utc: str | None = None
     passbook_image_url: str | None = None
+    matched_existing_case_no: str | None = None
+    matched_existing_client_id: int | None = None
+    matched_existing_identity_status: str | None = None
+    existing_match_warning: str | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -96,14 +100,74 @@ class ManualNonCitizenCaseReceiptView(NonCitizenCaseNumberView):
     message: str
 
 
-def _view(snapshot) -> ApplicationView:
+def _lookup_existing_matches(snapshots) -> dict[int, dict[str, object]]:
+    lookups: list[tuple[int, str, str, str | None]] = []
+    for snapshot in snapshots:
+        candidate = getattr(snapshot, "candidate", None)
+        if candidate is None or snapshot.status != "pending":
+            continue
+        name = str(candidate.client_payload.get("name") or "").strip()
+        phone = str(candidate.client_payload.get("phone") or "").strip()
+        if not name and not phone:
+            continue
+        lookups.append((snapshot.registration_id, name, phone, candidate.line_user_id))
+    if not lookups:
+        return {}
+    try:
+        from infrastructure.mysql.mysql_adapter import get_connection
+        from infrastructure.mysql.provisional_registration_repository import find_existing_formal_client
+
+        connection = get_connection()
+    except Exception:
+        return {}
+    try:
+        matches: dict[int, dict[str, object]] = {}
+        with connection.cursor() as cursor:
+            for registration_id, name, phone, line_user_id in lookups:
+                matched = find_existing_formal_client(
+                    cursor,
+                    name=name,
+                    phone=phone,
+                    line_user_id=line_user_id,
+                    lock=False,
+                )
+                if matched is not None:
+                    matches[registration_id] = matched
+        return matches
+    except Exception:
+        return {}
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+def _view(snapshot, existing_match: dict[str, object] | None = None) -> ApplicationView:
     candidate = snapshot.candidate
+    matched_case_no = str(existing_match["case_no"]) if existing_match else None
+    matched_client_id = int(existing_match["client_id"]) if existing_match else None
+    matched_identity_status = (
+        str(existing_match["identity_status"]).strip()
+        if existing_match and existing_match.get("identity_status")
+        else None
+    )
+    match_warning = (
+        f"此人已有市府匯入案件 {matched_case_no}"
+        f"（{matched_identity_status or '一般市民'}），核准時將核對既有客戶，請勿重複建立非市民案件。"
+        if matched_case_no
+        else None
+    )
     common = dict(registration_id=snapshot.registration_id, version=snapshot.version,
         status=snapshot.status, submitted_at_utc=snapshot.submitted_at_utc.isoformat(),
         expires_at_utc=snapshot.expires_at_utc.isoformat(),
         registration_kind=snapshot.registration_kind, case_no=snapshot.case_no,
         approved=snapshot.status == 'approved',
-        approved_at_utc=snapshot.approved_at_utc.isoformat() if snapshot.approved_at_utc else None)
+        approved_at_utc=snapshot.approved_at_utc.isoformat() if snapshot.approved_at_utc else None,
+        matched_existing_case_no=matched_case_no,
+        matched_existing_client_id=matched_client_id,
+        matched_existing_identity_status=matched_identity_status,
+        existing_match_warning=match_warning)
     if candidate is None:
         return ApplicationView(**common, name=None, phone=None, fields=[])
     labels = {"name": "姓名", "phone": "電話", "address": "服務地址", "city": "縣市",
@@ -134,9 +198,26 @@ def _view(snapshot) -> ApplicationView:
 def _translate(operation):
     try:
         return operation()
-    except (ProvisionalRegistrationConflictError, LineIdentityConflictError):
+    except ProvisionalRegistrationConflictError as error:
+        reason = str(error)
+        if reason.startswith("existing_citizen_case_conflict:"):
+            case_no = reason.split(":", 1)[1]
+            raise typed_http_error(
+                409, "conflict", "existing_citizen_case_conflict",
+                f"此人已有市府匯入案件 {case_no}，請勿以非市民身分重複建案。", uuid4().hex,
+            ) from None
+        if reason == "registration_existing_client_bound_to_other_line":
+            raise typed_http_error(
+                409, "conflict", "registration_existing_client_bound_to_other_line",
+                "此客戶已綁定其他 LINE 帳號，請先於身分綁定頁面核對。", uuid4().hex,
+            ) from None
         raise typed_http_error(409, "conflict", "registration_application_conflict",
             "申請或 LINE 綁定狀態已變更，請重新查詢後確認。", uuid4().hex) from None
+    except LineIdentityConflictError as error:
+        reason = str(error)
+        detail = reason if "已有市府匯入案件" in reason else "申請或 LINE 綁定狀態已變更，請重新查詢後確認。"
+        raise typed_http_error(409, "conflict", "registration_application_conflict",
+            detail, uuid4().hex) from None
     except ProvisionalRegistrationStorageError:
         raise typed_http_error(503, "unavailable", "registration_application_unavailable",
             "申請資料暫時無法使用，請稍後重試。", uuid4().hex, retryable=True) from None
@@ -154,7 +235,11 @@ def _translate(operation):
 def pending_applications(after_id: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
                          principal=Depends(require_admin),
                          application: RegistrationReviewApplication = Depends(get_registration_review_application)):
-    return BaseResponse(data=_translate(lambda: [_view(item) for item in application.pending_registrations(after_id=after_id, limit=limit)]))
+    def load():
+        snapshots = application.pending_registrations(after_id=after_id, limit=limit)
+        matches = _lookup_existing_matches(snapshots)
+        return [_view(item, matches.get(item.registration_id)) for item in snapshots]
+    return BaseResponse(data=_translate(load))
 
 
 @router.get("/{registration_id}/passbook-image")
@@ -178,7 +263,19 @@ def application_passbook_image(
 @router.get("/{registration_id}", response_model=BaseResponse[ApplicationView])
 def application_detail(registration_id: int, principal=Depends(require_admin),
                         application: RegistrationReviewApplication = Depends(get_registration_review_application)):
-    return BaseResponse(data=_translate(lambda: _view(application.registration_application(registration_id))))
+    def load():
+        snapshot = application.registration_application(registration_id)
+        matches = _lookup_existing_matches((snapshot,))
+        return _view(snapshot, matches.get(snapshot.registration_id))
+    return BaseResponse(data=_translate(load))
+
+
+def _approval_message(view: ApplicationView) -> str:
+    if view.registration_kind == "non_citizen" and view.case_no:
+        return f"非市民申請已核准，已建立正式案件 {view.case_no}。"
+    if view.case_no:
+        return f"需求申請已核准，已將問卷關聯至案件 {view.case_no}。"
+    return "需求申請已核准，已建立客戶與問卷資料（待市府匯入／建案後列入案件清單）。"
 
 
 @router.post("/{registration_id}/approve", response_model=BaseResponse[ApplicationView])
@@ -191,7 +288,8 @@ def approve_application(registration_id: int, body: ApprovalRequest, principal=D
             from api.dependencies.line_runtime import publish_line_wakeup_best_effort
             publish_line_wakeup_best_effort()
         return _view(snapshot)
-    return BaseResponse(data=_translate(approve), message="需求申請已核准，正式客戶資料已建立。")
+    result = _translate(approve)
+    return BaseResponse(data=result, message=_approval_message(result))
 
 
 @router.post("/{registration_id}/reject", response_model=BaseResponse[ApplicationView])

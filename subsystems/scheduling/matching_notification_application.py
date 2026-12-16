@@ -96,6 +96,7 @@ _OCCUPANCY_LABELS = {
     "schedule": "服務班次",
     "legacy_schedule": "舊制排班",
     "active_lock": "其他案件保留",
+    "established_order_lock": "已成立案件檔期鎖定",
     "staff_unavailability": "不可服務期間",
     "historical_reservation": "歷史預定",
 }
@@ -1089,7 +1090,7 @@ def _validate_availability(
             "daily_service_hours": False,
         },
     )
-    conflicts = tuple(item for item in result.get("conflicts", ()) if item.get("reason_code") not in NEGOTIATION_ADVISORY_REASONS | {"historical_reservation", "active_lock"})
+    conflicts = tuple(item for item in result.get("conflicts", ()) if item.get("reason_code") not in NEGOTIATION_ADVISORY_REASONS | {"historical_reservation", "active_lock", "same_day_other_shift"})
     reasons = {item.get("reason_code") for item in conflicts}
     if reasons & _OCCUPANCY_LABELS.keys():
         periods = result.get("occupancy_periods", {})

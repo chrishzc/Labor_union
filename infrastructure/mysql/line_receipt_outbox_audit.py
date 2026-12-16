@@ -98,7 +98,13 @@ class MySqlLineOutboxWriter:
                         intent.idempotency_identity,
                     ) + ((RICH_MENU_BINDING_MAX_ATTEMPTS,) if menu_binding else ()),
                 )
-                return int(cursor.lastrowid)
+                inserted_id = int(cursor.lastrowid)
+                if menu_binding and inserted_id > 0:
+                    cursor.execute(
+                        _OUTBOX_MENU_SUPERSEDE_SQL,
+                        (intent.aggregate_identity, RICH_MENU_BINDING_INTENT, inserted_id),
+                    )
+                return inserted_id
         except IntegrityError as error:
             if mysql_error_code(error) != 1062:
                 raise
@@ -324,6 +330,14 @@ _OUTBOX_MENU_INSERT_SQL = (
     "INSERT INTO line_domain_outbox (aggregate_type,aggregate_identity,intent_type,"
     "payload_snapshot,idempotency_identity,max_attempts,created_at_utc) "
     "VALUES (%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))"
+)
+_OUTBOX_MENU_SUPERSEDE_SQL = (
+    "UPDATE line_domain_outbox SET processing_status='dead',"
+    "error_code='rich_menu_binding_superseded',"
+    "error_message='rich_menu_binding_superseded',"
+    "next_attempt_at_utc=NULL,completed_at_utc=UTC_TIMESTAMP(6) "
+    "WHERE aggregate_type='line_identity' AND aggregate_identity=%s "
+    "AND intent_type=%s AND processing_status='pending' AND id<%s"
 )
 _OUTBOX_SELECT_SQL = (
     "SELECT id,aggregate_type,aggregate_identity,intent_type,"

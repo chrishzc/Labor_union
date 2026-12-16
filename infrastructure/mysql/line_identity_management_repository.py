@@ -5,6 +5,7 @@ Description: LINE 身分管理讀取模型與現狀事實 adapter，支援角色
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 from typing import Any
 
@@ -13,6 +14,7 @@ from pymysql import MySQLError
 from domains.line.identities import LineUserId
 from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
 from infrastructure.mysql.line_configuration_publication_repository import CURRENT_CANONICAL_MENU_PUBLICATION_SQL
+from infrastructure.mysql.line_repository_support import aware_utc
 from infrastructure.mysql.nas_mutations import call_mutation
 from shared_kernel.identities import ExpectedVersion
 from subsystems.line.identity_management_contracts import (
@@ -40,6 +42,7 @@ from subsystems.line.outbox_contracts import (
     LineRichMenuSyncStatus,
     RICH_MENU_BINDING_INTENT,
     RICH_MENU_BINDING_VERIFIED,
+    RICH_MENU_SYNC_STALE_AFTER,
 )
 
 
@@ -216,6 +219,82 @@ class MySqlLineIdentityManagementRepository:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("line_provisional_registration_stale")
+
+    def backfill_unbound_questionnaire_for_customer(
+        self,
+        *,
+        target_client_id: int,
+        target_case_no: str | None = None,
+        line_user_id: str | None = None,
+        previous_client_id: int | None = None,
+    ) -> dict[str, Any]:
+        resolved_case_no = str(target_case_no or "").strip() or None
+        with self._connection.cursor() as cursor:
+            if resolved_case_no is None:
+                cursor.execute(
+                    "SELECT o.case_no FROM orders o "
+                    "WHERE o.client_id=%s AND o.case_no IS NOT NULL AND o.case_no<>'' "
+                    "ORDER BY CASE WHEN o.status IN ('訂單取消','成立後未服務','歷史訂單－未服務') THEN 1 ELSE 0 END ASC,"
+                    "o.id DESC LIMIT 1",
+                    (target_client_id,),
+                )
+                order_row = cursor.fetchone()
+                resolved_case_no = str(order_row["case_no"]).strip() if order_row and order_row.get("case_no") else None
+            if resolved_case_no is None:
+                return {"status": "none", "case_no": None, "warning": None}
+
+            predicates: list[str] = ["b.client_id=%s"]
+            params: list[Any] = [target_client_id]
+            clean_line_uid = str(line_user_id or "").strip() or None
+            if clean_line_uid:
+                predicates.append("p.line_user_id=%s OR p.active_line_user_id=%s")
+                params.extend((clean_line_uid, clean_line_uid))
+            if previous_client_id is not None and previous_client_id > 0 and previous_client_id != target_client_id:
+                predicates.append("b.client_id=%s OR p.client_id=%s")
+                params.extend((previous_client_id, previous_client_id))
+
+            cursor.execute(
+                "SELECT b.id FROM beclass_records b "
+                "LEFT JOIN provisional_client_registrations p ON p.beclass_record_id=b.id "
+                "WHERE b.bound_case_no IS NULL AND (" + " OR ".join(f"({clause})" for clause in predicates) + ") "
+                "ORDER BY b.id DESC LIMIT 1 FOR UPDATE",
+                tuple(params),
+            )
+            candidate_row = cursor.fetchone()
+            if not candidate_row:
+                return {"status": "none", "case_no": resolved_case_no, "warning": None}
+            candidate_id = int(candidate_row["id"])
+
+            cursor.execute(
+                "SELECT id FROM beclass_records WHERE bound_case_no=%s LIMIT 1 FOR UPDATE",
+                (resolved_case_no,),
+            )
+            existing_bound = cursor.fetchone()
+            if existing_bound is not None and int(existing_bound["id"]) != candidate_id:
+                warning = (
+                    f"案件 {resolved_case_no} 已有既定問卷（#{int(existing_bound['id'])}），"
+                    f"未覆蓋原問卷；待關聯問卷（#{candidate_id}）請人工檢視。"
+                )
+                return {
+                    "status": "conflict",
+                    "case_no": resolved_case_no,
+                    "beclass_record_id": candidate_id,
+                    "existing_beclass_record_id": int(existing_bound["id"]),
+                    "warning": warning,
+                }
+
+            cursor.execute(
+                "UPDATE beclass_records "
+                "SET bound_case_no=%s, query_no=COALESCE(NULLIF(query_no,''),%s), client_id=%s "
+                "WHERE id=%s AND bound_case_no IS NULL",
+                (resolved_case_no, resolved_case_no, target_client_id, candidate_id),
+            )
+            return {
+                "status": "backfilled" if cursor.rowcount == 1 else "none",
+                "case_no": resolved_case_no,
+                "beclass_record_id": candidate_id,
+                "warning": None,
+            }
 
     def list(self, query: LineIdentityBindingListQuery) -> LineIdentityBindingPage:
         clauses, parameters = _filters(query)
@@ -558,14 +637,20 @@ def _filters(query: LineIdentityBindingListQuery) -> tuple[list[str], tuple[Any,
 
 
 # Kept cohesive because this is one database-row-to-typed-view mapping boundary.
-def _binding_view(row: dict[str, Any]) -> LineIdentityBindingManagementView:
+def _binding_view(row: dict[str, Any], *, now_utc: datetime | None = None) -> LineIdentityBindingManagementView:
     revocation_status = row.get("request_status")
     menu_error_code = row.get("menu_error_code")
     menu_status = None
+    rich_menu_sync_stale = False
     if row["binding_status"] == LineIdentityBindingStatus.BOUND:
         menu_status = LineRichMenuSyncStatus.UNVERIFIED
         if row.get("menu_status") in {"pending", "processing"}:
             menu_status = LineRichMenuSyncStatus.PENDING
+            menu_created_at = row.get("menu_created_at_utc")
+            if menu_created_at is not None:
+                reference_now = now_utc or datetime.now(timezone.utc)
+                if reference_now - aware_utc(menu_created_at) >= RICH_MENU_SYNC_STALE_AFTER:
+                    rich_menu_sync_stale = True
         elif row.get("menu_status") == "dead" and menu_error_code != "rich_menu_binding_superseded":
             menu_status = LineRichMenuSyncStatus.FAILED
         elif row.get("menu_status") == "completed" and row.get("menu_verified"):
@@ -592,6 +677,7 @@ def _binding_view(row: dict[str, Any]) -> LineIdentityBindingManagementView:
         revoked_at=row.get("revoked_at_utc"),
         rich_menu_sync_status=menu_status,
         rich_menu_sync_error_code=menu_error_code if menu_status is LineRichMenuSyncStatus.FAILED else None,
+        rich_menu_sync_stale=rich_menu_sync_stale,
     )
 
 
@@ -783,6 +869,7 @@ _BASE_SELECT = (
     "CASE WHEN menu.intent_type="
     f"'{IDENTITY_MENU_RESET_INTENT}' AND menu.processing_status='completed' "
     "THEN NULL ELSE menu.processing_status END AS menu_status,menu.error_code AS menu_error_code,"
+    "menu.created_at_utc AS menu_created_at_utc,"
     "EXISTS(SELECT 1 FROM line_domain_audit_events audit "
     "WHERE audit.aggregate_type='line_domain_outbox' "
     "AND audit.aggregate_identity=CAST(menu.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "

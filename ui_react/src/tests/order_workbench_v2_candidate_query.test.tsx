@@ -571,3 +571,47 @@ it('壓縮衝突日期跨月連續區間，保留不連續的單日並去重', (
     .toEqual(['2026-02-28 ～ 2026-03-02', '2026-03-05']);
   expect(compressDateRanges([])).toEqual([]);
 });
+
+it('已成立未轉排班鎖定顯示紅燈阻擋，同日不同時段正式排班顯示黃燈警示並附他案案號與時段', async () => {
+  mocks.queryPool.mockResolvedValue({ ...candidatePool(), candidates: [] });
+  mocks.searchInquiryCandidates.mockResolvedValue(availability({
+    candidate_options: [
+      { ...eligible, staff_id: 4, staff_name: '同日他案轉場警示', staff_union_no: 'E021' },
+      { ...eligible, staff_id: 5, staff_name: '已成立鎖定阻擋', staff_union_no: 'E009' },
+    ],
+    conflicts: [
+      {
+        segment_index: 0,
+        staff_id: 4,
+        work_date: '2026-09-03',
+        reason_code: 'same_day_other_shift',
+        case_no: '115000153',
+        service_start_at: '2026-09-03T13:00:00+08:00',
+        service_end_at: '2026-09-03T17:00:00+08:00',
+      },
+      {
+        segment_index: 0,
+        staff_id: 5,
+        work_date: '2026-09-02',
+        reason_code: 'established_order_lock',
+        case_no: '115000206',
+        service_start_at: '2026-09-02T08:30:00+08:00',
+        service_end_at: '2026-09-02T12:30:00+08:00',
+      },
+    ],
+  }));
+
+  render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} presentation="workbench" />);
+  const list = await screen.findByLabelText('可詢問月嫂');
+  const advisoryGroup = within(list).getByRole('region', { name: '有日期警示' });
+  expect(advisoryGroup).toHaveTextContent('同日他案轉場警示');
+  const yellowDates = within(advisoryGroup).getByRole('region', { name: '黃色警示日期' });
+  expect(yellowDates).toHaveTextContent('同日他案排班（請確認轉場通勤時間）');
+  expect(yellowDates).toHaveTextContent('案件 115000153（13:00–17:00）');
+
+  const conflictGroup = within(list).getByRole('region', { name: '有日期衝突' });
+  expect(conflictGroup).toHaveTextContent('已成立鎖定阻擋');
+  const redDates = within(conflictGroup).getByRole('region', { name: '紅色衝突日期' });
+  expect(redDates).toHaveTextContent('已成立案件鎖定');
+  expect(redDates).toHaveTextContent('案件 115000206');
+});

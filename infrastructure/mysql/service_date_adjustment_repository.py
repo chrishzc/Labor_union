@@ -921,6 +921,10 @@ def _write_confirmed(cursor, preview, actor):
         [(confirmed_id, ordinal, day.service_date, day.staff_id, day.hours_override)
          for ordinal, day in enumerate(change.days, start=1)],
     )
+    from infrastructure.mysql.service_date_confirmation_repository import sync_negotiation_order_service_date_bounds
+    sync_negotiation_order_service_date_bounds(
+        cursor, facts.case_no, tuple(day.service_date for day in change.days),
+    )
     return next_version
 
 

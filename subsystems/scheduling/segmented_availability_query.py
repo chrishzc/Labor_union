@@ -302,6 +302,31 @@ def _search_availability(
             }, row, interval)
             if include_occupancy_periods and interval is not None:
                 add_period(row["staff_id"], day.isoformat(), reason, *map(_format_shift_time, interval))
+        if row.get("case_no") != case_no and row.get("service_hours_override") is None:
+            service_date = _as_optional_date(row["work_date"], "work_date")
+            if planned_start <= service_date <= planned_end:
+                fact = StaffOccupancyFact(
+                    int(row["staff_id"]),
+                    service_date,
+                    str(row.get("case_no") or "legacy_schedule"),
+                    row.get("service_time"),
+                    source_confirmed=bool(row.get("source_confirmed")),
+                )
+                if shift_occupancy_conflict(service_date, wanted_time, fact, block_unknown_shift=True) is None:
+                    interval = fact.service_time.service_interval(service_date) if fact.service_time else None
+                    record({
+                        "assignment_id": row["assignment_id"],
+                        "staff_id": row["staff_id"],
+                        "work_date": service_date.isoformat(),
+                        "reason_code": "same_day_other_shift",
+                    }, row, interval)
+                    if include_occupancy_periods and interval is not None:
+                        add_period(
+                            row["staff_id"],
+                            service_date.isoformat(),
+                            "same_day_other_shift",
+                            *map(_format_shift_time, interval),
+                        )
     for row in loaded_facts["legacy_schedule_rows"]:
         if row.get("case_no") == case_no:
             continue
@@ -351,19 +376,32 @@ def _search_availability(
                 add_period(fact.staff_id, day.isoformat(), "historical_reservation", first.isoformat(), last.isoformat())
 
     active_lock_days = []
-    for row in loaded_facts["active_lock_rows"] if include_waiting_deposit_locks else ():
+    for row in loaded_facts["active_lock_rows"]:
         if row.get("case_no") == case_no or not row["active_marker"]:
             continue
-        for day, interval, _ in _matching_shifts(row, "lock_date", wanted_time, planned_start, planned_end):
-            active_lock_days.append({"staff_id": row["staff_id"], "lock_date": day.isoformat(), "active_marker": row["active_marker"]})
-            evidence.setdefault((int(row["staff_id"]), day.isoformat(), "active_lock"), []).append({
-                "case_no": row.get("case_no"),
-                "actual_start_date": _as_optional_date(row["actual_start_date"], "actual_start_date").isoformat() if row.get("actual_start_date") else None,
-                "service_start_at": interval[0].isoformat() if interval else None,
-                "service_end_at": interval[1].isoformat() if interval else None,
-            })
-            if include_occupancy_periods and interval is not None:
-                add_period(row["staff_id"], day.isoformat(), "active_lock", *map(_format_shift_time, interval))
+        is_established = row.get("order_status") in {"訂單成立", "服務中"}
+        if not include_waiting_deposit_locks and not is_established:
+            continue
+        for day, interval, conflict in _matching_shifts(row, "lock_date", wanted_time, planned_start, planned_end):
+            if is_established:
+                reason = "established_order_lock" if conflict is ShiftOccupancyConflict.BLOCKING else "requires_review"
+                record({
+                    "staff_id": row["staff_id"],
+                    "work_date": day.isoformat(),
+                    "reason_code": reason,
+                }, row, interval)
+                if include_occupancy_periods and interval is not None:
+                    add_period(row["staff_id"], day.isoformat(), reason, *map(_format_shift_time, interval))
+            else:
+                active_lock_days.append({"staff_id": row["staff_id"], "lock_date": day.isoformat(), "active_marker": row["active_marker"]})
+                evidence.setdefault((int(row["staff_id"]), day.isoformat(), "active_lock"), []).append({
+                    "case_no": row.get("case_no"),
+                    "actual_start_date": _as_optional_date(row["actual_start_date"], "actual_start_date").isoformat() if row.get("actual_start_date") else None,
+                    "service_start_at": interval[0].isoformat() if interval else None,
+                    "service_end_at": interval[1].isoformat() if interval else None,
+                })
+                if include_occupancy_periods and interval is not None:
+                    add_period(row["staff_id"], day.isoformat(), "active_lock", *map(_format_shift_time, interval))
     active_lock_days.extend(
         _active_waiting_buffer_days(
             loaded_facts["waiting_buffer_rows"], planned_start, planned_end
@@ -385,13 +423,28 @@ def _search_availability(
         for row in loaded_facts.get(rows_key, ()):
             if row["case_no"] == case_no:
                 continue
-            first = _as_optional_date(row["assigned_start_date"], "assigned_start_date")
-            last = _as_optional_date(row["assigned_end_date"], "assigned_end_date")
+            raw_confirmed = row.get("confirmed_service_dates") or ()
+            confirmed_days = {
+                _as_optional_date(
+                    item["service_date"] if isinstance(item, dict) else item,
+                    "confirmed_service_date",
+                )
+                for item in raw_confirmed
+            }
+            if reason == "candidate_contact_active" and confirmed_days:
+                first, last = min(confirmed_days), max(confirmed_days)
+            else:
+                first = _as_optional_date(row["assigned_start_date"], "assigned_start_date")
+                last = _as_optional_date(row["assigned_end_date"], "assigned_end_date")
             start, end = max(first, planned_start), min(last, planned_end)
+            if start > end:
+                continue
             terms = row.get("service_time")
             staff_id = int(row["staff_id"])
             for offset in range((end - start).days + 1):
                 day = start + timedelta(days=offset)
+                if confirmed_days and day not in confirmed_days:
+                    continue
                 key = (staff_id, row["case_no"], day.isoformat())
                 if key in represented_negotiations:
                     continue

@@ -44,6 +44,9 @@ class ProvisionalRegistrationReceipt:
     replayed: bool
     worker_wakeup_required: bool
     case_no: str | None = None
+    reused_existing_client: bool = False
+    existing_client_line_user_id: str | None = None
+    questionnaire_conflict: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ import { calendarServicePeriod } from '../../../line/static/service-date-calenda
 
 const reasonLabels: Record<string, string> = {
   active_lock: '其他案件等待訂金保留，僅提醒',
+  established_order_lock: '已成立案件檔期鎖定（尚未轉正式排班），不可重複推薦',
   assignment: '已有正式排班',
   schedule: '已有服務排程',
   staff_unavailability: '月嫂不可服務',
@@ -15,6 +16,7 @@ const reasonLabels: Record<string, string> = {
   legacy_schedule: '舊制排班（缺每日時段）',
   recommended_pending_deposit: '已推薦未付訂金',
   candidate_contact_active: '他案候選聯繫中',
+  same_day_other_shift: '同日他案排班（請確認轉場通勤時間）',
   buffer: '七天緩衝期重疊，僅提醒',
 };
 
@@ -52,7 +54,7 @@ function conflictDatesByReason(conflicts: MatchingAvailability['conflicts'], opt
     datesByReason.set(reason_code, dates);
   }
   const occupiedDates = new Set(conflicts.filter(item =>
-    item.reason_code === 'assignment' || item.reason_code === 'schedule' || item.reason_code === 'staff_unavailability' || item.reason_code === 'legacy_schedule',
+    item.reason_code === 'assignment' || item.reason_code === 'schedule' || item.reason_code === 'staff_unavailability' || item.reason_code === 'legacy_schedule' || item.reason_code === 'established_order_lock',
   ).map(item => item.work_date));
   const uncovered = confirmedUncoveredDates(option, conflicts).filter(date => !occupiedDates.has(date));
   if (uncovered.length) {
@@ -98,7 +100,7 @@ export function CandidateAvailabilityNotice({ availability, staffId, showAdvisor
     </p>}
     {showAdvisories && datesByReason.has('active_lock') && <p className="order-case-review-note" role="status">{reasonLabels.active_lock}。</p>}
     {showAdvisories && datesByReason.has('buffer') && <p role="status">{reasonLabels.buffer}</p>}
-    {showAdvisories && (['recommended_pending_deposit', 'candidate_contact_active'] as const)
+    {showAdvisories && (['recommended_pending_deposit', 'candidate_contact_active', 'same_day_other_shift'] as const)
       .filter(reason => datesByReason.has(reason))
       .map(reason => <p className="candidate-date-advisory" key={reason} role="status">{reasonLabels[reason]}，僅提醒。</p>)}
     {datesByReason.has('historical_reservation') && <p role="status">{reasonLabels.historical_reservation}</p>}
@@ -118,6 +120,8 @@ const groupLabels: Record<string, string> = {
   schedule: '既有排班',
   staff_unavailability: '月嫂請假／不可服務',
   active_lock: '待收訂金鎖定',
+  established_order_lock: '已成立案件鎖定',
+  same_day_other_shift: '同日他案排班（請確認轉場通勤時間）',
   buffer: '緩衝期',
 };
 
@@ -125,13 +129,14 @@ export function CandidateConflictDateGroups({ option, conflicts }: {
   option: MatchingCandidateOption;
   conflicts: MatchingAvailability['conflicts'];
 }) {
-  type ConflictGroup = { reason: string; caseNo: string | null; dates: Set<string>; assignmentRanges: Set<string> };
+  type ConflictGroup = { reason: string; caseNo: string | null; dates: Set<string>; assignmentRanges: Set<string>; shiftPeriods: Set<string> };
   const groups = new Map<string, ConflictGroup>();
-  const add = (reason: string, caseNo: string | null, date: string, assignmentRange: string | null = null) => {
+  const add = (reason: string, caseNo: string | null, date: string, assignmentRange: string | null = null, shiftPeriod: string | null = null) => {
     const key = JSON.stringify([reason, caseNo]);
-    const group = groups.get(key) ?? { reason, caseNo, dates: new Set<string>(), assignmentRanges: new Set<string>() };
+    const group = groups.get(key) ?? { reason, caseNo, dates: new Set<string>(), assignmentRanges: new Set<string>(), shiftPeriods: new Set<string>() };
     group.dates.add(date);
     if (assignmentRange) group.assignmentRanges.add(assignmentRange);
+    if (shiftPeriod) group.shiftPeriods.add(shiftPeriod);
     groups.set(key, group);
   };
   const unverifiedDates = new Set(conflicts.filter(conflict =>
@@ -143,7 +148,10 @@ export function CandidateConflictDateGroups({ option, conflicts }: {
   for (const conflict of conflicts) {
     if (conflict.reason_code === 'coverage_gap' &&
         (unverifiedDates.has(conflict.work_date) || explainedDates.has(conflict.work_date))) continue;
-    add(conflict.reason_code, conflict.case_no ?? null, conflict.work_date, candidateAssignmentDateRange(conflict));
+    const shiftPeriod = conflict.reason_code === 'same_day_other_shift'
+      ? calendarServicePeriod(conflict.service_start_at, conflict.service_end_at)?.summary ?? null
+      : null;
+    add(conflict.reason_code, conflict.case_no ?? null, conflict.work_date, candidateAssignmentDateRange(conflict), shiftPeriod);
   }
   for (const date of confirmedUncoveredDates(option, conflicts)) {
     if (!explainedDates.has(date)) add('coverage_gap', null, date);
@@ -161,14 +169,15 @@ export function CandidateConflictDateGroups({ option, conflicts }: {
     if (!entries.length) return null;
     return <section className={`candidate-conflict-dates ${status}`} aria-label={label} key={status}>
       <h4>{label}</h4>
-      <ul>{entries.map(({ reason, caseNo, dates, assignmentRanges }) => {
+      <ul>{entries.map(({ reason, caseNo, dates, assignmentRanges, shiftPeriods }) => {
         const sorted = [...dates].sort();
         const caseStatus = reason === 'recommended_pending_deposit' || reason === 'candidate_contact_active'
           ? '洽談中・尚未正式排班' : null;
+        const meta = [...assignmentRanges, ...shiftPeriods].sort();
         return <li key={JSON.stringify([reason, caseNo])}>
           <span className="candidate-conflict-pill">{groupLabels[reason] ?? reasonLabels[reason] ?? '檔期待核對'}</span>{' '}
           <strong>{compressDateRanges(sorted).join('、')}</strong>（共 {sorted.length} 天）
-          {caseNo && <span>案件 {caseNo}{assignmentRanges.size ? `（${[...assignmentRanges].sort().join('、')}）` : ''}</span>}
+          {caseNo && <span>案件 {caseNo}{meta.length ? `（${meta.join('、')}）` : ''}</span>}
           {caseStatus && <small>{caseStatus}</small>}
           <details>
             <summary>展開逐日日期（{sorted.length} 天）</summary>

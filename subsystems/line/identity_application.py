@@ -227,6 +227,7 @@ class LineIdentityApplication:
                     line_user_id,
                     self._now(),
                 )
+            _reject_non_citizen_if_existing_formal_case(unit_of_work, candidate, line_user_id)
             binding = unit_of_work.identities.get(
                 line_user_id,
                 LineBindingSubjectType.CUSTOMER,
@@ -267,6 +268,7 @@ class LineIdentityApplication:
                     line_user_id,
                     self._now(),
                 )
+            _reject_non_citizen_if_existing_formal_case(unit_of_work, candidate, line_user_id)
             binding = unit_of_work.identities.get(
                 line_user_id,
                 LineBindingSubjectType.CUSTOMER,
@@ -285,6 +287,7 @@ class LineIdentityApplication:
             # A verified direct LIFF submission can precede any webhook/open-flow.
             # Persist the existing platform observation in this same intake UoW
             # so later human approval can establish the role binding atomically.
+            _reject_non_citizen_if_existing_formal_case(unit_of_work, candidate, line_user_id)
             unit_of_work.platform_users.ensure_verified_user(line_user_id)
             outcome = unit_of_work.provisional_registrations.apply(candidate)
             if isinstance(outcome, ProvisionalRegistrationConflict):
@@ -377,17 +380,44 @@ class LineIdentityApplication:
         registration_id = application.registration_id
         line_user_id = LineUserId(application.candidate.line_user_id)
         binding = unit_of_work.identities.get(line_user_id, LineBindingSubjectType.CUSTOMER)
-        if binding and binding.status is LineIdentityBindingStatus.BOUND and (
-            application.client_id is None or binding.subject_reference != str(application.client_id)
+        if (
+            binding
+            and binding.status is LineIdentityBindingStatus.BOUND
+            and application.client_id is not None
+            and binding.subject_reference != str(application.client_id)
         ):
             raise LineIdentityConflictError("registration_customer_binding_changed")
         outcome = unit_of_work.provisional_registrations.approve(registration_id, expected_version, actor, snapshot=application)
-        customer = LineIdentityCandidate(LineBindingSubjectType.CUSTOMER, str(outcome.client_id),
-                                         line_user_id if binding and binding.status is LineIdentityBindingStatus.BOUND else None)
+        if (
+            binding
+            and binding.status is LineIdentityBindingStatus.BOUND
+            and binding.subject_reference != str(outcome.client_id)
+        ):
+            raise LineIdentityConflictError("registration_customer_binding_changed")
+        reused = bool(getattr(outcome, "reused_existing_client", False))
+        existing_owner_uid = getattr(outcome, "existing_client_line_user_id", None)
+        currently_bound = (
+            line_user_id
+            if binding
+            and binding.status is LineIdentityBindingStatus.BOUND
+            and (not reused or existing_owner_uid == line_user_id.value)
+            else None
+        )
+        expected_owner_line_user_id = (
+            (LineUserId(existing_owner_uid) if existing_owner_uid else None)
+            if reused
+            else (line_user_id if not outcome.replayed else None)
+        )
+        customer = LineIdentityCandidate(
+            LineBindingSubjectType.CUSTOMER,
+            str(outcome.client_id),
+            currently_bound,
+            case_no=outcome.case_no,
+        )
         preview = _customer_preview(unit_of_work, line_user_id, customer)
         result = self._apply_customer_candidate(
             unit_of_work, preview,
-            correlation_id, owner_projection_line_user_id=(line_user_id if not outcome.replayed else None),
+            correlation_id, owner_projection_line_user_id=expected_owner_line_user_id,
         )
         if result.status not in {LineIdentityApplyStatus.BOUND, LineIdentityApplyStatus.EXISTING}:
             raise LineIdentityConflictError("registration_customer_binding_changed")
@@ -640,7 +670,37 @@ class LineIdentityApplication:
             preview.line_user_id,
             owner_projection_line_user_id or candidate.currently_bound_line_user_id,
         )
+        management = getattr(unit_of_work, "identity_management", None)
+        if hasattr(management, "backfill_unbound_questionnaire_for_customer"):
+            try:
+                target_client_id = int(candidate.subject_reference)
+            except (TypeError, ValueError):
+                target_client_id = None
+            if target_client_id is not None and target_client_id > 0:
+                management.backfill_unbound_questionnaire_for_customer(
+                    target_client_id=target_client_id,
+                    target_case_no=candidate.case_no,
+                    line_user_id=preview.line_user_id.value,
+                )
         return _bind_result(unit_of_work, preview.line_user_id, candidate, correlation_id)
+
+
+def _reject_non_citizen_if_existing_formal_case(unit_of_work, candidate, line_user_id: LineUserId) -> None:
+    if getattr(candidate, "registration_kind", "subsidy") != "non_citizen":
+        return
+    provisional_repo = getattr(unit_of_work, "provisional_registrations", None)
+    finder = getattr(provisional_repo, "find_existing_formal_client", None)
+    if finder is None:
+        return
+    existing = finder(
+        name=candidate.client_payload.get("name"),
+        phone=candidate.client_payload.get("phone"),
+        line_user_id=line_user_id.value,
+    )
+    if existing is not None and str(existing.get("identity_status") or "").strip() != "非市民":
+        raise LineIdentityConflictError(
+            f"此人已有市府匯入案件 {existing['case_no']}，請勿以非市民身分重複申請。"
+        )
 
 
 def _registration_preview_fingerprint(

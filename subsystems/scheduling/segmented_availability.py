@@ -134,9 +134,12 @@ def _extract_blocked_days(
         if reason_code not in {
             "assignment", "schedule", "legacy_schedule", "staff_unavailability", "buffer", "historical_reservation",
             "requires_review", "recommended_pending_deposit", "candidate_contact_active",
+            "established_order_lock", "same_day_other_shift",
         }:
             raise ValueError("assignment_schedule_days.reason_code is invalid")
-        if reason_code in NEGOTIATION_ADVISORY_REASONS or reason_code in {"buffer", "historical_reservation"}:
+        if reason_code in NEGOTIATION_ADVISORY_REASONS or reason_code in {
+            "buffer", "historical_reservation", "same_day_other_shift",
+        }:
             requires_review.append((staff_id_int, work_date, reason_code))
             continue
 

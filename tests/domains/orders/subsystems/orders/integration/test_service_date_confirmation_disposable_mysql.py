@@ -262,3 +262,46 @@ def test_unrestarted_historical_query_refresh_is_zero_write() -> None:
         assert before["restart_receipts"] == ()
     finally:
         connection.close()
+
+
+def test_negotiation_confirmation_syncs_order_start_and_end_without_bumping_version() -> None:
+    database = f"{DATABASE}_negotiation_sync"
+    bootstrap(_arguments(database))
+    connection = _connect(database)
+    case_no = "115000215"
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET start_date='2026-12-30', end_date='2027-01-15', service_days=10 WHERE case_no=%s",
+                (case_no,),
+            )
+        connection.commit()
+        workflow = _workflow(connection)
+        facts = workflow.query(case_no)
+        dates = (
+            date(2026, 12, 30), date(2026, 12, 31), date(2027, 1, 2), date(2027, 1, 3), date(2027, 1, 4),
+            date(2027, 1, 5), date(2027, 1, 6), date(2027, 1, 7), date(2027, 1, 8), date(2027, 1, 9),
+        )
+        preview = workflow.preview(case_no, dates)
+        receipt = workflow.apply(
+            case_no, dates,
+            expected_order_version=facts.order_version,
+            expected_scheduling_version=facts.scheduling_version,
+            preview_fingerprint=preview.candidate.fingerprint.value,
+            actor="admin",
+            reason="shorten negotiation period",
+            idempotency_key="115000215-sync",
+        )
+        assert receipt.order_version == facts.order_version
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT start_date, end_date, lifecycle_version FROM orders WHERE case_no=%s",
+                (case_no,),
+            )
+            order_row = cursor.fetchone()
+        assert order_row["start_date"] == date(2026, 12, 30)
+        assert order_row["end_date"] == date(2027, 1, 9)
+        assert int(order_row["lifecycle_version"]) == facts.order_version
+    finally:
+        connection.close()

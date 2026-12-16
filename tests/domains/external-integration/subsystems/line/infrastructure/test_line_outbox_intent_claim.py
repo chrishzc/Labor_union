@@ -181,3 +181,229 @@ def test_reserved_attempt_completion_uses_exact_lease_and_does_not_count_twice()
     cursor.rowcount = 0
     with pytest.raises(RuntimeError, match="line_outbox_lease_lost"):
         repository.complete(CompleteLineOutboxCommand(item, NOW))
+
+
+def test_menu_append_supersedes_older_pending_intents_for_same_user() -> None:
+    from shared_kernel.ports import OutboxIntent
+    from subsystems.line.rich_menu_binding import LineRichMenuBindingWorker
+
+    class AppendCursor(RecordingCursor):
+        def __init__(self):
+            super().__init__()
+            self.lastrowid = 0
+
+        def execute(self, statement, parameters=None):
+            super().execute(statement, parameters)
+            if statement.startswith("INSERT INTO line_domain_outbox"):
+                self.lastrowid = 46
+
+        def fetchone(self):
+            return {"line_user_id": "U-216"}
+
+    connection = RecordingConnection()
+    cursor = connection.cursor_instance = AppendCursor()
+    repository = MySqlLineOutboxWriter(connection)
+    inserted_id = repository.append(
+        OutboxIntent(
+            "line_identity",
+            "U-216",
+            "line.rich_menu.bind",
+            "{}",
+            "rich-menu-bind:U-216:customer:2",
+        )
+    )
+    assert inserted_id == 46
+    supersede_sql, supersede_params = cursor.calls[-1]
+    assert "rich_menu_binding_superseded" in supersede_sql
+    assert supersede_params == ("U-216", "line.rich_menu.bind", 46)
+    worker = LineRichMenuBindingWorker(lambda: None, None, "w1", lambda: NOW)
+    assert worker._batch_size == 10
+
+
+def test_stale_pending_menu_sync_is_flagged_and_resync_menu_unlocks_retry() -> None:
+    from types import SimpleNamespace
+    from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingSnapshot, LineIdentityBindingStatus
+    from infrastructure.mysql.line_identity_management_repository import _binding_view
+    from shared_kernel.identities import ActorContext, ExpectedVersion, IdempotencyKey
+    from subsystems.line.identity_management_application import LineIdentityManagementApplication
+    from subsystems.line.identity_management_contracts import LineIdentityBindingActionCommand
+    from subsystems.line.outbox_contracts import LineRichMenuSyncStatus
+
+    fresh_row = {
+        "line_user_id": "U-216",
+        "binding_status": "bound",
+        "aggregate_version": 2,
+        "subject_type": "customer",
+        "subject_reference": "289",
+        "subject_name": "王小美",
+        "updated_at_utc": NOW,
+        "menu_status": "pending",
+        "menu_error_code": None,
+        "menu_created_at_utc": NOW - timedelta(minutes=2),
+        "menu_verified": 0,
+    }
+    stale_row = {**fresh_row, "menu_created_at_utc": NOW - timedelta(minutes=3, seconds=1)}
+    assert _binding_view(fresh_row, now_utc=NOW).rich_menu_sync_stale is False
+    stale_view = _binding_view(stale_row, now_utc=NOW)
+    assert stale_view.rich_menu_sync_status is LineRichMenuSyncStatus.PENDING
+    assert stale_view.rich_menu_sync_stale is True
+
+    appended_outbox = []
+    appended_audit = []
+    bound_snapshot = LineIdentityBindingSnapshot(
+        LineUserId("U-216"),
+        LineIdentityBindingStatus.BOUND,
+        ExpectedVersion(2),
+        LineBindingSubjectType.CUSTOMER,
+        "289",
+    )
+    current_view = stale_view
+
+    class _Uow:
+        def __init__(self):
+            self.outbox = SimpleNamespace(
+                lock_menu_user=lambda _uid: None,
+                menu_reset_pending=lambda _uid: False,
+                append=lambda intent: appended_outbox.append(intent),
+            )
+            self.identity_management = SimpleNamespace(detail=lambda _uid, _st=None: current_view)
+            self.receipts = SimpleNamespace(get=lambda _key: None, append=lambda *_a: None)
+            self.identities = SimpleNamespace(list_by_user=lambda _uid: (bound_snapshot,))
+            self.audit = SimpleNamespace(append=lambda event: appended_audit.append(event))
+
+        def commit(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    app = LineIdentityManagementApplication(lambda: _Uow(), lambda: NOW)
+    app.resync_menu(
+        LineIdentityBindingActionCommand(
+            LineUserId("U-216"),
+            LineBindingSubjectType.CUSTOMER,
+            ExpectedVersion(2),
+            ActorContext("admin:1", ("line.identity.binding.manage",)),
+            IdempotencyKey("retry-stale-46"),
+        )
+    )
+    assert len(appended_outbox) == 1
+    assert appended_outbox[0].intent_type == "line.rich_menu.bind"
+    assert any(a.action == "line.identity.menu.resync_requested" for a in appended_audit)
+
+
+def test_apply_replacement_manual_complete_retirement_and_sweep_trigger_wakeup(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.dependencies.admin_auth import (
+        require_admin,
+        require_line_identity_binding_manager,
+        require_line_identity_binding_override,
+    )
+    from api.dependencies import registration_runtime
+    from api.routes import line_identity_management, staff_retirement
+    from subsystems.access.authentication_session import AdminPrincipal
+
+    wakes: list[str] = []
+    monkeypatch.setattr(line_identity_management, "publish_line_wakeup_best_effort", lambda: wakes.append("mgmt"))
+
+    replacement_view = {
+        "line_user_id": "U-216",
+        "status": "bound",
+        "version": 3,
+        "subject_type": "customer",
+        "subject_reference": "289",
+        "subject_name": "王小美",
+        "rich_menu_sync_status": "pending",
+        "rich_menu_sync_stale": False,
+    }
+    revocation_view = {
+        "request_id": 11,
+        "line_user_id": "U-216",
+        "subject_type": "customer",
+        "subject_reference": "289",
+        "status": "manual_completed",
+        "pending_binding_version": 4,
+        "publication_id": 1,
+        "provider_menu_id": "richmenu-default",
+        "requested_by_actor_id": "admin:1",
+        "reason": "manual",
+        "attempt_count": 1,
+    }
+    fake_mgmt = SimpleNamespace(
+        replace_subject=lambda _cmd: SimpleNamespace(**replacement_view, questionnaire_backfill_warning=None),
+        finalize=lambda *_a, **_k: revocation_view,
+    )
+    monkeypatch.setattr(line_identity_management, "_application", lambda: fake_mgmt)
+
+    app = FastAPI()
+    app.include_router(line_identity_management.router)
+    app.include_router(staff_retirement.router)
+    admin = AdminPrincipal(1, "admin", "Admin", "system_admin")
+    app.dependency_overrides[require_admin] = lambda: admin
+    app.dependency_overrides[require_line_identity_binding_manager] = lambda: admin
+    app.dependency_overrides[require_line_identity_binding_override] = lambda: admin
+    fake_retirement_app = SimpleNamespace(
+        workflow=SimpleNamespace(
+            apply=lambda _req: SimpleNamespace(
+                staff_id=8,
+                state=SimpleNamespace(value="retired"),
+                version=2,
+                preview_fingerprint=SimpleNamespace(value="f" * 64),
+                idempotency_key=SimpleNamespace(value="idem-retire"),
+            )
+        )
+    )
+    from api.dependencies.staff_retirement import get_staff_retirement_application
+    app.dependency_overrides[get_staff_retirement_application] = lambda: fake_retirement_app
+    monkeypatch.setattr("api.dependencies.line_runtime.publish_line_wakeup_best_effort", lambda: wakes.append("retire"))
+
+    with TestClient(app) as client:
+        res_replace = client.post(
+            "/api/v1/line/identity-bindings/U-216/replacement/apply",
+            json={
+                "expected_version": 2,
+                "target_subject_reference": "289",
+                "reason": "rebind to formal citizen",
+                "idempotency_key": "idem-replace-46",
+                "correlation_id": "corr-replace-46",
+            },
+        )
+        assert res_replace.status_code == 200
+
+        res_manual = client.post(
+            "/api/v1/line/identity-bindings/revocations/11/manual-complete",
+            json={"reason": "manual complete"},
+        )
+        assert res_manual.status_code == 200
+
+        res_retire = client.post(
+            "/api/v1/staff/8/retirement/apply",
+            headers={"Idempotency-Key": "idem-retire", "X-Correlation-ID": "corr-retire"},
+            json={
+                "effective_at": "2026-12-16T08:00:00Z",
+                "reason_code": "retired",
+                "expected_version": 1,
+                "preview_fingerprint": "f" * 64,
+            },
+        )
+        assert res_retire.status_code == 200
+
+    assert wakes == ["mgmt", "mgmt", "retire"]
+
+    # Startup/periodic maintenance helper sees due pending row (like outbox id=46).
+    monkeypatch.setattr(
+        "infrastructure.mysql.mysql_adapter.get_connection",
+        lambda: RecordingConnection(),
+    )
+    conn_cursor = RecordingCursor()
+    monkeypatch.setattr(conn_cursor, "fetchone", lambda: {"1": 1})
+    conn = RecordingConnection()
+    conn.cursor_instance = conn_cursor
+    conn.close = lambda: None
+    monkeypatch.setattr("infrastructure.mysql.mysql_adapter.get_connection", lambda: conn)
+    assert registration_runtime.has_due_menu_outbox_work() is True

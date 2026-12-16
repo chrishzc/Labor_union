@@ -12,6 +12,7 @@ RICH_MENU_BINDING_INTENT = "line.rich_menu.bind"
 IDENTITY_MENU_RESET_INTENT = "line.identity.revocation.menu_reset"
 RICH_MENU_BINDING_MAX_ATTEMPTS = 5
 RICH_MENU_BINDING_WINDOW = timedelta(minutes=10)
+RICH_MENU_SYNC_STALE_AFTER = timedelta(minutes=3)
 RICH_MENU_BINDING_VERIFIED = "line.rich_menu.binding.verified"
 
 
