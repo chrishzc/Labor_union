@@ -352,3 +352,31 @@ def test_unknown_historical_candidate_time_is_not_fabricated():
     result = search_segmented_caregiver_availability("CASE-68", 1, [{"staff_id": 7}], "2026-08-01", Facts())
     conflict, = result["conflicts"]
     assert conflict["service_start_at"] is None and conflict["service_end_at"] is None
+
+
+def test_synthetic_shortening_distinguishes_saved_service_days_from_matching_order_range():
+    original_start, original_end, latest_end = "2026-12-30", "2027-01-15", "2027-01-08"
+
+    class Facts(_Facts):
+        def __init__(self, end):
+            self.end = end
+
+        def load_case_facts(self, case_no):
+            facts = super().load_case_facts(case_no)
+            facts["order"].update(start_date=original_start, end_date=self.end, service_days=10)
+            facts["confirmed_service_dates"] = [
+                {"service_date": (date(2026, 12, 30) + timedelta(days=i)).isoformat()}
+                for i in range(10)
+            ]
+            return facts
+
+    saved_days_only = search_candidate_inquiry_availability(
+        "CASE-68", [], "2026-12-16", Facts(original_end))
+    assert saved_days_only["planned_start_date"] == original_start
+    assert saved_days_only["planned_end_date"] == original_end
+    assert saved_days_only["candidate_options"][0]["selected_segment_end"] == original_end
+
+    updated_order = search_candidate_inquiry_availability(
+        "CASE-68", [], "2026-12-16", Facts(latest_end))
+    assert updated_order["planned_end_date"] == latest_end
+    assert updated_order["candidate_options"][0]["selected_segment_end"] == latest_end
