@@ -6,9 +6,12 @@ from pathlib import Path
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+from types import SimpleNamespace
 from time import monotonic, sleep
 
 import pytest
@@ -42,6 +45,8 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "APP_ENV=production\n" in env
     assert "ENABLE_ADMIN_AUTH=true\n" in env
     assert "DB_HOST=127.0.0.1\n" in env
+    assert "UNION_RUNTIME_FAILURE_LOG_DIR=/var/lib/union/logs/runtime-failures\n" in env
+    assert stat.S_IMODE((target / "var/lib/union/logs/runtime-failures").stat().st_mode) == 0o750
     assert stat.S_IMODE((root / "union.env").stat().st_mode) == 0o600
     assert stat.S_IMODE((root / "secrets").stat().st_mode) == 0o700
     names = sorted((root / "secrets").iterdir())
@@ -492,3 +497,234 @@ def test_review_ingress_only_lists_registration_router_endpoints():
     assert preview.count("service: http://127.0.0.1:8080") == len(paths)
     assert preview.endswith("  - service: http_status:404\n")
     assert "(/.*)" not in preview and "127.0.0.1:8000" not in preview
+
+
+def test_native_assets_are_lf_in_windows_style_checkout_and_git_archive(tmp_path):
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", "deploy/linux"], cwd=ROOT,
+    ).decode().rstrip("\0").split("\0")
+    required = ("deploy/linux/bin/", "deploy/linux/systemd/", "deploy/linux/configs/")
+    assert all(any(name.startswith(prefix) for name in tracked) for prefix in required)
+    for name in tracked:
+        assert b"\r" not in (ROOT / name).read_bytes(), name
+    attrs = subprocess.check_output(
+        ["git", "check-attr", "-z", "text", "eol", "--", *tracked], cwd=ROOT,
+    ).decode().rstrip("\0").split("\0")
+    assert attrs == [part for path in tracked for part in (path, "text", "set", path, "eol", "lf")]
+
+    # Exercise checkout conversion regardless of the CI host's Git defaults.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(
+        ["git", "-c", "core.autocrlf=true", "checkout-index", f"--prefix={checkout.as_posix()}/", "--", *tracked],
+        cwd=ROOT, check=True,
+    )
+    archived = subprocess.check_output(
+        ["git", "-c", "core.autocrlf=true", "archive", "HEAD", "deploy/linux"], cwd=ROOT,
+    )
+    with tarfile.open(fileobj=BytesIO(archived)) as bundle:
+        for name in tracked:
+            with bundle.extractfile(name) as stream:
+                assert b"\r" not in stream.read(), name
+            assert b"\r" not in (checkout / name).read_bytes(), name
+
+
+@pytest.mark.parametrize("bad_path", [
+    "bin/union-runtime", "bin/union-backup", "systemd/union-app.service",
+    "configs/redis-main.conf", "configs/99-union-mysql.cnf", "configs/redis-registration-users.acl.tmpl",
+])
+def test_prepare_rejects_damaged_native_assets_before_writes(tmp_path, bad_path):
+    source = tmp_path / "input"
+    shutil.copytree(LINUX, source, ignore=shutil.ignore_patterns("__pycache__"))
+    asset = source / bad_path
+    asset.write_bytes(asset.read_bytes().replace(b"\n", b"\r\n"))
+    target = tmp_path / "prefix"
+    target.mkdir()
+    result = subprocess.run(
+        ["bash", str(source / "install.sh"), "--prepare-only", "--root", str(target)],
+        check=False, capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert f"{bad_path} 含 CR／CRLF" in result.stderr
+    assert not list(target.iterdir())
+
+
+def test_run_keeps_default_timeout_and_honors_per_phase_override(monkeypatch):
+    observed = []
+
+    def run_child(argv, **kwargs):
+        observed.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout="ok")
+
+    monkeypatch.setattr(installer.subprocess, "run", run_child)
+    assert installer.run("ordinary", ["synthetic"], capture=True) == "ok"
+    assert installer.run("slow", ["synthetic"], capture=True, timeout=1800) == "ok"
+    assert observed == [300, 1800]
+
+
+def test_private_mysql_uses_fast_disposable_innodb_settings_only(tmp_path, monkeypatch):
+    import native_restore
+
+    sockets = tmp_path / "schema-check-run"
+    ran = []
+    launched = []
+
+    class FakeProcess:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            launched.append("terminate")
+
+        def wait(self, timeout):
+            assert timeout == 20
+            return 0
+
+    def spawn(command, **kwargs):
+        launched.append(command)
+        (sockets / "mysqld.sock").touch()
+        return FakeProcess()
+
+    original_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda path: str(path) in {"/var/lib/mysql", "/run/mysqld"}
+                        or original_is_dir(path))
+    monkeypatch.setattr(native_restore.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=2, pw_gid=2))
+    monkeypatch.setattr(native_restore.os, "chown", lambda *_: None)
+    monkeypatch.setattr(native_restore.subprocess, "Popen", spawn)
+    monkeypatch.setattr(native_restore.subprocess, "run", lambda *_, **__: SimpleNamespace(
+        returncode=0, stdout="1\tOFF\n",
+    ))
+    with native_restore.temporary_mysql(
+        SimpleNamespace(run=lambda phase, argv, **kw: ran.append((phase, argv, kw))), tmp_path,
+    ) as socket:
+        assert socket == sockets / "mysqld.sock"
+
+    phase, initialize, kwargs = ran[0]
+    assert phase == "initialize private schema verification MySQL"
+    assert kwargs["timeout"] == 1800
+    process_args = launched[0]
+    assert initialize == [*process_args, "--initialize-insecure"]
+    assert process_args[:4] == ["unshare", "--mount", "--propagation", "private"]
+    assert "--skip-networking" in process_args
+    assert "--no-defaults" in process_args
+    assert "--innodb-flush-log-at-trx-commit=2" in process_args
+    assert "--innodb-doublewrite=OFF" in process_args
+    assert launched[-1] == "terminate"
+    native_config = (LINUX / "configs/99-union-mysql.cnf").read_text()
+    assert not re.search(r"innodb[-_]flush[-_]log[-_]at[-_]trx[-_]commit\s*=\s*2", native_config)
+    assert not re.search(r"innodb[-_]doublewrite\s*=\s*OFF", native_config, re.I)
+
+
+@pytest.mark.parametrize("socket", [None, Path("/isolated/mysql.sock")])
+def test_scoped_restore_import_alone_gets_longer_budget_and_revokes_grants(tmp_path, monkeypatch, socket):
+    import native_restore
+
+    seen = []
+
+    def run(phase, argv, **kwargs):
+        seen.append((phase, argv, kwargs))
+        if phase == "scoped MySQL import":
+            assert argv[-2:] == [str(socket or ""), "1800"]
+            assert "process.wait(timeout=wait_budget)" in argv[2]
+            assert argv[2].index("signal.alarm(wait_budget)") < argv[2].index("validate_backup(sql)")
+            assert kwargs["kill_group_on_timeout"] is True
+            assert (tmp_path / "mysql.cnf").is_file()
+            raise installer.InstallBlocked("synthetic import failure")
+        return ""
+
+    monkeypatch.setattr(native_restore, "runtime", lambda _: ("python3", {}))
+    with pytest.raises(installer.InstallBlocked, match="synthetic import failure"):
+        native_restore.import_database(
+            SimpleNamespace(run=run, create_file=installer.create_file),
+            tmp_path, {"DB_PASSWORD": "a" * 43}, tmp_path / "db.zip", tmp_path, staging_socket=socket,
+        )
+    assert [(name, opts.get("timeout")) for name, _, opts in seen] == [
+        ("create new schema and scoped import user", None),
+        ("scoped MySQL import", 1830),
+        ("restrict restored app database grants", None),
+    ]
+    assert "REVOKE ALL PRIVILEGES" in seen[-1][2]["input_text"]
+    assert not (tmp_path / "mysql.cnf").exists()
+
+
+
+def test_scoped_import_stalled_pipe_is_bounded_and_client_reaped(tmp_path, monkeypatch):
+    import native_restore
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "__init__.py").touch()
+    (scripts / "nas_database_maintenance.py").write_text(
+        'def validate_backup(sql): return {"database": "lu_nas_fixture"}\n',
+    )
+    (scripts / "migrate_preserved_database_additive_schema.py").write_text(
+        'def _open_decompressed_dump_stream(sql): return sql.open("rb")\n',
+    )
+    sql = tmp_path / "db.zip"
+    sql.write_bytes(b"x" * (1024 * 1024) + b"\n")
+    pid_file = tmp_path / "mysql.pid"
+    fake = tmp_path / "mysql"
+    fake.write_text(
+        f"#!{sys.executable}\nimport os, time\nfrom pathlib import Path\n"
+        f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(native_restore, "runtime", lambda _: (sys.executable, {}))
+    monkeypatch.setattr(native_restore, "SCOPED_MYSQL_IMPORT_TIMEOUT", 1)
+
+    def run(phase, argv, **kwargs):
+        if phase != "scoped MySQL import":
+            return ""
+        child_env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+        child = subprocess.run(argv, cwd=tmp_path, env=child_env, capture_output=True, timeout=8, check=False)
+        assert child.returncode != 0
+        assert b"scoped MySQL import exceeded its budget" in child.stderr
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        raise installer.InstallBlocked("scope timeout handled")
+
+    with pytest.raises(installer.InstallBlocked, match="scope timeout handled"):
+        native_restore.import_database(
+            SimpleNamespace(run=run, create_file=installer.create_file),
+            tmp_path, {"DB_PASSWORD": "a" * 43}, sql, tmp_path,
+        )
+
+
+
+def test_outer_import_timeout_terminates_worker_and_client(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    worker = """
+import pathlib, subprocess, sys, time
+client = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path(sys.argv[1]).write_text(str(client.pid))
+time.sleep(60)
+"""
+    with pytest.raises(installer.InstallBlocked, match="逾時"):
+        installer.run("scoped MySQL import", [sys.executable, "-c", worker, str(pid_file)],
+                      timeout=1, capture=True, kill_group_on_timeout=True)
+    # A child without a parent may briefly remain a zombie until PID 1 reaps
+    # it; either gone or a zombie means it can no longer access the scope.
+    client_stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
+    deadline = monotonic() + 2
+    while client_stat.exists():
+        try:
+            if client_stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                break
+        except FileNotFoundError:
+            break
+        if monotonic() >= deadline:
+            pytest.fail("mysql client is still running after wrapper timed out")
+        sleep(0.01)
+
+
+@pytest.mark.parametrize("value,restore,allowed", [(None, True, True), (2400, True, True),
+                                                   (1799, True, False), (7201, True, False), (2400, False, False)])
+def test_restore_mysql_timeout_is_bounded_and_restore_only(value, restore, allowed):
+    import native_restore
+
+    args = SimpleNamespace(restore=restore, restore_mysql_timeout_seconds=value)
+    if allowed:
+        native_restore.validate_restore_mode(args)
+    else:
+        with pytest.raises(native_restore.RestoreBlocked):
+            native_restore.validate_restore_mode(args)

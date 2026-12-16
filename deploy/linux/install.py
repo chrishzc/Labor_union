@@ -10,6 +10,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -170,6 +171,8 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
     create_file(root, "etc/union/" + name, contents.encode(), mode)
 
 
+RUNTIME_FAILURE_LOG_DIR = "var/lib/union/logs/runtime-failures"
+
 NATIVE_SECRET_NAMES = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
                        "internal-shared-key", "totp-key", "account-receipt-hmac-key", "reg-backup-redis-pass")
 NATIVE_CONFIG_FILES = (
@@ -191,11 +194,26 @@ def wizard_native_files():
     )
 
 
+def native_text_assets() -> dict[str, bytes]:
+    """Read bootstrap assets before any write and keep their validated bytes."""
+    contents = {}
+    for directory in ("bin", "systemd", "configs"):
+        for source in sorted((HERE / directory).iterdir()):
+            name = f"{directory}/{source.name}"
+            data = source.read_bytes()
+            if b"\r" in data:
+                raise InstallBlocked(f"installer：{name} 含 CR／CRLF；請重新取得 LF 版 Linux 安裝包。")
+            contents[name] = data
+    return contents
+
+
 def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None:
+    assets = native_text_assets()
     for name, mode in (
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
         ("var/lib/union/storage", 0o750), ("var/lib/union/runtime", 0o750),
+        ("var/lib/union/logs", 0o755), (RUNTIME_FAILURE_LOG_DIR, 0o750),
         ("var/lib/union/backups", 0o700), ("var/lib/union/backup-staging", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
     ):
         bound_mkdir(root, name, mode)
@@ -223,6 +241,7 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION": "v1",
         "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY": private["account-receipt-hmac-key"] + "=",
         "CONTROLLED_FILE_STORAGE_ROOT": "/var/lib/union/storage",
+        "UNION_RUNTIME_FAILURE_LOG_DIR": f"/{RUNTIME_FAILURE_LOG_DIR}",
         "ADMIN_ENTRY_TARGET_STATE_PATH": "/var/lib/union/runtime/admin-entry-targets.json",
         "REACT_ADMIN_CURRENT_ARTIFACT_DIR": "/opt/union/current/ui_react/dist",
         "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": "/opt/union/previous/ui_react/dist",
@@ -243,19 +262,20 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "REGISTRATION_REDIS_HOST": "127.0.0.1", "REGISTRATION_REDIS_PORT": "6380",
     }, 0o640)
     for name, destination in NATIVE_CONFIG_FILES:
-        create_file(root, destination, (HERE / "configs" / name).read_bytes(), 0o644)
-    acl_source = HERE / "configs/redis-registration-users.acl.tmpl"
+        create_file(root, destination, assets[f"configs/{name}"], 0o644)
     acl_text = registration_redis.render_acl(
-        acl_source.read_bytes(), private["reg-intake-redis-pass"].encode(), private["reg-admin-redis-pass"].encode(),
+        assets["configs/redis-registration-users.acl.tmpl"], private["reg-intake-redis-pass"].encode(),
+        private["reg-admin-redis-pass"].encode(),
         private["reg-backup-redis-pass"].encode()
     )
     create_file(root, "etc/redis/union-registration-users.acl", acl_text, 0o640)
-    config = (HERE / "configs/redis-registration.conf").read_bytes()
+    config = assets["configs/redis-registration.conf"]
     create_file(root, "etc/redis/redis-registration.conf", config + b"aclfile /etc/redis/union-registration-users.acl\n", 0o644)
-    for source in sorted((HERE / "systemd").iterdir()):
-        create_file(root, "etc/systemd/system/" + source.name, source.read_bytes(), 0o644)
+    for source, data in assets.items():
+        if source.startswith("systemd/"):
+            create_file(root, "etc/systemd/system/" + source.removeprefix("systemd/"), data, 0o644)
     for name in ("unionctl", "union-runtime"):
-        create_file(root, "opt/union/bin/" + name, (HERE / "bin" / name).read_bytes(), 0o755)
+        create_file(root, "opt/union/bin/" + name, assets[f"bin/{name}"], 0o755)
     if external.get("LINE_PUBLIC_BASE_URL"):
         host = urlsplit(external["LINE_PUBLIC_BASE_URL"]).hostname
         assert host
@@ -263,13 +283,31 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         create_file(root, "etc/union/cloudflared.yml.review", review.encode(), 0o640)
 
 
-def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None) -> str:
+def run(phase: str, args, *, cwd=None, env=None, capture=False, input_text=None,
+        timeout=300, kill_group_on_timeout=False) -> str:
     child_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "HOME") if key in os.environ}
     if env is not None:
         child_env.update(env)
+    options = dict(text=True, stdout=subprocess.PIPE if capture else None,
+                   stderr=subprocess.PIPE, cwd=cwd, env=child_env)
     try:
-        proc = subprocess.run(args, input=input_text, text=True, stdout=subprocess.PIPE if capture else None,
-                             stderr=subprocess.PIPE, cwd=cwd, env=child_env, timeout=300, check=False)
+        if kill_group_on_timeout:
+            # The scoped importer spawns a mysql client. An outer timeout
+            # must not leave that client alive after the temporary grant revocation.
+            with subprocess.Popen(args, **options, start_new_session=True,
+                                  stdin=subprocess.PIPE if input_text is not None else None) as worker:
+                try:
+                    stdout, stderr = worker.communicate(input=input_text, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    worker.communicate()
+                    raise
+                proc = subprocess.CompletedProcess(args, worker.returncode, stdout, stderr)
+        else:
+            proc = subprocess.run(args, **options, input=input_text, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise InstallBlocked(phase + "：無法執行或逾時。") from None
     if proc.returncode:
@@ -366,9 +404,29 @@ def set_runtime_ownership() -> None:
     redis = pwd.getpwnam("redis")
     for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
         os.chown(path, app.pw_uid, app.pw_gid)
+    set_failure_log_ownership(Path("/"), app.pw_uid, app.pw_gid)
     for path in ("/var/lib/redis-main", "/var/lib/redis-registration"):
         os.chown(path, redis.pw_uid, redis.pw_gid)
     set_registration_acl_group(Path("/etc/redis/union-registration-users.acl"), redis.pw_gid)
+
+
+def set_failure_log_ownership(root: Path, owner: int, group: int) -> None:
+    bound_mkdir(root, "var/lib/union", 0o755)
+    bound_mkdir(root, "var/lib/union/logs", 0o755)
+    path = local_path(root, RUNTIME_FAILURE_LOG_DIR)
+    try:
+        path.mkdir(mode=0o750, exist_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid not in {os.geteuid(), owner} or info.st_mode & 0o022:
+                raise InstallBlocked("filesystem：執行錯誤日誌目錄權限不符，未啟動服務。")
+            os.fchmod(fd, 0o750)
+            os.fchown(fd, owner, group)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise InstallBlocked("filesystem：無法安全設定執行錯誤日誌目錄，未啟動服務。") from None
 
 
 def set_registration_acl_group(path: Path, group: int) -> None:
@@ -550,6 +608,7 @@ def apply(arguments, values, *, wizard_plan=None) -> None:
         raise InstallBlocked("release：現行正式 gate 需要兩個不同的已簽版本及離線信任公鑰。")
     if arguments.confirm_fresh != "INSTALL union_db":
         raise InstallBlocked("database：明確確認 --confirm-fresh 'INSTALL union_db' 才允許空庫寫入。")
+    native_text_assets()
     first_install_preflight()
     opt = Path("/opt/union")
     bound_mkdir(Path("/"), "opt/union", 0o755)

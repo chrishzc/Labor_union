@@ -12,7 +12,11 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 import pymysql
+from infrastructure.db.controlled_file_repository import MySqlControlledFileWorkflowRepository
+from infrastructure.file.controlled_file_storage import FileSystemControlledFileStorage
+from infrastructure.file.storage_layout import MEDIA_DIRECTORY
 from scripts import nas_database_maintenance as nas
+from subsystems.controlled_files.workflow import ControlledFileWorkflow
 from subsystems.access.totp import _totp_code, totp_step
 
 
@@ -23,6 +27,12 @@ MARKER = "Ubuntu restore sentinel 603"
 ORIGIN = "http://127.0.0.1:8000"
 OFFLINE = sys.argv[1] in {"source-offline", "target-offline"}
 ATTACHMENT = Path("01_案件合約 (orders)/ci-fixture.txt" if OFFLINE else "ci-fixture.txt")
+
+CONTROLLED_FIXTURES = (
+    ("cf_" + "4" * 32, "staff", "staff_profile_photo", "profile.png", "image/png", b"synthetic fixture photo"),
+    ("cf_" + "5" * 32, "contract_signing", "final_signed_contract", "signed.pdf", "application/pdf",
+     b"synthetic fixture contract"),
+)
 
 
 def http(path, payload=None):
@@ -51,6 +61,39 @@ def write_private(path, value):
         f.write(value)
 
 
+def seed_controlled_files(storage_root):
+    storage = FileSystemControlledFileStorage(storage_root)
+    with NativeSocketBackup().connect("union_db") as conn, conn.cursor() as cursor:
+        for file_id, owner, purpose, filename, mime, content in CONTROLLED_FIXTURES:
+            key = f"restore-fixture-{purpose}"
+            staged = storage.put_staged(idempotency_key=key, filename=filename, mime_type=mime, content=content)
+            folder = MEDIA_DIRECTORY if owner == "staff" else ATTACHMENT.parent.as_posix()
+            folder = folder if folder != "." else "contracts"
+            (storage_root / folder).mkdir(exist_ok=True)
+            locator = (Path(folder) / filename).as_posix() if owner == "staff" else staged.staging_id
+            if owner == "staff":
+                storage.finalize_staged(staged.staging_id, expected_sha256=staged.sha256_digest,
+                                        object_reference=locator)
+            values = (owner, "1", key, purpose, folder, filename, mime, len(content), staged.sha256_digest)
+            cursor.execute(
+                "INSERT INTO controlled_file_staging_objects (staging_id,storage_locator,owner_type,subject_reference,"
+                "object_key,purpose,logical_folder,original_filename,content_type,size_bytes,content_sha256,"
+                "staging_state,staging_version,idempotency_key,command_fingerprint,created_by_actor,"
+                "expires_at_utc,applied_at_utc) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'applied',2,%s,%s,'restore-ci',"
+                "UTC_TIMESTAMP(6)+INTERVAL 1 DAY,UTC_TIMESTAMP(6))",
+                (staged.staging_id, staged.staging_id, *values, key, staged.sha256_digest),
+            )
+            cursor.execute(
+                "INSERT INTO controlled_file_objects (opaque_object_id,source_staging_id,owner_type,subject_reference,"
+                "object_key,purpose,logical_folder,filename,content_type,size_bytes,content_sha256,"
+                "storage_locator,version_number,created_by_actor) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1,'restore-ci')",
+                (file_id, cursor.lastrowid, *values, locator),
+            )
+        conn.commit()
+
+
+
 def source():
     enrollment = http("/api/v1/admin/setup", {"username": USER, "password": PASSWORD, "display_name": MARKER})["enrollment"]
     seed = parse_qs(urlsplit(enrollment["provisioning_uri"]).query)["secret"][0]
@@ -71,14 +114,15 @@ def source():
     # Freeze app writers and use the canonical export transport against the
     # source's local MySQL socket, never an imported/off-box data set.
     subprocess.run(["systemctl", "stop", "union-app", "union-worker", "union-reg-intake", "union-reg-verifier"], check=True)
-    mysql = ROOT / "mysql"
-    mysql.mkdir(mode=0o700)
-    nas.reader = lambda _: NativeSocketBackup()
-    sql = nas.backup({"database": "union_db"}, operation_root=mysql)
     copied = ROOT / "storage"
     copied.mkdir(mode=0o700)
     (copied / ATTACHMENT).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(storage / ATTACHMENT, copied / ATTACHMENT)
+    seed_controlled_files(copied)
+    mysql = ROOT / "mysql"
+    mysql.mkdir(mode=0o700)
+    nas.reader = lambda _: NativeSocketBackup()
+    sql = nas.backup({"database": "union_db"}, operation_root=mysql)
     rdb = ROOT / "rdb"
     rdb.mkdir(mode=0o700)
     sock = rdb / "socket"
@@ -146,6 +190,13 @@ def target():
         assert cursor.fetchone() == {"display_name": MARKER}
     file = Path("/var/lib/union/storage") / ATTACHMENT
     assert file.read_text() == MARKER and file.stat().st_mode & 0o777 == 0o600 and file.owner() == "union-app"
+    with NativeSocketBackup().connect("union_db") as conn:
+        workflow = ControlledFileWorkflow(MySqlControlledFileWorkflowRepository(conn),
+                                          FileSystemControlledFileStorage(Path("/var/lib/union/storage")),
+                                          None, None)
+        for file_id, _, _, filename, mime, content in CONTROLLED_FIXTURES:
+            downloaded = workflow.download(file_id)
+            assert (downloaded.filename, downloaded.content_type, downloaded.content) == (filename, mime, content)
     for staged, installed in (("source-totp", "totp-key"), ("source-hmac", "account-receipt-hmac-key")):
         assert hashlib.file_digest((ROOT / staged).open("rb"), "sha256").hexdigest() == hashlib.file_digest(
             (Path("/etc/union/secrets") / installed).open("rb"), "sha256").hexdigest()
@@ -160,7 +211,7 @@ def target():
                   {"challenge_token": challenge["challenge_token"],
                    "factor_code": _totp_code(seed, totp_step(datetime.now(timezone.utc)))})
     assert result["data"]["admin"]["is_root"] and result["data"]["admin"]["username"] == USER
-    print("Target: real MySQL, original root login, Redis readback, and attachment metadata all match.")
+    print("Target: real MySQL, original root login, Redis, and photo and signed contract downloads match.")
 
 
 {"source": source, "source-offline": source, "target": target, "target-offline": target}[sys.argv[1]]()

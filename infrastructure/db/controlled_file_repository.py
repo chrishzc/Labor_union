@@ -877,10 +877,16 @@ _CURRENT_READBACK_SELECT_SQL = (
     "WHERE o.owner_type=%s AND o.purpose=%s AND o.subject_reference=%s "
     "AND o.object_key=%s AND " + _NOT_SUPERSEDED_SQL + " ORDER BY o.version_number DESC LIMIT 1"
 )
+_DOWNLOAD_JOIN_SQL = (
+    " FROM controlled_file_objects o "
+    "JOIN controlled_file_staging_objects s ON s.id=o.source_staging_id WHERE "
+)
 _DOWNLOAD_SELECT_SQL = (
-    "SELECT " + _READBACK_COLUMNS + ",s.staging_id FROM controlled_file_objects o "
-    "JOIN controlled_file_staging_objects s ON s.id=o.source_staging_id "
-    "WHERE o.opaque_object_id=%s AND " + _NOT_SUPERSEDED_SQL
+    "SELECT " + _READBACK_COLUMNS + ",s.staging_id" + _DOWNLOAD_JOIN_SQL
+    + "o.opaque_object_id=%s AND " + _NOT_SUPERSEDED_SQL
+)
+DOWNLOAD_SNAPSHOT_SELECT_SQL = (
+    "SELECT s.staging_id,o.content_sha256,o.size_bytes" + _DOWNLOAD_JOIN_SQL + _NOT_SUPERSEDED_SQL
 )
 _RECEIPT_SELECT_SQL = (
     "SELECT r.receipt_id,r.command_type,r.schema_version,r.command_fingerprint,r.result_snapshot,"
