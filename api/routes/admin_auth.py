@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 from datetime import datetime, timezone
+from ipaddress import ip_address
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
@@ -59,7 +60,20 @@ def _as_utc_transport_datetime(value: datetime) -> datetime:
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    host = request.client.host if request.client else None
+    if (
+        host not in {"127.0.0.1", "::1"}
+        or os.getenv("APP_ENV", "").strip().lower() not in {"prod", "production"}
+        or os.getenv("UNION_TRUST_CLOUDFLARED_CLIENT_IP") != "1"
+    ):
+        return host
+    values = request.headers.getlist("cf-connecting-ip")
+    if len(values) != 1 or "%" in values[0]:
+        return host
+    try:
+        return str(ip_address(values[0].strip()))
+    except ValueError:
+        return host
 
 
 @router.post("/login", response_model=BaseResponse[AdminSessionResponse])

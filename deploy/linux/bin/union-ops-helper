@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/union/current
+export PYTHONPATH=/opt/union/current:/opt/union/current/vendor PYTHONDONTWRITEBYTECODE=1
+exec /opt/union/current/runtime/bin/python3 /opt/union/current/deploy/linux/native_ops.py "$@"

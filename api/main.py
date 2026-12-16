@@ -25,6 +25,7 @@ from api.middleware.performance import ApiPerformanceMiddleware
 from infrastructure.runtime.failure_log import suppress_unsafe_asgi_logs
 from api.routes import (
     database_backup,
+    ubuntu_ops,
     admin_audit,
     admin_auth,
     admin_setup,
@@ -243,11 +244,16 @@ async def lifespan(_: FastAPI):
         close_connection_pools()
 
 
+_production = os.getenv("APP_ENV", "").strip().lower() in {"prod", "production"}
+
 app = FastAPI(
     title="Labor Union Webhook & API",
     description="LINE, LIFF and labor union administration API",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url=None if _production else "/docs",
+    redoc_url=None if _production else "/redoc",
+    openapi_url=None if _production else "/openapi.json",
 )
 
 app.add_middleware(
@@ -298,6 +304,7 @@ app.include_router(staff_applications.admin_router)
 app.include_router(staff_applications.public_router)
 app.include_router(admin_audit.router)
 app.include_router(database_backup.router)
+app.include_router(ubuntu_ops.router)
 app.include_router(capability_grants.router)
 app.include_router(line_admin.router)
 app.include_router(line_configurations.router)

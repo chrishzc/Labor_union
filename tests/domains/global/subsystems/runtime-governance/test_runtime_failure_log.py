@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
+from infrastructure.runtime import failure_log
 from infrastructure.runtime.failure_log import RuntimeFailureLog, RuntimeFailureSource
 
 
@@ -54,3 +55,17 @@ def test_unhandled_request_logs_generated_identity_and_code_without_request_or_e
     assert "error_code=internal_error" in text
     assert f"job_id={response.headers['x-correlation-id']}" in text.replace("-", "")
     assert "private-token" not in text and "synthetic-webhook-body" not in text and "private-link-token" not in text
+
+
+def test_runtime_log_uses_configured_directory_and_keeps_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(failure_log, "FAILURE_LOG_ROOT", tmp_path / "legacy")
+    configured = tmp_path / "native"
+    for override, expected in ((str(configured), configured), ("", tmp_path / "legacy")):
+        monkeypatch.setenv("UNION_RUNTIME_FAILURE_LOG_DIR", override)
+        failure_log._failure_log.cache_clear()
+        try:
+            failure_log.record_runtime_failure(RuntimeFailureSource.API, "io_error", 1)
+            assert "error_code=io_error" in (expected / failure_log.FAILURE_LOG_NAME).read_text(encoding="ascii")
+        finally:
+            failure_log._failure_log().close()
+            failure_log._failure_log.cache_clear()

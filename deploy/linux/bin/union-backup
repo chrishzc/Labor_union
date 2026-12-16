@@ -120,10 +120,62 @@ def check_rdb(snapshot):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def storage_files(root):
+STAGING_ROOTS = ("_staging", ".controlled-file-staging")
+STAGING_ID = re.compile(r"cfs_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\Z")
+STAGING_MEMBERS = ("metadata.json", "payload.bin")
+PRIVATE_STORAGE_NAMES = frozenset({
+    "secrets", "union.env", "registration.env", "backup-passphrase", "backup.key",
+    "totp-key", "account-receipt-hmac-key", "internal-shared-key", "access_control_totp_keyring",
+    "access_control_account_receipt_hmac_key", "gdrive-backup-sa.json", "gcs-backup-sa.json",
+    "update-download.key",
+})
+
+
+def staging_entries(root, check=checked_path):
+    """Preserve only staging object records, not control files, locks or indexes."""
     entries = {}
+    identities = set()
+    for label in STAGING_ROOTS:
+        # Verify every existing ancestor before descending; Windows passes its
+        # reparse-point-aware checker.
+        staging = root / label
+        if not os.path.lexists(staging):
+            continue
+        check(staging, directory=True)
+        objects = staging / "objects"
+        if not os.path.lexists(objects):
+            continue
+        check(objects, directory=True)
+        for shard in sorted(objects.iterdir()):
+            if shard.name != "cf":
+                continue
+            check(shard, directory=True)
+            for record in sorted(shard.iterdir()):
+                if not STAGING_ID.fullmatch(record.name):
+                    continue
+                check(record, directory=True)
+                require(record.name not in identities, "受控檔案 staging 識別重複")
+                identities.add(record.name)
+                metadata = record / "metadata.json"
+                payload = record / "payload.bin"
+                if not os.path.lexists(metadata):
+                    require(not os.path.lexists(payload), "受控檔案 staging 缺少中繼資料")
+                    continue
+                for member in STAGING_MEMBERS:
+                    path = record / member
+                    if os.path.lexists(path):
+                        check(path)
+                        require(path.lstat().st_nlink == 1, "受控檔案 staging 不接受硬連結")
+                        entries[f"storage/_staging/{objects.name}/{shard.name}/{record.name}/{member}"] = path
+    return entries
+
+
+def storage_files(root):
+    entries = staging_entries(root)
     for parent, dirs, files in os.walk(root, followlinks=False):
         parent = Path(parent)
+        if parent == root:
+            dirs[:] = [name for name in dirs if name not in STAGING_ROOTS]
         for name in sorted((*dirs, *files)):
             item = parent / name
             require(not item.is_symlink(), "受控檔案快照含符號連結")
@@ -131,12 +183,8 @@ def storage_files(root):
                 continue
             require(item.is_file(), "受控檔案快照含非普通檔")
             relative = item.relative_to(root)
-            require(
-                all(not part.startswith(".") and part.casefold() not in {"secrets", "_staging", "union.env", "registration.env",
-                        "backup-passphrase", "internal-shared-key", "access_control_totp_keyring",
-                        "access_control_account_receipt_hmac_key"} for part in relative.parts),
-                "受控檔案快照含隱藏或安全設定目錄；請提供純業務快照",
-            )
+            require(archive_name_is_safe("storage/" + relative.as_posix()),
+                    "受控檔案快照含隱藏或安全設定目錄；請提供純業務快照")
             entries["storage/" + relative.as_posix()] = item
     return entries
 
@@ -163,12 +211,23 @@ class EncryptWriter:
 
 def archive_name_is_safe(name):
     path = PurePosixPath(name)
-    return (
-        not path.is_absolute() and "\\" not in name
-        and all(part not in {".", ".."} for part in path.parts)
-        and str(path) == name
-        and (name in {"mysql.zip", "registration.rdb"} or (name.startswith("storage/") and len(path.parts) > 1))
+    if path.is_absolute() or "\\" in name or str(path) != name or ".." in path.parts:
+        return False
+    if name in {"mysql.zip", "registration.rdb"}:
+        return True
+    if len(path.parts) < 2 or path.parts[0] != "storage":
+        return False
+    relative = path.parts[1:]
+    if relative[0] == "_staging":
+        return (
+            len(relative) == 5 and relative[1] == "objects" and relative[2] == "cf"
+            and STAGING_ID.fullmatch(relative[3]) is not None and relative[4] in STAGING_MEMBERS
+        )
+    return all(
+        not part.startswith(".") and part.casefold() not in PRIVATE_STORAGE_NAMES | {"_staging"}
+        for part in relative
     )
+
 
 
 def create(args, root, key):

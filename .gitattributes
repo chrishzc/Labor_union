@@ -18,6 +18,9 @@
 *.ps1  text eol=lf
 *.sh   text eol=lf
 
+# The native Linux install tree is text, including extensionless executables.
+deploy/linux/** text eol=lf
+
 *.bat  text eol=crlf
 *.cmd  text eol=crlf
 scripts/launchers/start_local_development.bat -text whitespace=cr-at-eol

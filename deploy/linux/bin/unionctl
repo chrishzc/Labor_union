@@ -99,6 +99,11 @@ case "$action" in
     fi
     if [[ $# -eq 0 ]]; then delegate backup list; else delegate backup "$@"; fi ;;
   schedule)
+    if [[ "${1:-status}" != status && $EUID -eq 0 ]]; then
+      umask 077
+      exec 9>/run/lock/union-updater-schedule.lock
+      flock -n 9 || exit 1
+    fi
     case "${1:-status}" in
       status) [[ $# -le 1 ]]; exec systemctl list-timers --all union-updater.timer union-backup.timer ;;
       off) [[ $# -eq 1 ]]; exec systemctl disable --now union-updater.timer ;;

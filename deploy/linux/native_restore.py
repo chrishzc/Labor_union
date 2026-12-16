@@ -27,6 +27,9 @@ DATA = Path("/var/lib/union")
 REG = Path("/var/lib/redis-registration")
 LINK = Path("/usr/local/bin/unionctl")
 CONFIRM = "RESTORE union_db"
+PRIVATE_MYSQL_INITIALIZE_TIMEOUT = 1800
+SCOPED_MYSQL_IMPORT_TIMEOUT = 1800
+SCOPED_MYSQL_IMPORT_CLEANUP_GRACE = 30
 KEY_RE = re.compile(rb"[A-Za-z0-9_-]{43}")
 ROOT_MYSQL = ["mysql", "--no-defaults", "--protocol=socket", "--user=root", "--batch"]
 KEY_ARGS = ("backup_key_file", "totp_key_file", "receipt_hmac_key_file", "receipt_hmac_sha256")
@@ -60,12 +63,16 @@ def add_restore_arguments(parser):
     parser.add_argument("--receipt-hmac-key-file", type=Path, help="original offline native account-receipt-hmac-key")
     parser.add_argument("--receipt-hmac-sha256", help="independently kept SHA-256 of the original account receipt key file")
     parser.add_argument("--confirm-restore", help="exact write confirmation: RESTORE union_db; omit to preview")
+    parser.add_argument("--restore-mysql-timeout-seconds", type=int,
+                        help="MySQL private initialization and scoped import timeout (1800–7200; default 1800)")
     parser.add_argument("--root-password-file", type=Path, help="original root password; used once for localhost sign-in before boot enable")
 
 
 def validate_restore_mode(args):
-    require(args.restore or not any(getattr(args, key, None) is not None for key in (*ARGS, "root_password_file")),
+    require(args.restore or not any(getattr(args, key, None) is not None for key in (*ARGS, "root_password_file", "restore_mysql_timeout_seconds")),
             "restore：復原專用參數不可作為安裝或設定選項。")
+    timeout = getattr(args, "restore_mysql_timeout_seconds", None)
+    require(timeout is None or 1800 <= timeout <= 7200, "restore：MySQL 逾時必須介於 1800 與 7200 秒。")
 
 
 def gcs_plan(args, installer):
@@ -345,7 +352,7 @@ IMPORT_GRANTS = APP_GRANTS + ",CREATE,ALTER,DROP,INDEX,REFERENCES,LOCK TABLES,CR
 
 
 @contextmanager
-def temporary_mysql(installer, scratch):
+def temporary_mysql(installer, scratch, *, timeout=PRIVATE_MYSQL_INITIALIZE_TIMEOUT):
     """Verify exact schema in a private MySQL instance without touching host DB."""
     account = pwd.getpwnam("mysql")
     data, sockets = scratch / "schema-check-data", scratch / "schema-check-run"
@@ -365,8 +372,12 @@ def temporary_mysql(installer, scratch):
         "--skip-log-bin", "--event-scheduler=OFF", "--performance-schema=OFF",
         "--local-infile=OFF", "--secure-file-priv=NULL",
         "--innodb-buffer-pool-size=128M",
+        # The schema verification data directory is disposable. Do not apply
+        # these settings to the host MySQL daemon or its configuration.
+        "--innodb-flush-log-at-trx-commit=2", "--innodb-doublewrite=OFF",
     ]
-    installer.run("initialize private schema verification MySQL", [*command, "--initialize-insecure"], capture=True)
+    installer.run("initialize private schema verification MySQL", [*command, "--initialize-insecure"],
+                  capture=True, timeout=timeout)
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     socket = sockets / "mysqld.sock"
     try:
@@ -393,7 +404,9 @@ def temporary_mysql(installer, scratch):
                 proc.wait(timeout=10)
 
 
-def import_database(installer, package, prod, sql, scratch, *, staging_socket=None):
+def import_database(installer, package, prod, sql, scratch, *, staging_socket=None,
+                    timeout=None):
+    timeout = SCOPED_MYSQL_IMPORT_TIMEOUT if timeout is None else timeout
     password = prod["DB_PASSWORD"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{43}", password), "restore：應用資料庫密碼格式不正確。")
     collation = "utf8mb4_unicode_ci"
@@ -409,11 +422,17 @@ GRANT {IMPORT_GRANTS} ON `union_db`.* TO {account};
     installer.create_file(scratch, ini.name, f"[client]\nuser=union_app\npassword={password}\n".encode(), 0o600)
     py, env = runtime(package)
     command = r'''
+import re, signal, subprocess, sys
+from pathlib import Path
+sql, defaults, socket, wait_budget = Path(sys.argv[1]), *sys.argv[2:]
+wait_budget = int(wait_budget)
+def timed_out(_signum, _frame):
+    raise TimeoutError("scoped MySQL import exceeded its budget")
+signal.signal(signal.SIGALRM, timed_out)
+# Bound startup validation, pipe writes and the client wait on one budget.
+signal.alarm(wait_budget)
 from scripts.nas_database_maintenance import validate_backup
 from scripts.migrate_preserved_database_additive_schema import _open_decompressed_dump_stream
-import re, subprocess, sys
-from pathlib import Path
-sql, defaults, socket = Path(sys.argv[1]), *sys.argv[2:]
 receipt = validate_backup(sql)
 assert re.fullmatch(r"[A-Za-z0-9_]{1,64}", receipt["database"])
 assert receipt["database"].casefold() not in {"mysql", "sys", "performance_schema", "information_schema"}
@@ -432,15 +451,20 @@ with _open_decompressed_dump_stream(sql) as dump:
             line = directive.sub(rb"\g<prefix>DEFINER=CURRENT_USER", line, count=1)
             process.stdin.write(line)
         process.stdin.close()
-        assert process.wait(timeout=300) == 0
+        assert process.wait(timeout=wait_budget) == 0
     finally:
+        signal.alarm(0)
         if process.poll() is None:
             process.kill()
             process.wait(timeout=10)
 '''
     try:
-        installer.run("scoped MySQL import", [py, "-c", command, str(sql), str(ini), str(staging_socket or "")],
-                      cwd=package, env={**env, **prod}, capture=True)
+        # Give the wrapper some time to reap the client if its own wait expires.
+        installer.run("scoped MySQL import", [
+            py, "-c", command, str(sql), str(ini), str(staging_socket or ""), str(timeout),
+        ], cwd=package, env={**env, **prod}, capture=True,
+            timeout=timeout + SCOPED_MYSQL_IMPORT_CLEANUP_GRACE,
+            kill_group_on_timeout=True)
     finally:
         ini.unlink(missing_ok=True)
         # Do not retain schema DROP/CREATE TABLE privileges after this phase,
@@ -490,6 +514,30 @@ with LocalRoot().connect("union_db") as connection:
     if staging_socket is None:
         installer.run("canonical read-only schema gate", [py, "-m", "scripts.check_runtime_database", "--windows-production"],
                       cwd=package, env={**env, **prod}, capture=True)
+
+
+def verify_registered_storage(installer, package, snapshot_storage, socket, *, timeout):
+    # Use the same DB predicate, metadata reader, and SHA-256 check as
+    # authenticated downloads. Missing objects must fail before host writes.
+    command = r'''
+import sys
+import pymysql
+from infrastructure.db.controlled_file_repository import DOWNLOAD_SNAPSHOT_SELECT_SQL
+from infrastructure.file.controlled_file_storage import FileSystemControlledFileStorage
+storage = FileSystemControlledFileStorage(sys.argv[1])
+with pymysql.connect(user="root", database="union_db", unix_socket=sys.argv[2],
+                     cursorclass=pymysql.cursors.SSDictCursor, read_timeout=90,
+                     init_command="SET SESSION TRANSACTION READ ONLY") as conn:
+    with conn.cursor() as rows:
+        rows.execute(DOWNLOAD_SNAPSHOT_SELECT_SQL)
+        for row in rows:
+            storage.verify_registered_size(row["staging_id"], expected_sha256=row["content_sha256"],
+                                           expected_size=row["size_bytes"])
+'''
+    py, env = runtime(package)
+    installer.run("restore：受控檔案與資料庫登錄核對（缺漏時請用新版工具重新打包）",
+                  [py, "-c", command, str(snapshot_storage), str(socket)], cwd=package, env=env,
+                  capture=True, timeout=timeout)
 
 
 def verify_local_root_login(installer, prod, password):
@@ -580,6 +628,7 @@ def restore(args, values, installer):
     keys = keys_for(args)
     password = None
     if args.confirm_restore is not None:
+        installer.native_text_assets()
         require(args.root_password_file is not None, "restore：套用前需要原最高管理員私有密碼檔。")
         password = root_password(args.root_password_file)
     with tempfile.TemporaryDirectory(prefix=".union-recovery-", dir="/var/tmp") as directory:
@@ -595,8 +644,12 @@ def restore(args, values, installer):
             "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION": "v1",
             "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY": keys["account-receipt-hmac-key"] + "=",
         }
-        with temporary_mysql(installer, work) as isolated_socket:
-            import_database(installer, package, validation, sql, work, staging_socket=isolated_socket)
+        requested_timeout = getattr(args, "restore_mysql_timeout_seconds", None)
+        import_timeout = requested_timeout or SCOPED_MYSQL_IMPORT_TIMEOUT
+        with temporary_mysql(installer, work, timeout=requested_timeout or PRIVATE_MYSQL_INITIALIZE_TIMEOUT) as isolated_socket:
+            import_database(installer, package, validation, sql, work, staging_socket=isolated_socket,
+                            timeout=import_timeout)
+            verify_registered_storage(installer, package, snapshot / "storage", isolated_socket, timeout=import_timeout)
         if args.confirm_restore is None:
             print(json.dumps({"status": "verified_preflight_only", "target": "union_db", "release": staged[0],
                               "previous": staged[2], "writes": ["MySQL", "storage", "registration Redis"], "restored": False}))
@@ -624,7 +677,7 @@ def restore(args, values, installer):
                 prod = installer.parse_config(CONFIG / "union.env")
                 installer.set_runtime_ownership()
                 installer.run("mysql native configuration", ["systemctl", "restart", "mysql.service"])
-                import_database(installer, package, prod, sql, work)
+                import_database(installer, package, prod, sql, work, timeout=import_timeout)
                 adopt_files(converted, REG, pwd.getpwnam("redis"))
                 adopt_files(snapshot / "storage", DATA / "storage", pwd.getpwnam("union-app"))
                 manifest = json.loads((snapshot / "manifest.json").read_text())

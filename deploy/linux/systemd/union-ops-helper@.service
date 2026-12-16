@@ -1,0 +1,16 @@
+[Unit]
+Description=Labor Union allowlisted privileged operation
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/opt/union/bin/union-ops-helper serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+ProtectHome=yes
+RuntimeMaxSec=95

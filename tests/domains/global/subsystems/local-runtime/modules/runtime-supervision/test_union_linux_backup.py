@@ -191,3 +191,67 @@ def test_restore_plan_authenticates_all_components_before_admitting_backup(local
     # Verification/inspection stays separate from admission for restoration.
     assert call("verify", name).returncode == 0
     assert [p.name for p in root.iterdir()] == [name]
+
+
+def test_registered_photo_and_signed_contract_download_after_empty_restore(local_backup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from infrastructure.file.controlled_file_storage import FileSystemControlledFileStorage
+    from subsystems.controlled_files.contracts import ControlledFileStorageError
+    from subsystems.controlled_files.workflow import ControlledFileWorkflow
+
+    root, key, storage, _, _, _, create = local_backup
+    source = FileSystemControlledFileStorage(storage)
+    photo = source.put_staged(idempotency_key="photo", filename="profile.png", mime_type="image/png",
+                              content=b"synthetic staff photo")
+    contract = source.put_staged(idempotency_key="signed", filename="signed.pdf", mime_type="application/pdf",
+                                 content=b"synthetic signed contract")
+    (storage / "staff").mkdir()
+    source.finalize_staged(photo.staging_id, expected_sha256=photo.sha256_digest,
+                           object_reference="staff/profile.png")
+    (storage / "_staging" / "secrets").mkdir()
+    (storage / "_staging" / "secrets" / "union.env").write_text("not in archive")
+    result = create("--quiesced")
+    assert result.returncode == 0, result.stderr
+    archive = root / json.loads(result.stdout)["archive"]
+    backend = runpy.run_path(str(CLI))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    with backend["staged_restore"](archive, backend["read_key"](key)) as (manifest, _, _, restored):
+        files = manifest["files"]
+        photo_dir = f"storage/_staging/objects/cf/{photo.staging_id}"
+        contract_dir = f"storage/_staging/objects/cf/{contract.staging_id}"
+        assert {f"{photo_dir}/metadata.json", f"{contract_dir}/metadata.json",
+                f"{contract_dir}/payload.bin", "storage/staff/profile.png"} <= files.keys()
+        assert f"{photo_dir}/payload.bin" not in files
+        assert not any("union.env" in path or "idempotency" in path for path in files)
+        ids = ("cf_" + "1" * 32, "cf_" + "2" * 32)
+        references = {identity: SimpleNamespace(staging_id=record.staging_id, readback=record)
+                      for identity, record in zip(ids, (photo, contract), strict=True)}
+        workflow = ControlledFileWorkflow(SimpleNamespace(get_download_reference=references.get),
+                                          FileSystemControlledFileStorage(restored), None, None)
+        assert workflow.download(ids[0]).content == b"synthetic staff photo"
+        assert workflow.download(ids[1]).content == b"synthetic signed contract"
+        snapshot_check = FileSystemControlledFileStorage(restored, max_staging_bytes=1)
+        for record in (photo, contract):
+            snapshot_check.verify_registered_size(record.staging_id,
+                                                  expected_sha256=record.sha256_digest, expected_size=record.size_bytes)
+        (restored / "staff" / "profile.png").write_bytes(b"not the registered photo")
+        with pytest.raises(ControlledFileStorageError):
+            snapshot_check.verify_registered_size(photo.staging_id, expected_sha256=photo.sha256_digest,
+                                                  expected_size=photo.size_bytes)
+        with pytest.raises(ControlledFileStorageError, match="完整性"):
+            workflow.download(ids[0])
+
+
+@pytest.mark.parametrize("member", ["metadata.json", "payload.bin"])
+def test_backup_rejects_linked_staging_records(local_backup, member):
+    root, key, storage, _, _, _, create = local_backup
+    record = storage / "_staging" / "objects" / "cf" / "cfs_00000000000040008000000000000000"
+    record.mkdir(parents=True)
+    (record / "metadata.json").write_text("{}")
+    (record / member).unlink(missing_ok=True)
+    (record / member).symlink_to(key)
+    result = create("--quiesced")
+    assert result.returncode == 1
+    assert not list(root.iterdir())
+    assert key.read_text() not in result.stderr

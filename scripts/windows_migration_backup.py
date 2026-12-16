@@ -25,11 +25,7 @@ ARCHIVE = runpy.run_path(str(ROOT / "deploy/linux/bin/union-backup"))
 Blocked = ARCHIVE["Blocked"]
 require = ARCHIVE["require"]
 STORAGE = (ORDERS_DIRECTORY, CLIENT_PASSBOOK_DIRECTORY, STAFF_DIRECTORY, MEDIA_DIRECTORY)
-PRIVATE_NAMES = {
-    "secrets", "_staging", "union.env", "registration.env", "backup-passphrase",
-    "backup.key", "totp-key", "account-receipt-hmac-key", "internal-shared-key",
-    "access_control_totp_keyring", "access_control_account_receipt_hmac_key",
-}
+PRIVATE_NAMES = ARCHIVE["PRIVATE_STORAGE_NAMES"] | {"_staging"}
 MFA_VERSION = "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION"
 MFA_KEYS = "ACCESS_CONTROL_TOTP_KEYRING"
 RECEIPT_KEY = "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY"
@@ -202,7 +198,7 @@ def offline_keys(path):
 
 
 def storage_entries(root):
-    result = {}
+    result = ARCHIVE["staging_entries"](root, checked)
     for label in STORAGE:
         start = root / label
         if not start.exists() and not start.is_symlink():

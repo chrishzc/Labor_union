@@ -128,3 +128,21 @@ def test_shared_handoff_denied_even_for_dry_run(given, capsys):
     assert migration.main([*args, "--dry-run"]) == 1
     assert reason in capsys.readouterr().err
     assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize("staging_root", ["_staging", ".controlled-file-staging"])
+def test_windows_archive_includes_only_controlled_staging_objects(given, capsys, staging_root):
+    args, out, _, storage, _ = given
+    staging_id = "cfs_00000000000040008000000000000000"
+    record = storage / staging_root / "objects" / "cf" / staging_id
+    record.mkdir(parents=True)
+    (record / "metadata.json").write_text('{"staging_id":"' + staging_id + '"}')
+    (record / "payload.bin").write_bytes(b"synthetic staged attachment")
+    (record / "union.env").write_text("not a recovery asset")
+    assert migration.main([*args, "--quiesced"]) == 0
+    manifest = migration.ARCHIVE["verify"](out / json.loads(capsys.readouterr().out)["archive"],
+                                           (out / "backup.key").read_bytes(), reader=migration.readonly)
+    prefix = f"storage/_staging/objects/cf/{staging_id}/"
+    assert {name for name in manifest["files"] if name.startswith("storage/_staging")} == {
+        prefix + "metadata.json", prefix + "payload.bin",
+    }

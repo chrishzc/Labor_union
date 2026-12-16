@@ -88,3 +88,5 @@ describe('資料庫備份時間', () => {
     expect(screen.queryByText(/最近一次備份失敗/)).not.toBeInTheDocument();
   });
 });
+
+vi.mock("../../../../../../../api/ubuntu_ops_client", () => ({ ubuntuOpsClient: { availability: () => Promise.resolve({ available: false }) } }));
