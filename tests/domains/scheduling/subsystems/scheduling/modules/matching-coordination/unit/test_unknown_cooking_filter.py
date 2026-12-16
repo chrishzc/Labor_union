@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import pytest
 
+from domains.scheduling.matching_communication import CandidateMatchingError
 from subsystems.scheduling.segmented_availability_query import search_segmented_caregiver_availability, search_candidate_inquiry_availability
 
 
@@ -145,7 +146,7 @@ def test_candidate_pool_fresh_check_uses_inquiry_not_official_dates(monkeypatch)
     assert candidate["full_case_coverage"] is False
     assert candidate["supported_service_dates"] == []
     facts.data["staff_rows"] = []
-    with pytest.raises(ValueError, match="not in candidate_staff_ids"):
+    with pytest.raises(CandidateMatchingError, match="candidate_staff_not_active"):
         pool._require_current_candidate("INQUIRY-1", 3, "2026-10-05", "2026-10-05")
 
 

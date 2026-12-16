@@ -115,6 +115,25 @@ def search_segmented_caregiver_availability(
     )
 
 
+def _inquiry_confirmed_service_date_bounds(
+    loaded_facts: dict[str, Any],
+    order_row: dict[str, Any],
+) -> tuple[date, date] | None:
+    """Return min/max confirmed service dates only when they match order service_days."""
+    raw_dates = loaded_facts.get("confirmed_service_dates") or ()
+    service_days = order_row.get("service_days")
+    if not raw_dates or isinstance(service_days, bool) or not isinstance(service_days, int) or service_days <= 0:
+        return None
+    try:
+        parsed_dates = tuple(
+            _as_optional_date(row["service_date"], "confirmed_service_date")
+            for row in raw_dates
+        )
+        return matching_service_date_bounds(parsed_dates, service_days)
+    except ValueError:
+        return None
+
+
 def search_candidate_inquiry_availability(
     case_no: str,
     segment_drafts: List[dict],
@@ -125,7 +144,7 @@ def search_candidate_inquiry_availability(
     include_waiting_deposit_locks: bool = True,
     include_assignment_dates: bool = False,
 ) -> Dict[str, Any]:
-    """Check the planned inquiry window, never project official service dates."""
+    """Check the inquiry window using complete saved service dates, falling back to planned order bounds."""
     return _search_availability(
         case_no,
         1,
@@ -193,7 +212,11 @@ def _search_availability(
     if planned_start > planned_end:
         raise ValueError("planned_start_date cannot be after planned_end_date")
     official_dates: tuple[date, ...] = ()
-    if not inquiry and loaded_facts.get("confirmed_service_dates"):
+    if inquiry:
+        confirmed_bounds = _inquiry_confirmed_service_date_bounds(loaded_facts, order_row)
+        if confirmed_bounds is not None:
+            planned_start, planned_end = candidate_inquiry_period(*confirmed_bounds)
+    elif loaded_facts.get("confirmed_service_dates"):
         official_dates = tuple(
             _as_optional_date(row["service_date"], "confirmed_service_date")
             for row in loaded_facts["confirmed_service_dates"]
