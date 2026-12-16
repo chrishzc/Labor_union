@@ -1,4 +1,3 @@
-import { StaffMonthlyScheduleSchema } from '../../api/scheduling/staff_monthly_schedule_client';
 import type { ZodType } from 'zod';
 import { JobResponseSchema } from '../../api/jobs/job_response_schemas';
 import {
@@ -52,51 +51,16 @@ import {
   CompletionReceiptSchema as IntakeCompletionReceiptSchema,
 } from '../../api/orders/order_intake_completion_client';
 import {
-  PreviewSchema as OrderServiceCompletionPreviewSchema,
-  ReceiptSchema as OrderServiceCompletionReceiptSchema,
-} from '../../api/orders/order_service_completion_client';
-import {
-  arrangementSchema as AutomaticArrangementStatusSchema,
-  completionSchema as AutomaticCompletionStatusSchema,
-  CompletionDateSyncReceiptSchema,
-} from '../../api/scheduling/service_arrangement_status_client';
-import {
   HistoricalCompletionPreviewSchema,
   HistoricalCompletionReceiptSchema,
 } from '../../api/orders/historical_completion_schemas';
-import {
-  LeaveSubstitutionAssignmentsSchema,
-  LeaveSubstitutionPreviewSchema,
-  LeaveSubstitutionReceiptSchema,
-} from '../../api/scheduling/leave_substitution_schemas';
-import { SubstitutionPayablesLineageSchema } from '../../api/scheduling/substitution_payables_lineage_client';
-import { SchedulingEligibilityCollisionProjectionSchema } from '../../api/scheduling/eligibility_collision_schemas';
-import { SchedulePrecisionResultSchema } from '../../api/scheduling/schedule_precision_client';
-import {
-  UsageSchema as CommuteUsageSchema,
-  HistorySchema as CommuteHistorySchema,
-  RouteSchema as CommuteRouteSchema,
-} from '../../api/scheduling/commute_client';
 import {
   FormalPlanSchema as FormalMatchingPlanSchema,
 } from '../../api/scheduling/matching_candidate_workflow_client';
 import {
   ActivePlanSchema as ActiveWaitingDepositPlanSchema,
-  PreviewSchema as WaitingDepositAcquirePreviewSchema,
-  ReceiptSchema as WaitingDepositAcquireReceiptSchema,
 } from '../../api/scheduling/waiting_deposit_lock_client';
-import { StaffAssignmentOptionsSchema } from '../../api/scheduling/staff_assignment_options_client';
-import {
-  optionsSchema as ServiceStartStaffOptionsSchema,
-} from '../../api/scheduling/service_start_client';
-
 import { OrderCancellationReceiptSchema } from '../../api/orders/order_cancellation_client';
-import {
-  AddCandidatesResultSchema,
-  CandidateWillingnessResultSchema,
-  ManualInformationPreviewSchema,
-  ManualInformationReceiptSchema,
-} from '../../api/scheduling/candidate_contact_pool_client';
 
 function response(
   method: 'get' | 'post' | 'put',
@@ -280,59 +244,16 @@ export const orderContractBindings = [
     'IntakeCompletionPreviewSchema', IntakeCompletionPreviewSchema),
   response('post', '/api/v1/orders/{case_no}/intake-completion/apply',
     'IntakeCompletionReceiptSchema', IntakeCompletionReceiptSchema),
-  response('post', '/api/v1/orders/{case_no}/service-completion/preview',
-    'OrderServiceCompletionPreviewSchema', OrderServiceCompletionPreviewSchema),
-  response('post', '/api/v1/orders/{case_no}/service-completion/apply',
-    'OrderServiceCompletionReceiptSchema', OrderServiceCompletionReceiptSchema),
-  response('get', '/api/v1/orders/{case_no}/matching-plans/{plan_id}/automatic-arrangement',
-    'AutomaticArrangementStatusSchema', AutomaticArrangementStatusSchema),
-  response('get', '/api/v1/orders/{case_no}/service-completion',
-    'AutomaticCompletionStatusSchema', AutomaticCompletionStatusSchema),
-  response('post', '/api/v1/orders/{case_no}/service-completion/sync-date',
-    'CompletionDateSyncReceiptSchema', CompletionDateSyncReceiptSchema),
   response('post', '/api/v1/orders/{case_no}/historical-completion/preview',
     'HistoricalCompletionPreviewSchema', HistoricalCompletionPreviewSchema),
   response('post', '/api/v1/orders/{case_no}/historical-completion/apply',
     'HistoricalCompletionReceiptSchema', HistoricalCompletionReceiptSchema),
-  response('get', '/api/v1/orders/{case_no}/leave-substitution/assignments',
-    'LeaveSubstitutionAssignmentsSchema', LeaveSubstitutionAssignmentsSchema),
-  response('post', '/api/v1/orders/{case_no}/leave-substitution/preview',
-    'LeaveSubstitutionPreviewSchema', LeaveSubstitutionPreviewSchema),
-  response('post', '/api/v1/orders/{case_no}/leave-substitution/apply',
-    'LeaveSubstitutionReceiptSchema', LeaveSubstitutionReceiptSchema),
-  response('get', '/api/v1/orders/{case_no}/leave-substitution/{batch_key}/payables-lineage',
-    'SubstitutionPayablesLineageSchema', SubstitutionPayablesLineageSchema),
-  response('get', '/api/v1/scheduling/eligibility-collisions',
-    'SchedulingEligibilityCollisionProjectionSchema', SchedulingEligibilityCollisionProjectionSchema),
-  response('post', '/api/v1/orders/calculate-schedule', 'SchedulePrecisionResultSchema', SchedulePrecisionResultSchema),
-  response('get', '/api/v1/scheduling/commute-usage', 'CommuteUsageSchema', CommuteUsageSchema),
-  response('post', '/api/v1/scheduling/commute-usage/reconciliation', 'CommuteUsageSchema', CommuteUsageSchema),
-  response('get', '/api/v1/orders/{case_no}/commute-history', 'CommuteHistorySchema', CommuteHistorySchema),
-  response('post', '/api/v1/orders/{case_no}/caregivers/{staff_id}/commute', 'CommuteRouteSchema', CommuteRouteSchema),
   response('post', '/api/v1/orders/{case_no}/matching-plans',
     'FormalMatchingPlanSchema', FormalMatchingPlanSchema),
   response('get', '/api/v1/orders/{case_no}/matching-plans/receipts/{event_key}',
     'FormalMatchingPlanSchema', FormalMatchingPlanSchema),
   response('get', '/api/v1/orders/{case_no}/matching-plans/active',
     'ActiveWaitingDepositPlanSchema', ActiveWaitingDepositPlanSchema),
-  response('post', '/api/v1/orders/{case_no}/matching-plans/{plan_id}/waiting-deposit-lock/acquire/preview',
-    'WaitingDepositAcquirePreviewSchema', WaitingDepositAcquirePreviewSchema),
-  response('post', '/api/v1/orders/{case_no}/matching-plans/{plan_id}/waiting-deposit-lock/acquire/apply',
-    'WaitingDepositAcquireReceiptSchema', WaitingDepositAcquireReceiptSchema),
-  response('get', '/api/v1/staff/{staff_id}/monthly-schedule',
-    'StaffMonthlyScheduleSchema', StaffMonthlyScheduleSchema),
-  response('get', '/api/v1/staff/{staff_id}/assignment-schedules',
-    'StaffAssignmentOptionsSchema', StaffAssignmentOptionsSchema),
-  response('get', '/api/v1/scheduling/service-start/staff-options',
-    'ServiceStartStaffOptionsSchema', ServiceStartStaffOptionsSchema),
   response('post', '/api/v1/orders/{case_no}/cancellation/apply',
     'OrderCancellationReceiptSchema', OrderCancellationReceiptSchema),
-  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates',
-    'AddCandidatesResultSchema', AddCandidatesResultSchema),
-  response('put', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/willingness',
-    'CandidateWillingnessResultSchema', CandidateWillingnessResultSchema),
-  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/information/manual-confirmation/preview',
-    'ManualInformationPreviewSchema', ManualInformationPreviewSchema),
-  response('post', '/api/v1/orders/{case_no}/candidate-contact-pool/candidates/{candidate_id}/information/manual-confirmation',
-    'ManualInformationReceiptSchema', ManualInformationReceiptSchema),
 ] as const;

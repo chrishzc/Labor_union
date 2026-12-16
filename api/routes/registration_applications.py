@@ -36,21 +36,23 @@ class ApplicationField(BaseModel):
 
 
 class ApplicationView(BaseModel):
-    registration_id: int
-    version: int
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    registration_id: int = Field(gt=0)
+    version: int = Field(gt=0)
     name: str | None
     phone: str | None
-    status: str
-    submitted_at_utc: str
-    expires_at_utc: str
+    status: Literal["pending", "approving", "approved", "rejected", "expired"]
+    submitted_at_utc: datetime
+    expires_at_utc: datetime
     approved: bool
     fields: list[ApplicationField]
-    registration_kind: str = "subsidy"
+    registration_kind: Literal["subsidy", "non_citizen"] = "subsidy"
     case_no: str | None = None
     approved_at_utc: str | None = None
     passbook_image_url: str | None = None
     matched_existing_case_no: str | None = None
-    matched_existing_client_id: int | None = None
+    matched_existing_client_id: int | None = Field(default=None, gt=0)
     matched_existing_identity_status: str | None = None
     existing_match_warning: str | None = None
 

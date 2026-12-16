@@ -18,6 +18,9 @@ on:
       - tests/deployment/ubuntu_restore_fixture.py
       - tests/deployment/ubuntu_gcs_restore_fixture.py
       - tests/deployment/ubuntu_tunnel_acceptance.sh
+      - db/migrations/**
+      - db/fresh_schema/**
+      - db/cutover_releases/**
       - .github/workflows/ubuntu-native-install.yml
   workflow_dispatch:
 

@@ -17,7 +17,11 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
 
-class LineIdentityBindingView(_StrictModel):
+class _StrictViewModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
+
+
+class LineIdentityBindingView(_StrictViewModel):
     line_user_id: str
     line_display_name: str | None = None
     status: LineIdentityBindingStatus
@@ -36,21 +40,21 @@ class LineIdentityBindingView(_StrictModel):
     questionnaire_backfill_warning: str | None = None
 
 
-class LineIdentityBindingPageView(_StrictModel):
+class LineIdentityBindingPageView(_StrictViewModel):
     items: list[LineIdentityBindingView]
     total: int
     page: int
     page_size: int
 
 
-class LineIdentityCurrentFactBindingView(_StrictModel):
+class LineIdentityCurrentFactBindingView(_StrictViewModel):
     subject_type: LineBindingSubjectType
     subject_reference: str
     subject_name: str
     owner_line_user_id: str | None = None
 
 
-class LineIdentityCurrentFactReadbackView(_StrictModel):
+class LineIdentityCurrentFactReadbackView(_StrictViewModel):
     line_user_id: str
     root_status: LineIdentityBindingStatus | None = None
     root_version: int | None = None
@@ -62,22 +66,22 @@ class LineIdentityCurrentFactReadbackView(_StrictModel):
     dual_role_persistence_supported: bool
 
 
-class LineIdentityRevocationPreviewView(_StrictModel):
+class LineIdentityRevocationPreviewView(_StrictViewModel):
     binding: LineIdentityBindingView
     default_menu_publication_id: int | None = None
     provider_menu_id: str | None = None
     blockers: list[str]
 
 
-class LineIdentityReplacementPreviewView(_StrictModel):
+class LineIdentityReplacementPreviewView(_StrictViewModel):
     binding: LineIdentityBindingView
     target_subject_reference: str
     target_subject_name: str
     blockers: list[str]
 
 
-class LineIdentityRevocationRequestView(_StrictModel):
-    request_id: int
+class LineIdentityRevocationRequestView(_StrictViewModel):
+    request_id: int = Field(gt=0)
     line_user_id: str
     subject_type: LineBindingSubjectType
     subject_reference: str
@@ -97,7 +101,7 @@ class LineIdentityRevocationRequestView(_StrictModel):
         return getattr(value, "value", value)
 
 
-class LineIdentityCandidateView(_StrictModel):
+class LineIdentityCandidateView(_StrictViewModel):
     subject_type: LineBindingSubjectType
     subject_reference: str
     subject_name: str
@@ -105,7 +109,7 @@ class LineIdentityCandidateView(_StrictModel):
     current_line_user_id: str | None = None
 
 
-class LineIdentityCandidatePageView(_StrictModel):
+class LineIdentityCandidatePageView(_StrictViewModel):
     items: list[LineIdentityCandidateView]
     total: int = Field(ge=0)
     page: int = Field(ge=1)
@@ -140,7 +144,7 @@ class LineIdentityReplacementRequest(_StrictModel):
     correlation_id: str = Field(min_length=1, max_length=191)
 
 
-class UnboundOrderCandidateView(_StrictModel):
+class UnboundOrderCandidateView(_StrictViewModel):
     case_no: str
     client_id: int
     client_name: str
@@ -149,7 +153,7 @@ class UnboundOrderCandidateView(_StrictModel):
     status: str
 
 
-class UnboundProvisionalCandidateView(_StrictModel):
+class UnboundProvisionalCandidateView(_StrictViewModel):
     registration_id: int
     name: str
     phone: str
@@ -159,7 +163,7 @@ class UnboundProvisionalCandidateView(_StrictModel):
     version: int
 
 
-class UnboundPairingCandidatesResponseView(_StrictModel):
+class UnboundPairingCandidatesResponseView(_StrictViewModel):
     orders: list[UnboundOrderCandidateView]
     provisional_registrations: list[UnboundProvisionalCandidateView]
 
@@ -172,7 +176,7 @@ class PairProvisionalRegistrationRequest(_StrictModel):
     correlation_id: str = Field(min_length=1, max_length=191)
 
 
-class PairProvisionalRegistrationResultView(_StrictModel):
+class PairProvisionalRegistrationResultView(_StrictViewModel):
     case_no: str
     client_id: int
     client_name: str

@@ -14,7 +14,7 @@ from domains.scheduling.current_projection import (
 
 
 class SchedulingCurrentAssignmentView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     assignment_id: int = Field(gt=0)
     case_no: str | None = None
@@ -31,7 +31,7 @@ class SchedulingCurrentAssignmentView(BaseModel):
 
 
 class SchedulingCurrentDayEntryView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     occupancy_kind: SchedulingOccupancyKind
     case_no: str | None = None
@@ -49,7 +49,7 @@ class SchedulingCurrentDayEntryView(BaseModel):
 
 
 class SchedulingCurrentDayView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     calendar_date: date
     available: bool
@@ -57,14 +57,14 @@ class SchedulingCurrentDayView(BaseModel):
 
 
 class SchedulingCaseVersionView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     case_no: str
     scheduling_version: int = Field(ge=0)
 
 
 class SchedulingCurrentProjectionView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     staff_id: int = Field(gt=0)
     range_start: date
@@ -77,7 +77,7 @@ class SchedulingCurrentProjectionView(BaseModel):
 
 
 class SchedulingCurrentTypedErrorView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     category: str
     code: str

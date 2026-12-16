@@ -45,14 +45,14 @@ class SendCandidateInformationRequest(_EventIdentity):
 
 
 class CandidateInformationSectionView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     title: str = Field(min_length=1, max_length=50)
     rows: list[tuple[str, str]] = Field(min_length=1, max_length=30)
 
 
 class CandidateInformationPreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
     case_no: str
     candidate_id: int = Field(gt=0)
     info_type: Literal[1, 2, 3]
@@ -63,26 +63,26 @@ class CandidateInformationPreviewView(BaseModel):
 
 
 class CandidateInformationPackageDocumentView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     info_type: Literal[1, 2, 3]
     line_sections: list[CandidateInformationSectionView] = Field(min_length=1, max_length=4)
 
 
 class CandidateInformationPackagePreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     case_no: str
     candidate_id: int = Field(gt=0)
     staff_name: str
     documents: list[CandidateInformationPackageDocumentView] = Field(min_length=2, max_length=3)
     reply_text: list[str]
-    reply_actions: list[str]
+    reply_actions: list[str] = Field(min_length=2, max_length=2)
     preview_fingerprint: str | None = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CaseInformationPreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
     case_no: str = Field(min_length=1, max_length=50)
     info_type: Literal[1, 2, 3]
     start_date: date | None
@@ -92,7 +92,7 @@ class CaseInformationPreviewView(BaseModel):
 
 
 class CaseWeeklyServiceRowView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     serial_number: int = Field(gt=0)
     week_start_date: date
     week_end_date: date
@@ -102,7 +102,7 @@ class CaseWeeklyServiceRowView(BaseModel):
 
 
 class CaseWeeklyServicePreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     case_no: str = Field(min_length=1, max_length=50)
     required_service_days: int | None = Field(ge=0)
     projected_service_days: int = Field(ge=0)
@@ -112,7 +112,7 @@ class CaseWeeklyServicePreviewView(BaseModel):
 
 
 class CandidateWeeklyServiceRowView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     serial_number: int = Field(gt=0)
     staff_name: str = Field(min_length=1, max_length=100)
     week_start_date: date
@@ -128,7 +128,7 @@ class CandidateWeeklyServiceDatesPreviewRequest(BaseModel):
 
 
 class CandidateWeeklyServicePreviewView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
     case_no: str = Field(min_length=1, max_length=50)
     candidate_id: int = Field(gt=0)
     required_service_days: int | None = Field(ge=0)
@@ -159,7 +159,7 @@ class CandidateWillingnessRequest(_EventIdentity):
 
 
 class CandidateInformationDeliveryView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     status: Literal[
         "queued",
@@ -178,7 +178,7 @@ class CandidateInformationDeliveryView(BaseModel):
 
 class CandidateInformationMap(BaseModel):
     model_config = ConfigDict(
-        extra="forbid", from_attributes=True, populate_by_name=True
+        extra="forbid", from_attributes=True, populate_by_name=True, json_schema_serialization_defaults_required=True,
     )
 
     information_1: CandidateInformationDeliveryView | None = Field(
@@ -192,7 +192,7 @@ class CandidateInformationMap(BaseModel):
 
 
 class CandidateContactView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     id: int = Field(gt=0)
     staff_id: int = Field(gt=0)
@@ -218,7 +218,7 @@ class CandidateContactView(BaseModel):
 
 
 class CandidateContactPoolView(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(extra="forbid", from_attributes=True, json_schema_serialization_defaults_required=True)
 
     pool_id: int | None = Field(default=None, gt=0)
     case_no: str = Field(min_length=1, max_length=50)
@@ -226,7 +226,7 @@ class CandidateContactPoolView(BaseModel):
 
 
 class AddCandidatesResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     pool_id: int = Field(gt=0)
     candidate_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=50)
@@ -234,7 +234,7 @@ class AddCandidatesResult(BaseModel):
 
 
 class SendCandidateInformationResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     status: Literal["queued", "idempotent_replay"]
     event_id: int = Field(gt=0)
@@ -247,8 +247,30 @@ class SendCandidateInformationResult(BaseModel):
         return self
 
 
+class QueuedSendCandidateInformationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+
+    status: Literal["queued"]
+    event_id: int = Field(gt=0)
+    line_task_id: int = Field(gt=0)
+
+
+class IdempotentReplaySendCandidateInformationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+
+    status: Literal["idempotent_replay"]
+    event_id: int = Field(gt=0)
+    line_task_id: int | None = Field(default=None, gt=0)
+
+
+SendCandidateInformationResponse = Annotated[
+    QueuedSendCandidateInformationResult | IdempotentReplaySendCandidateInformationResult,
+    Field(discriminator="status"),
+]
+
+
 class CandidateWillingnessResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     status: Literal["recorded", "idempotent_replay"]
     event_id: int = Field(gt=0)
@@ -272,7 +294,7 @@ class ManualCandidateInformationPreview(BaseModel):
 
 
 class ManualCandidateInformationReceipt(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
     status: Literal["recorded", "idempotent_replay"]
     event_id: int = Field(gt=0)
@@ -296,5 +318,6 @@ __all__ = [
     "ManualCandidateInformationPreviewRequest",
     "ManualCandidateInformationReceipt",
     "SendCandidateInformationRequest",
+    "SendCandidateInformationResponse",
     "SendCandidateInformationResult",
 ]

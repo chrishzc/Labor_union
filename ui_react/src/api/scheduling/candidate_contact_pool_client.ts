@@ -72,7 +72,7 @@ const CandidateContactPoolEnvelopeSchema = z.strictObject({
   error: z.string().nullable(),
 });
 
-const SendCandidateInformationResultSchema = z.strictObject({
+export const SendCandidateInformationResultSchema = z.strictObject({
   status: z.enum(['queued', 'idempotent_replay']),
   event_id: z.number().int().positive(),
   line_task_id: z.number().int().positive().nullable(),
@@ -135,14 +135,14 @@ const mutationEnvelope = <TSchema extends z.ZodTypeAny>(schema: TSchema) => z.st
 });
 
 export type CandidateContactPool = z.infer<typeof CandidateContactPoolSchema>;
-const InformationPreviewSchema = z.strictObject({
+export const InformationPreviewSchema = z.strictObject({
   case_no: z.string().min(1), candidate_id: z.number().int().positive(), info_type: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   staff_name: z.string().min(1), text: z.string().min(1),
   line_sections: OrderInformationSectionsSchema,
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
 });
 export type CandidateInformationPreview = z.infer<typeof InformationPreviewSchema>;
-const InformationPackagePreviewSchema = z.strictObject({
+export const InformationPackagePreviewSchema = z.strictObject({
   case_no: z.string().min(1), candidate_id: z.number().int().positive(),
   staff_name: z.string().min(1),
   documents: z.array(InformationPreviewSchema.pick({ info_type: true, line_sections: true })).min(2).max(3),
@@ -151,7 +151,7 @@ const InformationPackagePreviewSchema = z.strictObject({
   preview_fingerprint: InformationPreviewSchema.shape.preview_fingerprint.nullable(),
 });
 export type CandidateInformationPackagePreview = z.infer<typeof InformationPackagePreviewSchema>;
-const WeeklyServicePreviewSchema = z.strictObject({
+export const WeeklyServicePreviewSchema = z.strictObject({
   case_no: z.string().min(1).max(50), candidate_id: z.number().int().positive(),
   required_service_days: z.number().int().nonnegative().nullable(),
   projected_service_days: z.number().int().nonnegative(),
@@ -164,11 +164,11 @@ const WeeklyServicePreviewSchema = z.strictObject({
   })),
 });
 export type CandidateWeeklyServicePreview = z.infer<typeof WeeklyServicePreviewSchema>;
-const CaseWeeklyServicePreviewSchema = WeeklyServicePreviewSchema.omit({ candidate_id: true, rows: true }).extend({
+export const CaseWeeklyServicePreviewSchema = WeeklyServicePreviewSchema.omit({ candidate_id: true, rows: true }).extend({
   rows: z.array(WeeklyServicePreviewSchema.shape.rows.element.omit({ staff_name: true })),
 });
 export type CaseWeeklyServicePreview = z.infer<typeof CaseWeeklyServicePreviewSchema>;
-const CaseInformationPreviewSchema = z.strictObject({
+export const CaseInformationPreviewSchema = z.strictObject({
   case_no: z.string().min(1).max(50), info_type: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   start_date: IsoDateSchema.nullable(), line_sections: InformationPreviewSchema.shape.line_sections,
   content_fingerprint: z.string().regex(/^[0-9a-f]{64}$/), send_allowed: z.boolean(),

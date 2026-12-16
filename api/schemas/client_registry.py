@@ -17,13 +17,17 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ClientRegistryClientObligationDateView(_StrictModel):
+class _StrictViewModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+
+
+class ClientRegistryClientObligationDateView(_StrictViewModel):
     obligation_identity: str = Field(min_length=1)
     obligation_type: Literal["deposit", "first", "second", "subsidy_return"]
     due_date: date | None
 
 
-class ClientRegistryStaffObligationDateView(_StrictModel):
+class ClientRegistryStaffObligationDateView(_StrictViewModel):
     obligation_identity: str = Field(min_length=1)
     obligation_kind: str = Field(min_length=1)
     due_date: date | None
@@ -31,7 +35,7 @@ class ClientRegistryStaffObligationDateView(_StrictModel):
     staff_name: str | None
 
 
-class ClientRegistrySummaryView(_StrictModel):
+class ClientRegistrySummaryView(_StrictViewModel):
     identity_status: str | None = None
     client_id: int = Field(gt=0)
     case_no: str = Field(min_length=1, max_length=50)
@@ -57,18 +61,18 @@ class ClientRegistrySummaryView(_StrictModel):
     estimated_subsidy_payment_date: date | None = None
 
 
-class ClientRegistryPageView(_StrictModel):
+class ClientRegistryPageView(_StrictViewModel):
     items: tuple[ClientRegistrySummaryView, ...]
     next_cursor: str | None = None
     next_offset: int | None = Field(default=None, ge=1)
 
 
-class ClientRegistryFilterOptionsView(_StrictModel):
+class ClientRegistryFilterOptionsView(_StrictViewModel):
     values: tuple[str | None, ...]
     next_offset: int | None = Field(default=None, ge=1)
 
 
-class ApprovedPendingCaseCitizenView(_StrictModel):
+class ApprovedPendingCaseCitizenView(_StrictViewModel):
     client_id: int = Field(gt=0)
     registration_id: int | None = Field(default=None, gt=0)
     name: str | None = None
@@ -80,13 +84,13 @@ class ApprovedPendingCaseCitizenView(_StrictModel):
     line_bound: bool
 
 
-class ApprovedPendingCaseCitizensPageView(_StrictModel):
+class ApprovedPendingCaseCitizensPageView(_StrictViewModel):
     items: tuple[ApprovedPendingCaseCitizenView, ...]
     total: int = Field(ge=0)
     next_offset: int | None = Field(default=None, ge=1)
 
 
-class ClientRegistryChangeHistoryItemView(_StrictModel):
+class ClientRegistryChangeHistoryItemView(_StrictViewModel):
     sequence: int = Field(ge=1)
     event_type: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
@@ -95,7 +99,7 @@ class ClientRegistryChangeHistoryItemView(_StrictModel):
     occurred_at: datetime
 
 
-class ClientProfileValuesView(_StrictModel):
+class ClientProfileValuesView(_StrictViewModel):
     identity_status: str | None = None
     admin_notes: str | None = None
     email: str | None = None
@@ -114,21 +118,21 @@ class ClientProfileValuesView(_StrictModel):
     notes: str | None = None
 
 
-class RegistryFieldCapabilityView(_StrictModel):
+class RegistryFieldCapabilityView(_StrictViewModel):
     owner: Literal["client_profile", "client_beclass", "order_terms"]
     editable: bool
     reason: str | None = None
     options: tuple[str, ...] | None = None
 
 
-class ClientRegistryProfileView(_StrictModel):
+class ClientRegistryProfileView(_StrictViewModel):
     client_id: int = Field(gt=0)
     version: int = Field(ge=0)
     values: ClientProfileValuesView
     field_capabilities: dict[str, RegistryFieldCapabilityView]
 
 
-class ClientBeClassValuesView(_StrictModel):
+class ClientBeClassValuesView(_StrictViewModel):
     id_number: str | None = None
     holiday_double_pay: Literal["是", "否"] | None = None
     ingredient_purchase: Literal["需月嫂代購(實報實銷)", "自行準備"] | None = None
@@ -148,7 +152,7 @@ class ClientBeClassValuesView(_StrictModel):
     multi_birth_count: str | None = None
 
 
-class ClientRegistryBeClassView(_StrictModel):
+class ClientRegistryBeClassView(_StrictViewModel):
     status: Literal["ready", "unbound", "duplicate_binding"]
     record_id: int | None = Field(default=None, gt=0)
     source_kind: Literal["imported", "admin_manual"] | None = None
@@ -159,7 +163,7 @@ class ClientRegistryBeClassView(_StrictModel):
     field_capabilities: dict[str, RegistryFieldCapabilityView]
 
 
-class ClientOrderInformationValuesView(_StrictModel):
+class ClientOrderInformationValuesView(_StrictViewModel):
     dietary_habits: str | bool | int | float | None = None
     vegetarian_preference: str | bool | int | float | None = None
     alcohol_ratio: str | bool | int | float | None = None
@@ -176,13 +180,13 @@ class ClientOrderInformationValuesView(_StrictModel):
     other_babies_present: str | bool | int | float | None = None
 
 
-class ClientRegistryOrderInformationView(_StrictModel):
+class ClientRegistryOrderInformationView(_StrictViewModel):
     status: Literal["ready", "unbound", "duplicate_binding"]
     values: ClientOrderInformationValuesView | None = None
     field_issues: dict[str, str]
 
 
-class ClientRegistryFinanceValuesView(_StrictModel):
+class ClientRegistryFinanceValuesView(_StrictViewModel):
     virtual_account: str | None
     service_unit_price_ntd: int = Field(gt=0)
     service_hours: float = Field(ge=0)
@@ -198,27 +202,27 @@ class ClientRegistryFinanceValuesView(_StrictModel):
     subsidy_return_status: str | None = None
 
 
-class ClientRegistryFinanceView(_StrictModel):
+class ClientRegistryFinanceView(_StrictViewModel):
     status: Literal["ready", "not_ready"]
     code: str | None = None
     values: ClientRegistryFinanceValuesView | None = None
 
 
-class RegistryOrderTermsSectionView(_StrictModel):
+class RegistryOrderTermsSectionView(_StrictViewModel):
     status: Literal["ready", "not_found", "not_ready"]
     code: str | None = None
     data: OrderTermsQueryView | None = None
     field_capabilities: dict[str, RegistryFieldCapabilityView]
 
 
-class RegistryOrderDatesView(_StrictModel):
+class RegistryOrderDatesView(_StrictViewModel):
     planned_start_date: date | None = None
     planned_end_date: date | None = None
     actual_start_date: date | None = None
     actual_end_date: date | None = None
 
 
-class ClientRegistryDetailView(_StrictModel):
+class ClientRegistryDetailView(_StrictViewModel):
     import_field_issues: tuple[ImportFieldIssueView, ...] = ()
     order_dates: RegistryOrderDatesView | None = None
     case_no: str = Field(min_length=1, max_length=50)
@@ -299,7 +303,7 @@ class BeClassCorrectionApplyRequest(BeClassCorrectionPreviewRequest):
     reason: str = Field(default="", max_length=500)
 
 
-class RegistryMutationPreviewView(_StrictModel):
+class RegistryMutationPreviewView(_StrictViewModel):
     owner: Literal["client_profile", "client_beclass"]
     aggregate_identity: str
     current_version: int = Field(ge=0)
@@ -309,7 +313,7 @@ class RegistryMutationPreviewView(_StrictModel):
     historical_impact: HistoricalRepricingPlanView | None = None
 
 
-class RegistryMutationReceiptView(_StrictModel):
+class RegistryMutationReceiptView(_StrictViewModel):
     owner: Literal["client_profile", "client_beclass"]
     aggregate_identity: str
     resulting_version: int = Field(ge=1)
