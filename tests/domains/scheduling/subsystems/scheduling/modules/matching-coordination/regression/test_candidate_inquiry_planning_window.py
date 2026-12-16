@@ -301,6 +301,8 @@ def test_database_advisory_readers_filter_case_status_period_and_active_lock():
     data.executescript("""
         CREATE TABLE orders (case_no TEXT, status TEXT, service_start_time TEXT,
                              service_end_time TEXT, service_end_day_offset INTEGER);
+        CREATE TABLE confirmed_service_date_versions (id INTEGER, case_no TEXT, is_current INTEGER);
+        CREATE TABLE confirmed_service_date_days (confirmed_version_id INTEGER, service_date TEXT, ordinal INTEGER);
         CREATE TABLE caregiver_matching_plans (id INTEGER, case_no TEXT, status TEXT, is_active INTEGER);
         CREATE TABLE caregiver_matching_plan_segments (plan_id INTEGER, staff_id INTEGER,
                                                        assigned_start_date TEXT, assigned_end_date TEXT);

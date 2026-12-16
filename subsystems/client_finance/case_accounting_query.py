@@ -36,6 +36,7 @@ class ClientCasePaymentTerms:
     stale_payment_evidence_identities: tuple[str, ...] = ()
     pending_bank_row_identities: tuple[str, ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    deposit_gate_override_active: bool = False
 
 
 @dataclass(frozen=True)

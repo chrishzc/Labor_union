@@ -15,7 +15,9 @@ export const SchedulingCoverageStateSchema = z.enum(['complete', 'incomplete', '
 export const SchedulingCollisionKindSchema = z.enum([
   'assignment_interval',
   'official_schedule',
+  'same_day_other_shift',
   'waiting_deposit_lock',
+  'established_order_lock',
   'seven_day_buffer',
   'staff_unavailability',
   'historical_reservation',

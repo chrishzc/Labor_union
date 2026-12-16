@@ -338,4 +338,31 @@ describe('protected passbook preview', () => {
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([url]) => url.includes('/passbook-image'))).toBe(false);
   });
+
+  it('shows existing citizen case warning and distinct approval outcome messages', async () => {
+    const matchedApp = {
+      ...application,
+      registration_id: 22,
+      matched_existing_case_no: '115000216',
+      matched_existing_client_id: 289,
+      matched_existing_identity_status: '一般市民',
+      existing_match_warning: '此人已有市府匯入案件 115000216（一般市民），核准時將核對既有客戶，請勿重複建立非市民案件。',
+    };
+    vi.spyOn(client, 'pending').mockResolvedValue([matchedApp]);
+    vi.spyOn(client, 'detail').mockResolvedValue(matchedApp);
+    vi.spyOn(client, 'approve').mockResolvedValue({
+      ...matchedApp,
+      approved: true,
+      status: 'approved',
+      version: 2,
+      case_no: '115000216',
+    });
+
+    render(<RegistrationApplications onEditStateChange={vi.fn()} />);
+    const itemBtn = await screen.findByRole('button', { name: /申請 22：測試申請人／0900000000 · 已有案件 115000216/ });
+    fireEvent.click(itemBtn);
+    expect(await screen.findByRole('alert')).toHaveTextContent('此人已有市府匯入案件 115000216');
+    fireEvent.click(screen.getByRole('button', { name: '核准並建立客戶' }));
+    expect(await screen.findByText('需求申請已核准，已將問卷關聯至案件 115000216。')).toBeInTheDocument();
+  });
 });

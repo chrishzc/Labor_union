@@ -3,8 +3,8 @@ import type { MatchingAvailability, MatchingCandidateOption } from '../../api/sc
 type CandidateConflict = MatchingAvailability['conflicts'][number];
 export type CandidateDateStatus = 'clear' | 'advisory' | 'conflict' | 'unverified';
 
-const ADVISORY_REASONS: ReadonlySet<string> = new Set(['active_lock', 'buffer', 'historical_reservation', 'recommended_pending_deposit', 'candidate_contact_active']);
-const BLOCKING_REASONS: ReadonlySet<string> = new Set(['assignment', 'schedule', 'staff_unavailability', 'outside_case_period', 'draft_overlap', 'legacy_schedule']);
+const ADVISORY_REASONS: ReadonlySet<string> = new Set(['active_lock', 'buffer', 'historical_reservation', 'recommended_pending_deposit', 'candidate_contact_active', 'same_day_other_shift']);
+const BLOCKING_REASONS: ReadonlySet<string> = new Set(['assignment', 'schedule', 'staff_unavailability', 'outside_case_period', 'draft_overlap', 'legacy_schedule', 'established_order_lock']);
 
 export function isCandidateDateAdvisory(reason: string): boolean {
   return ADVISORY_REASONS.has(reason);

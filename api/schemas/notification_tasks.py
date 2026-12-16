@@ -133,6 +133,10 @@ class NotificationPage(BaseModel):
     total: int | None = None
     next_cursor: NotificationCursor | None = None
 
+    @property
+    def has_more(self) -> bool:
+        return self.next_cursor is not None
+
 
 class NotificationSourceView(BaseModel):
     source: NotificationSource

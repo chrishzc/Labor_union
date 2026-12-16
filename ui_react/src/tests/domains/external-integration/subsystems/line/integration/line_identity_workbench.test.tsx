@@ -415,3 +415,35 @@ it('typed client 將角色參數送到實際明細與 mutation 路徑，候選�
   post.mockResolvedValue(envelope(REVOCATION_REQUEST_FIXTURE)); await lineIdentityClient.applyRevocation(binding.line_user_id, { expected_version: 7, reason: '確認解除', idempotency_key: 'test-key', correlation_id: 'test-correlation' }, { subjectType: 'customer' }); expect(post).toHaveBeenLastCalledWith(expect.stringContaining('/revocation/apply'), expect.objectContaining({ expected_version: 7 }), expect.objectContaining({ params: { subject_type: 'customer' } }));
   get.mockResolvedValue(envelope({ items: [candidate], total: 1, page: 1, page_size: 25 })); await lineIdentityClient.listReplacementCandidates!({ subject_type: 'customer', search: '客戶' }); expect(get).toHaveBeenLastCalledWith('/api/v1/line/identity-bindings/replacement-candidates', expect.objectContaining({ params: { subject_type: 'customer', search: '客戶' } }));
 });
+
+it('逾時的 pending 選單同步顯示選單同步逾時並解鎖重新同步按鈕，不再持續輪詢', async () => {
+  const stalePending = { ...binding, rich_menu_sync_status: 'pending' as const, rich_menu_sync_stale: true };
+  const freshPending = { ...binding, rich_menu_sync_status: 'pending' as const, rich_menu_sync_stale: false };
+  const api = {
+    ...client([stalePending]),
+    resyncMenu: vi.fn().mockResolvedValue(freshPending),
+  };
+
+  vi.useFakeTimers();
+  try {
+    render(<LineIdentityWorkbench client={api} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(screen.getByText('選單同步逾時')).toBeInTheDocument();
+    const resyncButton = screen.getByRole('button', { name: '重新同步選單' });
+    expect(resyncButton).toBeEnabled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(4500); });
+    expect(api.listBindings).toHaveBeenCalledTimes(1);
+
+    await act(async () => { fireEvent.click(resyncButton); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.resyncMenu).toHaveBeenCalledExactlyOnceWith(
+      binding.line_user_id,
+      { expected_version: binding.version, idempotency_key: expect.any(String) },
+      expect.objectContaining({ subjectType: 'customer' }),
+    );
+    expect(screen.getByText('選單同步已受理。')).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});

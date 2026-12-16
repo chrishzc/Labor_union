@@ -5,6 +5,7 @@ Description: 組合 LINE webhook、設定、通知規則管理與獨立 worker �
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -182,11 +183,7 @@ def get_line_wakeup_publisher():
     return _wakeup_publisher()
 
 
-def publish_line_wakeup_best_effort() -> None:
-    try:
-        get_line_wakeup_publisher().publish()
-    except Exception as error:
-        print(f"[LINE Runtime] Redis wake signal failed; DB fallback remains active: {type(error).__name__}")
+def run_in_process_line_cycle_best_effort() -> None:
     try:
         from api.dependencies.line_worker_operation import run_line_cycle
         from api.schemas.private_operations import WorkerRuntimeIdentity
@@ -201,7 +198,15 @@ def publish_line_wakeup_best_effort() -> None:
         )
         run_line_cycle("in-process-worker", runtime_id)
     except Exception as exc:
-        pass
+        logging.getLogger(__name__).warning("line_in_process_cycle_unavailable: %s", type(exc).__name__)
+
+
+def publish_line_wakeup_best_effort() -> None:
+    try:
+        get_line_wakeup_publisher().publish()
+    except Exception as error:
+        print(f"[LINE Runtime] Redis wake signal failed; DB fallback remains active: {type(error).__name__}")
+    run_in_process_line_cycle_best_effort()
 
 
 def _wakeup_publisher():
@@ -243,4 +248,5 @@ __all__ = [
     "line_webhook_runtime_mode",
     "publish_line_wakeup_best_effort",
     "record_line_webhook_security_receipt",
+    "run_in_process_line_cycle_best_effort",
 ]

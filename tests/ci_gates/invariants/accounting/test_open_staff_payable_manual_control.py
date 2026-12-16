@@ -112,3 +112,117 @@ def test_complete_funding_writer_uses_the_locked_principal(principal):
     else:
         write_complete_staff_funding_projection(cursor, "unpaid-root", desired, replace=True)
         assert cursor.writes == [("unpaid-root", "client", 8000, _OLD), ("unpaid-root", "subsidy", 4000, _TARGET)]
+
+
+def test_writer_apply_funding_allows_unique_unpaid_controlled_leg_repair_only():
+    from domains.payroll.installments import PayrollInstallment
+
+    facts = _facts(
+        ("split-partial", _PARTIAL, (_funding("client", 60000, _MANUAL), _funding("subsidy", 12000, _PARTIAL))),
+    )
+
+    class _ApplyFundingCursor:
+        def __init__(self, effective_total: int) -> None:
+            self.effective_total = effective_total
+            self.writes = []
+
+        def execute(self, sql, _params=()):
+            assert "FROM staff_obligations o WHERE o.obligation_identity=%s" in sql
+
+        def fetchone(self):
+            return {"effective_total": self.effective_total}
+
+        def executemany(self, sql, params):
+            assert sql.startswith("INSERT INTO staff_obligation_installments")
+            self.writes = list(params)
+
+    # Disallowed unless explicitly opted in.
+    disallowed_cursor = _ApplyFundingCursor(67200)
+    with pytest.raises(SettlementReviewRequired, match="^staff_obligation_frozen$"):
+        StaffObligationWriter(disallowed_cursor, facts).apply_funding(
+            "split-partial", (PayrollInstallment("client", 55200, _OLD),),
+        )
+    assert disallowed_cursor.writes == []
+
+    # Paid subsidy leg cannot be mutated even when allow_controlled_unpaid=True.
+    paid_cursor = _ApplyFundingCursor(67200)
+    with pytest.raises(SettlementReviewRequired, match="^staff_obligation_frozen$"):
+        StaffObligationWriter(paid_cursor, facts).apply_funding(
+            "split-partial", (PayrollInstallment("subsidy", 10000, _OLD),), allow_controlled_unpaid=True,
+        )
+    assert paid_cursor.writes == []
+
+    # Controlled due date change is rejected.
+    due_cursor = _ApplyFundingCursor(67200)
+    with pytest.raises(SettlementReviewRequired, match="^staff_obligation_frozen$"):
+        StaffObligationWriter(due_cursor, facts).apply_funding(
+            "split-partial", (PayrollInstallment("client", 55200, _TARGET),), allow_controlled_unpaid=True,
+        )
+    assert due_cursor.writes == []
+
+    # Sum conservation mismatch is rejected.
+    mismatch_cursor = _ApplyFundingCursor(67201)
+    with pytest.raises(SettlementReviewRequired, match="^staff_installment_total_mismatch$"):
+        StaffObligationWriter(mismatch_cursor, facts).apply_funding(
+            "split-partial", (PayrollInstallment("client", 55200, _OLD),), allow_controlled_unpaid=True,
+        )
+    assert mismatch_cursor.writes == []
+
+    # Updating only the unpaid controlled leg while keeping due_date & total conservation succeeds.
+    ok_cursor = _ApplyFundingCursor(67200)
+    StaffObligationWriter(ok_cursor, facts).apply_funding(
+        "split-partial", (PayrollInstallment("client", 55200, _OLD),), allow_controlled_unpaid=True,
+    )
+    assert ok_cursor.writes == [("split-partial", "client", 55200, _OLD)]
+
+
+def test_plan_partial_split_installment_update_rules(monkeypatch):
+    from domains.payroll.amount_correction import PayrollAmountConflict
+    from domains.payroll.installments import PayrollInstallment
+    from infrastructure.mysql import payroll_amount_correction_repository as repo
+
+    class _FakeCursor:
+        def __init__(self, root_row):
+            self._row = root_row
+
+        def execute(self, _sql, _params=()):
+            pass
+
+        def fetchone(self):
+            return self._row
+
+    unverified = StaffDetailMutability("payroll_funding_owner_unverified", 12000)
+    monkeypatch.setattr(
+        "infrastructure.mysql.accounting_freeze.classify_staff_obligation_mutability",
+        lambda *_a, **_k: _facts(
+            ("ok-partial", _PARTIAL, (_funding("client", 60000, _MUTABLE), _funding("subsidy", 12000, _PARTIAL))),
+            ("controlled-partial", _PARTIAL, (_funding("client", 55200, _MANUAL), _funding("subsidy", 12000, _PARTIAL))),
+            ("unverified-partial", _PARTIAL, (_funding("client", 60000, unverified), _funding("subsidy", 12000, unverified))),
+            ("two-adjustable", _MANUAL, (_funding("client", 60000, _MANUAL), _funding("subsidy", 12000, _MUTABLE))),
+        ),
+    )
+
+    cur = _FakeCursor({"obligation_identity": "ok-partial", "paid": 12000, "settlement_base_ntd": None})
+    mutability, updates = repo._plan_partial_split_installment_update(cur, "synthetic", "ok-partial", 72000, 67200)
+    assert mutability.decision("ok-partial") == _PARTIAL
+    assert updates == (PayrollInstallment("client", 55200, _OLD),)
+
+    cur_ctrl = _FakeCursor({"obligation_identity": "controlled-partial", "paid": 12000, "settlement_base_ntd": None})
+    _, ctrl_updates = repo._plan_partial_split_installment_update(cur_ctrl, "synthetic", "controlled-partial", 67200, 66000)
+    assert ctrl_updates == (PayrollInstallment("client", 54000, _OLD),)
+
+    # Frozen obligation (already fully paid or settlement_base_ntd set) falls through to difference separation.
+    frozen_cur = _FakeCursor({"obligation_identity": "ok-partial", "paid": 72000, "settlement_base_ntd": None})
+    assert repo._plan_partial_split_installment_update(frozen_cur, "synthetic", "ok-partial", 72000, 67200) is None
+
+    # Fails closed when below paid/fixed portion, when 0 adjustable legs, or when >1 adjustable legs.
+    with pytest.raises(PayrollAmountConflict, match="^staff_subsidy_split_amount_conflict$"):
+        repo._plan_partial_split_installment_update(cur, "synthetic", "ok-partial", 72000, 11000)
+
+    unverified_cur = _FakeCursor({"obligation_identity": "unverified-partial", "paid": 12000, "settlement_base_ntd": None})
+    with pytest.raises(PayrollAmountConflict, match="^staff_subsidy_split_amount_conflict$"):
+        repo._plan_partial_split_installment_update(unverified_cur, "synthetic", "unverified-partial", 72000, 67200)
+
+    two_cur = _FakeCursor({"obligation_identity": "two-adjustable", "paid": 0, "settlement_base_ntd": None})
+    with pytest.raises(PayrollAmountConflict, match="^staff_subsidy_split_amount_conflict$"):
+        repo._plan_partial_split_installment_update(two_cur, "synthetic", "two-adjustable", 72000, 67200)

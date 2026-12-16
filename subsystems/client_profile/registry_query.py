@@ -211,6 +211,24 @@ class ClientRegistryQueryApplication:
             raise ValueError("client_registry_offset_invalid")
         return self._repository.filter_options(field=field, search=_optional_text(search, 100), limit=limit, offset=offset)
 
+    def approved_pending_case_citizens(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> Mapping[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("client_registry_limit_invalid")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("client_registry_offset_invalid")
+        normalized_query = _optional_text(query, 100)
+        return self._repository.list_approved_pending_case_citizens(
+            query=normalized_query,
+            limit=limit,
+            offset=offset,
+        )
+
     def query(self, case_no: str, *, include_refund_account: bool = False) -> ClientRegistryDetail:
         identity = _required_text(case_no, 50, "client_registry_case_no_invalid")
         row = (

@@ -106,7 +106,7 @@ export type FinanceListSelection = {
 };
 
 export type ClientRosterSelection = {
-  activeTab: 'roster' | 'virtual-accounts' | 'applications';
+  activeTab: 'roster' | 'pending-citizens' | 'virtual-accounts' | 'applications';
   query: string;
   columnFilters: ClientRegistryColumnFilter[];
   sortBy: ClientRegistrySortBy;
@@ -171,7 +171,7 @@ class AdminOperationsViews {
   };
   readonly clients = {
     selection: {
-      activeTab: 'roster' as 'roster' | 'virtual-accounts' | 'applications',
+      activeTab: 'roster' as 'roster' | 'pending-citizens' | 'virtual-accounts' | 'applications',
       query: '',
       columnFilters: [] as ClientRegistryColumnFilter[],
       sortBy: 'case_no' as ClientRegistrySortBy,

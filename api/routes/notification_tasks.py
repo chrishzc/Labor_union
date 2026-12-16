@@ -197,8 +197,12 @@ def current_reminder_occurrence(
 def _project_reminder_page(source: Source, cursor: int | str, principal: AdminPrincipal) -> NotificationPage:
     page = _read_source(source, cursor, principal)
     if source not in REMINDER_MANAGEMENT_CAPABILITIES or source == Source.CUSTOMER_BINDING:
+        if page.total == 0 and page.next_cursor is not None:
+            return page.model_copy(update={'next_cursor': None})
         return page
-    if not page.items and not page.total:
+    if not page.items and page.total == 0:
+        return page.model_copy(update={'next_cursor': None}) if page.next_cursor is not None else page
+    if not page.items and page.total is None:
         return page
     dismissed = _dismissed_reminder_ids(source)
     can_manage = can_manage_reminders(principal, source)
@@ -214,7 +218,10 @@ def _project_reminder_page(source: Source, cursor: int | str, principal: AdminPr
     if total and dismissed:
         pages = (page,) if cursor == 0 and page.next_cursor is None else _raw_pages(source, principal)
         total = sum(not is_dismissed(item) for raw_page in pages for item in raw_page.items)
-    return page.model_copy(update={'items': items, 'total': total})
+    next_cursor = page.next_cursor
+    if total == 0 or (cursor == 0 and total is not None and len(items) >= total):
+        next_cursor = None
+    return page.model_copy(update={'items': items, 'total': total, 'next_cursor': next_cursor})
 
 
 def query_source(source, cursor, principal):
@@ -314,8 +321,8 @@ def _read_source(source, cursor, principal):
         rows, next_cursor = staff_profile_change_staging().pending(cursor, SIZE)
         items = [_item(source, row['id'], '月嫂資料異動待審核', '月嫂已提出資料異動。',
                        '請核對異動前後內容。', reference_id=row['id'],
-                       person=f"月嫂 #{row['staff_id']}", expected_version=row['version'], occurrence=(row['version'],)) for row in rows]
-        return NotificationPage(items=items, next_cursor=next_cursor)
+                       person=f"月嫂 #{row['staff_id']}", expected_version=row['version'], occurrence=(row['version'],)) for r in rows for row in (r,)]
+        return NotificationPage(items=items, next_cursor=next_cursor if rows else None)
     elif source == Source.IMPORT_FIELDS:
         connection = get_connection()
         try:
@@ -424,7 +431,7 @@ def _read_source(source, cursor, principal):
                                    '依目前監控結果顯示；恢復正常後重新整理即移除。', person=r.component, time=str(r.checked_at)))
         total = len(items)
         items = items[cursor*SIZE:(cursor+1)*SIZE]
-    return NotificationPage(items=items, total=total, next_cursor=page if total is not None and page*SIZE < total else None)
+    return NotificationPage(items=items, total=total, next_cursor=page if total is not None and total > 0 and page*SIZE < total else None)
 
 
 @router.get(
@@ -542,7 +549,7 @@ def _delivery_notifications(query: LineDeliveryAdminQuery, principal: AdminPrinc
     return NotificationPage(
         items=items,
         total=0 if result.total == 0 else None,
-        next_cursor=query.page if query.page * query.page_size < result.total else None,
+        next_cursor=query.page if result.total > 0 and query.page * query.page_size < result.total else None,
     )
 
 

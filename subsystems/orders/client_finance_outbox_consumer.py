@@ -40,7 +40,10 @@ def _claim_next_event(connection):
         cursor.execute(
             "SELECT id,case_no,intent_type,intent_key,payload_snapshot "
             "FROM client_finance_outbox "
-            "WHERE intent_type IN ('orders_deposit_reconciled','orders_deposit_reversed') "
+            "WHERE ("
+            "intent_type IN ('orders_deposit_reconciled','orders_deposit_reversed') "
+            "OR (intent_type='projection_refresh' AND JSON_EXTRACT(payload_snapshot,'$.unpaid_progression_allowed')=TRUE)"
+            ") "
             "AND status IN ('pending','failed') "
             "AND (next_attempt_at IS NULL OR next_attempt_at<=CURRENT_TIMESTAMP) "
             "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"

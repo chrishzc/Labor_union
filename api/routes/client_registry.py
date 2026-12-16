@@ -28,6 +28,7 @@ from api.schemas.accounting_pricing import HistoricalRepricingPlanView
 from api.schemas.base import BaseResponse
 from api.routes.registry_deletion import case_router as _case_deletion_router
 from api.schemas.client_registry import (
+    ApprovedPendingCaseCitizensPageView,
     BeClassCorrectionApplyRequest,
     BeClassCorrectionPreviewRequest,
     ClientRegistryChangeHistoryItemView,
@@ -236,6 +237,33 @@ def get_client_registry_change_history(
         raise internal_query_error(
             "client_registry_history_internal_error",
             "案件變更歷程查詢失敗。",
+            correlation,
+        ) from error
+
+
+@router.get("/approved-pending-case", response_model=BaseResponse[ApprovedPendingCaseCitizensPageView])
+def list_approved_pending_case_citizens(
+    request: Request,
+    query: str | None = Query(default=None, max_length=100),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    principal: AdminPrincipal = Depends(require_registry_reader),
+    application: ClientRegistryQueryApplication = Depends(get_client_registry_query_application),
+):
+    del principal
+    correlation = query_correlation_id(request)
+    try:
+        result = application.approved_pending_case_citizens(query=query, limit=limit, offset=offset)
+        return BaseResponse(
+            data=ApprovedPendingCaseCitizensPageView.model_validate(result),
+            message="成功取得已核准待建案市民清單",
+        )
+    except (ValueError, ClientRegistryContractError) as error:
+        raise _registry_error(error, correlation) from error
+    except (OperationalError, ProgrammingError) as error:
+        raise internal_query_error(
+            "client_registry_query_internal_error",
+            "已核准待建案市民查詢失敗。",
             correlation,
         ) from error
 

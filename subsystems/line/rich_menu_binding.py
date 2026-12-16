@@ -240,7 +240,7 @@ class LineRichMenuBindingWorker:
         provider: LineRichMenuProviderPort,
         worker_identity: str,
         now: Callable[[], datetime],
-        batch_size: int = 1,
+        batch_size: int = 10,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._provider = provider

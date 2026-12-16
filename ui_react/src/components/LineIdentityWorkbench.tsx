@@ -79,10 +79,11 @@ function Status({ item }: { item: LineIdentityBindingView }) {
   const reason = sync === 'failed' && item.rich_menu_sync_error_code
     ? menuSyncErrors[item.rich_menu_sync_error_code] ?? 'LINE 圖文選單設定失敗'
     : null;
+  const syncLabel = sync === 'pending' && item.rich_menu_sync_stale ? '選單同步逾時' : sync ? menuSyncLabels[sync] : null;
   return <>
     <span className={`identity-status ${item.status === 'bound' ? 'good' : 'muted'}`}>{label}</span>
-    {sync && <small className={`identity-secondary${sync === 'failed' ? ' identity-warning-text' : ''}`}>
-      {menuSyncLabels[sync]}{reason && `（${reason}）`}
+    {syncLabel && <small className={`identity-secondary${sync === 'failed' || (sync === 'pending' && item.rich_menu_sync_stale) ? ' identity-warning-text' : ''}`}>
+      {syncLabel}{reason && `（${reason}）`}
     </small>}
     {item.revocation_status === 'menu_reset_failed' || item.revocation_status === 'manual_completed'
       ? <small className="identity-secondary identity-warning-text">訪客選單待修復</small>
@@ -187,7 +188,9 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
         if (abort.signal.aborted) return;
         setResult(value);
         setListError(null);
-        continueRefreshing = value.items.some(item => item.status === 'bound' && item.rich_menu_sync_status === 'pending');
+        continueRefreshing = value.items.some(
+          item => item.status === 'bound' && item.rich_menu_sync_status === 'pending' && !item.rich_menu_sync_stale,
+        );
       } catch (error) {
         if (abort.signal.aborted) return;
         setListError(errorText(error));
@@ -328,7 +331,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
     {loading && <p className="identity-message" role="status">正在載入身分綁定…</p>}{listError && <p className="identity-message identity-error" role="alert">{listError}</p>}
     {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th>對象</th><th>角色</th><th>狀態</th><th>更新時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small>{item.line_display_name && <small className="identity-secondary">LINE：{item.line_display_name}</small>}</td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
         {item.status === 'bound' && client.resyncMenu && <button type="button" className="identity-button"
-          disabled={rowBusy || !!unverified[bindingKey(item)] || item.rich_menu_sync_status === 'pending'}
+          disabled={rowBusy || !!unverified[bindingKey(item)] || (item.rich_menu_sync_status === 'pending' && !item.rich_menu_sync_stale)}
           onClick={() => void runRowAction(item, 'resync')}>重新同步選單</button>}
         {!!item.revocation_request_id && (item.revocation_status === 'menu_reset_failed' || item.revocation_status === 'manual_completed') &&
           <button type="button" className="identity-button" disabled={rowBusy || !!unverified[bindingKey(item)] || !client.retryRevocation} onClick={() => void runRowAction(item, 'restore')}>修復訪客選單</button>}
@@ -341,7 +344,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
         disabled={rowBusy || !!unverified[bindingKey(item)] || !item.updated_at}
         onClick={() => { setRowError(null); setConfirmDelete(true); setConfirmation(item); }}>刪除停用資料</button>}
     </div></td></tr>)}</tbody></table></div><Pagination page={result.page} pageSize={result.page_size} total={result.total} onPage={setPage} /></> : <Empty filtered={!!search.trim()||role!=='all'} label="目前沒有身分綁定紀錄" onClear={()=>{setSearch('');setRole('all');setPage(1);}} />)}
-    {replacement && <ReplacementDialog item={replacement} client={client} onClose={() => setReplacement(null)} onChanged={() => { setReplacement(null); setRowNotice('綁定對象已更正，並已重新查詢確認。'); onChanged(); }} />}
+    {replacement && <ReplacementDialog item={replacement} client={client} onClose={() => setReplacement(null)} onChanged={(warning) => { setReplacement(null); setRowNotice(warning ? `綁定對象已更正，並已重新查詢確認。${warning}` : '綁定對象已更正，並已重新查詢確認。'); onChanged(); }} />}
     {confirmation && <dialog ref={confirmationDialog} className="identity-confirmation" aria-labelledby="identity-confirmation-title"
       onCancel={event => { event.preventDefault(); if (!rowBusy) setConfirmation(null); }}>
       <h2 id="identity-confirmation-title">{confirmDelete ? '永久刪除停用綁定資料？' : '是否確認解除綁定？'}</h2>
@@ -363,7 +366,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
 }
 
 function ReplacementDialog({ item, client, onClose, onChanged }: {
-  item: LineIdentityBindingView; client: Client; onClose: () => void; onChanged: () => void;
+  item: LineIdentityBindingView; client: Client; onClose: () => void; onChanged: (warning?: string) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const request = useRef<AbortController | null>(null);
@@ -410,13 +413,15 @@ function ReplacementDialog({ item, client, onClose, onChanged }: {
     if (!selection || request.current) return;
     const abort = new AbortController(); request.current = abort; setBusy(true); setError(null);
     let submitted = false;
+    let backfillWarning: string | undefined;
     try {
       if (!readOnly) {
-        await (client.applyReplacement?.(item.line_user_id, {
+        const applied = await (client.applyReplacement?.(item.line_user_id, {
           expected_version: selection.preview.binding.version,
           target_subject_reference: selection.preview.target_subject_reference,
           reason: reason.trim(), ...intent.current,
         }, { subjectType: item.subject_type, signal: abort.signal }) ?? Promise.reject(unavailable()));
+        backfillWarning = applied.questionnaire_backfill_warning ?? undefined;
         submitted = true;
       }
       const current = await (client.getBinding?.(item.line_user_id, { subjectType: item.subject_type, signal: abort.signal }) ?? Promise.reject(unavailable()));
@@ -425,7 +430,7 @@ function ReplacementDialog({ item, client, onClose, onChanged }: {
         || current.subject_reference !== selection.preview.target_subject_reference || current.version <= selection.preview.binding.version) {
         setUncertain(true); setError('最新綁定尚未確認為所選對象，請重新查詢或關閉視窗後核對清單。'); return;
       }
-      onChanged();
+      onChanged(backfillWarning);
     } catch (value) {
       if (!abort.signal.aborted) {
         setError(errorText(value));

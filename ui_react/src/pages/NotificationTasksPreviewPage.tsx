@@ -109,6 +109,8 @@ function row(item:NotificationItem):Row {
     tone:item.unavailable_reason || ['delivery','notification_failure','runtime'].includes(item.source)?'danger':item.source==='overdue'?'attention':undefined};
 }
 const PAGE_SIZE = 6;
+const AUTO_LOAD_ITEM_LIMIT = 200;
+const AUTO_LOAD_MAX_ROUNDS = 4;
 export function NotificationTasksPage() {
   const views = useAdminOperationsViews();
   const {requestLeave}=useUnsavedNavigation();
@@ -122,6 +124,7 @@ export function NotificationTasksPage() {
   const [queryError,setQueryError]=useState('');const [loading,setLoading]=useState(true);const [moreBusy,setMoreBusy]=useState(false);
   const [revision,setRevision]=useState(0);const [busy,setBusy]=useState(false);const [expanded,setExpanded]=useState('');
   const detailRef=useRef<HTMLElement>(null);const generation=useRef(0);const locked=useRef(false);
+  const autoLoadRounds=useRef(0);
   const intents=useRef<Record<string,string>>({});
   const sourcePageDepths = useRef(new Map<NotificationSource, number>());
   const sourceReadVersions = useRef<Partial<Record<NotificationSource, number>>>({});
@@ -235,6 +238,7 @@ export function NotificationTasksPage() {
     await refreshSource(source);
   };
   const reloadNotifications = () => {
+    autoLoadRounds.current = 0;
     setRevision(value => value + 1);
     notifyNotificationTasksChanged();
   };
@@ -270,7 +274,13 @@ export function NotificationTasksPage() {
     const sources=catalog.filter(source=>matchesGroup(source.source,id));
     if(loading || queryError || sources.some(({source})=>sourceIsRefreshing(source) || failureMessage(source) || !pools[source]))return '—';
     const count=allItems.filter(item=>matchesGroup(item.source,id)).length;
-    return sources.some(({source})=>pools[source]?.next_cursor!=null) ? `${count}+` : count;
+    if (count === 0) return 0;
+    const hasUnloaded = sources.some(({source}) => {
+      const pool = pools[source];
+      if (!pool || pool.next_cursor == null) return false;
+      return pool.total == null ? pool.items.length > 0 : pool.total > pool.items.length;
+    });
+    return hasUnloaded ? `${count}+` : count;
   };
   const filtered=allItems.filter(item=>matchesGroup(item.source,group) && [item.title,item.caseLabel,item.person,item.summary].join(' ').includes(search.trim()));
   const pages=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE));
@@ -286,7 +296,7 @@ export function NotificationTasksPage() {
   const emptyError=queryError || (failedSources.length?'目前分類仍有來源無法讀取，請使用來源旁的重試按鈕。':'');
   const emptyTitle=emptyLoading?'讀取中':emptyError?'目前無法完整讀取事項':pendingMore.length?'尚有事項待載入':search.trim()?'沒有符合搜尋條件的事項':'目前沒有待辦事項';
   const emptyMessage=emptyLoading?'正在確認目前事項，請稍候。':emptyError?'無法確認是否還有待辦。請重新整理或重試該來源。':pendingMore.length?'目前這批沒有符合的事項，請載入更多後再確認。':search.trim()?'搜尋只涵蓋已載入事項，可清除搜尋條件後查看。':'此分類目前沒有新事項。可重新整理查看最新結果。';
-  const reset=()=>{setSearch('');setGroup('all');setPage(1);setNotice('');setExpanded('');};
+  const reset=()=>{autoLoadRounds.current=0;setSearch('');setGroup('all');setPage(1);setNotice('');setExpanded('');};
   const select=(item:Row)=>requestLeave(()=>{setSelectedId(item.id);setNotice('');setExpanded('');if(window.matchMedia('(max-width: 1000px)').matches)window.requestAnimationFrame(()=>detailRef.current?.scrollIntoView({behavior:'smooth',block:'start'}));});
   const loadMore=async()=>{
     if(moreBusy)return;setMoreBusy(true);const version=generation.current;
@@ -354,7 +364,7 @@ export function NotificationTasksPage() {
     {(queryError || failedSources.length>0) && <div className="notification-preview-banner" role="alert"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError}</p>}{failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source)}>重試{s.label}</button></p>)}</div>}
     {emptyLoading && <p role="status">正在讀取待處理事項…</p>}
     <div className="notification-preview-toolbar">
-      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { setGroup(id); setPage(1); setNotice(''); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
+      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { autoLoadRounds.current = 0; setGroup(id); setPage(1); setNotice(''); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
       <div className="notification-preview-searches"><label className="notification-preview-search"><Search size={17} aria-hidden="true" /><input type="search" aria-label="搜尋通知事項" placeholder="搜尋已載入的事項" value={search} onChange={event => { const value=event.target.value;requestLeave(() => { setSearch(value); setPage(1); setNotice(''); }); }} /></label>
       </div>
     </div>
@@ -373,8 +383,23 @@ export function NotificationTasksPage() {
         })}</div> : <div className="notification-preview-empty"><Inbox size={34} aria-hidden="true" /><h2>{emptyTitle}</h2><p>{emptyMessage}</p>
           {!emptyLoading && emptyError && <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重新讀取事項</button>}
           {search.trim() && <button type="button" className="np-button" onClick={()=>requestLeave(reset)}>清除篩選</button>}</div>}
-        {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(''); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => { setPage(currentPage+1); setNotice(''); })}><ChevronRight size={16} /></button></div></nav>}
-        {pendingMore.length>0 && <div className="notification-preview-pagination"><span>還有事項尚未載入</span><button type="button" className="np-button" disabled={moreBusy || loading} onClick={()=>void loadMore()}>{moreBusy?'載入中…':'載入更多事項'}</button></div>}
+        {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(''); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => {
+          const nextPage = currentPage + 1;
+          setPage(nextPage);
+          setNotice('');
+          if (
+            nextPage >= pages - 1
+            && pendingMore.length > 0
+            && !moreBusy
+            && !loading
+            && allItems.length < AUTO_LOAD_ITEM_LIMIT
+            && autoLoadRounds.current < AUTO_LOAD_MAX_ROUNDS
+          ) {
+            autoLoadRounds.current += 1;
+            void loadMore();
+          }
+        })}><ChevronRight size={16} /></button></div></nav>}
+        {pendingMore.length>0 && <div className="notification-preview-pagination notification-preview-load-more"><span>還有事項尚未載入</span><button type="button" className="np-button notification-preview-load-more-button" disabled={moreBusy || loading} onClick={()=>void loadMore()}>{moreBusy?'載入中…':'載入更多事項'}</button></div>}
       </section>
 
       <aside ref={detailRef} className="notification-preview-detail" aria-label="事項詳細內容">

@@ -79,6 +79,9 @@ def apply_lifecycle(
     correlation = CorrelationId(correlation_id)
     try:
         receipt = application.workflow.apply(StaffLifecycleApplyRequest(staff_id, _transition(action), body.effective_at, body.reason_code, ExpectedVersion(body.expected_version), PreviewFingerprint(body.preview_fingerprint), IdempotencyKey(idempotency_key), ActorContext(str(principal.username or "").strip()), CorrelationId(correlation_id)))
+        if action == "retirement":
+            from api.dependencies.line_runtime import publish_line_wakeup_best_effort
+            publish_line_wakeup_best_effort()
         return BaseResponse(
             data={
                 "staff_id": receipt.staff_id,

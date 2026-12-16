@@ -240,7 +240,7 @@ class MySqlSegmentedAvailabilityFactsRepository:
 
     def _load_active_lock_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(
-            "SELECT d.staff_id,d.lock_date,d.active_marker,p.case_no,o.actual_start_date,"
+            "SELECT d.staff_id,d.lock_date,d.active_marker,p.case_no,o.status AS order_status,o.actual_start_date,"
             "o.service_start_time,o.service_end_time,o.service_end_day_offset FROM caregiver_availability_lock_days d "
             "INNER JOIN caregiver_availability_locks h ON h.id = d.lock_id "
             "JOIN caregiver_matching_plans p ON p.id=h.plan_id JOIN orders o ON o.case_no=p.case_no "
@@ -263,21 +263,48 @@ class MySqlSegmentedAvailabilityFactsRepository:
             "WHERE l.plan_id=p.id AND l.status='active' AND l.is_active=1)",
             (case_no, window_end, window_start),
         )
-        return [{**row, "service_time": read_service_time_terms(row)} for row in cursor.fetchall() or ()]
+        rows = cursor.fetchall() or ()
+        confirmed_by_case = _load_confirmed_dates_by_case(
+            cursor, tuple(dict.fromkeys(str(row["case_no"]) for row in rows)),
+        )
+        return [
+            {
+                **row,
+                "service_time": read_service_time_terms(row),
+                "confirmed_service_dates": confirmed_by_case.get(str(row["case_no"]), ()),
+            }
+            for row in rows
+        ]
 
     def _load_candidate_contact_rows(
         self, cursor: Any, case_no: str, window_start: str, window_end: str,
     ) -> list[dict[str, Any]]:
         cursor.execute(
-            "SELECT e.staff_id,p.case_no,e.service_start_date AS assigned_start_date,"
-            "e.service_end_date AS assigned_end_date "
+            "SELECT e.staff_id,p.case_no,"
+            "COALESCE(confirmed.min_date,e.service_start_date) AS assigned_start_date,"
+            "COALESCE(confirmed.max_date,e.service_end_date) AS assigned_end_date "
             "FROM caregiver_candidate_contact_entries e JOIN caregiver_candidate_contact_pools p ON p.id=e.pool_id "
             "JOIN orders o ON o.case_no=p.case_no "
+            "LEFT JOIN ("
+            "SELECT v.case_no,MIN(d.service_date) AS min_date,MAX(d.service_date) AS max_date "
+            "FROM confirmed_service_date_versions v "
+            "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id "
+            "WHERE v.is_current=1 GROUP BY v.case_no"
+            ") confirmed ON confirmed.case_no=p.case_no "
             "WHERE e.active_marker=1 AND e.status IN ('active','selected') AND o.status='洽談中' "
-            "AND p.case_no<>%s AND e.service_start_date<=%s AND e.service_end_date>=%s",
+            "AND p.case_no<>%s "
+            "AND COALESCE(confirmed.min_date,e.service_start_date)<=%s "
+            "AND COALESCE(confirmed.max_date,e.service_end_date)>=%s",
             (case_no, window_end, window_start),
         )
-        return cursor.fetchall() or []
+        rows = cursor.fetchall() or ()
+        confirmed_by_case = _load_confirmed_dates_by_case(
+            cursor, tuple(dict.fromkeys(str(row["case_no"]) for row in rows)),
+        )
+        return [
+            {**row, "confirmed_service_dates": confirmed_by_case.get(str(row["case_no"]), ())}
+            for row in rows
+        ]
 
     def _load_waiting_buffer_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(
@@ -323,6 +350,26 @@ def _availability_window(
     ]
     bounds = starts + dates
     return min(bounds).isoformat(), max(bounds).isoformat()
+
+
+def _load_confirmed_dates_by_case(
+    cursor: Any, case_nos: tuple[str, ...],
+) -> dict[str, tuple[date, ...]]:
+    if not case_nos:
+        return {}
+    placeholders = ",".join("%s" for _ in case_nos)
+    cursor.execute(
+        "SELECT v.case_no,d.service_date FROM confirmed_service_date_versions v "
+        "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id "
+        f"WHERE v.is_current=1 AND v.case_no IN ({placeholders}) "
+        "ORDER BY v.case_no,d.ordinal",
+        case_nos,
+    )
+    grouped: dict[str, list[date]] = {}
+    for row in cursor.fetchall() or ():
+        if row.get("service_date") is not None:
+            grouped.setdefault(str(row["case_no"]), []).append(_as_date(row["service_date"]))
+    return {key: tuple(values) for key, values in grouped.items()}
 
 
 def _case_option_cursor(after_case_no: str | None) -> str:

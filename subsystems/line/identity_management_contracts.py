@@ -154,6 +154,8 @@ class LineIdentityBindingManagementView:
     subject_display_reference: str | None = None
     rich_menu_sync_status: LineRichMenuSyncStatus | None = None
     rich_menu_sync_error_code: str | None = None
+    rich_menu_sync_stale: bool = False
+    questionnaire_backfill_warning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

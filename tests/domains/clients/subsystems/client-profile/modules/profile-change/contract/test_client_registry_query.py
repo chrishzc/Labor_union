@@ -1223,3 +1223,41 @@ def test_mysql_registry_detail_preserves_survey_birth_count_when_correction_is_u
 
     assert detail["beclass_values"]["multi_birth_count"] == expected
     assert detail["order_information_values"]["multi_birth_count"] == expected
+
+
+def test_approved_pending_case_citizens_endpoint_returns_clients_without_case_no():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.dependencies.admin_auth import require_registry_reader
+    from api.dependencies.client_registry import get_client_registry_query_application
+    from api.routes.client_registry import router as client_registry_router
+
+    repo = SimpleNamespace(
+        list_approved_pending_case_citizens=lambda *, query, limit, offset: {
+            "items": ({
+                "client_id": 291,
+                "registration_id": 44,
+                "name": "待建案市民",
+                "phone": "0911222333",
+                "identity_status": "一般市民",
+                "created_at": datetime(2026, 12, 16, 5, 0),
+                "approved_at": datetime(2026, 12, 16, 5, 0),
+                "has_questionnaire": True,
+                "line_bound": True,
+            },),
+            "total": 1,
+            "next_offset": None,
+        }
+    )
+    app = FastAPI()
+    app.include_router(client_registry_router)
+    app.dependency_overrides[require_registry_reader] = lambda: AdminPrincipal(1, "admin", "Admin", "system_admin")
+    app.dependency_overrides[get_client_registry_query_application] = lambda: ClientRegistryQueryApplication(repo)
+
+    with TestClient(app) as client:
+        res = client.get("/api/v1/admin/registries/clients/approved-pending-case")
+    assert res.status_code == 200
+    body = res.json()["data"]
+    assert body["total"] == 1
+    assert body["items"][0]["client_id"] == 291
+    assert body["items"][0]["has_questionnaire"] is True

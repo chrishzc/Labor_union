@@ -526,3 +526,50 @@ it('客戶綁定提醒只提供有權限的單案移除，重試沿用原鍵且�
   expect(screen.getByRole('button',{name:/116000002/})).toBeInTheDocument();
   expect(send).not.toHaveBeenCalled();
 });
+
+it('分類 0 筆時不顯示 0+，且載入更多按鈕不折行並於翻頁接近尾端自動續載', async () => {
+  const overdueItems = Array.from({length: 12}, (_, index) => item({
+    id: `overdue:${index + 1}`,
+    title: `訂金逾期-${index + 1}`,
+    case_no: `11600${String(index + 1).padStart(4, '0')}`,
+  }));
+  const page2Item = item({id: 'overdue:13', title: '訂金逾期-13', case_no: '116000013'});
+  vi.mocked(client.catalog).mockResolvedValue([
+    importSource,
+    {source: 'group', label: '待建群組', group: 'reminder', category_id: 'groups', category_label: '案件群組'},
+    {source: 'overdue', label: '各期款項逾期', group: 'reminder', category_id: 'payments', category_label: '款項'},
+  ]);
+  vi.mocked(client.list).mockImplementation(async (source, cursor = 0) => {
+    if (source === 'import_fields') {
+      return cursor === 0 ? {items: [], total: null, next_cursor: 1} : {items: [], total: 0, next_cursor: null};
+    }
+    if (source === 'group') return {items: [], total: 0, next_cursor: null};
+    if (cursor === 0) return {items: overdueItems, total: 13, next_cursor: 1};
+    return {items: [page2Item], total: 13, next_cursor: null};
+  });
+
+  render(<NotificationTasksPage />);
+  await screen.findByRole('button', {name: /訂金逾期-1/});
+
+  const appsTab = screen.getByRole('button', {name: /申請與資料/});
+  const groupsTab = screen.getByRole('button', {name: /案件群組/});
+  expect(appsTab).toHaveTextContent('申請與資料0');
+  expect(appsTab).not.toHaveTextContent('0+');
+  expect(groupsTab).toHaveTextContent('案件群組0');
+  expect(groupsTab).not.toHaveTextContent('0+');
+
+  const loadMoreButton = screen.getByRole('button', {name: '載入更多事項'});
+  expect(loadMoreButton).toHaveClass('notification-preview-load-more-button');
+
+  const {readFileSync} = await import('node:fs');
+  const css = readFileSync('src/pages/NotificationTasksPreviewPage.css', 'utf8');
+  expect(css).toContain('.notification-preview-pagination > div button');
+  expect(css).toContain('.notification-preview-load-more-button');
+  expect(css).toContain('white-space: nowrap');
+  expect(css).toContain('flex-shrink: 0');
+
+  fireEvent.click(screen.getByRole('button', {name: '下一頁'}));
+  await waitFor(() => expect(client.list).toHaveBeenCalledWith('overdue', 1));
+  expect(await screen.findByText('第 2／3 頁')).toBeInTheDocument();
+  expect(screen.queryByRole('button', {name: '載入更多事項'})).not.toBeInTheDocument();
+});

@@ -32,6 +32,8 @@ class LineIdentityBindingView(_StrictModel):
     revoked_at: datetime | None = None
     rich_menu_sync_status: LineRichMenuSyncStatus | None = None
     rich_menu_sync_error_code: str | None = None
+    rich_menu_sync_stale: bool = False
+    questionnaire_backfill_warning: str | None = None
 
 
 class LineIdentityBindingPageView(_StrictModel):

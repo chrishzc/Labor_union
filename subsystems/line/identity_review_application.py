@@ -220,6 +220,19 @@ def _apply_approval(unit_of_work, snapshot, command):
             snapshot.subject_type,
         )
     _bind_owner_projection(unit_of_work, snapshot, old_line_user_id)
+    if snapshot.review_type is LineReviewType.CLIENT_REBIND:
+        management = getattr(unit_of_work, "identity_management", None)
+        if hasattr(management, "backfill_unbound_questionnaire_for_customer"):
+            try:
+                target_client_id = int(snapshot.subject_reference)
+            except (TypeError, ValueError):
+                target_client_id = None
+            if target_client_id is not None and target_client_id > 0:
+                management.backfill_unbound_questionnaire_for_customer(
+                    target_client_id=target_client_id,
+                    target_case_no=None,
+                    line_user_id=snapshot.line_user_id.value,
+                )
     binding = _bind_review_claim(unit_of_work, snapshot, command)
     schedule_resolved_identity_menu(unit_of_work, binding.line_user_id)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -97,7 +98,7 @@ class LineIdentityManagementApplication:
             binding = resolved_identity_binding(unit_of_work, user_id)
             if binding is None or binding.subject_type is not subject_type:
                 raise RuntimeError("line_identity_menu_role_not_active")
-            if current.rich_menu_sync_status is not LineRichMenuSyncStatus.PENDING:
+            if current.rich_menu_sync_status is not LineRichMenuSyncStatus.PENDING or current.rich_menu_sync_stale:
                 schedule_manual_menu_resync(unit_of_work, binding, key.value.rsplit(":", 1)[-1])
                 unit_of_work.audit.append(LineAuditIntent(
                     "line.identity.menu.resync_requested", command.actor.actor_id,
@@ -503,6 +504,27 @@ class LineIdentityManagementApplication:
                 resulting,
                 _candidate_line_user_id(candidate),
             )
+            backfill_warning: str | None = None
+            if (
+                resulting.subject_type is LineBindingSubjectType.CUSTOMER
+                and hasattr(unit_of_work.identity_management, "backfill_unbound_questionnaire_for_customer")
+            ):
+                try:
+                    target_client_id = int(command.target_subject_reference)
+                except (TypeError, ValueError):
+                    target_client_id = None
+                try:
+                    previous_client_id = int(current.subject_reference)
+                except (TypeError, ValueError):
+                    previous_client_id = None
+                if target_client_id is not None and target_client_id > 0:
+                    backfill_outcome = unit_of_work.identity_management.backfill_unbound_questionnaire_for_customer(
+                        target_client_id=target_client_id,
+                        target_case_no=(candidate or {}).get("subject_display_reference"),
+                        line_user_id=command.line_user_id.value,
+                        previous_client_id=previous_client_id,
+                    )
+                    backfill_warning = (backfill_outcome or {}).get("warning")
             unit_of_work.audit.append(
                 LineAuditIntent(
                     "line.identity.binding.replaced",
@@ -513,6 +535,8 @@ class LineIdentityManagementApplication:
             )
             schedule_resolved_identity_menu(unit_of_work, command.line_user_id)
             result = _management_detail(unit_of_work, command.line_user_id, command.subject_type)
+            if backfill_warning:
+                result = replace(result, questionnaire_backfill_warning=backfill_warning)
             unit_of_work.commit()
         return result
 

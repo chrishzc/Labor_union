@@ -49,10 +49,11 @@
 .notification-preview-row-time { display: inline-flex; gap: 4px; align-items: center; color: #a38d80; font-size: .68rem; margin-top: 2px; }
 .notification-preview-row-arrow { color: #bea18f; margin-top: 8px; flex: 0 0 auto; }
 .notification-preview-row.selected .notification-preview-row-arrow { color: #c2410c; }
-.notification-preview-pagination { display: flex; align-items: center; justify-content: space-between; padding: 13px 20px; border-top: 1px solid #f2e7e0; color: #9a8172; font-size: .73rem; }
+.notification-preview-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 13px 20px; border-top: 1px solid #f2e7e0; color: #9a8172; font-size: .73rem; }
 .notification-preview-pagination > div { display: flex; gap: 6px; }
-.notification-preview-pagination button { display: grid; place-items: center; width: 33px; height: 33px; background: #fff; border: 1px solid #e9d9cf; border-radius: 6px; color: #88634c; cursor: pointer; }
-.notification-preview-pagination button:disabled { opacity: .35; cursor: not-allowed; }
+.notification-preview-pagination > div button { display: grid; place-items: center; width: 33px; height: 33px; background: #fff; border: 1px solid #e9d9cf; border-radius: 6px; color: #88634c; cursor: pointer; }
+.notification-preview-pagination > div button:disabled { opacity: .35; cursor: not-allowed; }
+.notification-preview-load-more-button { width: auto; height: auto; min-height: 36px; padding: 7px 14px; white-space: nowrap; flex-shrink: 0; }
 .notification-preview-detail { padding: 23px; position: sticky; top: 88px; scroll-margin-top: 80px; }
 .notification-preview-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 18px; color: #a08b7f; font-size: .72rem; }
 .notification-preview-detail h2 { font-size: 1.13rem; line-height: 1.7; }

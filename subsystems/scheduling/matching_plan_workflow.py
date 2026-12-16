@@ -369,7 +369,10 @@ def _validate_current_availability(
         raise ValueError("availability result malformed")
     hard_conflicts = tuple(
         MatchingPlanOccupancyConflict(**item)
-        for item in conflicts if item.get('reason_code') not in NEGOTIATION_ADVISORY_REASONS | {'buffer', 'historical_reservation', 'active_lock'}
+        for item in conflicts
+        if item.get('reason_code') not in NEGOTIATION_ADVISORY_REASONS | {
+            'buffer', 'historical_reservation', 'active_lock', 'same_day_other_shift',
+        }
     )
     if hard_conflicts:
         raise MatchingPlanAvailabilityConflict(hard_conflicts)

@@ -213,3 +213,90 @@ def test_apply_rejects_stale_preview() -> None:
         workflow.apply(request)
 
     assert caught.value.error.code == "deposit_skip.candidate_stale"
+
+
+def test_first_schedule_deposit_satisfied_accepts_deposit_gate_override(monkeypatch) -> None:
+    from unittest.mock import Mock
+    import infrastructure.mysql.client_payments_query_repository as payments
+    import infrastructure.mysql.order_terms_read_model as reader
+
+    cursor = Mock()
+    cursor.fetchone.side_effect = (
+        {"settlement_state": "unsettled"},
+        {"deposit_gate_override_active": 1},
+    )
+    monkeypatch.setattr(reader, "load_calculable_client_finance_facts", Mock(return_value=(None, None)))
+    order = {
+        "case_no": "115000206",
+        "status": "訂單成立",
+        "actual_end_date": None,
+        "end_date": None,
+        "start_date": "2026-12-28",
+        "service_days": 30,
+        "service_hours_per_day": 8,
+        "floor_fee": 0,
+        "client_identity_status": "一般市民",
+        "pricing_policy_id": None,
+        "pricing_override_event_id": None,
+    }
+    assert payments.first_schedule_deposit_satisfied(cursor, order, lock=True) is True
+
+
+def test_outbox_consumer_claims_unpaid_progression_override_events() -> None:
+    from unittest.mock import Mock
+    from subsystems.orders.client_finance_outbox_consumer import _claim_next_event
+
+    cursor = Mock()
+    cursor.fetchone.return_value = None
+    connection = Mock()
+    connection.cursor.return_value.__enter__ = Mock(return_value=cursor)
+    connection.cursor.return_value.__exit__ = Mock(return_value=False)
+
+    assert _claim_next_event(connection) is None
+    sql = cursor.execute.call_args.args[0]
+    assert "intent_type='projection_refresh'" in sql
+    assert "unpaid_progression_allowed" in sql
+
+
+def test_deposit_skip_application_dispatches_automatic_schedule_after_override(monkeypatch) -> None:
+    from unittest.mock import Mock
+    import api.dependencies.client_deposit_skip as dep
+    import api.dependencies.service_arrangement_automation as auto_dep
+
+    dispatched: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        dep,
+        "consume_client_finance_orders_case_override",
+        lambda _conn, _case_no: True,
+    )
+    monkeypatch.setattr(
+        auto_dep,
+        "build_service_arrangement_automation",
+        lambda _conn: SimpleNamespace(
+            dispatch_case=lambda case_no, plan_id: dispatched.append((case_no, plan_id)),
+        ),
+    )
+
+    cursor = Mock()
+    cursor.fetchone.return_value = {"id": 42}
+    connection = Mock()
+    connection.cursor.return_value.__enter__ = Mock(return_value=cursor)
+    connection.cursor.return_value.__exit__ = Mock(return_value=False)
+
+    workflow = Mock()
+    expected_receipt = DepositSkipReceipt("115000206", 4, True, False)
+    workflow.apply.return_value = expected_receipt
+    app = dep.Application(workflow=workflow, connection=connection)
+
+    selection = DepositSkipSelection("115000206")
+    request = DepositSkipApplyRequest(
+        selection=selection,
+        expected_account_version=ExpectedVersion(3),
+        preview_fingerprint=build_deposit_skip_candidate(facts()).fingerprint,
+        idempotency_key=IdempotencyKey("deposit-skip-115000206"),
+        actor=ActorContext("system-admin"),
+        reason="人工放行",
+        correlation_id=CorrelationId("corr-115000206"),
+    )
+    assert app.apply(request) == expected_receipt
+    assert dispatched == [("115000206", 42)]

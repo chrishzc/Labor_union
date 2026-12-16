@@ -8,6 +8,7 @@ work.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
@@ -168,7 +169,7 @@ def first_schedule_deposit_satisfied(
     if isinstance(settlement, Mapping) and settlement["settlement_state"] == "settled":
         return True
     terms = _query_current_case_payment_terms(cursor, order_row, lock=lock)
-    return PaymentStage.DEPOSIT in terms.zero_stages
+    return PaymentStage.DEPOSIT in terms.zero_stages or terms.deposit_gate_override_active
 
 
 def _query_current_case_payment_terms(
@@ -183,14 +184,21 @@ def _query_current_case_payment_terms(
         return _historical_payment_terms(cursor, order, service_end_date)
     if not _can_price_current_terms(order):
         return ClientCasePaymentTerms(service_end_date=service_end_date)
-    cursor.execute('SELECT 1 FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
+    cursor.execute(
+        'SELECT (e.source_event_identity LIKE \'deposit-gate-override:%%\') AS deposit_gate_override_active '
+        'FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
         'JOIN client_payment_terms_events e ON e.id=t.current_event_id WHERE a.case_no=%s'
         + (' FOR UPDATE' if lock else ''), (case_no,))
-    if cursor.fetchone() is None:
+    row = cursor.fetchone()
+    if row is None:
         return ClientCasePaymentTerms(service_end_date=service_end_date)
+    override_active = bool(row.get('deposit_gate_override_active'))
     facts, _ = load_calculable_client_finance_facts(cursor, order, lock=lock,
         allow_planned=status not in ('訂單完成', '訂單取消', '成立後未服務'))
-    return _current_terms_from_facts(order, service_end_date, facts)
+    terms = _current_terms_from_facts(order, service_end_date, facts)
+    if override_active:
+        return replace(terms, deposit_gate_override_active=True)
+    return terms
 
 
 def _can_price_current_terms(order: Mapping[str, Any]) -> bool:

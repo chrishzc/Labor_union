@@ -68,6 +68,24 @@ class ClientRegistryFilterOptionsView(_StrictModel):
     next_offset: int | None = Field(default=None, ge=1)
 
 
+class ApprovedPendingCaseCitizenView(_StrictModel):
+    client_id: int = Field(gt=0)
+    registration_id: int | None = Field(default=None, gt=0)
+    name: str | None = None
+    phone: str | None = None
+    identity_status: str | None = None
+    created_at: datetime | None = None
+    approved_at: datetime | None = None
+    has_questionnaire: bool
+    line_bound: bool
+
+
+class ApprovedPendingCaseCitizensPageView(_StrictModel):
+    items: tuple[ApprovedPendingCaseCitizenView, ...]
+    total: int = Field(ge=0)
+    next_offset: int | None = Field(default=None, ge=1)
+
+
 class ClientRegistryChangeHistoryItemView(_StrictModel):
     sequence: int = Field(ge=1)
     event_type: str = Field(min_length=1, max_length=100)

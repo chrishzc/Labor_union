@@ -90,6 +90,22 @@ export const ClientRegistryPageSchema = z.strictObject({
 export const ClientRegistryFilterOptionsSchema = z.strictObject({
   values: z.array(z.string().nullable()), next_offset: z.number().int().positive().nullable(),
 });
+export const ApprovedPendingCaseCitizenSchema = z.strictObject({
+  client_id: z.number().int().positive(),
+  registration_id: z.number().int().positive().nullable(),
+  name: nullableText,
+  phone: nullableText,
+  identity_status: nullableText,
+  created_at: nullableText,
+  approved_at: nullableText,
+  has_questionnaire: z.boolean(),
+  line_bound: z.boolean(),
+});
+export const ApprovedPendingCaseCitizensPageSchema = z.strictObject({
+  items: z.array(ApprovedPendingCaseCitizenSchema),
+  total: z.number().int().nonnegative(),
+  next_offset: z.number().int().positive().nullable(),
+});
 export type ClientRegistryFilterField = 'case_no' | 'name' | 'identity_status' | 'phone' | 'district' | 'multi_birth_count' | 'order_status' | 'service_type' | 'requires_cooking' | 'service_days' | 'planned_start_date' | 'deposit_due_date' | 'first_due_date' | 'second_due_date' | 'subsidy_return_due_date' | 'staff_payment_due_date';
 export type ClientRegistryFilterOperator = 'in' | 'not_in' | 'contains' | 'starts_with' | 'equals' | 'gt' | 'lt' | 'between' | 'blank';
 export interface ClientRegistryColumnFilter { field: ClientRegistryFilterField; operator: ClientRegistryFilterOperator; values: (string | null)[] }
@@ -140,12 +156,15 @@ export const RegistryMutationReceiptSchema = z.strictObject({
 const response = <T extends z.ZodTypeAny>(data: T) => z.strictObject({ success: z.boolean(), message: z.string(), data: data.nullable(), error: z.string().nullable() });
 export const ClientRegistryPageResponseSchema = response(ClientRegistryPageSchema);
 export const ClientRegistryFilterOptionsResponseSchema = response(ClientRegistryFilterOptionsSchema);
+export const ApprovedPendingCaseCitizensPageResponseSchema = response(ApprovedPendingCaseCitizensPageSchema);
 export const ClientRegistryDetailResponseSchema = response(ClientRegistryDetailSchema);
 export const ClientRegistryChangeHistoryResponseSchema = response(ClientRegistryChangeHistorySchema);
 export const RegistryMutationPreviewResponseSchema = response(RegistryMutationPreviewSchema);
 export const RegistryMutationReceiptResponseSchema = response(RegistryMutationReceiptSchema);
 
 export type ClientRegistryPage = z.infer<typeof ClientRegistryPageSchema>;
+export type ApprovedPendingCaseCitizen = z.infer<typeof ApprovedPendingCaseCitizenSchema>;
+export type ApprovedPendingCaseCitizensPage = z.infer<typeof ApprovedPendingCaseCitizensPageSchema>;
 export type ClientRegistrySortBy = 'case_no' | 'customer_name' | 'service_days' | 'expected_start_date';
 export type ClientRegistrySortOrder = 'asc' | 'desc';
 export type ClientRegistryDetail = z.infer<typeof ClientRegistryDetailSchema>;

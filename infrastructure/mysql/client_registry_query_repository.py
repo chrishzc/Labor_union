@@ -171,6 +171,59 @@ class MySqlClientRegistryQueryRepository:
             offset + limit if len(rows) > limit else None,
         )
 
+    def list_approved_pending_case_citizens(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        conditions = [
+            "NOT EXISTS (SELECT 1 FROM orders o WHERE o.client_id=c.id AND o.case_no IS NOT NULL)",
+            "(c.case_no IS NULL OR c.case_no='')",
+            "COALESCE(c.identity_status,'')<>'非市民'",
+            "(c.created_at IS NOT NULL "
+            "OR EXISTS (SELECT 1 FROM provisional_client_registrations p WHERE p.client_id=c.id) "
+            "OR EXISTS (SELECT 1 FROM beclass_records b WHERE b.client_id=c.id))",
+        ]
+        parameters: list[object] = []
+        if query:
+            literal = _like_literal(query, "contains")
+            conditions.append("(c.name LIKE %s ESCAPE '!' OR c.phone LIKE %s ESCAPE '!')")
+            parameters.extend((literal, literal))
+        where_sql = " AND ".join(conditions)
+        with self._connection.cursor() as cursor:
+            cursor.execute(f"SELECT COUNT(*) AS total FROM clients c WHERE {where_sql}", tuple(parameters))
+            total = int((cursor.fetchone() or {}).get("total") or 0)
+            cursor.execute(
+                "SELECT c.id AS client_id, c.name, c.phone, c.identity_status, c.created_at, c.line_user_id, "
+                "(SELECT MAX(p.id) FROM provisional_client_registrations p WHERE p.client_id=c.id) AS registration_id, "
+                "(SELECT MAX(p.approved_at_utc) FROM provisional_client_registrations p WHERE p.client_id=c.id) AS approved_at_utc, "
+                "EXISTS(SELECT 1 FROM beclass_records b WHERE b.client_id=c.id) AS has_questionnaire "
+                f"FROM clients c WHERE {where_sql} ORDER BY c.id DESC LIMIT %s OFFSET %s",
+                (*parameters, limit + 1, offset),
+            )
+            rows = tuple(cursor.fetchall() or ())
+        items = tuple(
+            {
+                "client_id": int(row["client_id"]),
+                "registration_id": int(row["registration_id"]) if row.get("registration_id") is not None else None,
+                "name": str(row["name"]).strip() if row.get("name") else None,
+                "phone": str(row["phone"]).strip() if row.get("phone") else None,
+                "identity_status": str(row["identity_status"]).strip() if row.get("identity_status") else None,
+                "created_at": row.get("created_at"),
+                "approved_at": row.get("approved_at_utc"),
+                "has_questionnaire": bool(row.get("has_questionnaire")),
+                "line_bound": bool(str(row.get("line_user_id") or "").strip()),
+            }
+            for row in rows[:limit]
+        )
+        return {
+            "items": items,
+            "total": total,
+            "next_offset": offset + limit if len(rows) > limit else None,
+        }
+
 
     def query_order_accounting_rows(
         self, selection: OrderAccountingExportQuery
