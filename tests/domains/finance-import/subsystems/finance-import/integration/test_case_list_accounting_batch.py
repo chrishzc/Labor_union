@@ -247,8 +247,11 @@ class _CountingCursor:
                     for case in cases if case.kind in {"full", "indigenous", "cross_bank", "split"}]
         if "idempotency_key LIKE " in sql and "FROM client_finance_apply_receipts " in sql:
             return []
+        if "AS contracted_amount_ntd" in sql and "o.obligation_type IN ('deposit','first','second')" in sql:
+            return [row for case in cases if isinstance(case, _CompletedCorrectionCase)
+                    for row in case.obligations() if row["obligation_type"] != "refund"]
         if "AS allocation_count" in sql:
-            return [row for case in cases for row in case.obligations()]
+            return [row for case in cases for row in case.obligations() if row["status"] != "cancelled"]
         if sql.startswith("WITH cash AS ") and " AS unsupported_history " in sql:
             return [
                 {"case_no": case.number, "unpaid": 0,
@@ -503,3 +506,86 @@ def test_batch_reads_orders_in_case_chunks(_lookup_error_case: None) -> None:
     assert [sql.count("%s") for sql in order_queries] == [200, 1]
     marker_queries = [sql for sql in connection.statements if "FROM finance_case_accounting_markers " in sql]
     assert [sql.count("%s") for sql in marker_queries] == [200, 1]
+
+
+@dataclass(frozen=True)
+class _CompletedCorrectionCase(_Case):
+    correction: int | None
+
+    @property
+    def status(self) -> str:
+        return "訂單完成"
+
+    @property
+    def pricing_event(self) -> int:
+        return self.sequence
+
+    @property
+    def generation_id(self) -> int:
+        return self.sequence + 2000
+
+    def schedule(self) -> list[_Row]:
+        from datetime import timedelta
+
+        template = super().schedule()[0]
+        return [
+            {**template, "id": day + 1, "work_date": _START + timedelta(days=day)}
+            for day in range(8)
+        ]
+
+    def order(self) -> _Row:
+        from datetime import timedelta
+
+        return {**super().order(), "service_days": 30, "service_hours_per_day": 8,
+                "end_date": _START + timedelta(days=29), "actual_end_date": _START + timedelta(days=7)}
+
+    def pricing(self) -> _Row:
+        return {**super().pricing(), "deposit_service_days": 5,
+                "client": {"covered": 300, "excess": 300}}
+
+    def terms(self) -> _Row:
+        return {**super().terms(), "deposit_service_days": 5, "client_hourly_rate_ntd": 300,
+                "formal_correction_net_ntd": -self.correction if self.correction is not None else None}
+
+    def obligations(self) -> list[_Row]:
+        stages = [("deposit", 12000, 12000), ("first", 24000, 24000), ("second", 0, 0)]
+        if self.correction is not None:
+            stages.append(("refund", self.correction, 0))
+        return [
+            {"scope_case_no": self.number, "case_no": self.number,
+             "obligation_identity": f"client-correction:{self.number}" if stage == "refund" else f"{self.number}:{stage}",
+             "obligation_type": stage, "direction": "payable_to_client" if stage == "refund" else "receivable_from_client",
+             "due_date": _END, "status": "cancelled" if not amount else "settled" if paid else "open",
+             "amount_due_ntd": amount - paid, "after_amount_ntd": amount, "allocated_ntd": paid,
+             "allocation_count": int(bool(paid)), "recognized_ntd": 0, "overage_ntd": 0,
+             "confirmation_kind": None, "amount_snapshot_ntd": None, "historical_event": None,
+             "nominal": amount, "current_event_id": self.sequence, "projection_version": 1,
+             "has_historical_projection": False, "contracted_amount_ntd": amount,
+             "net_settled_amount_ntd": paid, "net_receipt_amount_ntd": paid, "formal_history_exists": bool(paid),
+             "automatic_amount_ntd": None, "manual_amount_ntd": None}
+            for stage, amount, paid in stages
+        ]
+
+
+@pytest.mark.parametrize(("correction", "complete"), [(16800, True), (None, False), (10000, False)])
+def test_completed_shortened_services_agree_in_list_and_single_workspace(correction, complete):
+    from domains.client_finance.reconciliation import PaymentStage
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms, query_case_payment_terms_batch
+
+    case = _CompletedCorrectionCase("115900001", "completed-correction", 1, correction)
+    cases = {case.number: case.status}
+    connection = cast(repository._CursorConnection, _CountingConnection([case]))
+
+    batch_terms = query_case_payment_terms_batch(connection, (case.number,))[case.number]
+    single_terms = query_case_payment_terms(connection, case.number)
+    assert single_terms == batch_terms
+    assert single_terms.zero_stages == ({PaymentStage.SECOND} if complete else frozenset())
+
+    batch = repository.query_case_list_accounting_batch(connection, cases)[case.number]
+    single = repository.query_case_list_accounting(connection, case.number, case.status)
+    assert batch == single
+    assert batch is not None
+    accounting = batch.accounting
+    assert accounting.collection_progress.stage == ("scheme" if complete else "second")
+    assert accounting.collection_progress.sources_complete is complete
+    assert ("client_payment_stages_incomplete" in accounting.accounting_pending_reasons) is not complete
