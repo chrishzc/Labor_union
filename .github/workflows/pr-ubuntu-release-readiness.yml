@@ -3,21 +3,6 @@ name: PR Ubuntu release readiness
 on:
   pull_request:
     branches: [main]
-    paths:
-      - api/**
-      - domains/**
-      - subsystems/**
-      - infrastructure/**
-      - shared_kernel/**
-      - config/**
-      - db/**
-      - scripts/**
-      - line/**
-      - ui_react/**
-      - deploy/linux/**
-      - requirements.txt
-      - pyproject.toml
-      - .github/workflows/pr-ubuntu-release-readiness.yml
   workflow_dispatch:
 
 permissions:
