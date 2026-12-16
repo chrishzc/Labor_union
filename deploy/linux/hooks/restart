@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec /usr/bin/systemctl restart --no-block union-app.service union-worker.service

@@ -20,7 +20,16 @@ def test_prepare_installs_ops_assets_without_systemd(tmp_path, monkeypatch):
     assert (tmp_path / install.OPS_STATE).stat().st_mode & 0o777 == 0o700
     for _, (path, mode) in install.OPS_ASSETS.items():
         assert (tmp_path / path).stat().st_mode & 0o777 == mode
+    for name in install.UPDATE_HOOKS:
+        hook = tmp_path / install.UPDATE_HOOK_DIR / name
+        assert hook.stat().st_mode & 0o777 == 0o755
+        assert hook.read_bytes() == (LINUX / "hooks" / name).read_bytes()
+    for name in install.BACKUP_DIRS:
+        assert (tmp_path / name).stat().st_mode & 0o777 == 0o700
+    custom = tmp_path / install.UPDATE_HOOK_DIR / "restart"
+    custom.write_text("#!/bin/sh\nexit 9\n")
     install.prepare(tmp_path, {})
+    assert custom.read_text() == "#!/bin/sh\nexit 9\n"
 
 
 def test_conflicting_upgrade_asset_not_overwritten(tmp_path):

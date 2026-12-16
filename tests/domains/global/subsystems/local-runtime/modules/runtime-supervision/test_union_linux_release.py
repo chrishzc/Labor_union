@@ -1,6 +1,7 @@
 """Exercise the release client with an ephemeral signing key and local fixtures."""
 
 from argparse import Namespace
+import gzip
 from hashlib import sha256
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -222,30 +224,129 @@ class TestSignedLinuxRelease(unittest.TestCase):
         self.assertIn("readiness:v1.0.0", self.hook_log.read_text())
         self.check_old_untouched()
 
-    def test_readiness_timeout_restores_previous_pointer_and_checks_old_service(self):
+    def test_https_uses_product_user_agent_with_or_without_download_key(self):
+        scope = runpy.run_path(str(UPDATER))
+        key = self.folder / "request-key"
+        key.write_text("synthetic-updater-key")
+        key.chmod(0o600)
+        release_source = scope["ReleaseSource"]
+        for enabled in (False, True):
+            config = {"base_url": "https://updates.example.invalid"}
+            if enabled:
+                config["download_key_file"] = str(key)
+            request = capture = SimpleNamespace()
+            def open_request(req, timeout):
+                capture.headers = dict(req.header_items())
+                capture.timeout = timeout
+                return request
+            with patch.dict(release_source.open.__globals__, {
+                "build_opener": lambda _: SimpleNamespace(open=open_request),
+            }):
+                self.assertIs(release_source(config).open("stable/manifest.json"), request)
+            self.assertEqual(capture.headers.get("User-agent"), "union-update/1.0")
+            self.assertEqual(capture.headers.get("X-union-update-key"),
+                             "synthetic-updater-key" if enabled else None)
+            self.assertEqual(capture.timeout, 15)
+
+    def test_readiness_default_allows_a_55_second_cold_start(self):
+        self._simulate_readiness(candidate_at=55)
+        self.assertEqual((self.root / "current").resolve().name, "v1.1.0")
+
+    def test_readiness_timeout_restores_previous_pointer_and_polls_its_cold_start(self):
+        _, attempts = self._simulate_readiness(candidate_at=121, rollback_at=55)
+        self.assertEqual(attempts["v1.1.0"], list(range(120)))
+        self.assertEqual(attempts["v1.0.0"], list(range(56)))
+        self.check_old_untouched()
+
+    def test_readiness_overrides_are_bounded_and_rollback_can_time_out(self):
+        elapsed, _ = self._simulate_readiness(candidate_at=31, rollback_at=91,
+                                              readiness_timeout=20, rollback_readiness_timeout=25)
+        self.assertEqual(elapsed, 45)
+        self.check_old_untouched()
+        scope = runpy.run_path(str(UPDATER))
+        for invalid in (True, 0, 901, "120", None):
+            with self.assertRaises(scope["UpdateError"]):
+                scope["configured_timeout"]({"time": invalid}, "time", 120)
+
+    def _simulate_readiness(self, *, candidate_at, rollback_at=None, **overrides):
         scope = runpy.run_path(str(UPDATER))
         switch = scope["switch_and_check"]
         candidate = Path("releases/v1.1.0")
         (self.root / candidate).mkdir()
         self.make_tree(self.root / candidate, "1.1.0")
-        calls = []
+        tick = 0
+        restarted = {}
+        attempts = {"v1.1.0": [], "v1.0.0": []}
 
         def hook(name, old, new, timeout):
-            calls.append((name, new.name))
-            return name != "ready" or new == self.old
+            if name == "restart":
+                restarted[new.name] = tick
+                return True
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 5)
+            elapsed = tick - restarted[new.name]
+            attempts[new.name].append(elapsed)
+            return elapsed >= (candidate_at if new.name == candidate.name else rollback_at)
 
-        with patch.dict(switch.__globals__, {"run_hook": hook}), \
-                patch.object(scope["time"], "monotonic", side_effect=(10, 11, 11, 40)), \
-                patch.object(scope["time"], "sleep"):
-            with self.assertRaisesRegex(scope["UpdateError"], "previous release restored and healthy"):
-                switch(self.root, Path("releases/v1.0.0"), None, candidate, {
-                    "restart": "restart", "readiness": "ready",
-                })
-        self.assertEqual(calls, [
-            ("restart", "v1.1.0"), ("ready", "v1.1.0"),
-            ("restart", "v1.0.0"), ("ready", "v1.0.0"),
-        ])
-        self.check_old_untouched()
+        def sleep(seconds):
+            nonlocal tick
+            self.assertEqual(seconds, 1)
+            tick += seconds
+
+        with patch.dict(switch.__globals__, {"run_hook": hook,
+                "time": SimpleNamespace(monotonic=lambda: tick, sleep=sleep)}):
+            args = (self.root, Path("releases/v1.0.0"), None, candidate,
+                    {"restart": "restart", "readiness": "ready"})
+            if rollback_at is None:
+                switch(*args, **overrides)
+            else:
+                recovered = rollback_at < overrides.get("rollback_readiness_timeout", 90)
+                expected = "restored and healthy" if recovered else "recovery did not pass"
+                with self.assertRaisesRegex(scope["UpdateError"], expected):
+                    switch(*args, **overrides)
+        return tick, attempts
+
+    def test_pre_update_snapshot_can_run_while_updater_owns_update_lock(self):
+        scope = runpy.run_path(str(UPDATER))
+        capture = runpy.run_path(str(UPDATER.parent.parent / "hooks/snapshot"))["capture"]
+        backup = self.folder / "backups"
+        backup.mkdir(mode=0o700)
+        restore_lock = self.folder / "restore.lock"
+        with scope["exclusive_lock"](self.root):
+            # Prove the lock really excludes a separate open file description.
+            with self.assertRaisesRegex(scope["UpdateError"], "another release operation"):
+                with scope["exclusive_lock"](self.root):
+                    self.fail("lock was not acquired")
+            output = capture(backup, restore_lock, dump=("/usr/bin/printf", "SELECT 1;"))
+        self.assertEqual(gzip.decompress(output.read_bytes()), b"SELECT 1;")
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+        self.assertEqual(list(backup.iterdir()), [output])
+        with self.assertRaisesRegex(RuntimeError, "empty"):
+            capture(backup, restore_lock, dump=("/usr/bin/true",))
+        with self.assertRaisesRegex(RuntimeError, "export failed"):
+            capture(backup, restore_lock, dump=("/usr/bin/false",))
+        self.assertEqual(list(backup.iterdir()), [output])
+
+    def test_standard_readiness_waits_for_both_units_and_http_200(self):
+        ready = runpy.run_path(str(UPDATER.parent.parent / "hooks/readiness"))["ready"]
+        for jobs, inactive, http_status, expected in (
+            (b"restart pending", None, 200, False),
+            (b"", "union-worker.service", 200, False),
+            (b"", "union-app.service", 200, False),
+            (b"", None, 204, False),
+            (b"", None, 200, True),
+        ):
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                return SimpleNamespace(returncode=int(command[-1] == inactive), stdout=jobs)
+            with patch.dict(ready.__globals__, {"subprocess": SimpleNamespace(
+                    run=run, DEVNULL=-1, PIPE=-1, SubprocessError=subprocess.SubprocessError),
+                    "HTTPConnection": lambda host, port, timeout: SimpleNamespace(
+                        request=lambda *_: None, close=lambda: None,
+                        getresponse=lambda: SimpleNamespace(status=http_status))}):
+                self.assertIs(ready(), expected)
+            self.assertIn("list-jobs", commands[0])
 
     def test_local_offline_verification_can_prepare_without_activating(self):
         manifest, sig, artifact = self.sign()
