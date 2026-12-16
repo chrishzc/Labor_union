@@ -63,7 +63,7 @@ def test_refresh_does_not_write_or_report_review_for_closed_historical_split(mon
     events = []
     cursor = SimpleNamespace(
         execute=lambda statement, *_: events.append(statement),
-        fetchone=iter(({"case_no": "A", "status": order_status}, None, {"saved_scheme": "split"})).__next__,
+        fetchone=iter(({"case_no": "A", "status": order_status}, None, {"saved_scheme": "split", "order_status": order_status})).__next__,
     )
     connection = SimpleNamespace(cursor=lambda *_: nullcontext(cursor))
     monkeypatch.setattr(refresh, "MySqlUnitOfWork", lambda _: nullcontext())
