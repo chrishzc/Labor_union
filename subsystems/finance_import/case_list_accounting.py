@@ -205,6 +205,10 @@ def resolve_case_collection(
             )
     elif no_subsidy_required:
         pass  # An old manual selection is not a subsidy money fact.
+    elif terms.historical_stages and saved_scheme == "split":
+        # Historical confirmation is a saved decision, not a new inference
+        # from the original subsidy payout rail. Actual conflicts still apply.
+        scheme, scheme_reason = "split", None
     elif saved_source == "manual" and saved_scheme is not None:
         scheme, scheme_reason = saved_scheme, None
     elif event is not None:
@@ -251,6 +255,7 @@ def resolve_case_collection(
     # received formal coverage. Only the owner's receipts or a proven net bill
     # together with the exact staff subsidy payout count as settlement.
     historical_split = terms.historical_stages and saved_scheme == "split" and scheme == "split"
+    historical_evidence_blockers = ("subsidy_evidence_ambiguous",) if historical_split and evidence.ambiguous else ()
     staff_blockers = (
         staff_settlement_blockers(staff_settlement) if staff_settlement is not None
         else ("staff_payroll_unverified",) if historical_split else ()
@@ -263,7 +268,7 @@ def resolve_case_collection(
         customer_items, client_items, scheme_total, subsidy, fully_received, cash if full_subsidy else None,
     )
     ongoing_customer_clear = (
-        historical_self_pay_clear and not staff_blockers
+        historical_self_pay_clear and not staff_blockers and not historical_evidence_blockers
         and not any(item.remaining_ntd != 0 for item in client_items if item.direction == "payable")
         if historical_split else
         _split_is_settled(customer_items, evidence, scheme_total, subsidy, cash if full_subsidy else None)
@@ -294,7 +299,7 @@ def resolve_case_collection(
         client_items, scheme=scheme, subsidy=subsidy, scheme_resolved=scheme_resolved,
         customer_clear=ongoing_customer_clear, scheme_reason=scheme_reason,
         historical_split_self_pay_clear=historical_self_pay_clear if historical_split or historical_split_cash_blocked else None,
-    ) + staff_blockers
+    ) + historical_evidence_blockers + staff_blockers
     return CaseCollectionAccounting(
         customer_amount, customer_paid, fully_received, staff_total, subsidy,
         eligibility, full_subsidy, service_difference,
