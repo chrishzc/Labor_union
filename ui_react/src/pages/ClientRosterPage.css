@@ -113,3 +113,5 @@
 .client-roster-table-wrap .source-issue { display: block; color: #b42318; }
 .client-roster-table-wrap .roster-table-adjustable td[data-source-issue] { background-color: #fee2e2; }
 .client-roster-table-wrap td[data-source-issue] .source-issue { white-space: normal; overflow-wrap: anywhere; }
+
+.client-roster-refresh-status { flex: 1 0 10em; min-height: 1.5em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

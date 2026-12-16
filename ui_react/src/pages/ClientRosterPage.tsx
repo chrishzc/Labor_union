@@ -28,6 +28,7 @@ import { Drawer } from '../components/Drawer';
 import { isCancellationTerminalStatus, OrderCancellationPanel } from '../components/OrderCancellationPanel';
 import { OrderControlledReopenPanel } from '../components/OrderControlledReopenPanel';
 import { ordersQueryClient } from '../api/orders/order_query_client';
+import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
 import { useAdminOperationsViews } from './admin_operations_view_cache';
 import './ClientRosterPage.css';
@@ -43,6 +44,9 @@ const defaultFilters: RosterFilters = {
   query: '', columnFilters: [], sortBy: 'case_no', sortOrder: 'asc',
 };
 const pageSize = 100;
+const isAccessError = (error: unknown) => error instanceof ApiHttpError && (error.status === 401 || error.status === 403);
+const isTransientListError = (error: unknown) => error instanceof ApiNetworkError || error instanceof ApiTimeoutError
+  || (error instanceof ApiHttpError && error.status >= 500);
 
 function toRequest(filters: RosterFilters, offset?: number): ClientRegistryListQuery {
   return {
@@ -99,21 +103,44 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     const cached = views.clients.roster.read(JSON.stringify({ ...initialSelection, offset: views.clients.selection.offset }));
     return cached && !cached.invalidated ? cached.data : null;
   });
+  const hasPage = page !== null;
   const [loading, setLoading] = useState(() => {
     const cached = views.clients.roster.read(JSON.stringify({ ...initialSelection, offset: views.clients.selection.offset }));
     return !(cached && !cached.invalidated && Date.now() - cached.updatedAt < 30_000);
   });
   const [error, setError] = useState<string | null>(null);
-  const [listIssues, setListIssues] = useState<ReadonlyMap<string, ImportFieldIssueCase>>(new Map());
-  const [listIssuesError, setListIssuesError] = useState(false);
+  const caseScope = JSON.stringify([...new Set(page?.items.map(item => item.case_no))].sort());
+  const [issueRevision, setIssueRevision] = useState(0);
+  const [issueSnapshot, setIssueSnapshot] = useState<{
+    scope: string;
+    issues: ReadonlyMap<string, ImportFieldIssueCase>;
+    failed: boolean;
+    checkedAt: number;
+  } | null>(null);
+  const listIssues = issueSnapshot?.scope === caseScope ? issueSnapshot.issues : undefined;
+  const listIssuesError = issueSnapshot?.scope === caseScope && issueSnapshot.failed;
   useEffect(() => {
+    const caseNos = JSON.parse(caseScope) as string[];
+    if (!caseNos.length) {
+      setIssueSnapshot(null);
+      return;
+    }
     const controller = new AbortController();
-    setListIssues(new Map()); setListIssuesError(false);
-    void loadCurrentImportFieldIssuesForCases((page?.items ?? []).map(item => item.case_no), { signal: controller.signal })
-      .then(items => { if (!controller.signal.aborted) setListIssues(new Map(items.map(item => [item.case_no, item]))); })
-      .catch(() => { if (!controller.signal.aborted) setListIssuesError(true); });
+    void loadCurrentImportFieldIssuesForCases(caseNos, { signal: controller.signal })
+      .then(items => {
+        if (!controller.signal.aborted) setIssueSnapshot({ scope: caseScope, issues: new Map(items.map(item => [item.case_no, item])), failed: false, checkedAt: Date.now() });
+      })
+      .catch(caught => {
+        if (controller.signal.aborted) return;
+        setIssueSnapshot(previous => ({
+          scope: caseScope,
+          issues: isTransientListError(caught) && previous?.scope === caseScope ? previous.issues : new Map(),
+          failed: true,
+          checkedAt: Date.now(),
+        }));
+      });
     return () => controller.abort();
-  }, [page]);
+  }, [caseScope, issueRevision]);
   const [selectedCaseNo, setSelectedCaseNo] = useState<string | null>(null);
   const [detail, setDetail] = useState<ClientRegistryDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -176,7 +203,24 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
     syncScrollRail();
     return () => observer.disconnect();
-  }, [page, error, tableLayout.totalWidth, tableLayout.orderedVisibleColumns.length, syncScrollRail]);
+  }, [hasPage, tableLayout.totalWidth, tableLayout.orderedVisibleColumns.length, syncScrollRail]);
+
+  const clearRosterAccess = () => {
+    views.clients.roster.clear();
+    ++detailRequest.current;
+    setPage(null);
+    setIssueSnapshot(null);
+    setSelectedCaseNo(null);
+    setDetail(null);
+    setDetailLoading(false);
+    setExportMessage(null);
+  };
+
+  const handleRosterListError = (caught: unknown) => {
+    if (isAccessError(caught)) clearRosterAccess();
+    else if (!isTransientListError(caught)) setPage(null);
+    setError(caught instanceof Error ? caught.message : '客戶名冊清單載入失敗。');
+  };
 
   const load = async (nextFilters: RosterFilters, nextOffset = 0, { force = true }: { force?: boolean } = {}) => {
     views.clients.selection = {
@@ -187,6 +231,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       sortOrder: nextFilters.sortOrder,
       offset: nextOffset,
     };
+    const requestId = ++listRequest.current;
     const key = JSON.stringify({ ...nextFilters, offset: nextOffset });
     const cached = views.clients.roster.read(key);
     if (!force && cached && !cached.invalidated && Date.now() - cached.updatedAt < 30_000) {
@@ -197,7 +242,6 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       setLoading(false);
       return;
     }
-    const requestId = ++listRequest.current;
     const cacheRevision = views.clients.roster.revision;
     const request = toRequest(nextFilters, nextOffset || undefined);
     setLoading(true);
@@ -209,9 +253,12 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       setPage(result);
       setAppliedFilters(nextFilters);
       setPageOffset(nextOffset);
+      if (listIssuesError || (issueSnapshot?.scope === caseScope && Date.now() - issueSnapshot.checkedAt >= 30_000)) {
+        setIssueRevision(previous => previous + 1);
+      }
     } catch (caught) {
       if (requestId !== listRequest.current) return;
-      setError(caught instanceof Error ? caught.message : '客戶名冊清單載入失敗。');
+      handleRosterListError(caught);
     } finally {
       if (requestId === listRequest.current) setLoading(false);
     }
@@ -352,15 +399,27 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
   const refreshDetail = async () => {
     if (!selectedCaseNo) throw new Error('未選取案件。');
     const request = ++detailRequest.current;
+    const originalListId = listRequest.current;
     const result = await clientRegistryClient.query(selectedCaseNo, undefined, true);
     if (request !== detailRequest.current) throw new Error('案件已切換，請重新開啟。');
     setDetail(result);
-    const listId = ++listRequest.current;
-    const cacheRevision = views.clients.roster.revision;
-    const refreshedPage = await clientRegistryClient.list(toRequest(appliedFilters, pageOffset || undefined));
-    if (listId === listRequest.current) {
-      views.clients.roster.write(JSON.stringify({ ...appliedFilters, offset: pageOffset }), refreshedPage, cacheRevision);
-      setPage(refreshedPage);
+    if (!loading && originalListId === listRequest.current) {
+      const listId = ++listRequest.current;
+      const cacheRevision = views.clients.roster.revision;
+      try {
+        const refreshedPage = await clientRegistryClient.list(toRequest(appliedFilters, pageOffset || undefined));
+        if (listId === listRequest.current) {
+          views.clients.roster.write(JSON.stringify({ ...appliedFilters, offset: pageOffset }), refreshedPage, cacheRevision);
+          setPage(refreshedPage);
+          setError(null);
+          setIssueRevision(previous => previous + 1);
+        }
+      } catch (caught) {
+        if (listId === listRequest.current) handleRosterListError(caught);
+        throw caught;
+      } finally {
+        if (listId === listRequest.current) setLoading(false);
+      }
     }
     return result;
   };
@@ -409,7 +468,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
 
   return <div className={`client-roster-page${embedded ? ' client-roster-page--embedded' : ''}`}>
     {!embedded && <header><div><h1>客戶名冊清單</h1><p>以案件為單位快速瀏覽與比較。💡 <strong>點選任一案件列即可開啟右側抽屜</strong>，查看詳細資料並於<strong>「客戶帳務」</strong>區塊直接補登或調整<strong>歷史服務天數</strong>與重算帳務。</p></div></header>}
-    {!error && page && <nav className="client-roster-pagination" aria-label="客戶名冊分頁">
+    {page && <nav className="client-roster-pagination" aria-label="客戶名冊分頁">
       <button type="button" disabled={loading || pageOffset === 0} onClick={previousPage}>上一頁</button>
       <span aria-live="polite">第 {Math.floor(pageOffset / pageSize) + 1} 頁<span className="client-roster-page-count">（本頁 {page.items.length} 筆）</span></span>
       <button type="button" disabled={loading || page.next_offset == null} onClick={nextPage}>下一頁</button>
@@ -426,23 +485,24 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
     </div>
     {exportMessage && <p role="status" className="client-roster-message">{exportMessage}</p>}
     {exportError && <p role="alert" className="client-roster-message">{exportError}</p>}
-    {error && <p role="alert" className="client-roster-message">{error} 請按「搜尋」重新讀取清單。</p>}
+    {error && !page && <p role="alert" className="client-roster-message">{error} 請按「搜尋」重新讀取清單。</p>}
     {listIssuesError && <p role="alert" className="client-roster-message">暫時無法確認哪些案件有進件欄位問題。請按「搜尋」重新讀取名冊。</p>}
-    {loading && <p id={`${tableTitleId}-loading`} role="status" className="client-roster-message">
-      {page
-        ? `正在更新客戶名冊，暫時顯示上次查詢的第 ${Math.floor(pageOffset / pageSize) + 1} 頁與原篩選條件。`
-        : '正在載入客戶名冊清單…'}
+    {loading && !page && <p id={`${tableTitleId}-loading`} role="status" className="client-roster-message">
+      正在載入客戶名冊清單…
     </p>}
     {!loading && !error && page?.items.length === 0 && <p role="status" className="client-roster-message">{hasActiveFilter(appliedFilters) ? '沒有符合篩選條件的案件。' : '目前沒有可顯示的案件。'}</p>}
     {(page || error) && <div className="client-roster-table-frame">
       <div className="client-roster-table-title">
         <span id={tableTitleId}>客戶名冊清單{page && `（第 ${Math.floor(pageOffset / pageSize) + 1} 頁）`}</span>
+        {page && <span id={`${tableTitleId}-loading`} role="status" className="client-roster-refresh-status">
+          {loading ? `正在更新客戶名冊，暫時顯示上次查詢的第 ${Math.floor(pageOffset / pageSize) + 1} 頁與原篩選條件。` : error ? <span role="alert" title={error}>更新失敗，暫顯上次結果；請按搜尋重讀。</span> : ''}
+        </span>}
         <div className="client-roster-table-actions">
           <RosterColumnPicker layout={tableLayout} disabled={loading} />
           <button type="button" disabled={loading} onClick={clearFilters}>清除全部篩選</button>
         </div>
       </div>
-      {!error && page && <div ref={tableViewport} id="client-roster-table-viewport" className="client-roster-table-wrap" role="region" aria-label="客戶名冊，可上下及左右捲動" aria-describedby={loading ? `${tableTitleId}-loading` : undefined} tabIndex={0} aria-busy={loading} onScroll={syncScrollRail}><table ref={tableRef} aria-labelledby={tableTitleId} className="roster-table-adjustable" style={{ width: `${tableLayout.totalWidth}px` }}>
+      {page && <div ref={tableViewport} id="client-roster-table-viewport" className="client-roster-table-wrap" role="region" aria-label="客戶名冊，可上下及左右捲動" aria-describedby={loading ? `${tableTitleId}-loading` : undefined} tabIndex={0} aria-busy={loading} onScroll={syncScrollRail}><table ref={tableRef} aria-labelledby={tableTitleId} className="roster-table-adjustable" style={{ width: `${tableLayout.totalWidth}px` }}>
       <RosterColGroup layout={tableLayout} />
       <thead><tr>{tableLayout.orderedVisibleColumns.map(renderHeaderCell)}</tr></thead>
       <tbody>{page.items.map((item) => <tr
@@ -464,13 +524,13 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
           const tdProps = tableLayout.getTdProps(col.id);
           const content = renderCellContent(item, col.id);
           const cellTitle = typeof content === 'string' && content ? content : typeof content === 'number' ? String(content) : undefined;
-          const issues = (listIssues.get(item.case_no)?.issues ?? []).filter(issue => issue.field === col.id && (issue.owner !== 'order_terms' || col.id === 'requires_cooking'));
+          const issues = (listIssues?.get(item.case_no)?.issues ?? []).filter(issue => issue.field === col.id && (issue.owner !== 'order_terms' || col.id === 'requires_cooking'));
           const hasCookingIssue = col.id === 'requires_cooking' && issues.length > 0;
           return <td key={col.id} className={tdProps.className} style={tdProps.style} title={cellTitle} data-source-issue={hasCookingIssue || undefined}>{content}{issues.length > 0 && <small className="source-issue"> {issues.map(issue => issue.message).join('；')}</small>}</td>;
         })}
       </tr>)}</tbody>
     </table></div>}
-    {!error && page && scrollRail.max > 0 && <div className="client-roster-scroll-rail">
+    {page && scrollRail.max > 0 && <div className="client-roster-scroll-rail">
       <input type="range" aria-label="左右捲動客戶名冊" aria-controls="client-roster-table-viewport"
         aria-valuetext={`${Math.round(scrollRail.left / scrollRail.max * 100)}%`} min={0} max={scrollRail.max} step={1}
         value={Math.min(scrollRail.left, scrollRail.max)} style={{ '--roster-thumb-width': `${scrollRail.thumb}px` } as React.CSSProperties}

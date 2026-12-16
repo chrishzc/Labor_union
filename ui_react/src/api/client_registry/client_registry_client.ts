@@ -5,7 +5,7 @@
 import { applicationFetch } from '../shared/application_fetch';
 import { sessionClient } from '../auth/session_client';
 import { transport } from '../shared/transport';
-import { ApiDecodeError } from '../shared/typed_errors';
+import { ApiDecodeError, ApiHttpError } from '../shared/typed_errors';
 import {
   ApprovedPendingCaseCitizensPageResponseSchema,
   ClientRegistryChangeHistoryResponseSchema, ClientRegistryDetailResponseSchema, ClientRegistryPageResponseSchema,
@@ -34,7 +34,7 @@ export interface ClientRegistryListQuery {
 export interface ClientRegistryExportArtifact { blob: Blob; filename: string }
 const token = () => {
   const value = sessionClient.getToken();
-  if (!value) throw new Error('請先登入管理後台。');
+  if (!value) throw new ApiHttpError(401, 'HTTP_401', '請先登入管理後台。');
   return value;
 };
 const decode = <T>(schema: { safeParse(value: unknown): { success: true; data: { data: T | null } } | { success: false; error: { issues: readonly { path: PropertyKey[]; message: string; code: string }[] } } }, raw: unknown, message: string, retainRaw = true): T => {

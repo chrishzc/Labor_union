@@ -72,6 +72,7 @@ describe('ClientRosterPage', () => {
     linkedOrderQuery.mockReset().mockResolvedValue({ case_no: item.case_no, order_status: '訂單取消' });
     termsQuery = vi.spyOn(orderTermsMutationClient, 'query').mockResolvedValue(orderTerms);
     mocks.list.mockReset();
+    vi.mocked(loadCurrentImportFieldIssuesForCases).mockReset().mockResolvedValue([]);
     mocks.query.mockReset();
     mocks.history.mockReset().mockResolvedValue([]);
     mocks.filterOptions.mockReset();
@@ -136,11 +137,62 @@ describe('ClientRosterPage', () => {
 
   it('顯示 BeClass 煮食鎖定警示在名冊的下廚料理欄', async () => {
     mocks.list.mockResolvedValue({ items: [{ ...item, requires_cooking: null }], next_cursor: null, next_offset: null });
-    vi.mocked(loadCurrentImportFieldIssuesForCases).mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ case_no: item.case_no, issues: [cookingIssue] }]);
+    vi.mocked(loadCurrentImportFieldIssuesForCases).mockImplementation(async cases => cases.length ? [{ case_no: item.case_no, issues: [cookingIssue] }] : []);
     render(<ClientRosterPage />);
     const warning = await screen.findByText(cookingIssue.message);
     expect(warning.closest('td')).toHaveTextContent('未登錄');
+  });
+
+  it('keeps issue badges and avoids rescanning when a refresh returns the same case scope', async () => {
+    vi.mocked(loadCurrentImportFieldIssuesForCases).mockImplementation(async cases => cases.length ? [{ case_no: item.case_no, issues: [cookingIssue] }] : []);
+    render(<ClientRosterPage />);
+    await screen.findByText(cookingIssue.message);
+    mocks.list.mockResolvedValueOnce({ items: [{ ...item }], next_cursor: null, next_offset: null });
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '搜尋' })).toBeEnabled());
+    expect(screen.getByText(cookingIssue.message)).toBeVisible();
+    expect(loadCurrentImportFieldIssuesForCases).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the same table mounted while loading and after a transient failure, then recovers', async () => {
+    render(<ClientRosterPage />);
+    const table = await screen.findByRole('table', { name: /客戶名冊清單/ });
+    let reject!: (error: Error) => void;
+    mocks.list.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+    expect(screen.getByRole('table', { name: /客戶名冊清單/ })).toBe(table);
+    expect(screen.getByText(/暫時顯示上次查詢的第 1 頁與原篩選條件/)).toBeVisible();
+    await act(async () => reject(new ApiHttpError(503, 'HTTP_503', '服務暫停')));
+    expect(screen.getByRole('alert')).toHaveTextContent('更新失敗');
+    expect(screen.getByRole('table', { name: /客戶名冊清單/ })).toBe(table);
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByRole('table', { name: /客戶名冊清單/ })).toBe(table);
+  });
+
+  it('ignores late issue results from a prior case scope', async () => {
+    let resolveOld!: (value: [{ case_no: string; issues: ImportFieldIssue[] }]) => void;
+    vi.mocked(loadCurrentImportFieldIssuesForCases).mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
+    const currentIssue = { ...cookingIssue, message: '目前案件的欄位問題' };
+    const next = { ...item, case_no: 'CASE-002' };
+    render(<ClientRosterPage />);
+    await waitFor(() => expect(loadCurrentImportFieldIssuesForCases).toHaveBeenCalledTimes(1));
+    mocks.list.mockResolvedValueOnce({ items: [next], next_cursor: null, next_offset: null });
+    vi.mocked(loadCurrentImportFieldIssuesForCases).mockResolvedValueOnce([{ case_no: next.case_no, issues: [currentIssue] }]);
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+    expect(await screen.findByText(currentIssue.message)).toBeVisible();
+    await act(async () => resolveOld([{ case_no: item.case_no, issues: [cookingIssue] }]));
+    expect(screen.getByText(currentIssue.message)).toBeVisible();
+    expect(screen.queryByText(cookingIssue.message)).toBeNull();
+  });
+
+  it.each([401, 403])('removes existing roster rows after HTTP %i', async status => {
+    render(<ClientRosterPage />);
+    await screen.findByRole('table', { name: /客戶名冊清單/ });
+    mocks.list.mockRejectedValueOnce(new ApiHttpError(status, 'ACCESS_DENIED', '拒絕存取'));
+    fireEvent.click(screen.getByRole('button', { name: '搜尋' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('拒絕存取');
+    expect(screen.queryByRole('table', { name: /客戶名冊清單/ })).toBeNull();
   });
 
   it('服務資料已鎖定時仍可獨立補填 BeClass 下廚料理需求', async () => {
