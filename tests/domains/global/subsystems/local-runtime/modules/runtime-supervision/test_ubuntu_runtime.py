@@ -45,6 +45,8 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "APP_ENV=production\n" in env
     assert "ENABLE_ADMIN_AUTH=true\n" in env
     assert "DB_HOST=127.0.0.1\n" in env
+    assert "UNION_RUNTIME_FAILURE_LOG_DIR=/var/lib/union/logs/runtime-failures\n" in env
+    assert stat.S_IMODE((target / "var/lib/union/logs/runtime-failures").stat().st_mode) == 0o750
     assert stat.S_IMODE((root / "union.env").stat().st_mode) == 0o600
     assert stat.S_IMODE((root / "secrets").stat().st_mode) == 0o700
     names = sorted((root / "secrets").iterdir())
@@ -713,3 +715,16 @@ time.sleep(60)
         if monotonic() >= deadline:
             pytest.fail("mysql client is still running after wrapper timed out")
         sleep(0.01)
+
+
+@pytest.mark.parametrize("value,restore,allowed", [(None, True, True), (2400, True, True),
+                                                   (1799, True, False), (7201, True, False), (2400, False, False)])
+def test_restore_mysql_timeout_is_bounded_and_restore_only(value, restore, allowed):
+    import native_restore
+
+    args = SimpleNamespace(restore=restore, restore_mysql_timeout_seconds=value)
+    if allowed:
+        native_restore.validate_restore_mode(args)
+    else:
+        with pytest.raises(native_restore.RestoreBlocked):
+            native_restore.validate_restore_mode(args)

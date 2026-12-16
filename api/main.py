@@ -243,11 +243,16 @@ async def lifespan(_: FastAPI):
         close_connection_pools()
 
 
+_production = os.getenv("APP_ENV", "").strip().lower() in {"prod", "production"}
+
 app = FastAPI(
     title="Labor Union Webhook & API",
     description="LINE, LIFF and labor union administration API",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url=None if _production else "/docs",
+    redoc_url=None if _production else "/redoc",
+    openapi_url=None if _production else "/openapi.json",
 )
 
 app.add_middleware(

@@ -172,3 +172,32 @@ sudo deploy/linux/install.sh --restore \
 Redis 7.4 的 RDB 格式 12，Ubuntu 24.04 內建的 Redis 7.0 無法讀取。
 復原會在寫入目標前指出不相容格式；請準備相容的 Redis 套件，再用同一份
 備份重試。不要修改 RDB 檔頭，也不要為了通過檢查改用空快照。
+
+### 既有主機的執行錯誤日誌
+
+新裝與原生還原會在 `union.env` 設定
+`UNION_RUNTIME_FAILURE_LOG_DIR=/var/lib/union/logs/runtime-failures`，並建立
+`union-app:union-app` 所有、模式為 `0750` 的目錄。僅更新發版內容不會改寫既有
+`/etc/union/union.env`。既有主機升級後，請由管理員確認路徑無符號連結，
+建立 root 所有的 `/var/lib/union/logs`（模式 `0755`）及上述日誌目錄，
+在 `union.env` 加入該設定，再於維護時段重啟 `union-app.service`。
+未設定時仍使用原有路徑，Windows 不需調整。
+
+### 管理端的 Cloudflare 來源 IP（預設關閉）
+
+內建登記 Tunnel 不公開管理端，不需要此設定。若另外有受信任的本機
+`cloudflared` 轉發管理端，僅在它是唯一可將外部要求送至管理端
+loopback socket 的入口、且本機可直連該 socket 的程序也都受信任時，才在
+`union-app.service` 的 systemd drop-in `[Service]` 區段設定
+`Environment=UNION_TRUST_CLOUDFLARED_CLIENT_IP=1`；經核准重新載入及重啟服務後生效。
+設定只影響登入限流和稽核來源，不會建立 Tunnel 或公開管理端。
+啟用後原生管理端 Uvicorn 不採用轉發標頭改寫 ASGI peer，登入端只從
+loopback peer 接受單一合法的 `CF-Connecting-IP`；若部署不能保證入口隔離，保持關閉。
+
+### 受控檔案復原與慢速磁碟
+
+原生復原會在暫存 MySQL 核對受控檔案的 SHA-256 與登錄資料。
+若舊包缺少 `_staging` 中繼資料，請在原主機用新版備份工具重新打包；
+不可只搬正式檔案或關閉核對。來源可能有尚未移出 staging 的登錄檔案，
+因此也需要原始 `payload.bin`。Windows 舊 staging 目錄會在封包內轉成目前的路徑。
+慢速磁碟可在復原時選用 `--restore-mysql-timeout-seconds`，預設 1800 秒。

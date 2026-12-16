@@ -171,6 +171,8 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
     create_file(root, "etc/union/" + name, contents.encode(), mode)
 
 
+RUNTIME_FAILURE_LOG_DIR = "var/lib/union/logs/runtime-failures"
+
 NATIVE_SECRET_NAMES = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
                        "internal-shared-key", "totp-key", "account-receipt-hmac-key", "reg-backup-redis-pass")
 NATIVE_CONFIG_FILES = (
@@ -211,6 +213,7 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
         ("var/lib/union/storage", 0o750), ("var/lib/union/runtime", 0o750),
+        ("var/lib/union/logs", 0o755), (RUNTIME_FAILURE_LOG_DIR, 0o750),
         ("var/lib/union/backups", 0o700), ("var/lib/union/backup-staging", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
     ):
         bound_mkdir(root, name, mode)
@@ -238,6 +241,7 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "ACCESS_CONTROL_TOTP_ACTIVE_KEY_VERSION": "v1",
         "ACCESS_CONTROL_ACCOUNT_RECEIPT_HMAC_KEY": private["account-receipt-hmac-key"] + "=",
         "CONTROLLED_FILE_STORAGE_ROOT": "/var/lib/union/storage",
+        "UNION_RUNTIME_FAILURE_LOG_DIR": f"/{RUNTIME_FAILURE_LOG_DIR}",
         "ADMIN_ENTRY_TARGET_STATE_PATH": "/var/lib/union/runtime/admin-entry-targets.json",
         "REACT_ADMIN_CURRENT_ARTIFACT_DIR": "/opt/union/current/ui_react/dist",
         "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": "/opt/union/previous/ui_react/dist",
@@ -400,9 +404,29 @@ def set_runtime_ownership() -> None:
     redis = pwd.getpwnam("redis")
     for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
         os.chown(path, app.pw_uid, app.pw_gid)
+    set_failure_log_ownership(Path("/"), app.pw_uid, app.pw_gid)
     for path in ("/var/lib/redis-main", "/var/lib/redis-registration"):
         os.chown(path, redis.pw_uid, redis.pw_gid)
     set_registration_acl_group(Path("/etc/redis/union-registration-users.acl"), redis.pw_gid)
+
+
+def set_failure_log_ownership(root: Path, owner: int, group: int) -> None:
+    bound_mkdir(root, "var/lib/union", 0o755)
+    bound_mkdir(root, "var/lib/union/logs", 0o755)
+    path = local_path(root, RUNTIME_FAILURE_LOG_DIR)
+    try:
+        path.mkdir(mode=0o750, exist_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid not in {os.geteuid(), owner} or info.st_mode & 0o022:
+                raise InstallBlocked("filesystem：執行錯誤日誌目錄權限不符，未啟動服務。")
+            os.fchmod(fd, 0o750)
+            os.fchown(fd, owner, group)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise InstallBlocked("filesystem：無法安全設定執行錯誤日誌目錄，未啟動服務。") from None
 
 
 def set_registration_acl_group(path: Path, group: int) -> None:

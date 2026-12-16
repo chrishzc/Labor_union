@@ -67,7 +67,11 @@ def _job_identity(job_id: int | str | UUID) -> str | None:
 
 @lru_cache(maxsize=1)
 def _failure_log() -> RuntimeFailureLog:
-    return RuntimeFailureLog(FAILURE_LOG_ROOT / FAILURE_LOG_NAME, max_bytes=_SEGMENT_MAX_BYTES, backup_count=_BACKUP_COUNT)
+    configured_root = os.getenv("UNION_RUNTIME_FAILURE_LOG_DIR", "").strip()
+    root = Path(configured_root) if configured_root else FAILURE_LOG_ROOT
+    if not root.is_absolute():
+        raise OSError("runtime failure log directory must be absolute")
+    return RuntimeFailureLog(root / FAILURE_LOG_NAME, max_bytes=_SEGMENT_MAX_BYTES, backup_count=_BACKUP_COUNT)
 
 
 def record_runtime_failure(source: RuntimeFailureSource, error_code: str, job_id: int | str | UUID) -> None:
