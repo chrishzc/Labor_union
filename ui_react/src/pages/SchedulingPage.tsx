@@ -910,7 +910,9 @@ function collisionKindLabel(kind: SchedulingEligibilityCollisionViewModel['colli
   const labels: Record<SchedulingEligibilityCollisionViewModel['collisions'][number]['kind'], string> = {
     assignment_interval: '既有指派期間',
     official_schedule: '正式班次',
+    same_day_other_shift: '同日他案排班（請確認轉場通勤時間）',
     waiting_deposit_lock: '等待定金確認，檔期暫時保留',
+    established_order_lock: '已成立案件檔期鎖定（尚未轉正式排班），不可重複推薦',
     seven_day_buffer: '7 天排班緩衝期',
     staff_unavailability: '不可服務期間',
     historical_reservation: '歷史預定',

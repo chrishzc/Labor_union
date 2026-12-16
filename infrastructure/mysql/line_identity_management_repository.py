@@ -235,7 +235,7 @@ class MySqlLineIdentityManagementRepository:
                     "SELECT o.case_no FROM orders o "
                     "WHERE o.client_id=%s AND o.case_no IS NOT NULL AND o.case_no<>'' "
                     "ORDER BY CASE WHEN o.status IN ('訂單取消','成立後未服務','歷史訂單－未服務') THEN 1 ELSE 0 END ASC,"
-                    "o.id DESC LIMIT 1",
+                    "o.created_at DESC, o.case_no DESC LIMIT 1",
                     (target_client_id,),
                 )
                 order_row = cursor.fetchone()

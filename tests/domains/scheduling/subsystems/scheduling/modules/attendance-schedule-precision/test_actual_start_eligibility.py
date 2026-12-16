@@ -88,9 +88,12 @@ def test_calendar_read_changes_preserve_overlap_warning_and_touching_endpoint(ot
     )
     result = _workflow(facts).query(SchedulingEligibilityCollisionQuery("CASE-ELIG-001", started, 11)).staff[0]
     assert result.availability is (AvailabilityState.BLOCKED if collides else AvailabilityState.AVAILABLE)
-    assert bool(result.collisions) is collides
     if collides:
-        assert result.collisions[0].severity is CollisionSeverity.HARD_BLOCK
+        assert any(item.severity is CollisionSeverity.HARD_BLOCK for item in result.collisions)
+    else:
+        assert result.collisions
+        assert all(item.severity is CollisionSeverity.ADVISORY for item in result.collisions)
+        assert any(item.kind is CollisionKind.SAME_DAY_OTHER_SHIFT for item in result.collisions)
 
 
 @pytest.mark.parametrize("source_confirmed, service_time, detail", [

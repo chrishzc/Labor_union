@@ -278,3 +278,95 @@ def test_registration_applications_routes_return_three_approval_messages_and_mat
         assert client.post("/api/v1/admin/registration-applications/3/approve", json={"expected_version": 1}).json()["message"] == (
             "需求申請已核准，已建立客戶與問卷資料（待市府匯入／建案後列入案件清單）。"
         )
+
+
+def test_formal_client_and_backfill_queries_do_not_reference_nonexistent_orders_id() -> None:
+    import sqlite3
+    from infrastructure.mysql.provisional_registration_repository import find_existing_formal_client
+
+    data = sqlite3.connect(":memory:")
+    data.row_factory = sqlite3.Row
+    data.executescript(
+        """
+        CREATE TABLE clients (
+            id INTEGER PRIMARY KEY,
+            name TEXT,
+            phone TEXT,
+            identity_status TEXT,
+            line_user_id TEXT
+        );
+        CREATE TABLE orders (
+            case_no TEXT PRIMARY KEY,
+            client_id INTEGER,
+            status TEXT,
+            created_at TEXT
+        );
+        CREATE TABLE beclass_records (
+            id INTEGER PRIMARY KEY,
+            query_no TEXT,
+            client_id INTEGER,
+            bound_case_no TEXT
+        );
+        CREATE TABLE provisional_client_registrations (
+            id INTEGER PRIMARY KEY,
+            line_user_id TEXT,
+            active_line_user_id TEXT,
+            client_id INTEGER,
+            beclass_record_id INTEGER
+        );
+        INSERT INTO clients (id, name, phone, identity_status, line_user_id)
+        VALUES (289, '王小美', '0912345678', '一般市民', NULL);
+        INSERT INTO orders (case_no, client_id, status, created_at) VALUES
+            ('115000200', 289, '訂單取消', '2026-12-01 00:00:00'),
+            ('115000216', 289, '洽談中', '2026-12-02 00:00:00');
+        INSERT INTO beclass_records (id, query_no, client_id, bound_case_no)
+        VALUES (183, NULL, 290, NULL);
+        INSERT INTO provisional_client_registrations (id, line_user_id, active_line_user_id, client_id, beclass_record_id)
+        VALUES (1, 'U-216', 'U-216', 290, 183);
+        """
+    )
+    executed_sql: list[str] = []
+
+    class _SqliteCursor:
+        def __init__(self) -> None:
+            self._rows = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            executed_sql.append(sql)
+            normalized = sql.replace(" FOR UPDATE", "").replace("%s", "?")
+            cur = data.execute(normalized, params)
+            self._rows = cur.fetchall()
+            self.rowcount = cur.rowcount
+
+        def fetchone(self):
+            if not self._rows:
+                return None
+            return dict(self._rows[0])
+
+    try:
+        cursor = _SqliteCursor()
+        matched = find_existing_formal_client(cursor, name="王小美", phone="0912-345-678", line_user_id=None)
+        assert matched is not None
+        assert matched["client_id"] == 289
+        assert matched["case_no"] == "115000216"
+
+        repo = MySqlLineIdentityManagementRepository(SimpleNamespace(cursor=lambda: _SqliteCursor()))
+        backfill_res = repo.backfill_unbound_questionnaire_for_customer(
+            target_client_id=289,
+            target_case_no=None,
+            line_user_id="U-216",
+            previous_client_id=290,
+        )
+        assert backfill_res["status"] == "backfilled"
+        assert backfill_res["case_no"] == "115000216"
+        assert backfill_res["beclass_record_id"] == 183
+        assert all("o.id" not in sql for sql in executed_sql)
+    finally:
+        data.close()

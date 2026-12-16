@@ -395,7 +395,7 @@ def find_existing_formal_client(
         "WHERE o.case_no IS NOT NULL AND (" + " OR ".join(predicates) + ") "
         "ORDER BY CASE WHEN o.status IN ('訂單取消','成立後未服務','歷史訂單－未服務') THEN 1 ELSE 0 END ASC, "
         "CASE WHEN COALESCE(c.identity_status,'')<>'非市民' THEN 0 ELSE 1 END ASC, "
-        "o.id DESC LIMIT 1"
+        "o.created_at DESC, o.case_no DESC LIMIT 1"
         + (" FOR UPDATE" if lock else "")
     )
     cursor.execute(sql, tuple(params))
