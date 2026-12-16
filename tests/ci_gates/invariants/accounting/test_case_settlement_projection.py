@@ -207,18 +207,26 @@ def test_historical_split_requires_independent_client_and_staff_settlement(
         assert not historical_obligations_mismatch(items, result, 48000)
 
 
-@pytest.mark.parametrize(("ambiguous", "closed"), [(False, True), (True, False)])
-def test_saved_historical_split_does_not_reinfer_retired_payout_but_preserves_conflicts(ambiguous, closed):
+@pytest.mark.parametrize(("ambiguous", "subsidy_refund", "reasons"), [
+    (False, False, ()),
+    (True, False, ("subsidy_evidence_ambiguous",)),
+    (False, True, ("subsidy_payout_conflict",)),
+])
+def test_saved_historical_split_does_not_reinfer_retired_payout_but_preserves_conflicts(
+    ambiguous, subsidy_refund, reasons,
+):
     item = ClientAccountingItem("first", "receivable", "", "", 36000, 36000, True, "1", None,
                                 payment_stage="first")
     plan = CaseSubsidyPlan("A", 1, (SubsidyPlanEvent(1, "split", "fixture", "2026-09-10",
                                                 source="bank", bank_row_identity="old payout"),))
     result = resolve_case_collection(
         (item,), ClientCasePaymentTerms(historical_stages=True), has_client_cash=True, staff_total=48000,
-        subsidy=12000, gross_total=48000, evidence=ReconciledSubsidyEvidence(ambiguous=ambiguous),
+        subsidy=12000, gross_total=48000, evidence=ReconciledSubsidyEvidence(
+            ambiguous=ambiguous, customer_refunds=("source:refund",) if subsidy_refund else (),
+        ),
         arrangement=None, plan=plan, staff_settlement=StaffSettlementFacts(
             (StaffSettlementLine("owner", 1, 1, 48000, 48000),), ((1, 1, ()),), roster_known=True,
         ),
     )
-    assert result.ongoing_completed is closed
-    assert result.ongoing_blocking_reasons == (() if closed else ("subsidy_evidence_ambiguous",))
+    assert result.ongoing_completed is (not reasons)
+    assert result.ongoing_blocking_reasons == reasons

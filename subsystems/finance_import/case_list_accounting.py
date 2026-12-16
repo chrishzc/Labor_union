@@ -255,7 +255,10 @@ def resolve_case_collection(
     # received formal coverage. Only the owner's receipts or a proven net bill
     # together with the exact staff subsidy payout count as settlement.
     historical_split = terms.historical_stages and saved_scheme == "split" and scheme == "split"
-    historical_evidence_blockers = ("subsidy_evidence_ambiguous",) if historical_split and evidence.ambiguous else ()
+    historical_evidence_blockers = (
+        *(("subsidy_evidence_ambiguous",) if evidence.ambiguous else ()),
+        *(("subsidy_payout_conflict",) if evidence.customer_refunds else ()),
+    ) if historical_split else ()
     staff_blockers = (
         staff_settlement_blockers(staff_settlement) if staff_settlement is not None
         else ("staff_payroll_unverified",) if historical_split else ()

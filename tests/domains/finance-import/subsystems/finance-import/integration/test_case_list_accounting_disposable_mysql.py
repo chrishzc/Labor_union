@@ -268,3 +268,59 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
         (entry,) = page.items
         assert entry.order.case_no == case_no
         assert entry.order.staff_display_label == "、".join(expected_labels)
+
+
+def test_historical_split_manual_payroll_closes_across_list_drawer_and_refresh(database):
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
+    from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.finance_import.open_accounting_refresh import refresh_open_accounting
+
+    case = "115980749"
+    original = _scenarios["create_historical_scenario"](database, case, paid=60000, legacy_identity=True)
+    with MySqlUnitOfWork(database) as unit:
+        service = _scenarios["CaseManualSupplementService"](_scenarios["MySqlCaseManualSupplementRepository"](database))
+        service.execute(case, "sinopac", "staff_salary", original.staff_obligation, 12000,
+                        "2025-02-16", "合成歷史人工補登結清", case + "-final-payroll", "synthetic",
+                        settlement_mode="exact")
+        with database.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
+                "VALUES(%s,1,'split','synthetic',%s)", (case, case + "-split"),
+            )
+            cursor.execute("SELECT status FROM orders WHERE case_no=%s", (case,))
+            status = cursor.fetchone()["status"]
+        unit.commit()
+    assert status.startswith("歷史訂單")
+    before = _scenarios["cash_snapshot"](database, original)
+    with database.cursor() as cursor:
+        cursor.execute("START TRANSACTION READ ONLY")
+    try:
+        single = query_case_list_accounting(database, case, status).accounting
+        listed = query_case_list_accounting_batch(database, {case: status})[case].accounting
+        drawer = build_accounting_workspace(database).query(case)
+        assert single.ongoing_completed is listed.ongoing_completed is drawer.ongoing_completed is True
+        assert single.ongoing_blocking_reasons == listed.ongoing_blocking_reasons == drawer.ongoing_blocking_reasons == ()
+        page = query_finance_case_list_page(
+            OrderSummaryQueryService(MySqlOrderSummaryQueryRepository(database)).query,
+            build_orders_stage_projection_application(database).query,
+            partial(query_case_list_accounting_batch, database),
+            CaseListFilter("ongoing", None, "all", date(2026, 12, 8)),
+            query_text=case, after_case_no=None, page_size=20,
+        )
+        assert all(entry.order.case_no != case for entry in page.items)
+    finally:
+        database.rollback()
+
+    class OneCaseRefresh(MySqlOpenAccountingRefreshRepository):
+        def candidates(self, after, limit):
+            return (case,) if not after else ()
+
+    repository = OneCaseRefresh(database)
+    report = refresh_open_accounting(repository, actor="synthetic")
+    assert report.scanned_open_cases == 1 and report.updated_cases == report.failed_cases == 0
+    assert report.blocked_settlement_cases == ()
+    state, = repository.read_settlement_states((case,))
+    assert state.ongoing_completed is True and state.ongoing_blocking_reasons == ()
+    assert _scenarios["cash_snapshot"](database, original) == before
