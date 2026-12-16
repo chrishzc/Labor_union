@@ -67,6 +67,14 @@ jobs:
           "$PYTHON_BIN" -m scripts.build_react_admin_artifact --build --output "$RUNNER_TEMP/union-frontend" \
             --source-ref "$GITHUB_SHA" --api-compatibility-revision "$revision" \
             --linux-release-version "0.0.1"
+          cp -a "$RUNNER_TEMP/union-frontend" "$RUNNER_TEMP/union-frontend-previous-src"
+          rm -f "$RUNNER_TEMP/union-frontend-previous-src/react-admin-artifact.manifest.json"
+          "$PYTHON_BIN" -m scripts.build_react_admin_artifact --build --skip-frontend-build \
+            --source "$RUNNER_TEMP/union-frontend-previous-src" \
+            --output "$RUNNER_TEMP/union-frontend-previous" \
+            --source-ref "$GITHUB_SHA" \
+            --api-compatibility-revision "$revision" \
+            --linux-release-version "0.0.0"
 
       - name: Assemble package and verify signature with temporary Ed25519 key
         shell: bash
@@ -95,9 +103,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/union-verified/v0.0.1"
           export APP_ENV=production
+          export ACCESS_CONTROL_PROFILE=production
           export PYTHONPATH="$PWD:$PWD/vendor"
           export REACT_ADMIN_CURRENT_ARTIFACT_DIR="$PWD/ui_react/dist"
+          export REACT_ADMIN_PREVIOUS_ARTIFACT_DIR="$RUNNER_TEMP/union-frontend-previous"
+          export REACT_ADMIN_ACTIVE_SELECTOR=current
           export KNOWLEDGE_RETRIEVAL_RUNTIME_ENABLED=false
+          export UNION_ENABLE_LINE_WORKER=false
           export ENABLE_ADMIN_AUTH=true
           export LIFF_REQUIRE_ID_TOKEN=true
           export LINE_CHANNEL_SECRET="$(openssl rand -hex 24)"
