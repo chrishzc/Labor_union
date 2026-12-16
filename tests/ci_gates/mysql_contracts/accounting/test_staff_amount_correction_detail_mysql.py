@@ -158,7 +158,7 @@ def _seed_partial_split_case(
         cursor.execute(
             "INSERT INTO staff_payable_projections("
             "obligation_identity,staff_id,obligation_amount_ntd,net_paid_ntd,balance_ntd,status,aggregate_version,current_event_id"
-            ") VALUES(%s,%s,72000,12000,60000,'partial',1,%s)",
+            ") VALUES(%s,%s,72000,12000,60000,'partially_paid',1,%s)",
             (identity, a["staff_id"], payout_id),
         )
     connection.commit()
@@ -205,7 +205,7 @@ def test_partial_paid_split_manual_correction_updates_unique_unpaid_installment_
     control, projection, installments = _read_partial_split_state(disposable_database, identity)
     assert control["effective_ntd"] == 67200
     assert (projection["obligation_amount_ntd"], projection["net_paid_ntd"], projection["balance_ntd"], projection["status"]) == (
-        67200, 12000, 55200, "partial",
+        67200, 12000, 55200, "partially_paid",
     )
     assert installments == (
         ("client", 55200, _DUE),
@@ -223,7 +223,7 @@ def test_partial_paid_split_manual_correction_updates_unique_unpaid_installment_
     control2, projection2, installments2 = _read_partial_split_state(disposable_database, identity)
     assert control2["effective_ntd"] == 66000
     assert (projection2["obligation_amount_ntd"], projection2["net_paid_ntd"], projection2["balance_ntd"], projection2["status"]) == (
-        66000, 12000, 54000, "partial",
+        66000, 12000, 54000, "partially_paid",
     )
     assert installments2 == (
         ("client", 54000, _DUE),
