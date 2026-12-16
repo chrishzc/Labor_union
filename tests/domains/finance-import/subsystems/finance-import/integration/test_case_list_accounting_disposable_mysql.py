@@ -273,9 +273,12 @@ def test_finance_and_order_detail_include_all_related_caregivers(database, sched
 def test_historical_split_manual_payroll_closes_across_list_drawer_and_refresh(database):
     from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
     from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
     from infrastructure.mysql.open_accounting_refresh_repository import MySqlOpenAccountingRefreshRepository
+    from infrastructure.mysql.staff_case_settlement_repository import query_staff_case_settlement
     from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from subsystems.finance_import.open_accounting_refresh import refresh_open_accounting
+    from subsystems.finance_import.staff_case_settlement import staff_settlement_blockers
 
     case = "115980749"
     original = _scenarios["create_historical_scenario"](database, case, paid=60000, legacy_identity=True)
@@ -289,6 +292,39 @@ def test_historical_split_manual_payroll_closes_across_list_drawer_and_refresh(d
                 "INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme,actor,operation_key) "
                 "VALUES(%s,1,'split','synthetic',%s)", (case, case + "-split"),
             )
+            # The shared adoption fixture defaults to a verified zero subsidy,
+            # and by design does not treat adoption as confirmed service volume.
+            # Seed both independent historical facts without a government receipt
+            # or a formal schedule. Neither fact changes the original cash rows.
+            cursor.execute(
+                "UPDATE government_subsidy_amount_controls SET effective_ntd=12000 WHERE case_no=%s",
+                (case,),
+            )
+            cursor.execute(
+                "INSERT INTO historical_service_day_events(event_identity,case_no,historical_adoption_receipt_id,"
+                "expected_day_revision,resulting_day_revision,total_actual_service_days,total_actual_service_hours,"
+                "historical_floor_fee_ntd,client_obligation_amount_ntd,staff_obligation_amount_ntd,preview_fingerprint,"
+                "command_fingerprint,idempotency_key,actor_id,reason,correlation_id,result_snapshot) "
+                "SELECT %s,case_no,id,0,1,30,240,0,72000,72000,%s,%s,%s,'synthetic',"
+                "'合成歷史服務量證據',%s,'{}' FROM historical_order_adoption_receipts "
+                "WHERE case_no=%s AND outcome='adopted'",
+                (case + "-days", "a" * 64, "b" * 64, case + "-days", case + "-days", case),
+            )
+            assert cursor.rowcount == 1
+            day_event = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO historical_service_day_items(event_id,assignment_id,staff_id,item_ordinal,"
+                "actual_service_days,actual_service_hours,floor_fee_allocated_ntd,staff_obligation_amount_ntd,"
+                "payroll_policy_version,payroll_policy_kind,hourly_rate_ntd) "
+                "VALUES(%s,%s,%s,1,30,240,0,72000,'approved-rates-v1','citizen',300)",
+                (day_event, original.assignment_id, original.staff_id),
+            )
+            cursor.execute(
+                "INSERT INTO historical_service_day_projections(case_no,current_event_id,historical_adoption_receipt_id,"
+                "day_revision,total_actual_service_days,total_actual_service_hours) "
+                "SELECT case_no,id,historical_adoption_receipt_id,1,30,240 FROM historical_service_day_events WHERE id=%s",
+                (day_event,),
+            )
             cursor.execute("SELECT status FROM orders WHERE case_no=%s", (case,))
             status = cursor.fetchone()["status"]
         unit.commit()
@@ -297,9 +333,13 @@ def test_historical_split_manual_payroll_closes_across_list_drawer_and_refresh(d
     with database.cursor() as cursor:
         cursor.execute("START TRANSACTION READ ONLY")
     try:
+        assert query_case_subsidy_amount(database, case).amount_ntd == 12000
+        staff = query_staff_case_settlement(database, case)
+        assert staff.roster_known and staff_settlement_blockers(staff) == (), staff
         single = query_case_list_accounting(database, case, status).accounting
         listed = query_case_list_accounting_batch(database, {case: status})[case].accounting
         drawer = build_accounting_workspace(database).query(case)
+        assert (drawer.scheme, drawer.scheme_case_total_ntd, drawer.subsidy_ntd) == ("split", 72000, 12000)
         assert single.ongoing_completed is listed.ongoing_completed is drawer.ongoing_completed is True
         assert single.ongoing_blocking_reasons == listed.ongoing_blocking_reasons == drawer.ongoing_blocking_reasons == ()
         page = query_finance_case_list_page(
