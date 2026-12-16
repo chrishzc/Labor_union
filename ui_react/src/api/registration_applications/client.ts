@@ -4,7 +4,7 @@ import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
 import { transport } from '../shared/transport';
 
-const view = z.strictObject({
+export const RegistrationApplicationViewSchema = z.strictObject({
   registration_id: z.number().int().positive(), version: z.number().int().positive(),
   name: z.string().nullable(), phone: z.string().nullable(), approved: z.boolean(),
   status: z.enum(['pending', 'approving', 'approved', 'rejected', 'expired']),
@@ -18,6 +18,8 @@ const view = z.strictObject({
   matched_existing_identity_status: z.string().nullable().optional(),
   existing_match_warning: z.string().nullable().optional(),
 });
+const view = RegistrationApplicationViewSchema;
+export const RegistrationApplicationListSchema = z.array(RegistrationApplicationViewSchema);
 const envelope = <T extends z.ZodTypeAny>(schema: T) => z.strictObject({
   success: z.literal(true), message: z.string(), data: schema, error: z.null(),
 });
@@ -54,16 +56,18 @@ export interface ManualNonCitizenCaseInput {
   holiday_double_pay?: '是' | '否';
 }
 
-const caseNumberView = z.strictObject({
+export const NonCitizenCaseNumberViewSchema = z.strictObject({
   case_no: z.string(),
   virtual_account: z.string(),
 });
+const caseNumberView = NonCitizenCaseNumberViewSchema;
 export type NonCitizenCaseNumber = z.infer<typeof caseNumberView>;
 
-const manualCaseReceiptView = caseNumberView.extend({
+export const ManualNonCitizenCaseReceiptViewSchema = caseNumberView.extend({
   client_id: z.number().int(),
   message: z.string(),
 });
+const manualCaseReceiptView = ManualNonCitizenCaseReceiptViewSchema;
 export type ManualNonCitizenCaseReceipt = z.infer<typeof manualCaseReceiptView>;
 
 const path = '/api/v1/admin/registration-applications';

@@ -454,9 +454,12 @@ function HolidayPolicyWorkspace({ onHolidayChanged }: { onHolidayChanged: (dateP
       await queryHolidayFlow({ from_date: previewRequest.from_date!, to_date: previewRequest.to_date! });
       setHolidayDraft(previewRequest);
       const prepared = await previewHolidayFlow(previewRequest);
+      const { is_double_pay_default: _previewDoublePay, ...baseRequest } = previewRequest;
       const request: HolidayApplyRequest = {
-        ...previewRequest,
-        is_double_pay_default: prepared.command.is_double_pay_default,
+        ...baseRequest,
+        ...(prepared.command.is_double_pay_default !== null
+          ? { is_double_pay_default: prepared.command.is_double_pay_default }
+          : {}),
         expected_calendar_version: prepared.command.expected_calendar_version,
         preview_fingerprint: prepared.preview_fingerprint,
         reason: reason.trim(),

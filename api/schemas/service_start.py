@@ -30,7 +30,7 @@ class ServiceStartInquiry(ServiceStartCommand):
 
 
 class LeaveDateChangeBody(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', json_schema_serialization_defaults_required=True)
     original_date: date
     new_date: date | None = None
 
@@ -44,7 +44,25 @@ class LeaveDeferDates(ServiceStartCommand):
     dates: list[LeaveDateChangeBody] = Field(min_length=1, max_length=366)
 
 
+class ServiceStartResultAssignmentView(BaseModel):
+    staff_id: int
+    staff_name: str
+    service_dates: list[str]
+
+
+class ServiceStartResultView(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    actual_start_date: str
+    actual_end_date: str
+    order_version: int
+    first_payment_due_date: str
+    group_record_queued: bool
+    group_version: int | None = None
+    assignments: list[ServiceStartResultAssignmentView]
+
+
 class ServiceStartView(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     request_id: int
     case_no: str
     staff_id: int
@@ -59,7 +77,7 @@ class ServiceStartView(BaseModel):
     willingness: Literal['pending','willing','unwilling'] | None
     invitation_status: str | None
     joined: bool
-    result: dict | None
+    result: ServiceStartResultView | None
     proposed_start_date: str | None
     proposed_end_date: str | None
     workflow_kind: Literal['service_start', 'leave', 'handover'] = 'service_start'
@@ -70,6 +88,7 @@ class ServiceStartView(BaseModel):
 
 
 class HandoverContext(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     case_no: str
     assignment_id: int
     staff_id: int
@@ -91,6 +110,7 @@ class HandoverInquiry(BaseModel):
 
 
 class ServiceStartPage(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     items: list[ServiceStartView]
     total: int
     page: int

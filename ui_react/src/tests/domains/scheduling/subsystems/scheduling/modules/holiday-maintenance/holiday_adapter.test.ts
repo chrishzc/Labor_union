@@ -16,6 +16,7 @@ import {
 } from '../../../../../../../adapters/scheduling/holiday_flow_adapter';
 import type { HolidayFlowClient } from '../../../../../../../adapters/scheduling/holiday_flow_adapter';
 import type { HolidayClient } from '../../../../../../../api/scheduling/holiday_client';
+import { HolidayPreviewViewSchema } from '../../../../../../../api/scheduling/holiday_schemas';
 import {
   HolidayConflictError,
   HolidayNetworkError,
@@ -170,5 +171,55 @@ describe('holiday flow adapter', () => {
     const { is_double_pay_default: _omitted, ...withoutOptionalFlag } = HOLIDAY_APPLY_REQUEST;
     const receipt = await applyHolidayFlow(withoutOptionalFlag, { client });
     expect(receipt).toEqual(HOLIDAY_RECEIPT);
+  });
+
+  it('decodes null command.is_double_pay_default on delete or unset holiday previews', async () => {
+    const deleteCommandPreview = {
+      ...HOLIDAY_PREVIEW,
+      command: {
+        ...HOLIDAY_PREVIEW.command,
+        action: 'delete' as const,
+        holiday_name: null,
+        is_double_pay_default: null,
+      },
+      before: {
+        holiday_date: HOLIDAY_PREVIEW.command.holiday_date,
+        holiday_name: '中秋節',
+        is_double_pay_default: true,
+      },
+    };
+    const deleteReceipt = { ...HOLIDAY_RECEIPT, action: 'delete' as const };
+    const client: HolidayFlowClient = {
+      ...fakeClient(),
+      preview: vi.fn().mockResolvedValue(HolidayPreviewViewSchema.parse(deleteCommandPreview)),
+      apply: vi.fn().mockResolvedValue(deleteReceipt),
+    };
+
+    await queryHolidayFlow(HOLIDAY_QUERY.from_date, HOLIDAY_QUERY.to_date, { client });
+    const deleteRequest = {
+      action: 'delete' as const,
+      holiday_date: HOLIDAY_PREVIEW.command.holiday_date,
+      from_date: HOLIDAY_PREVIEW.planning_horizon.from_date,
+      to_date: HOLIDAY_PREVIEW.planning_horizon.to_date,
+    };
+    setHolidayDraft(deleteRequest);
+
+    const preview = await previewHolidayFlow(deleteRequest, { client });
+
+    expect(preview.command.is_double_pay_default).toBeNull();
+
+    const receipt = await applyHolidayFlow(
+      {
+        action: 'delete',
+        holiday_date: HOLIDAY_PREVIEW.command.holiday_date,
+        from_date: HOLIDAY_PREVIEW.planning_horizon.from_date,
+        to_date: HOLIDAY_PREVIEW.planning_horizon.to_date,
+        expected_calendar_version: preview.command.expected_calendar_version,
+        preview_fingerprint: preview.preview_fingerprint,
+        reason: '移除舊有假日設定',
+      },
+      { client },
+    );
+    expect(receipt).toEqual(deleteReceipt);
   });
 });

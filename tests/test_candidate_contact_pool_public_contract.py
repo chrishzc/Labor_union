@@ -171,7 +171,8 @@ def test_candidate_router_openapi_uses_closed_typed_response_components() -> Non
     for name in (
         "CandidateContactPoolView",
         "AddCandidatesResult",
-        "SendCandidateInformationResult",
+        "QueuedSendCandidateInformationResult",
+        "IdempotentReplaySendCandidateInformationResult",
         "CandidateWillingnessResult",
     ):
         assert components[name]["additionalProperties"] is False

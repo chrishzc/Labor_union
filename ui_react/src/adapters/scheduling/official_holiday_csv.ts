@@ -246,9 +246,12 @@ export async function importOfficialHolidayCandidates(
     try {
       operations.setDraft(previewRequest);
       const preview = await operations.preview(previewRequest);
+      const { is_double_pay_default: _draftDoublePay, ...baseApplyRequest } = previewRequest;
       const receipt = await operations.apply({
-        ...previewRequest,
-        is_double_pay_default: preview.command.is_double_pay_default,
+        ...baseApplyRequest,
+        ...(preview.command.is_double_pay_default !== null
+          ? { is_double_pay_default: preview.command.is_double_pay_default }
+          : {}),
         expected_calendar_version: preview.command.expected_calendar_version,
         preview_fingerprint: preview.preview_fingerprint,
         reason: reason.trim(),

@@ -195,7 +195,7 @@ export const HolidayPreviewCommandSchema = z.strictObject({
   action: HolidayActionSchema,
   holiday_date: HolidayDateSchema,
   holiday_name: z.string().min(1).max(100).nullable(),
-  is_double_pay_default: z.boolean(),
+  is_double_pay_default: z.boolean().nullable(),
   from_date: HolidayDateSchema,
   to_date: HolidayDateSchema,
   expected_calendar_version: HolidayFingerprintSchema,

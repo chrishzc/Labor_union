@@ -10,6 +10,10 @@ import type { ZodType } from 'zod';
 import { orderContractBindings } from './openapi_orders_bindings';
 import { financeContractBindings } from './openapi_finance_bindings';
 import { staffApplicationContractBindings } from './openapi_staff_application_bindings';
+import { clientRegistryContractBindings } from './openapi_client_registry_bindings';
+import { lineIdentityContractBindings } from './openapi_line_identity_bindings';
+import { registrationApplicationContractBindings } from './openapi_registration_applications_bindings';
+import { schedulingContractBindings } from './openapi_scheduling_bindings';
 import { LineIdentityRuntimeConfigSchema } from '../../api/line_identity/line_identity_runtime_config_client';
 import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { responseSamples } from './openapi_response_samples';
@@ -36,6 +40,10 @@ const bindings: readonly Binding[] = [
   ...orderContractBindings,
   ...financeContractBindings,
   ...staffApplicationContractBindings,
+  ...clientRegistryContractBindings,
+  ...lineIdentityContractBindings,
+  ...registrationApplicationContractBindings,
+  ...schedulingContractBindings,
   {
     method: 'get',
     path: '/api/v1/line/identity/runtime-config',
@@ -134,10 +142,13 @@ import sys
 from jsonschema import Draft202012Validator
 
 payload = json.load(sys.stdin)
+base_validator = Draft202012Validator(
+    {"components": payload["components"]},
+    format_checker=Draft202012Validator.FORMAT_CHECKER,
+)
 errors = {}
 for group in payload["groups"]:
-    schema = {**group["schema"], "components": payload["components"]}
-    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    validator = base_validator.evolve(schema=group["schema"])
     group_errors = []
     for sample in group["samples"]:
         problem = next(validator.iter_errors(sample["value"]), None)
@@ -180,8 +191,8 @@ beforeAll(() => {
     cwd: repo,
     input: JSON.stringify({ components: document.components, groups }),
     encoding: 'utf8',
-    timeout: 45_000,
-    maxBuffer: 8 * 1024 * 1024,
+    timeout: 120_000,
+    maxBuffer: 16 * 1024 * 1024,
   });
   if (run.status !== 0) throw new Error(`OpenAPI sample verification failed: ${run.error?.message ?? run.stderr}`);
   const failures = record(JSON.parse(run.stdout), 'producer validation');
@@ -189,7 +200,7 @@ beforeAll(() => {
     if (!Array.isArray(errors) || errors.some(error => typeof error !== 'string')) throw new Error('Invalid producer validation result');
     producerFailures.set(name, errors);
   }
-}, 120_000);
+}, 180_000);
 
 function consumerIssues(binding: Binding, sample: Sample): string[] {
   const result = binding.schema.safeParse(sample.value);

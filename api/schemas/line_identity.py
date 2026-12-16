@@ -295,28 +295,28 @@ class CanonicalLineReviewDecisionRequest(CanonicalLineReviewDecisionPreviewReque
 
 
 class CanonicalLineReviewDecisionPreviewResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
-    request_id: int
-    decision: str
-    before_status: str
-    after_status: str
-    expected_version: int
-    resulting_version: int
-    subject_type: str | None
+    request_id: int = Field(gt=0)
+    decision: Literal["approve", "reject"]
+    before_status: Literal["pending", "approved", "rejected", "cancelled", "expired"]
+    after_status: Literal["pending", "approved", "rejected", "cancelled", "expired"]
+    expected_version: int = Field(ge=0)
+    resulting_version: int = Field(ge=0)
+    subject_type: Literal["customer", "staff", "admin"] | None
     subject_reference: str | None
     line_user_id: str
-    preview_fingerprint: str
+    preview_fingerprint: str = Field(min_length=1)
 
 
 class CanonicalLineReviewResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
 
-    request_id: int
-    review_type: str
-    status: str
-    version: int
-    subject_type: str | None
+    request_id: int = Field(gt=0)
+    review_type: Literal["client_rebind", "staff_verification", "admin_binding"]
+    status: Literal["pending", "approved", "rejected", "cancelled", "expired"]
+    version: int = Field(ge=0)
+    subject_type: Literal["customer", "staff", "admin"] | None
     subject_reference: str | None
     assigned_admin_id: int | None
     due_at: datetime | None
@@ -328,17 +328,19 @@ class CanonicalLineReviewResponse(BaseModel):
     reviewed_by_actor_id: str | None
     reviewed_at: datetime | None
     created_at: datetime | None
-    outcome: str | None = None
-    receipt_identity: str | None = None
+    outcome: Literal["created", "existing"] | None = None
+    receipt_identity: str | None = Field(default=None, min_length=1)
 
 
 class CanonicalLineReviewPageResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+
     items: list[CanonicalLineReviewResponse]
     next_cursor: str | None
 
 
 class CanonicalLineReviewNumberedPageResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, json_schema_serialization_defaults_required=True)
 
     items: list[CanonicalLineReviewResponse]
     page: int = Field(ge=1)
@@ -347,9 +349,11 @@ class CanonicalLineReviewNumberedPageResponse(BaseModel):
 
 
 class CanonicalLineReviewSummaryResponse(BaseModel):
-    pending_total: int
-    staff_pending: int
-    rebind_pending: int
-    processed_today: int
-    stale_pending: int
-    stale_hours: int
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+
+    pending_total: int = Field(ge=0)
+    staff_pending: int = Field(ge=0)
+    rebind_pending: int = Field(ge=0)
+    processed_today: int = Field(ge=0)
+    stale_pending: int = Field(ge=0)
+    stale_hours: int = Field(gt=0)
