@@ -6,12 +6,12 @@ from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import get_access_control_connection_factory, require_admin
 from api.exception_handlers.typed_errors import install_typed_error_handlers
-from api.routes import ubuntu_ops
+from api.routes import database_backup, ubuntu_ops
 from subsystems.access.authentication_session import AdminPrincipal
 
-ROOT = AdminPrincipal(1, "root", "Root", "system_admin", is_root=True)
+ADMIN = AdminPrincipal(2, "admin", "Admin", "system_admin", is_root=False)
 BASE = "/api/v1/system/ubuntu-ops"
-APPLY = {"target_version": "v2.0.0", "expected_current_version": "v1.0.0", "totp_code": "123456"}
+APPLY = {"target_version": "v2.0.0", "expected_current_version": "v1.0.0"}
 
 
 @pytest.fixture
@@ -19,22 +19,83 @@ def fixture(monkeypatch):
     app = FastAPI()
     install_typed_error_handlers(app)
     app.include_router(ubuntu_ops.router)
-    app.dependency_overrides[require_admin] = lambda: ROOT
-    app.dependency_overrides[get_access_control_connection_factory] = lambda: lambda: None
+    app.include_router(database_backup.router)
+    app.dependency_overrides[require_admin] = lambda: ADMIN
     monkeypatch.setattr(ubuntu_ops.ops, "available", lambda: True)
     return app, TestClient(app)
 
 
-def test_nonroot_apply_is_rejected_before_totp(fixture, monkeypatch):
+SCHEDULE = {"time": "02:30", "expected_version": 0, "enabled": True}
+DRIVE = {"drive_id": "drive_test_1", "folder_id": "folder_test_1", "expected_version": 0}
+CREDENTIALS = {"expected_version": 0, "credentials": {
+    "type": "service_account", "client_email": "sample@example.test",
+    "private_key": "synthetic-private-key", "token_uri": "https://oauth2.googleapis.com/token",
+}}
+DRIVE_STATUS = {
+    "provider": "gdrive", "configured": False, "drive_id": None, "folder_id": None,
+    "credential_configured": False, "client_email": None, "last_upload": None, "last_test": None,
+    "version": 0,
+}
+BACKUP_STATUS = {
+    "enabled": True, "time": "02:30", "timezone": "Asia/Taipei", "retention": 14,
+    "version": 0, "last_run": None, "recent_backups": [], "drive": DRIVE_STATUS,
+}
+UPDATER_STATUS = {
+    "current": "v1.0.0", "previous": None, "configured": False, "base_url": None,
+    "channel": None, "mode": None, "public_key_ready": False, "download_key_ready": False,
+    "hooks_ready": False, "missing_hooks": [], "enabled": False, "time": "02:30",
+    "timezone": "Asia/Taipei", "version": 0, "check_fresh": False, "last_check": None, "operation": None,
+}
+
+WRITE_ROUTES = [
+    ("PUT", BASE + "/backup", SCHEDULE, "backup.schedule", 200),
+    ("POST", BASE + "/backup/run", None, "backup.run", 202),
+    ("PUT", BASE + "/drive", DRIVE, "drive.configure", 200),
+    ("POST", BASE + "/drive/credentials", CREDENTIALS, "drive.credentials", 200),
+    ("POST", BASE + "/drive/check", None, "drive.check", 200),
+    ("PUT", BASE + "/updater", SCHEDULE, "updater.schedule", 200),
+    ("POST", BASE + "/updater/check", None, "updater.check", 200),
+    ("POST", BASE + "/updater/apply", APPLY, "updater.apply", 202),
+    ("PUT", "/api/v1/system/database-backup/schedule",
+     {"time": "02:30", "expected_version": 0}, "backup.schedule", 200),
+]
+
+
+@pytest.mark.parametrize(("method", "path", "body", "action", "success"), WRITE_ROUTES)
+@pytest.mark.parametrize("principal", ["admin", "anonymous", "unpersisted", "disabled"])
+def test_write_requires_persisted_admin(fixture, monkeypatch, method, path, body, action, success, principal):
     app, client = fixture
-    app.dependency_overrides[require_admin] = lambda: replace(ROOT, is_root=False)
-    monkeypatch.setattr(ubuntu_ops, "consume_root_totp", lambda *_: pytest.fail("unexpected step-up"))
-    assert client.post(f"{BASE}/updater/apply", json=APPLY).status_code == 403
+    calls = []
+
+    if principal == "anonymous":
+        del app.dependency_overrides[require_admin]
+        app.dependency_overrides[get_access_control_connection_factory] = (
+            lambda: lambda: pytest.fail("anonymous request reached database")
+        )
+    elif principal == "unpersisted":
+        app.dependency_overrides[require_admin] = lambda: replace(ADMIN, id=None)
+    elif principal == "disabled":
+        app.dependency_overrides[require_admin] = lambda: replace(ADMIN, enabled=False)
+
+    def invoke(actual_action, payload):
+        calls.append((actual_action, payload))
+        return {"operation_id": "op_12", "target_version": "v2.0.0"}
+
+    monkeypatch.setattr(ubuntu_ops.ops, "invoke", invoke)
+    monkeypatch.setattr(ubuntu_ops.ops, "status_snapshot",
+                        lambda name: {"backup": BACKUP_STATUS, "updater": UPDATER_STATUS}[name])
+    response = client.request(method, path, json=body)
+    assert response.status_code == {"admin": success, "anonymous": 401, "unpersisted": 403, "disabled": 403}[principal]
+    if principal == "admin":
+        expected = SCHEDULE if path.endswith("/database-backup/schedule") else body or {}
+        assert calls == [(action, expected)]
+        assert "synthetic-private-key" not in response.text
+    else:
+        assert calls == []
 
 
-def test_apply_returns_202_and_never_sends_totp(fixture, monkeypatch):
+def test_apply_returns_202_and_filters_helper_result(fixture, monkeypatch):
     _, client = fixture
-    monkeypatch.setattr(ubuntu_ops, "consume_root_totp", lambda *_: "succeeded")
 
     def invoke(action, payload):
         assert action == "updater.apply"
@@ -50,7 +111,6 @@ def test_apply_returns_202_and_never_sends_totp(fixture, monkeypatch):
 @pytest.mark.parametrize("reason", ["busy", "current_version_mismatch", "hooks_missing"])
 def test_helper_conflict_is_typed(fixture, monkeypatch, reason):
     _, client = fixture
-    monkeypatch.setattr(ubuntu_ops, "consume_root_totp", lambda *_: "succeeded")
 
     def reject(*_):
         raise ubuntu_ops.ops.OpsRejected(reason)
@@ -74,8 +134,9 @@ def test_credentials_validation_does_not_echo_private_key(fixture):
     assert "do-not-echo-either" not in response.text
 
 
-def test_malformed_update_body_does_not_echo_totp(fixture):
+def test_legacy_totp_field_is_rejected_without_echo(fixture, monkeypatch):
     _, client = fixture
-    response = client.post(f"{BASE}/updater/apply", json={**APPLY, "totp_code": "not-a-secret"})
+    monkeypatch.setattr(ubuntu_ops.ops, "invoke", lambda *_: pytest.fail("invalid request reached helper"))
+    response = client.post(f"{BASE}/updater/apply", json={**APPLY, "totp_code": "123456"})
     assert response.status_code == 422
-    assert "not-a-secret" not in response.text
+    assert "123456" not in response.text

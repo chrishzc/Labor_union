@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UbuntuOpsPage, updateResult } from '../pages/UbuntuOpsPage';
 import { ubuntuOpsClient as api, type Updater } from '../api/ubuntu_ops_client';
@@ -7,7 +7,7 @@ import { sessionClient } from '../api/auth/session_client';
 import { UnsavedChangesProvider } from '../components/UnsavedChanges';
 
 vi.mock('../api/ubuntu_ops_client', () => ({
-  ubuntuOpsClient: { backup: vi.fn(), drive: vi.fn(), updater: vi.fn(), apply: vi.fn(), checkUpdate: vi.fn() },
+  ubuntuOpsClient: { backup: vi.fn(), drive: vi.fn(), updater: vi.fn(), apply: vi.fn(), checkUpdate: vi.fn(), run: vi.fn(), saveDrive: vi.fn() },
 }));
 vi.mock('../api/auth/session_client', () => ({
   getAdminSessionScopeRevision: () => 0,
@@ -37,17 +37,25 @@ describe('Ubuntu 維運', () => {
     await act(async () => { render(<UnsavedChangesProvider><UbuntuOpsPage /></UnsavedChangesProvider>); });
   }
 
-  it('一般管理員只能檢視三張卡片', async () => {
-    vi.mocked(sessionClient.getUser).mockReturnValue(null);
+  it('一般管理員可操作備份和雲端硬碟', async () => {
+    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
+    vi.mocked(api.run).mockResolvedValue({ accepted: true });
+    vi.mocked(api.saveDrive).mockResolvedValue({ version: 2 });
     await open();
     expect(screen.getAllByRole('heading', { level: 2 })).toHaveLength(3);
-    expect(screen.queryByRole('button', { name: /手動更新/ })).not.toBeInTheDocument();
-    expect(screen.queryByText(/上傳 Service Account/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '立即執行備份' }));
+    fireEvent.click(screen.getByRole('button', { name: '確認開始備份' }));
+    await waitFor(() => expect(api.run).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByLabelText('共用雲端硬碟 ID'), { target: { value: 'test-drive-id' } });
+    fireEvent.change(screen.getByLabelText('資料夾 ID'), { target: { value: 'test-folder-id' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存雲端設定' }));
+    await waitFor(() => expect(api.saveDrive).toHaveBeenCalledExactlyOnceWith({ drive_id: 'test-drive-id', folder_id: 'test-folder-id', expected_version: 1 }));
+    expect(screen.getByLabelText('上傳 Service Account JSON')).toBeEnabled();
   });
 
-  it('需 TOTP，遇到 502 和其他操作不誤判，僅同一操作且實際版本相符才成功', async () => {
+  it('一般管理員輸入目標版本二次確認，遇到 502 和其他操作不誤判，僅同一操作且實際版本相符才成功', async () => {
     vi.useFakeTimers();
-    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: true } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
+    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
     const finished = { ...updater, current: '1.1.0', operation: { operation_id: 'op', status: 'succeeded' as const, target_version: '1.1.0' } };
     vi.mocked(api.updater).mockResolvedValueOnce(updater)
       .mockRejectedValueOnce(new ApiHttpError(502, 'bad_gateway', 'synthetic'))
@@ -57,9 +65,15 @@ describe('Ubuntu 維運', () => {
     await open();
     fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
     expect(screen.getByRole('button', { name: '確認更新' })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('TOTP 驗證碼'), { target: { value: '012345' } });
+    expect(screen.queryByLabelText(/TOTP/)).not.toBeInTheDocument();
+    const input = screen.getByLabelText('輸入目標版本號');
+    fireEvent.change(input, { target: { value: '1.1.00' } });
+    expect(screen.getByRole('button', { name: '確認更新' })).toBeDisabled();
+    expect(api.apply).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: ' 1.1.0 ' } });
+    expect(screen.getByRole('button', { name: '確認更新' })).toBeEnabled();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認更新' })); });
-    expect(api.apply).toHaveBeenCalledExactlyOnceWith({ target_version: '1.1.0', expected_current_version: '1.0.0', totp_code: '012345' });
+    expect(api.apply).toHaveBeenCalledExactlyOnceWith({ target_version: '1.1.0', expected_current_version: '1.0.0' });
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
     expect(screen.getByText(/正在更新與重啟/)).toBeInTheDocument();
     expect(screen.queryByText('已更新至 1.1.0')).not.toBeInTheDocument();
@@ -67,8 +81,21 @@ describe('Ubuntu 維運', () => {
     expect(screen.getByText('已更新至 1.1.0')).toBeInTheDocument();
   });
 
+  it('更新回應遺失時只能查結果，不會重送更新', async () => {
+    vi.mocked(api.apply).mockRejectedValue(new ApiHttpError(503, 'service_unavailable', 'synthetic'));
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
+    fireEvent.change(screen.getByLabelText('輸入目標版本號'), { target: { value: '1.1.0' } });
+    fireEvent.click(screen.getByRole('button', { name: '確認更新' }));
+    const check = await screen.findByRole('button', { name: '查詢更新結果' });
+    fireEvent.click(check);
+    await waitFor(() => expect(api.updater).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('button', { name: '手動更新至 1.1.0' })).toBeDisabled();
+    expect(api.apply).toHaveBeenCalledTimes(1);
+  });
+
   it('缺安全步驟時不能提交更新', async () => {
-    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: true } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
+    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
     vi.mocked(api.updater).mockResolvedValue({ ...updater, hooks_ready: false, missing_hooks: ['snapshot'] });
     await open();
     expect(screen.getByRole('button', { name: '手動更新至 1.1.0' })).toBeDisabled();

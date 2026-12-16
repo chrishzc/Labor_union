@@ -7,12 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from api.error_contracts import typed_http_error
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from api.dependencies.admin_auth import get_access_control_connection_factory, require_admin, require_root
+from api.dependencies.admin_auth import require_admin, require_persisted_admin
 from infrastructure.runtime import ubuntu_ops_client as ops
-from subsystems.access.authentication_session import AdminPrincipal, ConnectionFactory
-from subsystems.access.root_step_up import consume_root_totp
+from subsystems.access.authentication_session import AdminPrincipal
 
 class SecretSafeRoute(APIRoute):
     """Do not return untrusted field names or values from sensitive request bodies."""
@@ -75,15 +74,6 @@ class CredentialsInput(StrictInput):
 class ApplyInput(StrictInput):
     target_version: Version
     expected_current_version: Version
-    totp_code: SecretStr = Field(min_length=6, max_length=6)
-
-    @field_validator("totp_code")
-    @classmethod
-    def validate_totp(cls, value: SecretStr) -> SecretStr:
-        code = value.get_secret_value()
-        if not (code.isascii() and code.isdigit()):
-            raise ValueError("invalid TOTP format")
-        return value
 
 
 class Outcome(BaseModel):
@@ -226,14 +216,14 @@ def read_backup(_: AdminPrincipal = Depends(require_admin)):
 
 
 @router.put("/backup", response_model=BackupStatus)
-def save_backup(body: ScheduleInput, _: AdminPrincipal = Depends(require_root)):
+def save_backup(body: ScheduleInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("backup.schedule", body.model_dump())
     return snapshot("backup")
 
 
 @router.post("/backup/run", status_code=202, response_model=AcceptedBackup)
-def run_backup(_: AdminPrincipal = Depends(require_root)):
+def run_backup(_: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("backup.run", {})
     return AcceptedBackup()
@@ -252,14 +242,14 @@ def read_drive(_: AdminPrincipal = Depends(require_admin)):
 
 
 @router.put("/drive", response_model=DriveStatus)
-def configure_drive(body: DriveInput, _: AdminPrincipal = Depends(require_root)):
+def configure_drive(body: DriveInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("drive.configure", body.model_dump())
     return drive_snapshot()
 
 
 @router.post("/drive/credentials", response_model=DriveStatus)
-def install_credentials(body: CredentialsInput, _: AdminPrincipal = Depends(require_root)):
+def install_credentials(body: CredentialsInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     credentials = body.credentials.model_dump(exclude_unset=True)
     credentials["private_key"] = body.credentials.private_key.get_secret_value()
@@ -268,7 +258,7 @@ def install_credentials(body: CredentialsInput, _: AdminPrincipal = Depends(requ
 
 
 @router.post("/drive/check", response_model=DriveStatus)
-def check_drive(_: AdminPrincipal = Depends(require_root)):
+def check_drive(_: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("drive.check", {})
     return drive_snapshot()
@@ -280,34 +270,23 @@ def read_updater(_: AdminPrincipal = Depends(require_admin)):
 
 
 @router.put("/updater", response_model=UpdaterStatus)
-def save_updater(body: ScheduleInput, _: AdminPrincipal = Depends(require_root)):
+def save_updater(body: ScheduleInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("updater.schedule", body.model_dump())
     return snapshot("updater")
 
 
 @router.post("/updater/check", response_model=UpdaterStatus)
-def check_update(_: AdminPrincipal = Depends(require_root)):
+def check_update(_: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
     command("updater.check", {})
     return snapshot("updater")
 
 
 @router.post("/updater/apply", status_code=202, response_model=AcceptedUpdate)
-def apply_update(
-    body: ApplyInput,
-    principal: AdminPrincipal = Depends(require_root),
-    connect: ConnectionFactory = Depends(get_access_control_connection_factory),
-):
+def apply_update(body: ApplyInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
-    try:
-        outcome = consume_root_totp(connect, principal, body.totp_code.get_secret_value())
-    except Exception:
-        raise ops_error(503, "root_totp_unavailable") from None
-    if outcome != "succeeded":
-        status = 429 if outcome == "rate_limited" else 403
-        raise ops_error(status, "root_totp_rate_limited" if status == 429 else "root_totp_rejected")
-    result = command("updater.apply", body.model_dump(exclude={"totp_code"}))
+    result = command("updater.apply", body.model_dump())
     if result.get("target_version") != body.target_version:
         raise ops_error(503, "ops_helper_unavailable")
     return result

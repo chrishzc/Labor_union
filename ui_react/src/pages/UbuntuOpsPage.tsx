@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft } from '../components/UnsavedChanges';
-import { getAdminSessionScopeRevision, sessionClient, subscribeAdminSessionScope } from '../api/auth/session_client';
 import { ubuntuOpsClient as api, type Backup, type Drive, type Operation, type Schedule, type Updater } from '../api/ubuntu_ops_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 
@@ -86,7 +85,7 @@ function StatusResult({ value }: { value?: { status: string; time?: string | nul
   return <p>{value ? <>{resultLabel(value.status)}，{localTime(value.time)}{value.message ? `。 ${value.message}` : ''}</> : '尚無執行紀錄'}</p>;
 }
 
-function BackupCard({ root }: { root: boolean }) {
+function BackupCard() {
   const { status, setStatus, error } = useStatus<Backup>(api.backup);
   const [confirm, setConfirm] = useState(false);
   const m = useMutation();
@@ -96,17 +95,15 @@ function BackupCard({ root }: { root: boolean }) {
       <p>{status.enabled ? `每日 ${status.time}（台北）` : '每日排程未啟用'}，本機保留 {status.retention} 份</p>
       <p>最近一次備份</p><StatusResult value={status.last_run && { status: status.last_run.status, time: status.last_run.finished_at }} />
       <ul>{status.recent_backups.map(file => <li key={file.archive}>{file.archive}，{file.bytes.toLocaleString()} bytes，{localTime(file.created_at)}，{file.uploaded ? '已上傳' : '尚未上傳'}</li>)}</ul>
-      {root && <>
-        <ScheduleForm area="backup" status={status} reload={reload} />
-        <p>備份會短暫暫停服務以確保資料一致。</p>
-        <div className="backup-time-row">
-          <button type="button" disabled={m.busy} onClick={() => setConfirm(true)}>立即執行備份</button>
-          {confirm && <><button type="button" disabled={m.busy} onClick={() => { setConfirm(false); void m.perform(async () => { await api.run(); }, '已提交備份。可重新整理狀態確認結果。'); }}>確認開始備份</button>
-          <button type="button" onClick={() => setConfirm(false)}>取消</button></>}
-          <button type="button" disabled={m.busy} onClick={() => void m.perform(reload)}>重新整理備份狀態</button>
-        </div>
-        {m.notice && <p role="status">{m.notice}</p>}{m.error && <p role="alert">{m.error}</p>}
-      </>}
+      <ScheduleForm area="backup" status={status} reload={reload} />
+      <p>備份會短暫暫停服務以確保資料一致。</p>
+      <div className="backup-time-row">
+        <button type="button" disabled={m.busy} onClick={() => setConfirm(true)}>立即執行備份</button>
+        {confirm && <><button type="button" disabled={m.busy} onClick={() => { setConfirm(false); void m.perform(async () => { await api.run(); }, '已提交備份。可重新整理狀態確認結果。'); }}>確認開始備份</button>
+        <button type="button" onClick={() => setConfirm(false)}>取消</button></>}
+        <button type="button" disabled={m.busy} onClick={() => void m.perform(reload)}>重新整理備份狀態</button>
+      </div>
+      {m.notice && <p role="status">{m.notice}</p>}{m.error && <p role="alert">{m.error}</p>}
     </>}
   </Card>;
 }
@@ -157,7 +154,7 @@ function DriveForm({ status, reload }: { status: Drive; reload: () => Promise<vo
   </>;
 }
 
-function DriveCard({ root }: { root: boolean }) {
+function DriveCard() {
   const { status, setStatus, error } = useStatus<Drive>(api.drive);
   return <Card title="Google 共用雲端硬碟設定" error={error}>
     {status && <>
@@ -165,7 +162,7 @@ function DriveCard({ root }: { root: boolean }) {
       <p>服務帳戶：{status.credential_configured ? status.client_email ?? '已安裝憑證' : '未設定'}</p>
       <p>最近上傳：{status.last_upload ? `${status.last_upload.archive}，${localTime(status.last_upload.created_at)}` : '尚無上傳紀錄'}</p>
       <p>最近連線測試</p><StatusResult value={status.last_test && { status: status.last_test.status, time: status.last_test.checked_at, message: status.last_test.error }} />
-      {root && <DriveForm status={status} reload={async () => setStatus(await api.drive())} />}
+      <DriveForm status={status} reload={async () => setStatus(await api.drive())} />
     </>}
   </Card>;
 }
@@ -179,10 +176,10 @@ export const updateResult = (status: Updater, tracking: Tracking): PollResult =>
   return o;
 };
 
-function UpdaterCard({ root }: { root: boolean }) {
+function UpdaterCard() {
   const { status, setStatus, error } = useStatus<Updater>(api.updater);
   const [confirm, setConfirm] = useState<{ current: string; target: string } | null>(null);
-  const [code, setCode] = useState('');
+  const [typedVersion, setTypedVersion] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const [tracking, setTracking] = useState<Tracking | null>(null);
   const [poll, setPoll] = useState<PollResult | null>(null);
@@ -191,9 +188,9 @@ function UpdaterCard({ root }: { root: boolean }) {
   const m = useMutation();
   const reload = async () => { setStatus(await api.updater()); };
   useEffect(() => {
-    if (confirm && root && !dialog.current?.open) dialog.current?.showModal();
+    if (confirm && !dialog.current?.open) dialog.current?.showModal();
     else if (!confirm && dialog.current?.open) dialog.current.close();
-  }, [confirm, root]);
+  }, [confirm]);
   useEffect(() => {
     if (!tracking) return;
     let active = true;
@@ -237,56 +234,53 @@ function UpdaterCard({ root }: { root: boolean }) {
       {!!status.missing_hooks.length && <p>缺少安全步驟：{status.missing_hooks.join('、')}</p>}
       <StatusResult value={status.last_check && { status: status.last_check.status, time: status.last_check.checked_at }} />
       {target && <p>可更新版本：{target}</p>}
-      {root && <>
-        <ScheduleForm area="updater" status={status} reload={reload} disabled={blocked} />
-        <div className="backup-time-row">
-          <button type="button" disabled={m.busy || blocked || !status.configured} onClick={() => void m.perform(async () => { await api.checkUpdate(); await reload(); })}>立即檢查更新</button>
-          {target && <button type="button" disabled={m.busy || blocked || !ready} onClick={() => {
-            if (status.current) { setCode(''); setConfirm({ current: status.current, target }); }
-          }}>手動更新至 {target}</button>}
-          {(applyUnknown || poll === 'unknown' || status.operation?.status === 'running') && !tracking &&
-            <button type="button" disabled={m.busy} onClick={() => void m.perform(async () => {
-              const latest = await api.updater();
-              setStatus(latest);
-              const op = latest.operation;
-              if (op && submitted.current) {
-                const pending = { ...submitted.current, until: Date.now() + 180000 };
-                const outcome = updateResult(latest, pending);
-                setPoll(outcome);
-                if (outcome === 'waiting') setTracking(pending);
-              }
-              // If the acknowledgement was lost, the operation ID is unknown. Only show the server status.
-            })}>查詢更新結果</button>}
-        </div>
-        {confirm && <dialog className="backup-card" ref={dialog} aria-label="確認手動更新"
-          onCancel={event => { event.preventDefault(); setConfirm(null); setCode(''); }}>
-          <form onSubmit={event => {
-          event.preventDefault();
-          if (!/^[0-9]{6}$/.test(code) || m.busy || blocked) return;
-          const currentCode = code;
-          setCode(''); setConfirm(null); setPoll(null);
-          void m.perform(async () => {
-            try {
-              const operation = await api.apply({ target_version: confirm.target, expected_current_version: confirm.current, totp_code: currentCode });
-              if (operation.target_version !== confirm.target) { setApplyUnknown(true); setPoll('unknown'); return; }
-              submitted.current = { id: operation.operation_id, target: confirm.target, until: Date.now() + 180000 };
-              setTracking(submitted.current);
-              setPoll('waiting');
-            } catch (cause) {
-              if (!(cause instanceof ApiHttpError) || cause.status >= 500) {
-                setApplyUnknown(true); setPoll('unknown');
-              }
-              throw cause;
+      <ScheduleForm area="updater" status={status} reload={reload} disabled={blocked} />
+      <div className="backup-time-row">
+        <button type="button" disabled={m.busy || blocked || !status.configured} onClick={() => void m.perform(async () => { await api.checkUpdate(); await reload(); })}>立即檢查更新</button>
+        {target && <button type="button" disabled={m.busy || blocked || !ready} onClick={() => {
+          if (status.current) { setTypedVersion(''); setConfirm({ current: status.current, target }); }
+        }}>手動更新至 {target}</button>}
+        {(applyUnknown || poll === 'unknown' || status.operation?.status === 'running') && !tracking &&
+          <button type="button" disabled={m.busy} onClick={() => void m.perform(async () => {
+            const latest = await api.updater();
+            setStatus(latest);
+            const op = latest.operation;
+            if (op && submitted.current) {
+              const pending = { ...submitted.current, until: Date.now() + 180000 };
+              const outcome = updateResult(latest, pending);
+              setPoll(outcome);
+              if (outcome === 'waiting') setTracking(pending);
             }
-          });
-        }}>
-          <p>目前 {confirm.current} → 目標 {confirm.target}。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。</p>
-          <label>TOTP 驗證碼 <input type="password" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={e => setCode(e.target.value)} /></label>
-          <div className="backup-time-row"><button disabled={m.busy || blocked || !/^[0-9]{6}$/.test(code)}>確認更新</button>
-          <button type="button" onClick={() => { setConfirm(null); setCode(''); }}>取消</button></div>
-        </form></dialog>}
-        {m.error && <p role="alert">{m.error}</p>}
-      </>}
+            // If the acknowledgement was lost, the operation ID is unknown. Only show the server status.
+          })}>查詢更新結果</button>}
+      </div>
+      {confirm && <dialog className="backup-card" ref={dialog} aria-label="確認手動更新"
+        onCancel={event => { event.preventDefault(); setConfirm(null); setTypedVersion(''); }}>
+        <form onSubmit={event => {
+        event.preventDefault();
+        if (typedVersion.trim() !== confirm.target || m.busy || blocked) return;
+        setTypedVersion(''); setConfirm(null); setPoll(null);
+        void m.perform(async () => {
+          try {
+            const operation = await api.apply({ target_version: confirm.target, expected_current_version: confirm.current });
+            if (operation.target_version !== confirm.target) { setApplyUnknown(true); setPoll('unknown'); return; }
+            submitted.current = { id: operation.operation_id, target: confirm.target, until: Date.now() + 180000 };
+            setTracking(submitted.current);
+            setPoll('waiting');
+          } catch (cause) {
+            if (!(cause instanceof ApiHttpError) || cause.status >= 500) {
+              setApplyUnknown(true); setPoll('unknown');
+            }
+            throw cause;
+          }
+        });
+      }}>
+        <p>目前 {confirm.current} → 目標 {confirm.target}。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。</p>
+        <label>輸入目標版本號 <input type="text" autoComplete="off" spellCheck={false} required value={typedVersion} onChange={e => setTypedVersion(e.target.value)} /></label>
+        <div className="backup-time-row"><button disabled={m.busy || blocked || typedVersion.trim() !== confirm.target}>確認更新</button>
+        <button type="button" onClick={() => { setConfirm(null); setTypedVersion(''); }}>取消</button></div>
+      </form></dialog>}
+      {m.error && <p role="alert">{m.error}</p>}
       {tracking && <p role="status">正在更新與重啟服務，請勿關閉分頁。</p>}
       {poll === 'unknown' && <p role="alert">更新狀態未知。請先查詢結果，不要重送更新。</p>}
       {accepted?.status === 'succeeded' && <div className="backup-time-row"><p role="status">已更新至 {accepted.target_version}</p><button type="button" onClick={() => window.location.reload()}>重新載入頁面</button></div>}
@@ -297,13 +291,10 @@ function UpdaterCard({ root }: { root: boolean }) {
 }
 
 export function UbuntuOpsPage() {
-  useSyncExternalStore(subscribeAdminSessionScope, getAdminSessionScopeRevision);
-  const root = sessionClient.getUser()?.is_root === true;
   return <>
     <ManagementPageHeader title="系統備份與維運" description="管理 Ubuntu 主機的備份、異地備份和版本。" />
     <div className="database-backup-page">
-      {!root && <p>目前帳號僅能檢視狀態。</p>}
-      <BackupCard root={root} /><DriveCard root={root} /><UpdaterCard root={root} />
+      <BackupCard /><DriveCard /><UpdaterCard />
     </div>
   </>;
 }

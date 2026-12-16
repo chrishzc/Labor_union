@@ -65,10 +65,8 @@ def read_backup_status(_: AdminPrincipal = Depends(require_admin)):
 
 
 @router.put("/schedule", response_model=BaseResponse[BackupStatus])
-def save_backup_schedule(body: SaveBackupSchedule, principal: AdminPrincipal = Depends(require_persisted_admin)):
+def save_backup_schedule(body: SaveBackupSchedule, _: AdminPrincipal = Depends(require_persisted_admin)):
     if ubuntu_ops_client.available():
-        if not principal.is_root:
-            raise ubuntu_ops.ops_error(403, "native_ops_root_required")
         ubuntu_ops.command("backup.schedule", {"enabled": True, **body.model_dump()})
         return BaseResponse(data=native_backup_status())
     try:

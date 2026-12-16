@@ -89,6 +89,6 @@ export const ubuntuOpsClient = {
   installCredentials: (credentials: unknown, expected_version: number) => call('/drive/credentials', 'POST', { credentials, expected_version }),
   checkDrive: () => call('/drive/check', 'POST'),
   checkUpdate: () => call('/updater/check', 'POST'),
-  apply: (body: { target_version: string; expected_current_version: string; totp_code: string }) =>
+  apply: (body: { target_version: string; expected_current_version: string }) =>
     call('/updater/apply', 'POST', body, operationResponseSchema) as Promise<z.infer<typeof operationResponseSchema>>,
 };
