@@ -190,8 +190,9 @@ class MySqlOpenAccountingRefreshRepository:
         try:
             with MySqlUnitOfWork(self.connection) as uow, self.connection.cursor() as cursor:
                 # Lock the order before checking markers, in the same order as Root close.
-                cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
-                if cursor.fetchone() is None:
+                cursor.execute("SELECT case_no,status FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+                order = cursor.fetchone()
+                if order is None:
                     return CaseRefreshResult()
                 cursor.execute(
                     "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s FOR UPDATE", (case_no,),
@@ -208,6 +209,12 @@ class MySqlOpenAccountingRefreshRepository:
                 facts = cursor.fetchone()
                 if facts is None:
                     return CaseRefreshResult()
+                if facts.get("saved_scheme") == "split" and (order.get("status") or "").startswith("歷史訂單"):
+                    from infrastructure.mysql.case_list_accounting_repository import query_case_list_accounting
+
+                    settlement = query_case_list_accounting(self.connection, case_no, order["status"])
+                    if not settlement.accounting_read_failed and settlement.accounting.ongoing_completed:
+                        return CaseRefreshResult()
                 recomputed = False
                 formal_historical = bool(facts.get("formal_historical"))
                 client_review = False

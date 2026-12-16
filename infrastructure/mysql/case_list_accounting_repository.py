@@ -534,7 +534,8 @@ def query_case_list_accounting(connection: _CursorConnection, case_no: str, orde
     projection = _CaseListProjection(client_items, staff_total, parties, terms, gross_total, collection)
     mismatch = projection.historical_mismatch() and not _has_cancellation_settlement(connection, case_no)
     coverage_reason = (
-        query_subsidy_coverage_pending_reason(connection, case_no) if plan.selected_scheme == "split" else None
+        query_subsidy_coverage_pending_reason(connection, case_no)
+        if plan.selected_scheme == "split" and not collection.historical_split_review else None
     )
     cancellation = projection.needs_cancellation(order_status) and _has_cancellation_settlement(connection, case_no)
     total = projection.total(order_status, cancellation)
@@ -825,7 +826,7 @@ def _query_case_list_chunk(
             if projection.historical_mismatch():
                 historical_mismatches.add(case_no)
             projections[case_no] = projection
-            if plan.selected_scheme == "split":
+            if plan.selected_scheme == "split" and not collection.historical_split_review:
                 split[case_no] = (arrangement, evidence, subsidy)
         except ClientCoverageReconciliationRequired as error:
             record_error(case_no, "case_list_client_balance_unavailable", error)
