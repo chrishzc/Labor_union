@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh native maintenance status without re-running operations
+Before=union-app.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/union/bin/union-ops-helper refresh-status
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077

@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from api.dependencies.admin_auth import require_admin, require_persisted_admin
 from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
+from api.routes import ubuntu_ops
+from infrastructure.runtime import ubuntu_ops_client
 from scripts.nas_database_maintenance import MaintenanceBlocked, ScheduleConflict, backup_status, configure_daily_backup
 from subsystems.access.authentication_session import AdminPrincipal
 
@@ -37,13 +39,36 @@ class SaveBackupSchedule(BaseModel):
     expected_version: int = Field(ge=0)
 
 
+def native_backup_status() -> BackupStatus:
+    raw = ubuntu_ops.snapshot("backup")
+    state = ubuntu_ops.BackupStatus.model_validate(raw)
+    drive = raw.get("drive") or {}
+    latest = state.recent_backups[0] if state.recent_backups else None
+    return BackupStatus(
+        configured=raw.get("configured") is True, storage_ready=raw.get("storage_ready") is True,
+        storage_message="Ubuntu 原生備份",
+        disaster_recovery_ready=bool(drive.get("last_upload")),
+        enabled=state.enabled, time=state.time, version=state.version,
+        last_backup=latest.created_at if latest else None,
+        last_result=LastBackupResult(
+            status="passed" if state.last_run.status == "succeeded" else "failed",
+            time=state.last_run.finished_at,
+        ) if state.last_run else None,
+    )
+
+
 @router.get("", response_model=BaseResponse[BackupStatus])
 def read_backup_status(_: AdminPrincipal = Depends(require_admin)):
+    if ubuntu_ops_client.available():
+        return BaseResponse(data=native_backup_status())
     return BaseResponse(data=BackupStatus(**backup_status()))
 
 
 @router.put("/schedule", response_model=BaseResponse[BackupStatus])
 def save_backup_schedule(body: SaveBackupSchedule, _: AdminPrincipal = Depends(require_persisted_admin)):
+    if ubuntu_ops_client.available():
+        ubuntu_ops.command("backup.schedule", {"enabled": True, **body.model_dump()})
+        return BaseResponse(data=native_backup_status())
     try:
         configure_daily_backup(body.time, expected_version=body.expected_version)
     except ScheduleConflict as error:

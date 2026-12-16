@@ -185,6 +185,33 @@ fi
 test "$(sudo stat -c '%U:%G %a' /etc/redis)" = "$package_redis_directory"
 test "$(sudo sha256sum /etc/redis/redis.conf)" = "$package_redis_config"
 printf 'Preserved Ubuntu Redis package directory permissions and redis.conf.\n'
+sudo systemctl is-enabled --quiet union-ops-helper.socket
+sudo systemctl is-active --quiet union-ops-helper.socket
+test "$(sudo stat -c '%U:%G %a' /var/lib/union/ops-status)" = "root:union-app 750"
+test "$(sudo stat -c '%U:%G %a' /var/lib/union/ops-status/backup-status.json)" = "root:union-app 640"
+test "$(sudo stat -c '%U:%G %a' /var/lib/union/ops-private)" = "root:root 700"
+sudo -u union-app python3 - <<'PYOPS'
+import json
+import os
+import socket
+
+from pathlib import Path
+
+root = Path("/var/lib/union/ops-status")
+backup = json.loads((root / "backup-status.json").read_text())
+updater = json.loads((root / "updater-status.json").read_text())
+assert backup["enabled"] is False and updater["enabled"] is False
+assert not os.access(root / "backup-status.json", os.W_OK)
+assert not os.access("/var/lib/union/ops-private", os.R_OK)
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(12)
+    client.connect("/run/union-ops/helper.sock")
+    client.sendall(b'{"action":"not-an-allowed-action","payload":{}}\n')
+    client.shutdown(socket.SHUT_WR)
+    with client.makefile("rb") as response:
+        assert json.loads(response.readline()) == {"ok": False, "error": "invalid_request"}
+print("Actual Ubuntu app identity read only maintenance snapshots; fixed local systemd helper rejected unknown action.")
+PYOPS
 /opt/union/current/runtime/bin/python3 -V
 test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0

@@ -171,6 +171,17 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
     create_file(root, "etc/union/" + name, contents.encode(), mode)
 
 
+OPS_STATUS = "var/lib/union/ops-status"
+OPS_STATE = "var/lib/union/ops-private"
+OPS_SOCKET = "union-ops-helper.socket"
+OPS_ASSETS = {
+    "bin/union-ops-helper": ("opt/union/bin/union-ops-helper", 0o755),
+    **{f"systemd/{name}": (f"etc/systemd/system/{name}", 0o644) for name in
+       (OPS_SOCKET, "union-ops-helper@.service", "union-ops-apply.service", "union-ops-state.service")},
+    **{f"ops-dropins/{name}.conf": (f"etc/systemd/system/{name}.service.d/40-union-ops.conf", 0o644)
+       for name in ("union-app", "union-updater", "union-backup")},
+}
+
 RUNTIME_FAILURE_LOG_DIR = "var/lib/union/logs/runtime-failures"
 
 NATIVE_SECRET_NAMES = ("db-password", "reg-intake-redis-pass", "reg-admin-redis-pass",
@@ -191,13 +202,16 @@ def wizard_native_files():
         "/etc/redis/union-registration-users.acl 0640", "/etc/redis/redis-registration.conf 0644",
         *(f"/etc/systemd/system/{unit.name} 0644" for unit in sorted((HERE / "systemd").iterdir())),
         "/opt/union/bin/unionctl 0755", "/opt/union/bin/union-runtime 0755",
+        *(f"/{path} {mode:04o}" for path, mode in OPS_ASSETS.values()
+          if not path.startswith("etc/systemd/system/union-ops-")),
+        f"/{OPS_STATUS}/ 0750", f"/{OPS_STATE}/ 0700",
     )
 
 
 def native_text_assets() -> dict[str, bytes]:
     """Read bootstrap assets before any write and keep their validated bytes."""
     contents = {}
-    for directory in ("bin", "systemd", "configs"):
+    for directory in ("bin", "systemd", "configs", "ops-dropins"):
         for source in sorted((HERE / directory).iterdir()):
             name = f"{directory}/{source.name}"
             data = source.read_bytes()
@@ -205,6 +219,63 @@ def native_text_assets() -> dict[str, bytes]:
                 raise InstallBlocked(f"installer：{name} 含 CR／CRLF；請重新取得 LF 版 Linux 安裝包。")
             contents[name] = data
     return contents
+
+
+def install_ops_assets(root: Path, assets: dict[str, bytes]) -> None:
+    # Refuse modified static assets before writing, including on a repeated upgrade.
+    for source, (target, mode) in OPS_ASSETS.items():
+        path = local_path(root, target)
+        if path.exists():
+            create_file(root, target, assets[source], mode)
+    bound_mkdir(root, OPS_STATUS, 0o750)
+    bound_mkdir(root, OPS_STATE, 0o700)
+    for source, (target, mode) in OPS_ASSETS.items():
+        bound_mkdir(root, str(Path(target).parent), 0o755)
+        create_file(root, target, assets[source], mode)
+
+
+def set_ops_ownership(root: Path, group: int) -> None:
+    for name, mode, owner_group in ((OPS_STATUS, 0o750, group), (OPS_STATE, 0o700, 0)):
+        path = bound_mkdir(root, name, mode)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise InstallBlocked("filesystem：維護狀態目錄權限不符。")
+            os.fchown(fd, 0, owner_group)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+
+
+def upgrade_ops() -> None:
+    root = Path("/")
+    opt = root / "opt/union"
+    # Only the active, previously installed release, not an exported or user-writable copy.
+    current = opt / "current"
+    releases = local_path(root, "opt/union/releases")
+    if os.geteuid() != 0 or not current.is_symlink():
+        raise InstallBlocked("ops：請由 root 在目前已驗證的正式版本執行。")
+    release = current.resolve()
+    if (release.parent != releases or not VERSION.fullmatch(release.name)
+            or HERE != release / "deploy/linux" or not (HERE / "native_ops.py").is_file()):
+        raise InstallBlocked("ops：目前版本未提供維護元件。")
+    for path in (opt, releases, release, release / "deploy", HERE, HERE / "native_ops.py"):
+        info = path.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise InstallBlocked("ops：目前版本的維護元件權限不符。")
+    for name in OPS_ASSETS:
+        source = local_path(root, str((HERE / name).relative_to(root)))
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise InstallBlocked("ops：目前版本的維護資產權限不符。")
+    app = pwd.getpwnam("union-app")
+    install_ops_assets(root, native_text_assets())
+    set_ops_ownership(root, app.pw_gid)
+    run("ops systemd reload", ["systemctl", "daemon-reload"])
+    run("ops socket activation", ["systemctl", "enable", "--now", OPS_SOCKET])
+    run("initial maintenance status", ["/opt/union/bin/union-ops-helper", "refresh-status"])
+    print("維護元件已安裝；備份與更新排程未啟用或變更排程時間。")
 
 
 def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None:
@@ -272,10 +343,11 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
     config = assets["configs/redis-registration.conf"]
     create_file(root, "etc/redis/redis-registration.conf", config + b"aclfile /etc/redis/union-registration-users.acl\n", 0o644)
     for source, data in assets.items():
-        if source.startswith("systemd/"):
+        if source.startswith("systemd/") and source not in OPS_ASSETS:
             create_file(root, "etc/systemd/system/" + source.removeprefix("systemd/"), data, 0o644)
     for name in ("unionctl", "union-runtime"):
         create_file(root, "opt/union/bin/" + name, assets[f"bin/{name}"], 0o755)
+    install_ops_assets(root, assets)
     if external.get("LINE_PUBLIC_BASE_URL"):
         host = urlsplit(external["LINE_PUBLIC_BASE_URL"]).hostname
         assert host
@@ -405,6 +477,7 @@ def set_runtime_ownership() -> None:
     for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
         os.chown(path, app.pw_uid, app.pw_gid)
     set_failure_log_ownership(Path("/"), app.pw_uid, app.pw_gid)
+    set_ops_ownership(Path("/"), app.pw_gid)
     for path in ("/var/lib/redis-main", "/var/lib/redis-registration"):
         os.chown(path, redis.pw_uid, redis.pw_gid)
     set_registration_acl_group(Path("/etc/redis/union-registration-users.acl"), redis.pw_gid)
@@ -601,6 +674,9 @@ def activate_local(*, verify_recovery=None) -> None:
             print("readiness：受管服務停機未確認，請用 unionctl status 查核。", file=sys.stderr)
         raise
     run("local core boot registration", ["systemctl", "enable", *CORE_UNITS])
+    if (Path("/opt/union/current/deploy/linux") / "native_ops.py").is_file():
+        run("ops socket activation", ["systemctl", "enable", "--now", OPS_SOCKET])
+        run("initial maintenance status", ["/opt/union/bin/union-ops-helper", "refresh-status"])
 
 
 def apply(arguments, values, *, wizard_plan=None) -> None:
@@ -673,6 +749,7 @@ def cli(argv=None, *, wizard_io=None):
     mode.add_argument("--prepare-only", action="store_true", help="populate a disposable FHS prefix without using systemd")
     mode.add_argument("--apply", action="store_true", help="explicitly provision a newly prepared dedicated Ubuntu host")
     mode.add_argument("--restore", action="store_true", help="verify or restore an encrypted backup on a dedicated blank host")
+    mode.add_argument("--upgrade-ops", action="store_true", help="install native maintenance units from the active release")
     parser.add_argument("--root", type=Path, help="existing isolated prefix; only used by --prepare-only")
     parser.add_argument("--config", type=Path, help="private KEY=VALUE file; never a shell script")
     parser.add_argument("--wizard", action="store_true", help="interactively plan native configuration or restore")
@@ -685,6 +762,12 @@ def cli(argv=None, *, wizard_io=None):
     args = parser.parse_args(argv)
     try:
         validate_restore_mode(args)
+        if args.upgrade_ops:
+            if args.wizard or any(value is not None for value in (
+                    args.root, args.config, args.release, args.previous_release, args.public_key, args.confirm_fresh)):
+                raise InstallBlocked("ops：--upgrade-ops 不接受安裝或設定選項。")
+            upgrade_ops()
+            return 0
         if args.check_host:
             if any(value is not None for value in (args.root, args.config, args.release, args.previous_release,
                                                     args.public_key, args.confirm_fresh)) or args.wizard:

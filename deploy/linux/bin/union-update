@@ -35,6 +35,14 @@ class UpdateError(Exception):
     pass
 
 
+class HealthyRollback(UpdateError):
+    pass
+
+
+class StaleOperation(UpdateError):
+    pass
+
+
 def require(condition, message):
     if not condition:
         raise UpdateError(message)
@@ -351,7 +359,7 @@ def switch_and_check(root, current, previous, candidate, commands):
         healthy = restarted and run_hook(commands["readiness"], target, origin_path, 10)
         if not healthy:
             raise UpdateError("previous pointer restored; previous service recovery did not pass") from exc
-        raise UpdateError("candidate failed; previous release restored and healthy") from exc
+        raise HealthyRollback("candidate failed; previous release restored and healthy") from exc
 
 
 def execute(args, config):
@@ -379,13 +387,24 @@ def execute(args, config):
             installed = parse_version(current.name)
             if version <= installed:
                 print("no newer signed release")
-                return
+                return ("current", None, current.name)
             require(installed >= parse_version(data["min_compatible_version"]), "installed release is below compatibility floor")
-            print(f"signed release available: {version_name(data['version'])}")
-            return
+            target = version_name(data["version"])
+            print(f"signed release available: {target}")
+            return ("available", target, current.name)
 
     with exclusive_lock(root):
+        operation_id = getattr(args, "operation_id", None)
+        expected_current = getattr(args, "expected_current", None)
+        if root == NATIVE_ROOT:
+            from native_ops import reserved_operation
+            if reserved_operation() != operation_id:
+                raise StaleOperation("another maintenance operation owns this release change")
+        elif operation_id is not None:
+            raise StaleOperation("operation IDs are only valid on the native host")
         current, previous = get_active()
+        if expected_current is not None and current.name != expected_current:
+            raise StaleOperation("installed release changed after approval")
         if args.action == "update":
             installed = parse_version(current.name)
             if version <= installed:
@@ -474,12 +493,16 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--auto", action="store_true")
     parser.add_argument("--version")
+    parser.add_argument("--expected-current", help=argparse.SUPPRESS)
+    parser.add_argument("--operation-id", help=argparse.SUPPRESS)
     parser.add_argument("--manifest")
     parser.add_argument("--signature")
     parser.add_argument("--artifact")
     parser.add_argument("--public-key")
     parser.add_argument("--prepare-dir")
     args = parser.parse_args()
+    ops_outcome = None
+    ops_raw = None
     try:
         verify_args = (args.manifest, args.signature, args.artifact, args.public_key)
         if args.action == "verify":
@@ -490,15 +513,28 @@ def main():
             require(not any(verify_args) and not args.prepare_dir, "offline inputs require verify")
             config = Path(args.config)
             secure_file(config)
-            execute(args, load_json(read_small(config, MANIFEST_LIMIT)))
+            ops_raw = read_small(config, MANIFEST_LIMIT)
+            ops_outcome = execute(args, load_json(ops_raw))
     except UpdateError as exc:
         print(f"union-update: {exc}", file=sys.stderr)
+        if args.operation_id is not None:
+            if isinstance(exc, HealthyRollback):
+                return 4
+            if isinstance(exc, StaleOperation):
+                return 5
         return 1
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
         # Do not leak service output, header credentials, or document contents.
         print("union-update: release operation failed; check configuration and local service state",
               file=sys.stderr)
         return 1
+    finally:
+        if (args.action in ("update", "rollback") and Path(args.root) == NATIVE_ROOT
+                and args.config == "/etc/union/updater.conf" and args.operation_id is None):
+            # API-driven checks already hold the status lock while their worker
+            # runs. Publishing here is for direct operator execution only.
+            from native_ops import refresh_cli
+            refresh_cli("updater", result=ops_outcome, config=ops_raw, checked=args.check or (args.auto and ops_outcome is not None))
     return 0
 
 

@@ -113,3 +113,5 @@ describe('第四批營運系統回歸', () => {
     }
   });
 });
+
+vi.mock("../api/ubuntu_ops_client", () => ({ ubuntuOpsClient: { availability: () => Promise.resolve({ available: false }) } }));

@@ -49,13 +49,21 @@ def systemctl(*args, ok=(0,)):
 
 
 @contextmanager
-def lock_file(path):
+def lock_file(path, *, wait=0):
     fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
         details = os.fstat(fd)
         if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o600:
             raise RuntimeError("untrusted maintenance lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         yield
     finally:
         os.close(fd)
@@ -335,7 +343,10 @@ def cli(argv=None):
         elif args.command == "run":
             systemctl("start", "union-backup.service")
         elif args.command == "capture":
-            with lock_file(Path("/opt/union/.update.lock")), lock_file(Path("/run/lock/union-native-restore.lock")):
+            with lock_file(Path("/opt/union/.update.lock"), wait=2), lock_file(Path("/run/lock/union-native-restore.lock")):
+                from native_ops import reserved_operation
+                if reserved_operation() is not None:
+                    raise RuntimeError("a native release update is already reserved")
                 native = Native()
                 archive = snapshot(native, ROOT, STAGE, keep=retention(native))
                 print(json.dumps({"status": "verified", "archive": archive.name}))
@@ -354,6 +365,8 @@ def cli(argv=None):
                     systemctl("disable", "--now", TIMER)
                 else:
                     update_schedule(args.hour)
+            from native_ops import refresh_cli
+            refresh_cli("backup")
         return 0
     except SnapshotFailure as error:
         print(f"Native backup failed: {error}; no successful backup reported.", file=sys.stderr)

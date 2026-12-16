@@ -1342,7 +1342,7 @@ def _verify_and_consume_second_factor(
             raise AdminMfaConfigurationError("管理員 MFA 暫時無法使用") from error
         if verification is None:
             return None
-        if factor.get("last_successful_step") == verification.matched_step:
+        if factor.get("last_successful_step") is not None and factor["last_successful_step"] >= verification.matched_step:
             raise AdminMfaReplayError()
         cursor.execute(
             "UPDATE admin_totp_factors SET last_successful_step=%s WHERE id=%s",

@@ -1,0 +1,208 @@
+"""Native root-side contracts. No systemd, network, or production data."""
+import importlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+LINUX = next(p / "deploy/linux" for p in Path(__file__).resolve().parents if (p / "deploy/linux/native_ops.py").is_file())
+sys.path.insert(0, str(LINUX))
+try:
+    ops = importlib.import_module("native_ops")
+finally:
+    sys.path.pop(0)
+
+REQUEST = {"target_version": "v1.1.0", "expected_current_version": "v1.0.0"}
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    monkeypatch.setattr(ops.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=os.getegid()))
+    # /tmp is shared; the actual files and all direct parents in this test are private.
+    monkeypatch.setattr(ops, "guard_dir", lambda path: path.stat())
+    instance = ops.Ops()
+    for name in ("etc", "status", "state", "backups", "root", "timers", "schedule_locks"):
+        path = tmp_path / name
+        path.mkdir(mode=0o700)
+        setattr(instance, name, path)
+    (instance.etc / "secrets").mkdir(mode=0o700)
+    return instance
+
+
+def test_request_validation_allowlist():
+    assert ops.validate(ops.decode(b'{"action":"backup.run","payload":{}}')) == ("backup.run", {})
+    with pytest.raises(ops.OpsError, match="invalid_request"):
+        ops.validate(ops.decode(b'{"action":"unlisted","payload":{}}'))
+    with pytest.raises(ops.OpsError, match="invalid_request"):
+        ops.decode(b'{"action":"backup.run","action":"updater.apply","payload":{}}')
+    for bad in (
+        REQUEST | {"totp_code": "999999"},
+        REQUEST | {"target_version": "latest"},
+        REQUEST | {"target_version": "v1.1.0\n"},
+    ):
+        with pytest.raises(ops.OpsError, match="invalid_request"):
+            ops.validate({"action": "updater.apply", "payload": bad})
+
+
+def test_atomic_private_secret_rejects_invalid_replacement(native):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM,
+                            serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    if os.geteuid() != 0:
+        # Production credential reader requires literal UID 0. Preserve real
+        # crypto validation while representing root-owned temporary test files.
+        from gcs_auth import _private_read
+        assert _private_read
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr("gcs_auth._private_read", lambda path: ops.read(path, private=True))
+    else:
+        monkey = pytest.MonkeyPatch()
+    with monkey.context():
+        dest = native.credential()
+        doc = {"type": "service_account", "client_email": "test@example.org", "private_key_id": "id",
+               "token_uri": "https://oauth2.googleapis.com/token", "private_key": pem}
+        try:
+            ops.atomic(dest, doc, verifier=ops.load_service_account)
+            assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+            before = dest.read_bytes()
+            with pytest.raises(ops.CredentialsError):
+                ops.atomic(dest, doc | {"private_key": "not-a-key"}, verifier=ops.load_service_account)
+            assert dest.read_bytes() == before
+        finally:
+            monkey.undo()
+
+
+def test_status_is_atomic_redacted_and_revision_is_js_safe(native, monkeypatch):
+    monkeypatch.setattr(native, "timer", lambda _: ("unit", None, b"", False, "02:30"))
+    first = native.backup_status()
+    native.publish("backup-status.json", first)
+    path = native.status / "backup-status.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert json.loads(path.read_text()) == first
+    assert 0 <= first["version"] < 2**52
+    assert native.backup_status()["version"] == first["version"]
+    assert "fingerprint" not in path.read_text() and "private_key" not in path.read_text()
+    with pytest.raises(ops.OpsError, match="stale_version"):
+        native.dispatch("backup.schedule", {"expected_version": (first["version"] + 1) % 2**52,
+                                           "enabled": True, "time": "10:30"})
+
+
+def ready(native, monkeypatch):
+    def snapshot():
+        return {"current": "v1.0.0", "configured": True, "hooks_ready": True, "check_fresh": True,
+                "last_check": {"status": "available", "target_version": "v1.1.0"},
+                "operation": native.private_state(".operation.json")}
+    monkeypatch.setattr(native, "updater_status", snapshot)
+
+
+def test_apply_conflicts_then_dispatches_once_and_is_pinned(native, monkeypatch):
+    ready(native, monkeypatch)
+    blocked = {ops.BACKUP}
+    monkeypatch.setattr(native, "busy", lambda unit: unit in blocked)
+    sends = []
+    monkeypatch.setattr(ops, "ctl", lambda *args, **kw: sends.append(args))
+    monkeypatch.setattr(ops, "reserved_operation", lambda: native.private_state(".operation.json").get("operation_id"))
+    with pytest.raises(ops.OpsError, match="stale_version"):
+        native.dispatch("updater.apply", REQUEST | {"expected_current_version": "v0.0.0"})
+    with pytest.raises(ops.OpsError, match="conflict"):
+        native.dispatch("updater.apply", REQUEST)
+    blocked.clear()
+    result = native.dispatch("updater.apply", REQUEST)
+    assert result["target_version"] == REQUEST["target_version"]
+    assert sends == [("start", "--no-block", ops.APPLY)]
+    with pytest.raises(ops.OpsError, match="conflict"):
+        native.dispatch("updater.apply", REQUEST)
+    assert len(sends) == 1
+
+
+@pytest.mark.parametrize(("returncode", "actual", "expected"), [
+    (0, "v1.1.0", "succeeded"), (0, "v1.0.0", "failed"),
+    (4, "v1.0.0", "rolled_back"), (4, "v1.1.0", "failed"),
+])
+def test_worker_only_reports_verified_target_or_healthy_rollback(native, monkeypatch, returncode, actual, expected):
+    ready(native, monkeypatch)
+    op = REQUEST | {"status": "running", "operation_id": "a" * 32, "boot_id": ops.boot_id()}
+    native.save_state(".operation.json", op)
+    monkeypatch.setattr(native, "updater_settings", lambda: (b"", {}, {}))
+    monkeypatch.setattr(native, "active", lambda *_: actual)
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=returncode)
+    monkeypatch.setattr(ops, "run", run)
+    native.worker()
+    assert calls == [(str(native.control), "update", "--version", "v1.1.0", "--expected-current", "v1.0.0",
+                      "--operation-id", "a" * 32)]
+    assert native.private_state(".operation.json")["status"] == expected
+    with pytest.raises(ops.OpsError, match="no_pending_operation"):
+        native.worker()
+
+
+def test_known_unit_refusal_releases_reservation(native, monkeypatch):
+    ready(native, monkeypatch)
+    monkeypatch.setattr(native, "busy", lambda _: False)
+    monkeypatch.setattr(ops, "reserved_operation", lambda: None)
+    def refused(*_):
+        raise ops.OpsError("service_command_failed")
+    monkeypatch.setattr(ops, "ctl", refused)
+    with pytest.raises(ops.OpsError, match="service_command_failed"):
+        native.apply(REQUEST)
+    assert native.private_state(".operation.json")["status"] == "failed"
+
+
+def test_drive_probe_checks_shared_drive_and_does_not_follow_redirect(monkeypatch):
+    calls, status = [], [200]
+    token = "synthetic"
+    doc = {"id": "examplefolder", "driveId": "sampledrive", "trashed": False,
+           "mimeType": "application/vnd.google-apps.folder", "capabilities": {"canAddChildren": True}}
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("www.googleapis.com", 443)
+        def request(self, method, **kwargs):
+            raise AssertionError(method)  # overridden below
+        def getresponse(self):
+            return SimpleNamespace(status=status[0], read=lambda _: json.dumps(doc).encode())
+        def close(self):
+            pass
+    def request(self, method, path, **kwargs):
+        calls.append((method, path, kwargs["headers"]["Authorization"] == "Bearer " + token))
+    monkeypatch.setattr(Connection, "request", request)
+    monkeypatch.setattr(ops.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(ops, "access_token", lambda _, purpose: token if purpose == "drive_upload" else "")
+    remote = {"folder_id": "examplefolder", "drive_id": "sampledrive"}
+    ops.drive_probe(remote, None)
+    assert calls[0][0] == "GET" and calls[0][2] and "supportsAllDrives=true" in calls[0][1]
+    doc["driveId"] = "differentdrive"
+    with pytest.raises(ops.OpsError, match="drive_destination_mismatch"):
+        ops.drive_probe(remote, None)
+    status[0] = 302
+    with pytest.raises(ops.OpsError, match="drive_unavailable"):
+        ops.drive_probe(remote, None)
+    assert len(calls) == 3
+
+
+def test_direct_native_check_records_only_current_generation(native, monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ops, "Ops", lambda: native)
+    monkeypatch.setattr(ops.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(Path, "is_dir", lambda _: True)
+    monkeypatch.setattr(ops, "lock", lambda *_: nullcontext())
+    monkeypatch.setattr(native, "updater_settings", lambda: (b"trusted-config", {}, {}))
+    monkeypatch.setattr(native, "active", lambda *_: "v1.0.0")
+    records = {}
+    monkeypatch.setattr(native, "save_state", lambda name, value: records.update({name: value}))
+    monkeypatch.setattr(native, "publish", lambda *_: None)
+    monkeypatch.setattr(native, "updater_status", lambda: {})
+    ops.refresh_cli("updater", result=("available", "v1.1.0", "v1.0.0"), config=b"trusted-config", checked=True)
+    assert records[".update-check.json"]["target_version"] == "v1.1.0"
+    ops.refresh_cli("updater", result=("available", "v1.1.0", "v0.9.0"), config=b"trusted-config", checked=True)
+    assert records[".update-check.json"]["target_version"] is None
+    assert records[".update-check.json"]["status"] == "failed"

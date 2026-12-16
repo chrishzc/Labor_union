@@ -1,0 +1,12 @@
+[Unit]
+Description=Labor Union approved pinned release update
+OnFailure=union-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/union/bin/union-ops-helper apply-worker
+ExecStopPost=/opt/union/bin/union-ops-helper apply-stopped
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+TimeoutStartSec=180min

@@ -4,11 +4,13 @@ import { Database, Save } from 'lucide-react';
 import { databaseBackupClient as client, type DatabaseBackupStatus } from '../api/database_backup_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedDraft } from '../components/UnsavedChanges';
+import { UbuntuOpsPage } from "./UbuntuOpsPage";
+import { ubuntuOpsClient } from "../api/ubuntu_ops_client";
 import './DatabaseBackupPage.css';
 
 const localDate = (value: string | null) => value ? new Date(value).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' }) : '尚無成功備份';
 
-export function DatabaseBackupPage() {
+function WindowsDatabaseBackupPage() {
   const [status, setStatus] = useState<DatabaseBackupStatus | null>(null);
   const [time, setTime] = useState('18:00');
   const [busy, setBusy] = useState(false);
@@ -96,4 +98,22 @@ export function DatabaseBackupPage() {
         <p>備份包含資料庫資料。照片、附件及登入驗證金鑰，請依正式電腦的備份安排一併保存。</p></section>
     </>}
   </div></>;
+}
+
+export function DatabaseBackupPage() {
+  const [platform, setPlatform] = useState<'linux' | 'legacy' | 'error' | null>(null);
+  useEffect(() => {
+    let active = true;
+    ubuntuOpsClient.availability().then(data => {
+      if (active) setPlatform(data.available ? 'linux' : 'legacy');
+    }).catch((cause: unknown) => {
+      if (active) setPlatform(cause instanceof ApiHttpError && cause.status === 404 ? 'legacy' : 'error');
+    });
+    return () => { active = false; };
+  }, []);
+  if (platform === 'linux') return <UbuntuOpsPage />;
+  if (platform === 'legacy') return <WindowsDatabaseBackupPage />;
+  return platform === 'error'
+    ? <p role="alert">無法確認主機維運功能，請稍後重新開啟此頁。</p>
+    : <p role="status">正在讀取主機維運功能…</p>;
 }
