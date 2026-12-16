@@ -68,7 +68,7 @@ jobs:
             --source-ref "$GITHUB_SHA" --api-compatibility-revision "$revision" \
             --linux-release-version "0.0.1"
           cp -a "$RUNNER_TEMP/union-frontend" "$RUNNER_TEMP/union-frontend-previous-src"
-          rm -f "$RUNNER_TEMP/union-frontend-previous-src/react-admin-artifact.manifest.json"
+          rm -f "$RUNNER_TEMP/union-frontend-previous-src/artifact-manifest.json"
           "$PYTHON_BIN" -m scripts.build_react_admin_artifact --build --skip-frontend-build \
             --source "$RUNNER_TEMP/union-frontend-previous-src" \
             --output "$RUNNER_TEMP/union-frontend-previous" \
