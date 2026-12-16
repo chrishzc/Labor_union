@@ -127,7 +127,7 @@ describe('名冊虛擬帳號設定', () => {
     await screen.findByText('帳號已被其他人更新，請重新讀取。');
     expect(screen.getByLabelText('匯入虛擬帳號')).toHaveValue(next);
     expect(screen.getByRole('button', { name: /^儲存虛擬帳號$/ })).toBeDisabled();
-    expect(state.onStateChange).toHaveBeenLastCalledWith({ dirty: true, busy: false });
+    await waitFor(() => expect(state.onStateChange).toHaveBeenLastCalledWith({ dirty: true, busy: false }));
     mocks.query.mockResolvedValue({ ...view, mapping_ids: [2] });
     fireEvent.click(screen.getByRole('button', { name: '重新讀取虛擬帳號' }));
     await waitFor(() => expect(screen.getByLabelText('匯入虛擬帳號')).toHaveValue(old));
