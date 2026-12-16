@@ -95,3 +95,29 @@ def test_correction_read_projection_counts_nominal_not_unpaid_and_ignores_unrela
         assert db.execute(f"SELECT a.case_no,{sql} FROM accounts a ORDER BY a.case_no").fetchall() == [
             ("A", -16800), ("B", -10), ("C", None),
         ]
+
+
+def test_single_case_terms_sql_selects_the_formal_correction_net():
+    from infrastructure.mysql.order_terms_read_model import (
+        _CLIENT_PAYMENT_TERMS_SQL,
+        _FORMAL_CLIENT_CORRECTION_NET_SQL,
+    )
+
+    projection = f"{_FORMAL_CLIENT_CORRECTION_NET_SQL} AS formal_correction_net_ntd"
+    assert _CLIENT_PAYMENT_TERMS_SQL.count(projection) == 1
+
+
+def test_case_list_pricing_query_selects_the_formal_correction_net():
+    from unittest.mock import MagicMock
+
+    from infrastructure.mysql.order_terms_read_model import _FORMAL_CLIENT_CORRECTION_NET_SQL
+    from infrastructure.mysql.pricing_configuration_repository import load_case_list_pricing_facts
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = ()
+    assert load_case_list_pricing_facts(connection, ("synthetic-case",)) == {}
+    sql, parameters = cursor.execute.call_args_list[0].args
+    projection = f"{_FORMAL_CLIENT_CORRECTION_NET_SQL} AS formal_correction_net_ntd"
+    assert sql.count(projection) == 1
+    assert parameters == ("synthetic-case",)

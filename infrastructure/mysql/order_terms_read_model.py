@@ -1829,6 +1829,7 @@ _CLIENT_PAYMENT_TERMS_FIELDS = (
     "AND subsidy_return.status<>'cancelled') AS existing_subsidy_return_count,"
     "(e.source_event_identity LIKE 'deposit-gate-override:%%') "
     "AS deposit_gate_override_active"
+    "," + _FORMAL_CLIENT_CORRECTION_NET_SQL + " AS formal_correction_net_ntd"
 )
 _CLIENT_PAYMENT_TERMS_SQL = (
     "SELECT a.case_no,a.aggregate_version,clients.identity_status," + _CLIENT_PAYMENT_TERMS_FIELDS +

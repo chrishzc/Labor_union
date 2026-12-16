@@ -67,3 +67,51 @@ def test_fully_reversed_old_refund_cannot_block_independent_unpaid_refund(case_c
         cursor.execute("SELECT COUNT(*) AS n FROM client_ledger_entries WHERE case_no=%s", (case_no,))
         assert cursor.fetchone()["n"] == 2
     case_connection.commit()
+
+
+def test_formal_correction_net_is_selected_by_single_and_batch_mysql_queries(case_connection, historical_seed):
+    from infrastructure.mysql.order_terms_read_model import _select_client_payment_terms
+    from infrastructure.mysql.pricing_configuration_repository import load_case_list_pricing_facts
+
+    case_no, *_ = _seed_case(case_connection, historical_seed, "open")
+    first = f"first:{case_no}"
+    key = f"correction-query-terms:{case_no}"
+    with case_connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+            "deposit_service_days,deposit_due_date,first_payment_due_date,expected_account_version,"
+            "source_event_identity,idempotency_key,actor,reason) "
+            "VALUES(%s,'fixture',300,5,'2026-08-01','2026-08-03',0,%s,%s,'synthetic','fixture')",
+            (case_no, key, key),
+        )
+        cursor.execute(
+            "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,"
+            "deposit_service_days,deposit_due_date,first_payment_due_date,current_event_id) "
+            "VALUES(%s,'fixture',300,5,'2026-08-01','2026-08-03',%s)",
+            (case_no, cursor.lastrowid),
+        )
+        for identity, kind, direction, source, status, nominal, unpaid in (
+            (first, "first", "receivable_from_client", None, "settled", 24000, 0),
+            (f"client-correction:{case_no}:refund", "refund", "payable_to_client", first, "open", 18000, 4000),
+            (f"client-correction:{case_no}:adjustment", "adjustment", "receivable_from_client", first, "settled", 1200, 0),
+            (f"client-correction:{case_no}:cancelled", "refund", "payable_to_client", first, "cancelled", 3000, 0),
+            (f"regular-refund:{case_no}", "refund", "payable_to_client", first, "open", 200, 200),
+        ):
+            cursor.execute(
+                "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,"
+                "event_type,before_amount_ntd,after_amount_ntd,source_event_identity,source_obligation_identity,"
+                "expected_account_version,idempotency_key,actor,reason) "
+                "VALUES(%s,%s,%s,%s,'established',0,%s,%s,%s,0,%s,'synthetic','fixture')",
+                (identity, case_no, kind, direction, nominal, identity, source, f"event:{identity}"),
+            )
+            cursor.execute(
+                "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,"
+                "source_obligation_identity,amount_due_ntd,status,current_event_id,projection_version) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,0)",
+                (identity, case_no, kind, direction, source, unpaid, status, cursor.lastrowid),
+            )
+        terms = _select_client_payment_terms(cursor, case_no, lock=False)
+
+    batch = load_case_list_pricing_facts(case_connection, (case_no,))[case_no]
+    # Test the actual projection queries, including PyMySQL escaping of the LIKE pattern.
+    assert terms["formal_correction_net_ntd"] == batch.order["formal_correction_net_ntd"] == -16800
