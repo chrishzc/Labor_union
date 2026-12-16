@@ -164,6 +164,7 @@ def test_noncash_adjustment_clears_balance_without_increasing_cash(historical):
     (True, 48000, 36000, 0, 0, "recognized", ()),
     (True, 36000, 36000, 0, 0, "cash", ()),
     (True, 48000, 39000, 3000, 3000, "recognized", ()),
+    (True, 48000, 39000, 3000, 3000, "unpaid", ("staff_payroll_pending",)),
     (True, 48000, 35999, 0, 0, "recognized", ("client_collection_pending",)),
     (True, 36000, 36000, 0, 0, "unpaid", ("staff_payroll_pending",)),
     (True, 36000, 36000, 0, 0, "overpaid", ("staff_payroll_overpayment",)),
@@ -203,7 +204,7 @@ def test_historical_split_requires_independent_client_and_staff_settlement(
 
     assert result.ongoing_blocking_reasons == reasons
     assert result.ongoing_completed is (not reasons)
-    if not reasons:
+    if not reasons or (refund_paid and payroll == "unpaid"):
         assert not historical_obligations_mismatch(items, result, 48000)
 
 

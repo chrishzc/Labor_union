@@ -44,6 +44,7 @@ class CaseCollectionAccounting:
     ongoing_blocking_reasons: tuple[str, ...] = ()
     customer_collection_and_plan_complete: bool = False
     historical_split_review: bool = False
+    historical_split_client_verified: bool = False
 
 
 def resolve_case_collection(
@@ -270,10 +271,12 @@ def resolve_case_collection(
     historical_self_pay_clear = historical_split and _historical_split_self_pay_is_clear(
         customer_items, client_items, scheme_total, subsidy, fully_received, cash if full_subsidy else None,
     )
-    ongoing_customer_clear = (
-        historical_self_pay_clear and not staff_blockers and not historical_evidence_blockers
+    historical_client_verified = (
+        historical_self_pay_clear and not historical_evidence_blockers
         and not any(item.remaining_ntd != 0 for item in client_items if item.direction == "payable")
-        if historical_split else
+    )
+    ongoing_customer_clear = (
+        historical_client_verified and not staff_blockers if historical_split else
         _split_is_settled(customer_items, evidence, scheme_total, subsidy, cash if full_subsidy else None)
         if scheme == "split" else fully_received is True
     )
@@ -311,6 +314,7 @@ def resolve_case_collection(
         cash, net_payable, projection, blockers,
         customer_collection_and_plan_complete=ongoing_customer_clear and scheme_resolved,
         historical_split_review=historical_split,
+        historical_split_client_verified=historical_client_verified,
     )
 
 
@@ -403,7 +407,7 @@ def historical_obligations_mismatch(
         if item.direction == "payable" and item.obligation_type == "refund"
     )
     scheme, subsidy = collection.scheme, collection.subsidy
-    if (collection.historical_split_review and collection.customer_collection_and_plan_complete
+    if (collection.historical_split_client_verified
             and subsidy is not None and collection.customer_amount in (gross_total, gross_total - subsidy)):
         # A closed refund can put the net nominal balance between the historical
         # gross and self-pay bases. The projection already verified the net cash.
