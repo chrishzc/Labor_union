@@ -370,6 +370,28 @@ class FileSystemControlledFileStorage:
             expires_at=expires_at,
         )
 
+    def verify_registered_size(
+        self,
+        staging_id: str,
+        *,
+        expected_sha256: str,
+        expected_size: int,
+    ) -> None:
+        """Verify an applied recovery record without loading the payload into memory."""
+        _validate_staging_id(staging_id)
+        if not _is_sha256(expected_sha256) or not isinstance(expected_size, int) or expected_size < 1:
+            raise ControlledFileStorageError(
+                "controlled_file_digest_invalid", "檔案完整性識別格式無效", retryable=False,
+            )
+        metadata, size_bytes, digest = self._verify_staging_record(
+            self._require_ready_root(), staging_id, max_bytes=expected_size,
+        )
+        _parse_utc_datetime(metadata.get("expires_at"))
+        if size_bytes != expected_size or digest != expected_sha256.lower() or digest != metadata.get("sha256_digest"):
+            raise ControlledFileStorageError(
+                "controlled_file_staging_digest_mismatch", "registered 檔案完整性驗證失敗", retryable=False,
+            )
+
     def read_registered_staged(
         self,
         staging_id: str,
@@ -947,6 +969,8 @@ class FileSystemControlledFileStorage:
         self,
         root: Path,
         staging_id: str,
+        *,
+        max_bytes: int | None = None,
     ) -> tuple[dict[str, object], int, str]:
         object_directory = self._staging_object_directory(root, staging_id)
         metadata_path = object_directory / "metadata.json"
@@ -962,7 +986,7 @@ class FileSystemControlledFileStorage:
             size_bytes = metadata.get("size_bytes")
             if metadata.get("staging_id") != staging_id or not isinstance(size_bytes, int):
                 raise ValueError("invalid staging metadata")
-            if size_bytes > self._max_staging_bytes:
+            if size_bytes > (self._max_staging_bytes if max_bytes is None else max_bytes):
                 raise ControlledFileStorageError(
                     "controlled_file_staging_too_large",
                     "staging 檔案超過讀取上限",

@@ -231,7 +231,14 @@ def test_registered_photo_and_signed_contract_download_after_empty_restore(local
                                           FileSystemControlledFileStorage(restored), None, None)
         assert workflow.download(ids[0]).content == b"synthetic staff photo"
         assert workflow.download(ids[1]).content == b"synthetic signed contract"
+        snapshot_check = FileSystemControlledFileStorage(restored, max_staging_bytes=1)
+        for record in (photo, contract):
+            snapshot_check.verify_registered_size(record.staging_id,
+                                                  expected_sha256=record.sha256_digest, expected_size=record.size_bytes)
         (restored / "staff" / "profile.png").write_bytes(b"not the registered photo")
+        with pytest.raises(ControlledFileStorageError):
+            snapshot_check.verify_registered_size(photo.staging_id, expected_sha256=photo.sha256_digest,
+                                                  expected_size=photo.size_bytes)
         with pytest.raises(ControlledFileStorageError, match="完整性"):
             workflow.download(ids[0])
 

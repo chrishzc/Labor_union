@@ -531,9 +531,8 @@ with pymysql.connect(user="root", database="union_db", unix_socket=sys.argv[2],
     with conn.cursor() as rows:
         rows.execute(DOWNLOAD_SNAPSHOT_SELECT_SQL)
         for row in rows:
-            item = storage.read_registered_staged(row["staging_id"], expected_sha256=row["content_sha256"])
-            if len(item.content) != row["size_bytes"]:
-                raise ValueError("controlled file size differs from registry")
+            storage.verify_registered_size(row["staging_id"], expected_sha256=row["content_sha256"],
+                                           expected_size=row["size_bytes"])
 '''
     py, env = runtime(package)
     installer.run("restore：受控檔案與資料庫登錄核對（缺漏時請用新版工具重新打包）",
