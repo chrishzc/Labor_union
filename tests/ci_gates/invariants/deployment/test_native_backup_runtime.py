@@ -250,9 +250,9 @@ def test_capture_and_recover_emit_safe_stage_and_error_codes_without_secrets(mon
     import os
     import sys
 
-    from deploy.linux.backup_snapshot import SafeBackupError, SnapshotFailure
-
     entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    SafeBackupError = entry["SafeBackupError"]
+    SnapshotFailure = entry["SnapshotFailure"]
     cli = entry["cli"]
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(os, "umask", lambda _: None)

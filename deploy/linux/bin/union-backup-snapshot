@@ -398,8 +398,9 @@ def cli(argv=None):
         # Dependencies can include credential material in error strings; only
         # fixed, non-sensitive failure diagnostics are emitted.
         stage = getattr(error, "stage", None) or ("resume_writers" if args.command == "recover" else args.command)
+        error_type = getattr(error, "error_type", None) or type(error).__name__
         print(
-            f"Native backup failed: stage={stage} error={type(error).__name__}:{safe_error_code(error)}; no successful backup reported.",
+            f"Native backup failed: stage={stage} error={error_type}:{safe_error_code(error)}; no successful backup reported.",
             file=sys.stderr,
         )
         return 1
