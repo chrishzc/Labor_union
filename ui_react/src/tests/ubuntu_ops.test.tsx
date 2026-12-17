@@ -25,9 +25,6 @@ const updater: Updater = {
 describe('Ubuntu 維運', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    if (!HTMLDialogElement.prototype.showModal) {
-      HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
-    }
     vi.mocked(api.backup).mockResolvedValue({ enabled: true, time: '03:00', version: 1, retention: 5, last_run: null, recent_backups: [] });
     vi.mocked(api.drive).mockResolvedValue({ configured: false, drive_id: null, folder_id: null, version: 1, credential_configured: false, client_email: null, last_upload: null, last_test: null });
     vi.mocked(api.updater).mockResolvedValue(updater);
@@ -53,7 +50,7 @@ describe('Ubuntu 維運', () => {
     expect(screen.getByLabelText('上傳 Service Account JSON')).toBeEnabled();
   });
 
-  it('一般管理員輸入目標版本二次確認，遇到 502 和其他操作不誤判，僅同一操作且實際版本相符才成功', async () => {
+  it('一般管理員在原區塊展開內嵌確認並可直接更新，遇到 502 和其他操作不誤判，僅同一操作且實際版本相符才成功', async () => {
     vi.useFakeTimers();
     vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
     const finished = { ...updater, current: '1.1.0', operation: { operation_id: 'op', status: 'succeeded' as const, target_version: '1.1.0' } };
@@ -64,14 +61,17 @@ describe('Ubuntu 維運', () => {
     vi.mocked(api.apply).mockResolvedValue({ operation_id: 'op', target_version: '1.1.0' });
     await open();
     fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
-    expect(screen.getByRole('button', { name: '確認更新' })).toBeDisabled();
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(screen.queryByLabelText('輸入目標版本號')).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/TOTP/)).not.toBeInTheDocument();
-    const input = screen.getByLabelText('輸入目標版本號');
-    fireEvent.change(input, { target: { value: '1.1.00' } });
-    expect(screen.getByRole('button', { name: '確認更新' })).toBeDisabled();
-    expect(api.apply).not.toHaveBeenCalled();
-    fireEvent.change(input, { target: { value: ' 1.1.0 ' } });
+    expect(screen.getByText('目前 1.0.0 → 目標 1.1.0。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '確認更新' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '取消' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByText('目前 1.0.0 → 目標 1.1.0。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。')).not.toBeInTheDocument();
+    expect(api.apply).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認更新' })); });
     expect(api.apply).toHaveBeenCalledExactlyOnceWith({ target_version: '1.1.0', expected_current_version: '1.0.0' });
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
@@ -85,7 +85,7 @@ describe('Ubuntu 維運', () => {
     vi.mocked(api.apply).mockRejectedValue(new ApiHttpError(503, 'service_unavailable', 'synthetic'));
     await open();
     fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
-    fireEvent.change(screen.getByLabelText('輸入目標版本號'), { target: { value: '1.1.0' } });
+    expect(document.querySelector('dialog')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '確認更新' }));
     const check = await screen.findByRole('button', { name: '查詢更新結果' });
     fireEvent.click(check);
