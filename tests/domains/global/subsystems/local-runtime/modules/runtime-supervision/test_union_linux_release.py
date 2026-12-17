@@ -209,7 +209,20 @@ class TestSignedLinuxRelease(unittest.TestCase):
         gate = self.folder / "schema_gate"
         gate.write_text("#!/bin/sh\nexit 1\n")
         r = self.run_cli("update")
+        self.assertEqual(r.returncode, 1)
         self.assertIn("schema gate failed", r.stderr)
+        self.assertNotIn("restart", self.hook_log.read_text())
+        self.check_old_untouched()
+
+        scope = runpy.run_path(str(UPDATER))
+        fake_ops = SimpleNamespace(reserved_operation=lambda: "op123", refresh_cli=lambda *a, **kw: None)
+        argv = [str(UPDATER), "update", "--root", str(self.root), "--config", str(self.cfg),
+                "--expected-current", "v1.0.0", "--operation-id", "op123"]
+        with patch.dict(scope["main"].__globals__, {"NATIVE_ROOT": self.root}), \
+                patch.object(scope["registration_redis"], "require_candidate_acl", lambda *_a, **_kw: None), \
+                patch.dict(sys.modules, {"native_ops": fake_ops}), \
+                patch.object(sys, "argv", argv):
+            self.assertEqual(scope["main"](), 6)
         self.assertNotIn("restart", self.hook_log.read_text())
         self.check_old_untouched()
 

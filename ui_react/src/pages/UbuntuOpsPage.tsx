@@ -80,7 +80,15 @@ function ScheduleForm({ area, status, reload, disabled }: {
 }
 
 const localTime = (t?: string | null) => t ? new Date(t).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' }) : '尚無時間紀錄';
-const resultLabel = (status: string) => ({ passed: '成功', succeeded: '成功', success: '成功', failed: '失敗', running: '執行中', available: '有新版', current: '目前已是最新版本' })[status] ?? status;
+const resultLabel = (status: string) => ({ passed: '成功', succeeded: '成功', success: '成功', failed: '失敗', rolled_back: '已回滾', running: '執行中', available: '有新版', current: '目前已是最新版本' })[status] ?? status;
+const UPDATER_ERROR_LABELS: Record<string, string> = {
+  schema_gate_failed: '資料庫結構檢查未通過（此版本包含資料庫變更，請先於主機執行資料庫 migration 後再更新）',
+  candidate_health_failed: '新版本啟動健康檢查未通過，已自動回滾',
+  stale_version: '版本狀態已變更，請重新檢查更新',
+  update_worker_interrupted: '更新作業中斷，請先確認主機服務狀態',
+  update_failed: '更新未完成，請檢查主機更新日誌',
+};
+export const updaterErrorLabel = (error?: string | null): string => (error ? (UPDATER_ERROR_LABELS[error] ?? error) : '');
 function StatusResult({ value }: { value?: { status: string; time?: string | null; message?: string | null } | null }) {
   return <p>{value ? <>{resultLabel(value.status)}，{localTime(value.time)}{value.message ? `。 ${value.message}` : ''}</> : '尚無執行紀錄'}</p>;
 }
@@ -224,7 +232,7 @@ function UpdaterCard() {
       <p>{status.configured ? `來源：${status.base_url ?? '未知'}；通道：${status.channel ?? '未知'}；模式：${status.mode ?? '未知'}` : '更新來源未就緒'}</p>
       <p>公鑰：{status.public_key_ready ? '已設定' : '未設定'}；下載金鑰：{status.download_key_ready ? '已設定' : '未設定'}</p>
       {!status.check_fresh && target && <p>新版檢查結果已過期，請重新檢查。</p>}
-      {status.operation && !tracking && <p>最近更新：{status.operation.target_version}，{resultLabel(status.operation.status)}。</p>}
+      {status.operation && !tracking && <p>最近更新：{status.operation.target_version}，{resultLabel(status.operation.status)}{status.operation.error ? `（${updaterErrorLabel(status.operation.error)}）` : ''}。</p>}
       {!!status.missing_hooks.length && <p>缺少安全步驟：{status.missing_hooks.join('、')}</p>}
       <StatusResult value={status.last_check && { status: status.last_check.status, time: status.last_check.checked_at }} />
       {target && <p>可更新版本：{target}</p>}
@@ -278,7 +286,7 @@ function UpdaterCard() {
       {poll === 'unknown' && <p role="alert">更新狀態未知。請先查詢結果，不要重送更新。</p>}
       {accepted?.status === 'succeeded' && <div className="backup-time-row"><p role="status">已更新至 {accepted.target_version}</p><button type="button" onClick={() => window.location.reload()}>重新載入頁面</button></div>}
       {accepted && (accepted.status === 'rolled_back' || accepted.status === 'failed') &&
-        <p role="alert">{accepted.status === 'rolled_back' ? '更新失敗，已回滾。' : '更新失敗。'}目前運作版本：{status.current ?? '未知'}。{accepted.error}</p>}
+        <p role="alert">{accepted.status === 'rolled_back' ? '更新失敗，已回滾。' : '更新失敗。'}目前運作版本：{status.current ?? '未知'}。{updaterErrorLabel(accepted.error)}</p>}
     </>}
   </Card>;
 }

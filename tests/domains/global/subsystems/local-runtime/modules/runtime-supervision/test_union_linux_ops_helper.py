@@ -122,11 +122,14 @@ def test_apply_conflicts_then_dispatches_once_and_is_pinned(native, monkeypatch)
     assert len(sends) == 1
 
 
-@pytest.mark.parametrize(("returncode", "actual", "expected"), [
-    (0, "v1.1.0", "succeeded"), (0, "v1.0.0", "failed"),
-    (4, "v1.0.0", "rolled_back"), (4, "v1.1.0", "failed"),
+@pytest.mark.parametrize(("returncode", "actual", "expected", "expected_error"), [
+    (0, "v1.1.0", "succeeded", None), (0, "v1.0.0", "failed", "update_failed"),
+    (4, "v1.0.0", "rolled_back", "candidate_health_failed"), (4, "v1.1.0", "failed", "update_failed"),
+    (6, "v1.0.0", "failed", "schema_gate_failed"), (6, "v1.1.0", "failed", "update_failed"),
 ])
-def test_worker_only_reports_verified_target_or_healthy_rollback(native, monkeypatch, returncode, actual, expected):
+def test_worker_only_reports_verified_target_or_healthy_rollback(
+    native, monkeypatch, returncode, actual, expected, expected_error
+):
     ready(native, monkeypatch)
     op = REQUEST | {"status": "running", "operation_id": "a" * 32, "boot_id": ops.boot_id()}
     native.save_state(".operation.json", op)
@@ -140,9 +143,51 @@ def test_worker_only_reports_verified_target_or_healthy_rollback(native, monkeyp
     native.worker()
     assert calls == [(str(native.control), "update", "--version", "v1.1.0", "--expected-current", "v1.0.0",
                       "--operation-id", "a" * 32)]
-    assert native.private_state(".operation.json")["status"] == expected
+    saved_op = native.private_state(".operation.json")
+    assert saved_op["status"] == expected
+    assert saved_op["error"] == expected_error
     with pytest.raises(ops.OpsError, match="no_pending_operation"):
         native.worker()
+
+
+@pytest.mark.parametrize(("current", "op_status", "target", "expect_hidden"), [
+    ("v1.0.6", "failed", "v1.0.6", True),
+    ("v1.0.7", "failed", "v1.0.6", True),
+    ("v1.0.6", "rolled_back", "v1.0.6", True),
+    ("v1.0.5", "failed", "v1.0.6", False),
+    ("v1.0.6", "succeeded", "v1.0.6", False),
+    ("v1.0.6", "running", "v1.0.6", False),
+])
+def test_updater_status_hides_superseded_failed_or_rolled_back_operation(
+    native, monkeypatch, current, op_status, target, expect_hidden
+):
+    import runpy
+    updater = runpy.run_path(str(LINUX / "bin/union-update"))
+    op = {
+        "operation_id": "a" * 32,
+        "status": op_status,
+        "target_version": target,
+        "expected_current_version": "v1.0.5",
+        "started_at": "2026-01-01T00:00:00Z",
+        "finished_at": None if op_status == "running" else "2026-01-01T00:01:00Z",
+        "error": "schema_gate_failed" if op_status in {"failed", "rolled_back"} else None,
+        "boot_id": ops.boot_id(),
+    }
+    native.save_state(".operation.json", op)
+    monkeypatch.setattr(native, "timer", lambda _: (None, None, b"", False, "02:00"))
+    monkeypatch.setattr(native, "updater_settings", lambda: (b"", updater, {
+        "configured": False, "base_url": None, "channel": None, "mode": None,
+        "public_key_ready": False, "download_key_ready": False, "hooks_ready": False, "missing_hooks": [],
+    }))
+    monkeypatch.setattr(native, "active", lambda _, role: current if role == "current" else "v1.0.4")
+    status = native.updater_status()
+    if expect_hidden:
+        assert status["operation"] is None
+    else:
+        assert status["operation"] is not None
+        assert status["operation"]["status"] == op_status
+        assert status["operation"]["target_version"] == target
+    assert native.private_state(".operation.json")["status"] == op_status
 
 
 def test_known_unit_refusal_releases_reservation(native, monkeypatch):

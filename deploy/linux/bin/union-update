@@ -45,6 +45,10 @@ class StaleOperation(UpdateError):
     pass
 
 
+class SchemaGateFailed(UpdateError):
+    pass
+
+
 def require(condition, message):
     if not condition:
         raise UpdateError(message)
@@ -465,8 +469,8 @@ def execute(args, config):
                         "snapshot failed; no release switched")
                 # An explicit, read-only schema gate is required; updates never
                 # infer or execute a database migration from the archive.
-                require(run_hook(commands["schema_gate"], root / current, payload, 60),
-                        "schema gate failed; no release switched")
+                if not run_hook(commands["schema_gate"], root / current, payload, 60):
+                    raise SchemaGateFailed("schema gate failed; no release switched")
                 os.rename(payload, root / candidate)
             # Keep an immutable rejected version for operator inspection;
             # a failed publisher must not overwrite the signed version.
@@ -476,8 +480,8 @@ def execute(args, config):
             validate_payload(root / candidate, candidate.name)
             require(run_hook(commands["snapshot"], root / current, root / candidate, 600),
                     "snapshot failed; no release switched")
-            require(run_hook(commands["schema_gate"], root / current, root / candidate, 60),
-                    "schema gate failed; no release switched")
+            if not run_hook(commands["schema_gate"], root / current, root / candidate, 60):
+                raise SchemaGateFailed("schema gate failed; no release switched")
             switch_and_check(root, current, previous, candidate, commands, **timeouts)
         print(f"release active and healthy: {candidate.name}")
 
@@ -545,6 +549,8 @@ def main():
                 return 4
             if isinstance(exc, StaleOperation):
                 return 5
+            if isinstance(exc, SchemaGateFailed):
+                return 6
         return 1
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
         # Do not leak service output, header credentials, or document contents.
