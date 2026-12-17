@@ -233,13 +233,16 @@ def _current_terms_from_facts(
 
     cash = cash if cash is not None else facts.full_subsidy_client_cash
 
-    # Cancellation has separate actual-service terms. An incomplete service
-    # schedule or inconsistent amounts cannot establish a zero stage.
+    # Only completed orders use actual-only schedule facts to prove an hours mismatch.
+    # Cancellation and unserved termination keep their own settlement rules.
     agreed_hours = Decimal(str(order["service_hours_per_day"])) * int(order["service_days"])
-    if str(order["status"]) in ('訂單取消', '成立後未服務') or facts.total_charge_hours != agreed_hours:
+    status = str(order["status"])
+    different_hours = facts.total_charge_hours != agreed_hours
+    if status in ('訂單取消', '成立後未服務') or (different_hours and status != '訂單完成'):
         return ClientCasePaymentTerms(funding, service_end_date=service_end_date, full_subsidy_eligibility=eligibility,
                                       full_subsidy_client_cash=cash)
-    return ClientCasePaymentTerms(funding, confirmed_zero_payment_stages(facts), service_end_date=service_end_date,
+    zero_stages = confirmed_zero_payment_stages(facts, require_correction=different_hours)
+    return ClientCasePaymentTerms(funding, zero_stages, service_end_date=service_end_date,
                                   full_subsidy_eligibility=eligibility, full_subsidy_client_cash=cash)
 
 
