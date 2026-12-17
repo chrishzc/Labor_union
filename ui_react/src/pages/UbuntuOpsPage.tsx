@@ -179,18 +179,12 @@ export const updateResult = (status: Updater, tracking: Tracking): PollResult =>
 function UpdaterCard() {
   const { status, setStatus, error } = useStatus<Updater>(api.updater);
   const [confirm, setConfirm] = useState<{ current: string; target: string } | null>(null);
-  const [typedVersion, setTypedVersion] = useState('');
-  const dialog = useRef<HTMLDialogElement>(null);
   const [tracking, setTracking] = useState<Tracking | null>(null);
   const [poll, setPoll] = useState<PollResult | null>(null);
   const [applyUnknown, setApplyUnknown] = useState(false);
   const submitted = useRef<Tracking | null>(null);
   const m = useMutation();
   const reload = async () => { setStatus(await api.updater()); };
-  useEffect(() => {
-    if (confirm && !dialog.current?.open) dialog.current?.showModal();
-    else if (!confirm && dialog.current?.open) dialog.current.close();
-  }, [confirm]);
   useEffect(() => {
     if (!tracking) return;
     let active = true;
@@ -238,7 +232,7 @@ function UpdaterCard() {
       <div className="backup-time-row">
         <button type="button" disabled={m.busy || blocked || !status.configured} onClick={() => void m.perform(async () => { await api.checkUpdate(); await reload(); })}>立即檢查更新</button>
         {target && <button type="button" disabled={m.busy || blocked || !ready} onClick={() => {
-          if (status.current) { setTypedVersion(''); setConfirm({ current: status.current, target }); }
+          if (status.current) setConfirm({ current: status.current, target });
         }}>手動更新至 {target}</button>}
         {(applyUnknown || poll === 'unknown' || status.operation?.status === 'running') && !tracking &&
           <button type="button" disabled={m.busy} onClick={() => void m.perform(async () => {
@@ -254,32 +248,31 @@ function UpdaterCard() {
             // If the acknowledgement was lost, the operation ID is unknown. Only show the server status.
           })}>查詢更新結果</button>}
       </div>
-      {confirm && <dialog className="backup-card" ref={dialog} aria-label="確認手動更新"
-        onCancel={event => { event.preventDefault(); setConfirm(null); setTypedVersion(''); }}>
-        <form onSubmit={event => {
-        event.preventDefault();
-        if (typedVersion.trim() !== confirm.target || m.busy || blocked) return;
-        setTypedVersion(''); setConfirm(null); setPoll(null);
-        void m.perform(async () => {
-          try {
-            const operation = await api.apply({ target_version: confirm.target, expected_current_version: confirm.current });
-            if (operation.target_version !== confirm.target) { setApplyUnknown(true); setPoll('unknown'); return; }
-            submitted.current = { id: operation.operation_id, target: confirm.target, until: Date.now() + 180000 };
-            setTracking(submitted.current);
-            setPoll('waiting');
-          } catch (cause) {
-            if (!(cause instanceof ApiHttpError) || cause.status >= 500) {
-              setApplyUnknown(true); setPoll('unknown');
-            }
-            throw cause;
-          }
-        });
-      }}>
+      {confirm && <div className="backup-confirm" role="region" aria-label="確認手動更新">
         <p>目前 {confirm.current} → 目標 {confirm.target}。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。</p>
-        <label>輸入目標版本號 <input type="text" autoComplete="off" spellCheck={false} required value={typedVersion} onChange={e => setTypedVersion(e.target.value)} /></label>
-        <div className="backup-time-row"><button disabled={m.busy || blocked || typedVersion.trim() !== confirm.target}>確認更新</button>
-        <button type="button" onClick={() => { setConfirm(null); setTypedVersion(''); }}>取消</button></div>
-      </form></dialog>}
+        <div className="backup-time-row">
+          <button type="button" disabled={m.busy || blocked} onClick={() => {
+            if (m.busy || blocked) return;
+            const currentConfirm = confirm;
+            setConfirm(null); setPoll(null);
+            void m.perform(async () => {
+              try {
+                const operation = await api.apply({ target_version: currentConfirm.target, expected_current_version: currentConfirm.current });
+                if (operation.target_version !== currentConfirm.target) { setApplyUnknown(true); setPoll('unknown'); return; }
+                submitted.current = { id: operation.operation_id, target: currentConfirm.target, until: Date.now() + 180000 };
+                setTracking(submitted.current);
+                setPoll('waiting');
+              } catch (cause) {
+                if (!(cause instanceof ApiHttpError) || cause.status >= 500) {
+                  setApplyUnknown(true); setPoll('unknown');
+                }
+                throw cause;
+              }
+            });
+          }}>確認更新</button>
+          <button type="button" onClick={() => setConfirm(null)}>取消</button>
+        </div>
+      </div>}
       {m.error && <p role="alert">{m.error}</p>}
       {tracking && <p role="status">正在更新與重啟服務，請勿關閉分頁。</p>}
       {poll === 'unknown' && <p role="alert">更新狀態未知。請先查詢結果，不要重送更新。</p>}
