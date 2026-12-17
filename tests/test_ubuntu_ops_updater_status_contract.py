@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import runpy
 import sys
 from contextlib import nullcontext
@@ -133,6 +134,7 @@ def test_union_update_execute_raises_schema_gate_failed_on_hook_failure(monkeypa
 def test_ops_worker_maps_returncode_6_to_schema_gate_failed(monkeypatch, tmp_path):
     ops = _load_native_ops()
     updater = _load_updater_scope()
+    monkeypatch.setattr(ops.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=getattr(os, "getegid", lambda: 0)()))
 
     instance = ops.Ops()
     for name in ("etc", "status", "state", "backups", "root", "timers", "schedule_locks"):
@@ -189,6 +191,7 @@ def test_ops_updater_status_hides_superseded_failed_or_rolled_back(
     updater = _load_updater_scope()
 
     monkeypatch.setattr(ops, "boot_id", lambda: "test-boot-id")
+    monkeypatch.setattr(ops.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=getattr(os, "getegid", lambda: 0)()))
     instance = ops.Ops()
     op = {
         "operation_id": "op123",
