@@ -13,7 +13,8 @@ from pydantic import BaseModel
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_DIR = Path(os.getenv("LINE_CONFIG_ROOT", str(PROJECT_ROOT / "config")))
+DEFAULT_CONFIG_DIR = PROJECT_ROOT / "config"
+CONFIG_DIR = Path(os.getenv("LINE_CONFIG_ROOT", str(DEFAULT_CONFIG_DIR)))
 
 CONFIG_FILES = {
     "message_templates": "message_templates.json",
@@ -25,16 +26,33 @@ CONFIG_FILES = {
 T = TypeVar("T", bound=BaseModel)
 
 
+def resolve_config_dir() -> Path:
+    env_root = os.getenv("LINE_CONFIG_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    return CONFIG_DIR
+
+
 def config_path(config_name: str) -> Path:
     try:
         filename = CONFIG_FILES[config_name]
     except KeyError as exc:
         raise ValueError(f"Unsupported config: {config_name}") from exc
-    return CONFIG_DIR / filename
+    return resolve_config_dir() / filename
+
+
+def _readable_config_path(config_name: str) -> Path:
+    writable = config_path(config_name)
+    if writable.exists():
+        return writable
+    seed = DEFAULT_CONFIG_DIR / CONFIG_FILES[config_name]
+    if writable != seed and seed.exists():
+        return seed
+    return writable
 
 
 def read_raw_config(config_name: str) -> dict[str, Any]:
-    path = config_path(config_name)
+    path = _readable_config_path(config_name)
     with path.open("r", encoding="utf-8") as stream:
         data = json.load(stream)
     if not isinstance(data, dict):
@@ -48,7 +66,7 @@ def read_config(config_name: str, model: type[T]) -> T:
 
 def config_revision(config_name: str) -> str:
     """Return a stable content revision used for optimistic UI updates."""
-    return hashlib.sha256(config_path(config_name).read_bytes()).hexdigest()
+    return hashlib.sha256(_readable_config_path(config_name).read_bytes()).hexdigest()
 
 
 def write_config(config_name: str, value: BaseModel | dict[str, Any]) -> None:

@@ -41,7 +41,10 @@ from subsystems.line.media_archive import (
     read_media_asset,
     store_generated_rich_menu_image,
 )
-from subsystems.line.rich_menu_backup import write_rich_menu_id_backup
+from subsystems.line.rich_menu_backup import (
+    resolve_readable_rich_menu_id_backup_path,
+    write_rich_menu_id_backup,
+)
 
 
 get_connection = unconfigured_connection_factory
@@ -648,7 +651,7 @@ def get_current_rich_menu_id(audience_role: str) -> str:
 def import_legacy_rich_menu_ids() -> int:
     """Register existing JSON IDs once without republishing or contacting LINE."""
     try:
-        legacy = json.loads(LEGACY_IDS_PATH.read_text(encoding="utf-8"))
+        legacy = json.loads(resolve_readable_rich_menu_id_backup_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
     config, revision = _current_menu_configuration()
@@ -825,7 +828,7 @@ def _publish_to_line(item: dict[str, Any]) -> tuple[str, int]:
 
 
 def _write_legacy_id(audience_role: str, rich_menu_id: str) -> None:
-    write_rich_menu_id_backup(audience_role, rich_menu_id, path=LEGACY_IDS_PATH)
+    write_rich_menu_id_backup(audience_role, rich_menu_id)
 
 
 def _complete_publication(item: dict[str, Any], rich_menu_id: str, asset_id: int) -> None:

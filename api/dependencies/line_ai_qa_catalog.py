@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 
 CATALOG_SOURCE_IDENTITY = "document/line/AI客服QA題庫.jsonl"
 _DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[2] / CATALOG_SOURCE_IDENTITY
+
+
+def resolve_line_ai_qa_catalog_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return path
+    env_path = os.getenv("LINE_AI_QA_CATALOG_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return _DEFAULT_CATALOG_PATH
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +46,12 @@ class LineAiQaCatalogItem:
 
 
 def load_line_ai_qa_catalog(path: Path | None = None) -> tuple[LineAiQaCatalogItem, ...]:
-    catalog_path = path or _DEFAULT_CATALOG_PATH
+    writable_path = resolve_line_ai_qa_catalog_path(path)
+    catalog_path = (
+        writable_path
+        if (path is not None or writable_path.exists() or not _DEFAULT_CATALOG_PATH.exists())
+        else _DEFAULT_CATALOG_PATH
+    )
     items: list[LineAiQaCatalogItem] = []
     with catalog_path.open("r", encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
@@ -69,25 +85,36 @@ def save_line_ai_qa_catalog(
     items: tuple[LineAiQaCatalogItem, ...] | list[LineAiQaCatalogItem],
     path: Path | None = None,
 ) -> None:
-    catalog_path = path or _DEFAULT_CATALOG_PATH
-    temp_path = catalog_path.with_suffix(".jsonl.tmp")
+    catalog_path = resolve_line_ai_qa_catalog_path(path)
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
-    with temp_path.open("w", encoding="utf-8") as handle:
-        for item in items:
-            record: dict[str, object] = {
-                "id": item.id,
-                "category": item.category,
-                "tag": item.tag,
-                "question": item.question,
-                "aliases": list(item.aliases),
-                "answer": item.answer,
-                "enabled": item.enabled,
-                "source_ref": item.source_ref,
-            }
-            if item.notes:
-                record["notes"] = item.notes
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    temp_path.replace(catalog_path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{catalog_path.stem}-",
+        suffix=".tmp",
+        dir=catalog_path.parent,
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for item in items:
+                record: dict[str, object] = {
+                    "id": item.id,
+                    "category": item.category,
+                    "tag": item.tag,
+                    "question": item.question,
+                    "aliases": list(item.aliases),
+                    "answer": item.answer,
+                    "enabled": item.enabled,
+                    "source_ref": item.source_ref,
+                }
+                if item.notes:
+                    record["notes"] = item.notes
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, catalog_path)
+    except Exception:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
 
 
 def update_line_ai_qa_item(
@@ -217,6 +244,7 @@ __all__ = [
     "delete_line_ai_qa_item",
     "enabled_line_ai_qa_catalog",
     "load_line_ai_qa_catalog",
+    "resolve_line_ai_qa_catalog_path",
     "save_line_ai_qa_catalog",
     "toggle_line_ai_qa_item",
     "update_line_ai_qa_item",
