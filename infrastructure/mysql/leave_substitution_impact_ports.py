@@ -15,6 +15,7 @@ from infrastructure.mysql.order_lifecycle_impact_writer import (
     persist_order_lifecycle_projection,
 )
 from infrastructure.mysql.payroll_terms_writer import (
+    persist_missing_generation_rate_snapshots,
     persist_payroll_terms_impact,
 )
 from infrastructure.mysql.scheduling_replacement_writer import load_effective_service_date_bounds
@@ -79,7 +80,11 @@ class MySqlPayrollLeaveImpactPort:
 
     def persist_leave_substitution(self, candidate, context, scheduling_result):
         impact = _domain_impact(candidate)
+        generation_id = getattr(scheduling_result, "generation_id", None)
         if impact.payload is None:
+            if isinstance(generation_id, int) and generation_id > 0:
+                with self._connection.cursor() as cursor:
+                    persist_missing_generation_rate_snapshots(cursor, generation_id)
             return
         command = PayrollImpactPersistenceCommand(
             candidate=impact.payload,
@@ -93,6 +98,8 @@ class MySqlPayrollLeaveImpactPort:
         )
         with self._connection.cursor() as cursor:
             persist_payroll_terms_impact(cursor, command)
+            if isinstance(generation_id, int) and generation_id > 0:
+                persist_missing_generation_rate_snapshots(cursor, generation_id)
 
 
 class MySqlOrdersLeaveImpactPort:
