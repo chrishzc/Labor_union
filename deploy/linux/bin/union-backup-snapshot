@@ -19,7 +19,14 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parents[2]))
-from backup_snapshot import SaveState, SnapshotFailure, fresh_rdb, snapshot
+from backup_snapshot import (
+    SafeBackupError,
+    SaveState,
+    SnapshotFailure,
+    fresh_rdb,
+    safe_error_code,
+    snapshot,
+)
 from backup_schedule import timer_override, write_timer_override
 from gcs_auth import access_token, load_service_account
 
@@ -38,13 +45,14 @@ UNITS = ("union-worker.service", "union-reg-intake.service", "union-reg-verifier
 TIMER = "union-backup.timer"
 DROPIN = Path("/etc/systemd/system/union-backup.timer.d")
 CAPTURE_SECONDS = 600
+WRITER_HEALTH_TIMEOUT = 120
 
 
 def systemctl(*args, ok=(0,)):
     result = subprocess.run(["/usr/bin/systemctl", *args], check=False, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
     if result.returncode not in ok:
-        raise RuntimeError("systemd command failed")
+        raise SafeBackupError("systemd command failed", code="systemd_command_failed")
     return result.stdout.strip()
 
 
@@ -146,7 +154,7 @@ class Native:
         recovery = WORK / "previously-active.json"
         states = {unit: systemctl("is-active", unit, ok=(0, 3)) for unit in UNITS}
         if any(state not in {"active", "inactive"} for state in states.values()):
-            raise RuntimeError("unexpected writer state")
+            raise SafeBackupError("unexpected writer state", code="unexpected_writer_state", stage="quiesce_writers")
         active = [unit for unit in UNITS if states[unit] == "active"]
         fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as stream:
@@ -159,7 +167,7 @@ class Native:
                 if active:
                     systemctl("stop", *active)
                 if any(systemctl("is-active", unit, ok=(0, 3)) != "inactive" for unit in UNITS):
-                    raise RuntimeError("writer did not stop")
+                    raise SafeBackupError("writer did not stop", code="writer_stop_failed", stage="quiesce_writers")
                 with self.mysql.connect() as connection, connection.cursor() as cursor:
                     cursor.execute("SET SESSION lock_wait_timeout=30")
                     cursor.execute("FLUSH TABLES WITH READ LOCK")
@@ -210,7 +218,7 @@ class Native:
                 inode = None
             else:
                 if not stat.S_ISREG(entry.st_mode):
-                    raise RuntimeError("unexpected Redis RDB path")
+                    raise SafeBackupError("unexpected Redis RDB path", code="redis_rdb_path_invalid", stage="capture_redis")
                 inode = (entry.st_dev, entry.st_ino)
             return SaveState(bool(info["rdb_bgsave_in_progress"]), info["rdb_last_bgsave_status"] == "ok",
                              int(client.lastsave().timestamp()), inode)
@@ -219,7 +227,7 @@ class Native:
             # registration writers are quiesced until after the SQL/file capture.
             before = state(client)
             if before.busy or client.bgsave() is not True:
-                raise RuntimeError("cannot initiate dedicated background save")
+                raise SafeBackupError("cannot initiate dedicated background save", code="redis_bgsave_init_failed", stage="capture_redis")
             deadline = time.monotonic() + 120
             while True:
                 after = state(client)
@@ -227,12 +235,12 @@ class Native:
                     with self.local["readonly"](RDB) as inp, target.open("xb") as out:
                         metadata = os.fstat(inp.fileno())
                         if (metadata.st_dev, metadata.st_ino) != after.inode:
-                            raise RuntimeError("Redis snapshot replaced after validation")
+                            raise SafeBackupError("Redis snapshot replaced after validation", code="redis_rdb_replaced", stage="capture_redis")
                         shutil.copyfileobj(inp, out, 1024 * 1024)
                     self.local["check_rdb"](target)
                     return
                 if not after.busy or time.monotonic() >= deadline:
-                    raise RuntimeError("Redis did not publish a fresh RDB")
+                    raise SafeBackupError("Redis did not publish a fresh RDB", code="redis_rdb_not_fresh", stage="capture_redis")
                 time.sleep(0.25)
 
     def encrypt_and_verify(self, mysql, storage, redis):
@@ -267,7 +275,7 @@ def wait_for_writer_health(active):
 
     # Type=simple can be active before the HTTP socket exists. Treat this as
     # recovery-in-progress; never rotate or report success before readiness.
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + WRITER_HEALTH_TIMEOUT
     while True:
         try:
             probe_writer_endpoints(active)
@@ -275,7 +283,11 @@ def wait_for_writer_health(active):
         except (InstallBlocked, OSError):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError("restarted writer health check did not pass") from None
+                raise SafeBackupError(
+                    "restarted writer health check did not pass",
+                    code="writer_health_timeout",
+                    stage="resume_writers",
+                ) from None
             time.sleep(min(1, remaining))
 
 
@@ -287,12 +299,20 @@ def resume_writers():
         active = json.load(stream)
     if (not isinstance(active, list) or any(unit not in UNITS for unit in active)
             or len(set(active)) != len(active)):
-        raise RuntimeError("invalid writer recovery record")
+        raise SafeBackupError(
+            "invalid writer recovery record",
+            code="invalid_writer_recovery_record",
+            stage="resume_writers",
+        )
     if active:
         ordered = [unit for unit in reversed(UNITS) if unit in active]
         systemctl("start", *ordered)
         if any(systemctl("is-active", unit, ok=(0, 3)) != "active" for unit in active):
-            raise RuntimeError("writer restart failed")
+            raise SafeBackupError(
+                "writer restart failed",
+                code="writer_restart_failed",
+                stage="resume_writers",
+            )
         wait_for_writer_health(active)
     record.unlink()
 
@@ -369,12 +389,20 @@ def cli(argv=None):
             refresh_cli("backup")
         return 0
     except SnapshotFailure as error:
-        print(f"Native backup failed: {error}; no successful backup reported.", file=sys.stderr)
+        print(
+            f"Native backup failed: stage={error.stage} error={error.error_type}:{error.safe_code}; no successful backup reported.",
+            file=sys.stderr,
+        )
         return 1
-    except Exception:
+    except Exception as error:
         # Dependencies can include credential material in error strings; only
         # fixed, non-sensitive failure diagnostics are emitted.
-        print(f"Native backup {args.command} failed; no successful backup reported.", file=sys.stderr)
+        stage = getattr(error, "stage", None) or ("resume_writers" if args.command == "recover" else args.command)
+        error_type = getattr(error, "error_type", None) or type(error).__name__
+        print(
+            f"Native backup failed: stage={stage} error={error_type}:{safe_error_code(error)}; no successful backup reported.",
+            file=sys.stderr,
+        )
         return 1
 
 

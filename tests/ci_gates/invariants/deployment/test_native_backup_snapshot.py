@@ -132,10 +132,26 @@ class BackupTests(unittest.TestCase):
     def test_redis_same_second_fresh_inode_only(self):
         before = SaveState(False, True, 123, (1, 15))
         self.assertTrue(fresh_rdb(before, SaveState(False, True, 123, (1, 16)), accepted=True))
+        self.assertTrue(fresh_rdb(SaveState(False, True, 123, None), SaveState(False, True, 123, (1, 16)), accepted=True))
         for after in [before, SaveState(False, False, 124, (1, 16)), SaveState(True, True, 124, (1, 16)),
                       SaveState(False, True, 122, (1, 16))]:
             self.assertFalse(fresh_rdb(before, after, accepted=True))
         self.assertFalse(fresh_rdb(before, SaveState(False, True, 124, (1, 16)), accepted=False))
+
+    def test_snapshot_failure_captures_stage_and_redacts_secrets(self):
+        fake = Fake(self.root)
+
+        def fail_redis(_destination):
+            raise RuntimeError("redis password=SUPER_SECRET_VALUE")
+
+        fake.capture_fresh_redis = fail_redis
+        with self.assertRaises(RuntimeError) as error_info:
+            snapshot(fake, self.root, self.stage, keep=1)
+        failure = error_info.exception
+        self.assertEqual(failure.stage, "capture_redis")
+        self.assertEqual(failure.error_type, "RuntimeError")
+        self.assertEqual(failure.safe_code, "unexpected_error")
+        self.assertNotIn("SUPER_SECRET_VALUE", str(failure))
 
 
 def test_native_acl_is_dedicated_without_data_commands():
