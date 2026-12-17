@@ -78,7 +78,6 @@ def test_every_current_catalog_entry_can_read_and_save_its_editable_content(monk
         if entry.id in {
             'card-candidate-information-3',
             'candidate-willing-received',
-            'staff-leave-completed',
             'complaint-handoff-received',
             'customer-service-ticket-reply',
             'helper-menu-completed',
@@ -93,6 +92,42 @@ def test_every_current_catalog_entry_can_read_and_save_its_editable_content(monk
         saved = client.put(f"/api/v1/line/notification-rules/{entry.id}/message-template", json={"content": view["content"], "expected_revision": view["revision"]})
         assert saved.status_code == 200, (entry.id, saved.text)
         assert saved.json()["data"]["content"] == view["content"]
+
+
+def test_retired_flow_messages_return_404_and_liff_chat_messages_can_be_edited(monkeypatch):
+    from subsystems.line.liff_chat_messages import LIFF_CHAT_MESSAGE_DEFAULTS
+
+    client, _ = _copy_client(monkeypatch)
+    for retired_id in (
+        "service-registration",
+        "service-registration-unavailable",
+        "identity-customer-link",
+        "identity-staff-link",
+        "staff-leave-completed",
+    ):
+        assert client.get(f"/api/v1/line/notification-rules/{retired_id}/message-template").status_code == 404
+        assert client.put(
+            f"/api/v1/line/notification-rules/{retired_id}/message-template",
+            json={"content": "不得編輯", "expected_revision": 1},
+        ).status_code == 404
+
+    for key, default_text in LIFF_CHAT_MESSAGE_DEFAULTS.items():
+        get_resp = client.get(f"/api/v1/line/notification-rules/{key}/message-template")
+        assert get_resp.status_code == 200, (key, get_resp.text)
+        view = get_resp.json()["data"]
+        assert view["content"] == default_text
+        if key in {"liff-registration-submitted-citizen", "liff-registration-submitted-non-citizen"}:
+            updated = view["content"] + " #{registration_id}"
+        elif key == "liff-binding-completed-customer":
+            updated = view["content"] + "（{case_no}）"
+        else:
+            updated = view["content"] + "（已更新）"
+        put_resp = client.put(
+            f"/api/v1/line/notification-rules/{key}/message-template",
+            json={"content": updated, "expected_revision": view["revision"]},
+        )
+        assert put_resp.status_code == 200, (key, put_resp.text)
+        assert put_resp.json()["data"]["content"] == updated
 
 
 def test_retired_completion_push_with_custom_template_is_hidden_and_cannot_be_edited(monkeypatch):

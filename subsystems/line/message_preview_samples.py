@@ -33,6 +33,7 @@ def group_operator_reply_sample_values(key):
 
 VALUES = {
     **asdict(CASE), "name": CASE.client_name, "planned_start_date": CASE.start_date,
+    "registration_id": "1001",
     "client_email": "customer@example.test",
     "staff_name": STAFF.name, "caregiver_name": STAFF.name, "service_date": "2026-11-03",
     "item_name": "健康檢查", "expiry_date": "2026-12-31",
@@ -57,7 +58,7 @@ LABELS = {
     "second_payment_amount": "第二期款金額", "second_payment_status": "第二期款狀態", "second_payment_due_date": "第二期款期限",
     "leave_start_date": "請假開始日", "leave_end_date": "請假結束日", "week_number": "週數", "serial_number": "序號",
     "week_start_date": "每週開始日", "week_end_date": "每週結束日", "service_hours_per_day": "每日服務時數",
-    "weekly_work_days": "每週工作日數", "weekly_hours": "每週工時", "employer_name": "雇主姓名",
+    "weekly_work_days": "每週工作日數", "weekly_hours": "每週工時", "employer_name": "雇主姓名", "registration_id": "申請編號",
     "content": "預覽文案", "description": "通知說明", "staff_web_profile": "月嫂個人網頁連結",
 }
 INFO_1 = ("case_no", "start_date", "end_date", "city", "service_type")
@@ -264,15 +265,19 @@ def current_message_sample(key):
         return value
     def case(): return field("案件編號", "case_no", CASE.case_no)
     def text(value): return {"type": "text", "text": value}
-    if key in {"registration-approved-citizen", "registration-approved-non-citizen"}:
+    from subsystems.line.liff_chat_messages import LIFF_CHAT_MESSAGE_DEFAULTS
+    if key in LIFF_CHAT_MESSAGE_DEFAULTS:
+        if key in {"liff-registration-submitted-citizen", "liff-registration-submitted-non-citizen"}:
+            field("申請編號", "registration_id", VALUES["registration_id"])
+        elif key == "liff-binding-completed-customer":
+            case()
+        field("發送方式", "delivery", "LIFF 送出至 1:1 聊天室（0 Push 額度）")
+        payload = text(LIFF_CHAT_MESSAGE_DEFAULTS[key])
+    elif key in {"registration-approved-citizen", "registration-approved-non-citizen"}:
         from subsystems.case_import.provisional_registration_application import registration_confirmation_text
         name = field("客戶姓名", "name", CASE.client_name)
         case_no = field("公版案件編號", "case_no", "A000000") if key == "registration-approved-non-citizen" else None
         payload = text(registration_confirmation_text(name, approved=True, case_no=case_no))
-    elif key == "staff-leave-completed":
-        from subsystems.scheduling.leave_substitution_linked_request_resolution import LEAVE_COMPLETION_TEXT
-        field("收件人", "recipient", STAFF.name)
-        payload = text(LEAVE_COMPLETION_TEXT)
     elif key.startswith("cancellation-notice-"):
         from subsystems.line.cancellation_notifications import DEFAULT_COPY
         case()
@@ -410,20 +415,11 @@ def current_message_sample(key):
     elif key == "service-progress-unbound":
         from subsystems.line.service_help_application import _unbound_progress_reply
         payload = text(_unbound_progress_reply())
-    elif key in {"service-registration", "service-registration-unavailable"}:
-        from subsystems.line.service_help_application import _registration_reply
-        entry = field("服務登記入口", "registration_url", VALUES["url"]) if key == "service-registration" else None
-        payload = text(_registration_reply(entry))
-    elif key in {"identity-customer-link", "identity-staff-link", "identity-admin-link"}:
+    elif key == "identity-admin-link":
         from domains.line.identity_flow import LineIdentityFlowPurpose
         from subsystems.line.webhook_identity_handlers import _identity_link_message
-        purpose = {
-            "identity-customer-link": LineIdentityFlowPurpose.CUSTOMER_BINDING,
-            "identity-staff-link": LineIdentityFlowPurpose.STAFF_VERIFICATION,
-            "identity-admin-link": LineIdentityFlowPurpose.ADMIN_BINDING,
-        }[key]
         entry = field("身分入口", "identity_url", VALUES["bind_url"])
-        payload = text(_identity_link_message(purpose, entry))
+        payload = text(_identity_link_message(LineIdentityFlowPurpose.ADMIN_BINDING, entry))
     elif key == "runtime-system-health":
         from datetime import datetime, timezone
         from subsystems.line.runtime_alert_application import _message

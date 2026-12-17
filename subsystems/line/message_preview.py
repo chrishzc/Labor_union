@@ -14,10 +14,12 @@ from domains.line.configuration import LineConfigurationKind
 from shared_kernel.identities import ActorContext
 from subsystems.line.capabilities import LineCapability, require_line_capability
 from subsystems.line.message_configuration import render_message_template
+from subsystems.line.liff_chat_messages import LIFF_CHAT_MESSAGE_SPECS
 from subsystems.line.message_copy_catalog import (
     INACTIVE_CANDIDATE_COPY_TEMPLATE_IDS, RETIRED_PAYMENT_RECEIPT_TEMPLATE_IDS,
     RETIRED_SERVICE_COMPLETION_PUSH_TEMPLATE_ID, RETIRED_CUSTOMER_SERVICE_TEMPLATE_IDS,
     RETIRED_SIGNING_REMINDER_TEMPLATE_IDS, RETIRED_START_DAY_REPORT_TEMPLATE_IDS,
+    RETIRED_FLOW_COPY_TEMPLATE_IDS,
     default_copy_templates, effective_copy_definition, render_copy_payload,
 )
 from subsystems.line.order_group_application import GROUP_OPERATOR_REPLY_COPY, render_group_operator_reply_copy
@@ -174,9 +176,9 @@ _IDENTITY_TEMPLATES = (
     "staff_verification_rejected",
 )
 _CURRENT_FLOW_PREVIEWS = (
+    *((key, title, "text") for key, title, _, _ in LIFF_CHAT_MESSAGE_SPECS),
     ("registration-approved-citizen", "市民需求申請核准通知", "text"),
     ("registration-approved-non-citizen", "非市民需求申請核准通知", "text"),
-    ("staff-leave-completed", "月嫂請假完成正式排班通知", "text"),
     ("staff-web-expiry-reminder", "月嫂個人網頁項目到期提醒", "text"),
     ("payment-overdue-deposit", "訂金逾期提醒卡", "flex"),
     ("payment-overdue-first", "第一期款逾期提醒卡", "flex"),
@@ -221,10 +223,6 @@ _CURRENT_FLOW_PREVIEWS = (
     ("matching-customer-response", "正式媒合－客戶選擇受理回覆", "text"),
     ("service-progress", "服務進度查詢結果", "text"),
     ("service-progress-unbound", "服務進度－未綁定提示", "text"),
-    ("service-registration", "服務登記入口訊息", "text"),
-    ("service-registration-unavailable", "服務登記入口尚未設定", "text"),
-    ("identity-customer-link", "客戶身分綁定入口", "text"),
-    ("identity-staff-link", "月嫂身分資料填寫入口", "text"),
     ("identity-admin-link", "工會帳號綁定入口", "text"),
 )
 _CURRENT_FLOW_IDS = {row[0] for row in _CURRENT_FLOW_PREVIEWS}
@@ -277,6 +275,7 @@ class LineMessagePreviewApplication:
             and r["template_id"] not in RETIRED_SIGNING_REMINDER_TEMPLATE_IDS
             and r["template_id"] not in RETIRED_PAYMENT_RECEIPT_TEMPLATE_IDS
             and r["template_id"] not in RETIRED_START_DAY_REPORT_TEMPLATE_IDS
+            and r["template_id"] not in RETIRED_FLOW_COPY_TEMPLATE_IDS
             and r["template_id"] != RETIRED_SERVICE_COMPLETION_PUSH_TEMPLATE_ID
             and r.get("event_code") != RETIRED_SERVICE_COMPLETION_PUSH_EVENT_CODE
             and (include_unlisted or r["template_id"] not in _UNLISTED_RULE_TEMPLATES)
@@ -453,6 +452,7 @@ class LineMessagePreviewApplication:
             if sample:
                 from subsystems.line.message_preview_samples import VALUES, CASE, STAFF
                 copy_values = {**VALUES, "staff_name": STAFF.name, "identity_url": VALUES["bind_url"], "registration_url": VALUES["url"],
+                    "registration_id": VALUES["registration_id"],
                     "recipient_count": 2, "amount_ntd": "6,000", "due_date": "2026-11-01", "service_dates": "2026-11-02、2026-11-04、2026-11-06", "service_period": "服務日期：2026-11-02、2026-11-04、2026-11-06",
                     "assignments": STAFF.name + "：2026-11-02、2026-11-04、2026-11-06", "status": "訂單成立", "start_date": CASE.start_date, "end_date": CASE.end_date,
                     "heading": "系統異常通知", "check_name": "LINE Worker（公版）", "message": "公版心跳逾期情境", "occurred_at": "2026-11-01 01:00:00",
