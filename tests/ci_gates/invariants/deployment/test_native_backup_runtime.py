@@ -83,13 +83,14 @@ def test_capture_restores_only_previously_active_managed_writers(tmp_path, monke
         assert statements[-1] == "close"
 
 
-@pytest.mark.parametrize("becomes_healthy", [True, False])
-def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_path, becomes_healthy):
+@pytest.mark.parametrize("ready_at_seconds", [1, 45, None])
+def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_path, ready_at_seconds):
     import json
 
     entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
     import install
 
+    assert entry["WRITER_HEALTH_TIMEOUT"] == 120
     recovery = entry["resume_writers"]
     runtime = recovery.__globals__
     active = ["union-app.service"]
@@ -102,7 +103,7 @@ def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_pat
         assert units == active
         assert record.exists()
         calls.append(now[0])
-        if not becomes_healthy or len(calls) == 1:
+        if ready_at_seconds is None or now[0] < ready_at_seconds:
             raise install.InstallBlocked("synthetic HTTP listener not ready")
 
     monkeypatch.setitem(runtime, "WORK", tmp_path)
@@ -110,14 +111,16 @@ def test_backup_writer_recovery_is_bounded_by_actual_health(monkeypatch, tmp_pat
     monkeypatch.setitem(runtime, "time", SimpleNamespace(monotonic=lambda: now[0],
                          sleep=lambda second: now.__setitem__(0, now[0] + second)))
     monkeypatch.setattr(install, "probe_writer_endpoints", probe)
-    if becomes_healthy:
+    if ready_at_seconds is not None:
         recovery()
-        assert calls == [0, 1]
+        assert calls[-1] == ready_at_seconds
         assert not record.exists()
     else:
-        with pytest.raises(RuntimeError, match="health check did not pass"):
+        with pytest.raises(RuntimeError, match="health check did not pass") as error_info:
             recovery()
-        assert calls[-1] == 30
+        assert error_info.value.safe_code == "writer_health_timeout"
+        assert error_info.value.stage == "resume_writers"
+        assert calls[-1] == 120
         assert record.exists()
 
 
@@ -240,3 +243,99 @@ def test_timer_on_does_not_enable_incomplete_configuration(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "fixture-secret-never-print" not in captured.err
     assert "Backup timer not enabled" in captured.err
+
+
+def test_capture_and_recover_emit_safe_stage_and_error_codes_without_secrets(monkeypatch, tmp_path, capsys):
+    from contextlib import nullcontext
+    import os
+    import sys
+
+    from deploy.linux.backup_snapshot import SafeBackupError, SnapshotFailure
+
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    cli = entry["cli"]
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "umask", lambda _: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "native_ops",
+        SimpleNamespace(reserved_operation=lambda: None, refresh_cli=lambda *_: None),
+    )
+    monkeypatch.setitem(cli.__globals__, "lock_file", lambda *_, **__: nullcontext())
+    monkeypatch.setitem(cli.__globals__, "Native", lambda: SimpleNamespace())
+    monkeypatch.setitem(cli.__globals__, "retention", lambda _: 14)
+
+    def fail_capture(*_args, **_kwargs):
+        raise SnapshotFailure(
+            "quiesce/capture",
+            stage="capture_redis",
+            error_type="SafeBackupError",
+            safe_code="redis_rdb_not_fresh",
+        )
+
+    monkeypatch.setitem(cli.__globals__, "snapshot", fail_capture)
+    assert cli(["capture"]) == 1
+    capture_err = capsys.readouterr().err.strip()
+    assert capture_err == "Native backup failed: stage=capture_redis error=SafeBackupError:redis_rdb_not_fresh; no successful backup reported."
+
+    def fail_recover():
+        raise SafeBackupError("db_password=SECRET_TOKEN", code="writer_health_timeout", stage="resume_writers")
+
+    monkeypatch.setitem(cli.__globals__, "resume_writers", fail_recover)
+    assert cli(["recover"]) == 1
+    recover_err = capsys.readouterr().err.strip()
+    assert "SECRET_TOKEN" not in recover_err
+    assert recover_err == "Native backup failed: stage=resume_writers error=SafeBackupError:writer_health_timeout; no successful backup reported."
+
+
+def test_capture_fresh_redis_succeeds_when_dump_rdb_initially_absent(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+
+    entry = runpy.run_path(str(LINUX / "bin/union-backup-snapshot"))
+    runtime = entry["Native"].capture_fresh_redis.__globals__
+    rdb_path = tmp_path / "dump.rdb"
+    appendonly_dir = tmp_path / "appendonlydir"
+    appendonly_dir.mkdir()
+    monkeypatch.setitem(runtime, "RDB", rdb_path)
+
+    poll = [0]
+    checked = []
+
+    class FakeRedis:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def info(self, _section):
+            busy = poll[0] == 1
+            if poll[0] == 2 and not rdb_path.exists():
+                rdb_path.write_bytes(b"REDIS0011fresh-aof-rdb")
+            return {"rdb_bgsave_in_progress": busy, "rdb_last_bgsave_status": "ok"}
+
+        def lastsave(self):
+            return datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)
+
+        def bgsave(self):
+            poll[0] = 1
+            return True
+
+    def fake_sleep(_seconds):
+        poll[0] = 2
+
+    @contextmanager
+    def fake_readonly(path):
+        with path.open("rb") as handle:
+            yield handle
+
+    monkeypatch.setitem(runtime, "time", SimpleNamespace(monotonic=lambda: float(poll[0]), sleep=fake_sleep))
+    port = SimpleNamespace(
+        redis=lambda: FakeRedis(),
+        local={"readonly": fake_readonly, "check_rdb": lambda target: checked.append(target.read_bytes())},
+    )
+    target = tmp_path / "captured.rdb"
+    entry["Native"].capture_fresh_redis(port, target)
+    assert target.read_bytes() == b"REDIS0011fresh-aof-rdb"
+    assert checked == [b"REDIS0011fresh-aof-rdb"]

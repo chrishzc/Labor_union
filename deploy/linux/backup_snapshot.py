@@ -13,10 +13,54 @@ from typing import Protocol
 
 ARCHIVE_NAME = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup\Z")
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}\Z")
+SAFE_CODE = re.compile(r"[a-z0-9_]{1,64}\Z")
+SAFE_STAGE = re.compile(r"[a-z0-9_/-]{1,64}\Z")
+
+
+class SafeBackupError(RuntimeError):
+    """Error carrying only non-sensitive stage and safe code metadata."""
+
+    def __init__(self, message: str, *, code: str, stage: str | None = None) -> None:
+        super().__init__(message)
+        self.safe_code = code if SAFE_CODE.fullmatch(code) else "internal_error"
+        self.stage = stage if (stage is not None and SAFE_STAGE.fullmatch(stage)) else None
+
+
+def safe_error_code(error: BaseException) -> str:
+    """Return a bounded, credential-free code describing an exception."""
+    explicit = getattr(error, "safe_code", None)
+    if isinstance(explicit, str) and SAFE_CODE.fullmatch(explicit):
+        return explicit
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, BlockingIOError):
+        return "lock_busy"
+    if isinstance(error, FileNotFoundError):
+        return "not_found"
+    if isinstance(error, PermissionError):
+        return "permission_denied"
+    if isinstance(error, OSError) and isinstance(error.errno, int):
+        return f"errno_{error.errno}"
+    return "unexpected_error"
 
 
 class SnapshotFailure(RuntimeError):
     """Redacted phase-only diagnostics from the capture pipeline."""
+
+    def __init__(
+        self,
+        phase: str,
+        *,
+        stage: str | None = None,
+        error_type: str = "RuntimeError",
+        safe_code: str = "unexpected_error",
+    ) -> None:
+        super().__init__(f"snapshot failed during {phase}")
+        self.phase = phase
+        normalized_stage = stage or phase
+        self.stage = normalized_stage if SAFE_STAGE.fullmatch(normalized_stage) else "unknown"
+        self.error_type = error_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", error_type) else "Error"
+        self.safe_code = safe_code if SAFE_CODE.fullmatch(safe_code) else "unexpected_error"
 
 
 class Ports(Protocol):
@@ -123,32 +167,48 @@ def snapshot(ports: Ports, root: Path, stage_root: Path, *, keep: int = 14) -> P
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         phase = "configuration"
+        stage = "configuration"
         try:
             upload = ports.validate_configuration()
             phase = "quiesce/capture"
+            stage = "quiesce_writers"
             with tempfile.TemporaryDirectory(prefix="capture-", dir=stage_root) as tmp:
-                stage = Path(tmp)
-                sql = stage / "sql"
+                capture_dir = Path(tmp)
+                sql = capture_dir / "sql"
                 sql.mkdir(mode=0o700)
-                storage, redis = stage / "storage", stage / "dump.rdb"
+                storage, redis = capture_dir / "storage", capture_dir / "dump.rdb"
                 with ports.quiesce_writers():
+                    stage = "capture_mysql"
                     mysql = ports.capture_canonical_mysql(sql)
+                    stage = "validate_mysql"
                     ports.validate_canonical_mysql(mysql)
+                    stage = "capture_storage"
                     ports.capture_storage(storage)
+                    stage = "capture_redis"
                     ports.capture_fresh_redis(redis)
+                    stage = "resume_writers"
                 phase = "encryption"
+                stage = "encryption"
                 archive = ports.encrypt_and_verify(mysql, storage, redis)
                 if (archive.parent != root or not ARCHIVE_NAME.fullmatch(archive.name)
                         or not stat.S_ISREG(archive.lstat().st_mode)):
-                    raise RuntimeError("unexpected archive")
+                    raise SafeBackupError("unexpected archive", code="unexpected_archive", stage="encryption")
                 if upload:
                     phase = "remote verification"
+                    stage = "remote_verification"
                     publish_receipt(root / "receipts", archive, ports.upload_verified(archive))
                 phase = "local retention"
+                stage = "local_retention"
                 rotate(root, archive, keep)
                 return archive
-        except Exception:
+        except Exception as exc:
             # Never emit dependency output that may contain credentials.
-            raise SnapshotFailure(f"snapshot failed during {phase}") from None
+            error_stage = getattr(exc, "stage", None) or stage
+            raise SnapshotFailure(
+                phase,
+                stage=error_stage,
+                error_type=type(exc).__name__,
+                safe_code=safe_error_code(exc),
+            ) from None
     finally:
         os.close(descriptor)
