@@ -425,10 +425,24 @@ class Ops:
         if op.get("status") == "running" and op.get("boot_id") != boot_id():
             op |= {"status": "failed", "finished_at": utcnow(), "error": "update_worker_interrupted"}
             self.save_state(".operation.json", op)
+        operation = {k: v for k, v in op.items() if k != "boot_id"} or None
+        if (operation is not None and operation.get("status") in {"failed", "rolled_back"}
+                and isinstance(current, str) and isinstance(operation.get("target_version"), str)):
+            parse_version = module.get("parse_version")
+            if callable(parse_version):
+                update_error = module.get("UpdateError")
+                version_errors = ((ValueError, TypeError, update_error)
+                                  if isinstance(update_error, type) and issubclass(update_error, Exception)
+                                  else (ValueError, TypeError))
+                try:
+                    if parse_version(current) >= parse_version(operation["target_version"]):
+                        operation = None
+                except version_errors:
+                    pass
         return result | {"current": current, "previous": self.active(module, "previous"),
                 "enabled": enabled, "time": hour, "timezone": "Asia/Taipei", "version": version,
                 "last_check": last, "check_fresh": 0 <= fresh <= 1800 and last is not None,
-                "operation": {k: v for k, v in op.items() if k != "boot_id"} or None}
+                "operation": operation}
 
     def check_update(self):
         raw, module, status = self.updater_settings()
@@ -501,6 +515,8 @@ class Ops:
                 outcome, error = "rolled_back", "candidate_health_failed"
             elif result.returncode == 5:
                 error = "stale_version"
+            elif result.returncode == 6 and current == op["expected_current_version"]:
+                error = "schema_gate_failed"
         except (OSError, subprocess.SubprocessError):
             error = "update_worker_interrupted"
         finally:

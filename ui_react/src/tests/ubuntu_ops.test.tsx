@@ -107,4 +107,34 @@ describe('Ubuntu 維運', () => {
     expect(updateResult({ ...updater, operation: { operation_id: 'op', status: 'succeeded', target_version: '1.1.0' } },
       { id: 'op', target: '1.1.0', until: 0 })).toBe('unknown');
   });
+
+  it('schema_gate_failed 於最近更新摘要與即時失敗提示皆顯示資料庫 migration 說明', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
+    const failed = {
+      ...updater,
+      current: '1.0.0',
+      operation: { operation_id: 'op-gate', status: 'failed' as const, target_version: '1.1.0', error: 'schema_gate_failed' },
+    };
+    vi.mocked(api.updater).mockResolvedValueOnce(updater).mockResolvedValueOnce(failed);
+    vi.mocked(api.apply).mockResolvedValue({ operation_id: 'op-gate', target_version: '1.1.0' });
+    await open();
+
+    fireEvent.click(screen.getByRole('button', { name: '手動更新至 1.1.0' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認更新' })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+
+    const expectedHint = '資料庫結構檢查未通過（此版本包含資料庫變更，請先於主機執行資料庫 migration 後再更新）';
+    expect(screen.getByText(`最近更新：1.1.0，失敗（${expectedHint}）。`)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(`更新失敗。目前運作版本：1.0.0。${expectedHint}`);
+  });
+
+  it('rolled_back 狀態於最近更新摘要顯示「已回滾」', async () => {
+    vi.mocked(api.updater).mockResolvedValue({
+      ...updater,
+      operation: { operation_id: 'op-rb', status: 'rolled_back', target_version: '1.1.0', error: 'candidate_health_failed' },
+    });
+    await open();
+    expect(screen.getByText('最近更新：1.1.0，已回滾（新版本啟動健康檢查未通過，已自動回滾）。')).toBeInTheDocument();
+  });
 });
