@@ -23,8 +23,8 @@ def test_prepare_installs_ops_assets_without_systemd(tmp_path, monkeypatch):
     assert (tmp_path / "var/lib/union/runtime/secrets").stat().st_mode & 0o777 == 0o700
     union_env = (tmp_path / "etc/union/union.env").read_text(encoding="utf-8")
     assert "LINE_CONFIG_ROOT=/var/lib/union/runtime/line-config" in union_env
-    assert "LINE_AI_QA_CATALOG_PATH=/var/lib/union/runtime/line-ai/AI客服QA題庫.jsonl" in union_env
-    assert "LINE_NAVIGATION_ALIASES_PATH=/var/lib/union/runtime/line-ai/AI客服引導動作別名.json" in union_env
+    assert "LINE_AI_QA_CATALOG_PATH=/var/lib/union/runtime/line-ai/ai_qa_catalog.jsonl" in union_env
+    assert "LINE_NAVIGATION_ALIASES_PATH=/var/lib/union/runtime/line-ai/navigation_aliases.json" in union_env
     assert "GEMINI_API_KEY_FILE=/var/lib/union/runtime/secrets/gemini_api_key" in union_env
     for _, (path, mode) in install.OPS_ASSETS.items():
         assert (tmp_path / path).stat().st_mode & 0o777 == mode

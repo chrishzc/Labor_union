@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -177,12 +178,14 @@ def test_ubuntu_install_prepare_writes_writable_runtime_env_and_dirs(
 
     expected_env = {
         "LINE_CONFIG_ROOT": "/var/lib/union/runtime/line-config",
-        "LINE_AI_QA_CATALOG_PATH": "/var/lib/union/runtime/line-ai/AI客服QA題庫.jsonl",
-        "LINE_NAVIGATION_ALIASES_PATH": "/var/lib/union/runtime/line-ai/AI客服引導動作別名.json",
+        "LINE_AI_QA_CATALOG_PATH": "/var/lib/union/runtime/line-ai/ai_qa_catalog.jsonl",
+        "LINE_NAVIGATION_ALIASES_PATH": "/var/lib/union/runtime/line-ai/navigation_aliases.json",
         "GEMINI_API_KEY_FILE": "/var/lib/union/runtime/secrets/gemini_api_key",
     }
+    value_pattern = re.compile(r"[A-Za-z0-9_.:/?=%@,+~-]*")
     for value in expected_env.values():
         assert value.startswith("/var/lib/union/")
+        assert value_pattern.fullmatch(value), f"unsafe union.env value: {value}"
 
     # Cross-platform AST check verifying union.env keys, dir modes, and chown targets in install.py
     string_literals = {

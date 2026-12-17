@@ -42,6 +42,7 @@ from subsystems.line.media_archive import (
     store_generated_rich_menu_image,
 )
 from subsystems.line.rich_menu_backup import (
+    DEFAULT_IDS_BACKUP_PATH,
     resolve_readable_rich_menu_id_backup_path,
     write_rich_menu_id_backup,
 )
@@ -650,8 +651,13 @@ def get_current_rich_menu_id(audience_role: str) -> str:
 
 def import_legacy_rich_menu_ids() -> int:
     """Register existing JSON IDs once without republishing or contacting LINE."""
+    source_path = (
+        LEGACY_IDS_PATH
+        if LEGACY_IDS_PATH != DEFAULT_IDS_BACKUP_PATH
+        else resolve_readable_rich_menu_id_backup_path()
+    )
     try:
-        legacy = json.loads(resolve_readable_rich_menu_id_backup_path().read_text(encoding="utf-8"))
+        legacy = json.loads(source_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
     config, revision = _current_menu_configuration()
