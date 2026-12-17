@@ -342,12 +342,6 @@ def _unbound_progress_reply() -> str:
     return "目前尚未找到您綁定的服務資料。請從訪客圖文選單點選「預約與登記」。"
 
 
-def _registration_reply(registration_url):
-    if registration_url is None:
-        return "服務登記入口尚未完成設定，請聯絡工會人員協助。"
-    return f"請開啟以下服務登記頁面：\n\n{registration_url}"
-
-
 def _fixed_service_quick_actions():
     return [
         {"type": "action", "action": {"type": "message", "label": label, "text": text}}

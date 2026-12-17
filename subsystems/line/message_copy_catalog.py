@@ -5,6 +5,10 @@ Description: 定義 LINE 可編修文案預設目錄與純樣板渲染，不讀�
 from copy import deepcopy
 import json
 
+from subsystems.line.liff_chat_messages import (
+    LIFF_CHAT_MESSAGE_DEFAULTS,
+    LIFF_CHAT_MESSAGE_OPTIONAL_VARIABLES,
+)
 from subsystems.line.message_copy import (
     IDENTITY_PENDING,
     IDENTITY_SUCCESS_DEFAULTS, IDENTITY_SUCCESS_TEMPLATES, copy_fields, copy_template_id,
@@ -28,6 +32,15 @@ RETIRED_START_DAY_REPORT_TEMPLATE_IDS = frozenset({
     copy_template_id('service-start-normal-received'),
     copy_template_id('service-start-help-received'),
 })
+RETIRED_FLOW_COPY_TEMPLATE_IDS = frozenset(
+    copy_template_id(key) for key in (
+        "service-registration",
+        "service-registration-unavailable",
+        "identity-customer-link",
+        "identity-staff-link",
+        "staff-leave-completed",
+    )
+)
 RETIRED_SERVICE_COMPLETION_PUSH_TEMPLATE_ID = "LINE-SERVICE-COMPLETION-TEXT-V1"
 
 
@@ -53,7 +66,6 @@ RETIRED_CUSTOMER_SERVICE_TEMPLATE_IDS = frozenset(
 def _text_defaults():
     from domains.line.identity_flow import LineIdentityFlowPurpose
     from domains.scheduling.matching_communication import CustomerMatchingDecision
-    from subsystems.line import service_help_application as help
     from subsystems.line.service_day_log_reminders import reminder_text as log_reminder
     from subsystems.line.service_start_day import GREETING_COPY, PAYMENT_COPY
     from subsystems.line.webhook_identity_handlers import _identity_link_message
@@ -64,6 +76,7 @@ def _text_defaults():
     from subsystems.case_import.provisional_registration_application import registration_confirmation_text
     result = {
         **{key: value for key, value in HELPER_TEXT_DEFAULTS.items() if key not in _RETIRED_CUSTOMER_SERVICE_COPY_KEYS},
+        **LIFF_CHAT_MESSAGE_DEFAULTS,
         "registration-approved-citizen": registration_confirmation_text("{name}", approved=True),
         "registration-approved-non-citizen": registration_confirmation_text(
             "{name}", approved=True, case_no="{case_no}"
@@ -77,10 +90,6 @@ def _text_defaults():
         STAFF_WEB_EXPIRY: STAFF_WEB_EXPIRY_COPY,
         "service-start-result": "服務日期安排\n案件：{case_no}\n{assignments}",
         "service-progress": "最新案件：{case_no}\n目前狀態：{status}\n服務期間：{start_date} 至 {end_date}",
-        "service-registration": help._registration_reply("{registration_url}"),
-        "service-registration-unavailable": help._registration_reply(None),
-        "identity-customer-link": _identity_link_message(LineIdentityFlowPurpose.CUSTOMER_BINDING, "{identity_url}"),
-        "identity-staff-link": _identity_link_message(LineIdentityFlowPurpose.STAFF_VERIFICATION, "{identity_url}"),
         "identity-admin-link": _identity_link_message(LineIdentityFlowPurpose.ADMIN_BINDING, "{identity_url}"),
         **{f"cancellation-notice-{kind}": copy for kind, copy in CANCELLATION_NOTICE_COPY.items()},
     }
@@ -159,7 +168,12 @@ def default_copy_templates():
     fixed_text = {ASSISTANCE_ACK, GROUP_ASSISTANCE_DIRECTIONS, MATCHING_ASSISTANCE_DIRECTIONS, OVERDUE_DUE_DATE_TEXT}
     result = {}
     for key, content in _text_defaults().items():
-        result[key] = _template(copy_template_id(key), key, content)
+        template = _template(copy_template_id(key), key, content)
+        existing_vars = {v["name"] for v in template["variables"]}
+        for var_name in LIFF_CHAT_MESSAGE_OPTIONAL_VARIABLES.get(key, ()):
+            if var_name not in existing_vars:
+                template["variables"].append({"name": var_name, "required": False})
+        result[key] = template
     # The archived progress reply can contain a direct identity link.
     result["service-progress-unbound"] = _template(
         copy_template_id("service-progress-unbound-menu"), "service-progress-unbound", _unbound_progress_reply(),
@@ -245,7 +259,21 @@ def effective_copy_definition(definition):
     first_reminder = defaults_by_key['payment-first-reminder']
     survey = defaults_by_key['helper-satisfaction-survey']
     specs = {t["id"]: t for t in defaults_by_key.values() if t.get("copy_fields")}
+    liff_optional_by_id = {
+        defaults_by_key[key]["id"]: defaults_by_key[key]["variables"]
+        for key in LIFF_CHAT_MESSAGE_OPTIONAL_VARIABLES
+        if key in defaults_by_key
+    }
     for template in result.get("templates", []):
+        if template.get("id") in liff_optional_by_id:
+            declared = {
+                item.get("name"): item
+                for item in template.get("variables", [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
+            for item in liff_optional_by_id[template["id"]]:
+                declared.setdefault(item["name"], deepcopy(item))
+            template["variables"] = list(declared.values())
         if template["id"] == survey["id"] and isinstance(template["content"], str):
             content = template["content"]
             template["content"] = survey["content"] if content == SATISFACTION_SURVEY_INTRO else content.replace(

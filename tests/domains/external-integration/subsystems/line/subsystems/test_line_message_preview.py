@@ -321,7 +321,14 @@ def test_catalog_includes_formal_sources_without_retired_or_unowned_test_templat
     ids = {entry.id for entry in catalog}
     assert {"card-customer-confirmation", "card-candidate-information-package",
             "card-candidate-information-1", "card-candidate-information-2", "card-candidate-information-3",
-            "service-menu", "identity-customer-link", "identity-staff-link", "identity-admin-link"} <= ids
+            "service-menu", "identity-admin-link",
+            "liff-registration-submitted-citizen", "liff-registration-submitted-non-citizen",
+            "liff-binding-completed-customer", "liff-binding-completed-staff",
+            "liff-staff-application-submitted", "liff-binding-completed-admin"} <= ids
+    assert ids.isdisjoint({
+        "service-registration", "service-registration-unavailable",
+        "identity-customer-link", "identity-staff-link", "staff-leave-completed",
+    })
     assert ids.isdisjoint({
         "registration-approved-citizen", "registration-approved-non-citizen", "identity-pending",
         "identity-bound-customer", "identity-bound-staff", "identity-bound-admin",
@@ -446,12 +453,42 @@ def test_bootstrap_copy_matches_current_registration_binding_and_welcome_retirem
     templates = {t["id"]: t for t in read_raw_config("message_templates")["templates"]}
     catalog_ids = {item.id for item in app().catalog(actor())}
     assert "welcome" not in catalog_ids
-    assert "identity-customer-link" in catalog_ids
-    with pytest.raises(MessagePreviewNotFound):
-        app().render("welcome", None, None, None, actor(), sample=True)
-    customer_link = app().render("identity-customer-link", None, None, None, actor(), sample=True)
-    assert customer_link.status == "ready"
-    assert "歡迎加入" not in customer_link.text
+    assert "identity-customer-link" not in catalog_ids
+    assert "identity-admin-link" in catalog_ids
+    assert "liff-registration-submitted-citizen" in catalog_ids
+    for retired_id in (
+        "welcome",
+        "service-registration",
+        "service-registration-unavailable",
+        "identity-customer-link",
+        "identity-staff-link",
+        "staff-leave-completed",
+    ):
+        with pytest.raises(MessagePreviewNotFound):
+            app().render(retired_id, None, None, None, actor(), sample=True)
+    admin_link = app().render("identity-admin-link", None, None, None, actor(), sample=True)
+    assert admin_link.status == "ready"
+    assert "歡迎加入" not in admin_link.text
+    liff_customer = app().render(
+        "liff-binding-completed-customer",
+        "已完成綁定 {case_no}",
+        None,
+        None,
+        actor(),
+        sample=True,
+    )
+    assert liff_customer.status == "ready"
+    assert liff_customer.text == "已完成綁定 DEMO-CASE-001"
+    liff_citizen = app().render(
+        "liff-registration-submitted-citizen",
+        "已完成登記 {registration_id}",
+        None,
+        None,
+        actor(),
+        sample=True,
+    )
+    assert liff_citizen.status == "ready"
+    assert liff_citizen.text == "已完成登記 1001"
     assert templates["register_success"]["content"] == "申請已送出，待工會核准。"
     assert templates["bind_success_new_order"]["content"] == "綁定成功，專屬選單將稍後更新。"
     assert "status_code" not in templates["staff_switch_fail"]["content"]
@@ -621,10 +658,14 @@ def test_signing_reminder_preview_is_retired_and_other_messages_remain_available
         assert any(fact.label==recipient for fact in result.facts)
 
 
-_READ_ONLY_FLOW_MESSAGES = {
-    "staff-leave-completed": "您的請假申請已完成正式排班處理。",
-}
+_READ_ONLY_FLOW_MESSAGES = {}
 _EDITABLE_FLOW_MESSAGES = {
+    "liff-registration-submitted-citizen": "已完成市民需求調查填寫。",
+    "liff-registration-submitted-non-citizen": "已完成非市民到宅月子服務申請。",
+    "liff-binding-completed-customer": "已完成客戶 LINE 身分綁定。",
+    "liff-binding-completed-staff": "已完成月嫂 LINE 身分綁定。",
+    "liff-staff-application-submitted": "已送出新月嫂加入申請。",
+    "liff-binding-completed-admin": "已完成工會帳號 LINE 綁定。",
     "registration-approved-citizen": "服務登記與綁定成功",
     "registration-approved-non-citizen": "案件編號：A000000",
     "helper-satisfaction-survey": "市府登記案號：DEMO-CASE-001\nMail 帳號：customer@example.test",

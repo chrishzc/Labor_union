@@ -13,6 +13,7 @@ export const LineIdentityRuntimeConfigSchema = z.strictObject({
   staff_schedule_liff_id: z.string().trim().min(1).nullish(),
   staff_entry_liff_id: z.string().trim().min(1).nullish(),
   staff_application_liff_id: z.string().trim().min(1).nullish(),
+  liff_chat_messages: z.record(z.string(), z.string()).optional(),
 });
 
 const LineIdentityRuntimeConfigEnvelopeSchema = z.strictObject({

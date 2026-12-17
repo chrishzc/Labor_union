@@ -34,6 +34,7 @@ from subsystems.line.navigation_catalog import (
     route_aliases,
 )
 from subsystems.line.message_copy_catalog import configured_payload
+from subsystems.line.liff_chat_messages import is_liff_chat_message_text
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.case_information_query import load_case_information_card
 from subsystems.line.service_help_application import RETIRED_AI_GUIDANCE_TEXT
@@ -138,6 +139,8 @@ class LineWebhookIdentityHandlers:
         text = _message_text(inbox)
         if text is None or text.strip() in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
             return
+        if is_liff_chat_message_text(unit_of_work, text):
+            return
         purpose = _identity_purpose_for_text(text)
         if purpose is None:
             normalized = text.strip()
@@ -173,6 +176,9 @@ class LineWebhookIdentityHandlers:
         stripped = text.strip()
         if stripped in RETIRED_FEEDBACK_RESOLVED_COMMANDS:
             return False
+        if is_liff_chat_message_text(unit_of_work, text):
+            unit_of_work.platform_users.apply_friend_event(_friend_event(inbox, line_user_id, LineFriendEventType.ACTIVITY))
+            return True
         unresolved_aliases = set(route_aliases("feedback_unresolved")) or _FEEDBACK_UNRESOLVED_TEXTS
         if stripped in unresolved_aliases:
             self._handle_feedback_unresolved(inbox, unit_of_work, line_user_id)
@@ -597,8 +603,6 @@ def _identity_link_message(purpose, url, unit_of_work=None):
         LineIdentityFlowPurpose.ADMIN_BINDING: "請開啟以下頁面登入並綁定工會後台帳號：",
     }
     keys = {
-        LineIdentityFlowPurpose.CUSTOMER_BINDING: "identity-customer-link",
-        LineIdentityFlowPurpose.STAFF_VERIFICATION: "identity-staff-link",
         LineIdentityFlowPurpose.ADMIN_BINDING: "identity-admin-link",
     }
     intro = introductions.get(purpose, "請開啟以下頁面完成身分綁定：")

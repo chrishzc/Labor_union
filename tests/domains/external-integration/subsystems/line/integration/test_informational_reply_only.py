@@ -285,51 +285,18 @@ def test_reply_only_failures_never_push_or_automatically_retry(outcome):
     assert unit.delivery_tasks.attempts[0].retry_allowed is False
 
 
-@pytest.mark.parametrize("condition,send", [
-    ("current", True),
-    ("revoked", False),
-    ("rebound", False),
-    ("same-user-new-binding", False),
-    ("wrong-recipient", False),
-    ("pending-review", False),
-    ("wrong-review-role", False),
-    ("missing-review", False),
-    ("bad-source-identity", False),
-])
-def test_customer_binding_approval_only_pushes_to_the_still_current_binding(condition, send):
-    from domains.line.identities import LineReviewRequestId
-    from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
-    from domains.line.review import LineReviewSnapshot, LineReviewStatus, LineReviewType
-    from shared_kernel.identities import ExpectedVersion
+def test_historical_customer_binding_approval_push_is_cancelled_without_sending():
     from subsystems.line.customer_binding_approval_notifications import SOURCE
 
     unit, sender = Unit(), provider()
     unit.delivery_tasks.cancel = Mock()
-    review = LineReviewSnapshot(LineReviewRequestId(41),
-        LineReviewType.ADMIN_BINDING if condition == "wrong-review-role" else LineReviewType.CLIENT_REBIND,
-        LineReviewStatus.PENDING if condition == "pending-review" else LineReviewStatus.APPROVED,
-        ExpectedVersion(1), USER, LineBindingSubjectType.CUSTOMER, "12")
-    binding = SimpleNamespace(
-        status=(LineIdentityBindingStatus.REVOKED if condition == "revoked" else LineIdentityBindingStatus.BOUND),
-        subject_type=LineBindingSubjectType.CUSTOMER, subject_reference="12",
-        line_user_id=LineUserId("U-other") if condition == "rebound" else USER,
-        version=ExpectedVersion(3 if condition == "same-user-new-binding" else 2))
-    unit.reviews = SimpleNamespace(get=lambda key: review if key == review.request_id
-                                   and condition != "missing-review" else None)
-    unit.identities = SimpleNamespace(get_by_subject=lambda *_: binding)
-    target = LineRecipient(LineRecipientType.USER, LineUserId("U-other")) if condition == "wrong-recipient" else request().recipient
-    notice = replace(request(SOURCE, key="customer-binding-approved:41"), recipient=target,
-        source_aggregate_identity="bad" if condition == "bad-source-identity" else "41:2")
+    notice = replace(request(SOURCE, key="customer-binding-approved:41"), source_aggregate_identity="41:2")
     unit.delivery_tasks.enqueue(notice)
 
     assert LineDeliveryWorker(lambda: unit, sender, "synthetic-worker", lambda: NOW).run_once() == 1
     sender.reply.assert_not_called()
-    if send:
-        sender.send.assert_called_once_with(notice)
-        unit.delivery_tasks.cancel.assert_not_called()
-    else:
-        sender.send.assert_not_called()
-        unit.delivery_tasks.cancel.assert_called_once()
+    sender.send.assert_not_called()
+    unit.delivery_tasks.cancel.assert_called_once()
 
 
 @pytest.mark.parametrize("source,key", [

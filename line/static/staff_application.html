@@ -662,6 +662,38 @@
 <script>
 'use strict';
 
+const DEFAULT_LIFF_CHAT_MESSAGES = {
+  'liff-staff-application-submitted': '已送出新月嫂加入申請。',
+};
+let liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES };
+
+function formatLiffChatMessage(key, variables = {}) {
+  const raw = liffChatMessages?.[key];
+  const template = typeof raw === 'string' && raw.trim() ? raw : (DEFAULT_LIFF_CHAT_MESSAGES[key] || '');
+  if (!template) return '';
+  return template.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (_, name) => {
+    const value = variables[name];
+    return value === undefined || value === null ? '' : String(value);
+  }).trim();
+}
+
+async function notifyLiffChat(key, variables = {}) {
+  try {
+    const client = typeof liff !== 'undefined' ? liff : window.liff;
+    if (!client || typeof client.isInClient !== 'function' || !client.isInClient()) return;
+    const context = typeof client.getContext === 'function' ? client.getContext() : null;
+    if (context?.type !== 'utou') return;
+    const scopes = Array.isArray(context?.scope) ? context.scope : [];
+    if (!scopes.includes('chat_message.write')) return;
+    if (typeof client.sendMessages !== 'function') return;
+    const text = formatLiffChatMessage(key, variables);
+    if (!text) return;
+    await client.sendMessages([{ type: 'text', text }]);
+  } catch {
+    // Keep success screen unblocked if chat message delivery fails.
+  }
+}
+
 async function loadIdentity(configKey) {
   const [response, sdk] = await Promise.all([
     fetch('/api/v1/line/identity/runtime-config', { cache: 'no-store' }),
@@ -675,6 +707,9 @@ async function loadIdentity(configKey) {
     }),
   ]);
   const config = response.ok ? (await response.json()).data : null;
+  if (config?.liff_chat_messages && typeof config.liff_chat_messages === 'object') {
+    liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES, ...config.liff_chat_messages };
+  }
   const liffId = config?.[configKey] || config?.liff_id;
   if (!sdk || !liffId) throw new Error('目前無法使用 LINE 登入，請聯絡工會。');
   await sdk.init({ liffId });
@@ -771,7 +806,7 @@ async function requestApplication(action, body) {
   return result;
 }
 
-function updateScreen(result) {
+function updateScreen(result, { notifyChat = false } = {}) {
   if (result.status === 'eligible') {
     identityStatus.hidden = true;
     form.hidden = false;
@@ -801,6 +836,9 @@ function updateScreen(result) {
   $('receipt-app-id').textContent = '#' + result.application_id;
   $('receipt-message').textContent = message;
   window.scrollTo(0, 0);
+  if (notifyChat && result.status === 'pending') {
+    void notifyLiffChat('liff-staff-application-submitted');
+  }
 }
 
 async function initialize() {
@@ -967,7 +1005,7 @@ submitButton.addEventListener('click', async () => {
     });
     if (result.status === 'eligible') throw new Error('尚未取得申請回執，請以原申請重新確認。');
     if (result.status === 'already_bound') dialog.close();
-    updateScreen(result);
+    updateScreen(result, { notifyChat: true });
   } catch (error) {
     $('confirm-error').textContent = error instanceof Error ? error.message : '目前無法確認申請，請用原申請重試。';
     $('confirm-error').hidden = false;

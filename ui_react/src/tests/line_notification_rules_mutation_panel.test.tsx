@@ -209,7 +209,10 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     const onOpen = vi.fn();
     const missingCatalogIds = [
       'service-profile-update', 'service-order-update', 'order-update-menu', 'matching-willing-received',
-      'matching-customer-response', 'service-registration-unavailable', 'identity-staff-link', 'identity-admin-link',
+      'matching-customer-response', 'identity-admin-link',
+      'liff-registration-submitted-citizen', 'liff-registration-submitted-non-citizen',
+      'liff-binding-completed-customer', 'liff-binding-completed-staff',
+      'liff-staff-application-submitted', 'liff-binding-completed-admin',
       'service-resolved',
       'registration-approved-citizen', 'registration-approved-non-citizen',
     ];
@@ -222,10 +225,15 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     ]);
     render(<LineMessageFlow configuration={configuration} previews={previews} onOpenMessage={onOpen} />);
     fireEvent.click(await screen.findByRole('tab', { name: '登記與身分' }));
-    fireEvent.click(screen.getByRole('button', { name: /2 登記需求/ }));
+    expect(screen.queryByRole('button', { name: /加入好友/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /完成綁定/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /1 登記需求/ }));
     const approval = screen.getByRole('button', { name: /需求申請核准通知/ });
     expect(within(approval.parentElement!).getByText('自動推播')).toBeInTheDocument();
-    expect(within(screen.getByRole('button', { name: /開啟服務登記/ }).parentElement!).getByText('只在聊天室回覆')).toBeInTheDocument();
+    expect(within(screen.getByRole('button', { name: /需求申請送出（LIFF 聊天室訊息）/ }).parentElement!).getByText('LIFF 送出至聊天室（0 Push 額度）')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /2 身分確認/ }));
+    expect(within(screen.getByRole('button', { name: /工會帳號綁定入口/ }).parentElement!).getByText('只在聊天室回覆')).toBeInTheDocument();
+    expect(within(screen.getByRole('button', { name: /各身分綁定與申請完成（LIFF 聊天室訊息）/ }).parentElement!).getByText('LIFF 送出至聊天室（0 Push 額度）')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: '自助服務與留言' }));
     expect(screen.queryByRole('button', { name: /案件完成/ })).not.toBeInTheDocument();
@@ -238,14 +246,10 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     expect(previews.render).not.toHaveBeenCalled();
   });
 
-  it('持續服務與異動移除重複節點，請假完成公版仍可從通知與發送唯讀開啟', async () => {
+  it('持續服務與異動移除重複節點，已退役請假完成通知不再於流程或模板編輯開啟', async () => {
     const { configuration, previews, templates } = flowWorkbench();
     vi.spyOn(lineMessagePreviewClient, 'catalog').mockImplementation(previews.catalog);
     vi.spyOn(lineMessagePreviewClient, 'render').mockImplementation(previews.render);
-    const example = '您的請假申請已完成正式排班處理。';
-    vi.mocked(previews.render).mockResolvedValue({
-      status: 'ready', format: 'text', note: '公版預覽', text: example, bubbles: [], facts: [],
-    });
     window.history.replaceState(null, '', '#line-interface?tab=message_flow');
     const flow = render(<UnsavedChangesProvider><LineManagementPage scope="notifications" lineConfiguration={configuration} notificationTemplateClient={templates} /></UnsavedChangesProvider>);
     fireEvent.click(await screen.findByRole('button', { name: '持續服務與異動' }));
@@ -254,11 +258,8 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     flow.unmount();
     window.history.replaceState(null, '', '#line-notifications?tab=push_queue&message=staff-leave-completed');
     const workbench = render(<UnsavedChangesProvider><LineManagementPage scope="notifications" lineConfiguration={configuration} notificationTemplateClient={templates} /></UnsavedChangesProvider>);
-    expect(await screen.findByText(example)).toBeInTheDocument();
-    expect(previews.render).toHaveBeenCalledWith({ id: 'staff-leave-completed', data_source: 'sample' }, expect.any(Object));
-    expect(templates.get).not.toHaveBeenCalledWith('staff-leave-completed', expect.anything());
-    expect(screen.queryByRole('button', { name: '發送設定' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '儲存內容' })).not.toBeInTheDocument();
+    expect(await screen.findByText(/找不到指定訊息/)).toBeInTheDocument();
+    expect(previews.render).not.toHaveBeenCalledWith({ id: 'staff-leave-completed', data_source: 'sample' }, expect.any(Object));
     workbench.unmount();
     window.history.replaceState(null, '', '/');
   });
@@ -349,7 +350,7 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     await screen.findByRole('button', { name: '1 初步候選聯絡 1 則訊息' });
   });
 
-  it('流程圖已完全移除日誌缺漏提醒與加入好友系統歡迎訊息節點，入帳改由官方帳號說明', async () => {
+  it('流程圖已完全移除日誌缺漏提醒與登記身分空步驟，入帳改由官方帳號說明', async () => {
     const { configuration, previews } = flowWorkbench();
     render(<LineMessageFlow configuration={configuration} previews={previews} onOpenMessage={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: /4 收款與建群/ }));
@@ -359,9 +360,8 @@ describe('LINE 精簡流程圖與正式訊息定位', () => {
     expect(screen.queryByRole('button', { name: /日誌連續缺漏/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /服務日誌/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: '登記與身分' }));
-    fireEvent.click(screen.getByRole('button', { name: /1 加入好友 內部作業/ }));
-    expect(screen.getByText('加入 LINE 好友（官方帳號設定）')).toBeInTheDocument();
-    expect(screen.getByText(/加入好友歡迎訊息改由 LINE 官方帳號後台設定/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /加入好友/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /完成綁定/ })).not.toBeInTheDocument();
   });
 
   it('舊流程網址開啟常駐側欄，切換訊息時保護未儲存文案', async () => {
@@ -864,6 +864,8 @@ describe('通知內容統一工作區', () => {
       message('staff-leave-completed', '請假完成公版'),
       message('identity-pending', '身分申請受理通知'),
       message('service-registration', '服務登記入口'),
+      message('liff-registration-submitted-citizen', '市民需求調查送出（LIFF 聊天室訊息）'),
+      message('liff-binding-completed-staff', '月嫂身分綁定完成（LIFF 聊天室訊息）'),
       message('payment-reminder-ack', '繳費回報受理'),
     ]);
     render(<Harness />);
@@ -876,6 +878,13 @@ describe('通知內容統一工作區', () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: '收款與建群' }));
     expect(within(sidebar).getByRole('button', { name: '查看繳費回報受理內容' })).toBeInTheDocument();
     expect(await findFlowMessage('編輯訂金確認通知內容')).toBeInTheDocument();
+    fireEvent.click(within(sidebar).getByRole('button', { name: '登記與身分' }));
+    expect(within(sidebar).queryByRole('button', { name: /加入好友/ })).not.toBeInTheDocument();
+    expect(within(sidebar).queryByRole('button', { name: /服務登記入口/ })).not.toBeInTheDocument();
+    fireEvent.click(within(sidebar).getByRole('button', { name: '登記需求' }));
+    expect(within(sidebar).getByRole('button', { name: /市民需求調查送出/ })).toHaveTextContent('LIFF 送出 · 0 Push');
+    fireEvent.click(within(sidebar).getByRole('button', { name: '身分確認' }));
+    expect(within(sidebar).getByRole('button', { name: /月嫂身分綁定完成/ })).toHaveTextContent('LIFF 送出 · 0 Push');
     fireEvent.click(within(sidebar).getByRole('button', { name: '取消與結算' }));
     fireEvent.click(within(sidebar).getByRole('button', { name: '退款或補收完成' }));
     fireEvent.click(within(sidebar).getByRole('button', { name: '查看取消結算退款完成通知內容' }));

@@ -26,12 +26,22 @@ export const MESSAGE_FLOW_STATUS_LABELS: Record<MessageFlowStatus, string> = {
   enabled: '已啟用', disabled: '已停用', flow: '由流程控制', unavailable: '狀態無法確認',
 };
 
-type MessageDeliveryMode = 'automatic' | 'manual' | 'reply';
+type MessageDeliveryMode = 'automatic' | 'manual' | 'reply' | 'liff';
 export const MESSAGE_DELIVERY_LABELS: Record<MessageDeliveryMode, string> = {
   automatic: '自動推播',
   manual: '人工發送',
   reply: '只在聊天室回覆',
+  liff: 'LIFF 送出至聊天室（0 Push 額度）',
 };
+
+export const LIFF_CHAT_MESSAGE_IDS = new Set([
+  'liff-registration-submitted-citizen',
+  'liff-registration-submitted-non-citizen',
+  'liff-binding-completed-customer',
+  'liff-binding-completed-staff',
+  'liff-staff-application-submitted',
+  'liff-binding-completed-admin',
+]);
 
 export const ORDER_GROUP_BIND_REPLY_TEMPLATES = [
   { id: 'group-bound', label: '單行綁定成功' },
@@ -116,16 +126,15 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
     ] },
   ] },
   { id: 'identity', name: '登記與身分', stages: [
-    { title: '加入好友', nodes: [{ id: 'welcome', title: '加入 LINE 好友（官方帳號設定）', internal: true, summary: '加入好友歡迎訊息改由 LINE 官方帳號後台設定，系統不額外發送歡迎訊息。' }] },
     { title: '登記需求', nodes: [
-      { id: 'registration', title: '開啟服務登記', delivery: ['reply'], ids: ['service-registration', 'service-registration-unavailable'] },
+      { id: 'liff-registration-submitted', title: '需求申請送出（LIFF 聊天室訊息）', delivery: ['liff'], ids: ['liff-registration-submitted-citizen', 'liff-registration-submitted-non-citizen'], summary: '客戶於 LIFF 首次送出申請時，由前端呼叫 liff.sendMessages() 送出純文字訊息至 1:1 聊天室（0 Push 額度），確保對話出現在官方帳號聊天清單。' },
       { id: 'registration-approved', title: '需求申請核准通知', delivery: ['automatic'], ids: ['registration-approved-citizen', 'registration-approved-non-citizen'], summary: '工會核准後私訊申請人。非市民核准通知包含正式案件編號，可於後台自訂核准文案。' },
     ] },
     { title: '身分確認', nodes: [
-      { id: 'identity-links', title: '客戶、月嫂與工會身分入口', delivery: ['reply'], ids: ['identity-customer-link', 'identity-staff-link', 'identity-admin-link'] },
+      { id: 'identity-links', title: '工會帳號綁定入口', delivery: ['reply'], ids: ['identity-admin-link'] },
+      { id: 'liff-binding-completed', title: '各身分綁定與申請完成（LIFF 聊天室訊息）', delivery: ['liff'], ids: ['liff-binding-completed-customer', 'liff-binding-completed-staff', 'liff-staff-application-submitted', 'liff-binding-completed-admin'], summary: '客戶、月嫂或工會人員於 LIFF 首次完成綁定或送出加入申請時，由前端呼叫 liff.sendMessages() 送出純文字訊息至 1:1 聊天室（0 Push 額度）。' },
       { id: 'identity-pending', title: '身分申請受理', ids: ['identity-pending'], relatedTemplates: ['client_rebind_rejected', 'staff_verification_rejected'] },
     ] },
-    { title: '完成綁定', nodes: [{ id: 'identity-bound', title: '各身分綁定完成', delivery: ['automatic'], ids: ['identity-bound-customer', 'identity-bound-staff', 'identity-bound-admin'] }] },
   ] },
   { id: 'support', name: '自助服務與留言', summary: '服務導覽和常見問答可直接開啟。一般詢問、客訴及客戶資料或訂單變更由工會人員在 LINE 官方帳號處理。', stages: [
     { title: '開啟服務', nodes: [
@@ -150,7 +159,6 @@ export const LINE_MESSAGE_FLOWS: readonly FlowJourneyDefinition[] = [
 ];
 
 export const FLOW_PREVIEW_ONLY_IDS = new Set([
-  'staff-leave-completed',
   'helper-menu-completed',
   ...LINE_MESSAGE_FLOWS.flatMap(journey =>
     journey.stages.flatMap(stage => stage.nodes.flatMap(node => node.previewOnly ? node.ids ?? [] : []))

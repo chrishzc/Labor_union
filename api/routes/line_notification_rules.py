@@ -12,6 +12,7 @@ from subsystems.line.message_copy_catalog import (
     INACTIVE_CANDIDATE_COPY_TEMPLATE_IDS, RETIRED_PAYMENT_RECEIPT_TEMPLATE_IDS,
     RETIRED_SERVICE_COMPLETION_PUSH_TEMPLATE_ID, RETIRED_CUSTOMER_SERVICE_TEMPLATE_IDS,
     RETIRED_SIGNING_REMINDER_TEMPLATE_IDS, RETIRED_START_DAY_REPORT_TEMPLATE_IDS,
+    RETIRED_FLOW_COPY_TEMPLATE_IDS,
     default_copy_templates, effective_copy_definition,
 )
 from subsystems.line.message_copy import validate_copy_content, copy_fields, apply_copy_payload
@@ -490,6 +491,7 @@ def _message_template_view(
         or template_id in RETIRED_SIGNING_REMINDER_TEMPLATE_IDS
         or template_id in RETIRED_PAYMENT_RECEIPT_TEMPLATE_IDS
         or template_id in RETIRED_START_DAY_REPORT_TEMPLATE_IDS
+        or template_id in RETIRED_FLOW_COPY_TEMPLATE_IDS
         or template_id == RETIRED_SERVICE_COMPLETION_PUSH_TEMPLATE_ID
     ):
         raise HTTPException(status_code=404, detail="此訊息已停止編輯。")

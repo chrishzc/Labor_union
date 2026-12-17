@@ -12,6 +12,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from shared_kernel.clock import SystemBusinessClock
+from subsystems.line.liff_chat_messages import LIFF_CHAT_MESSAGE_DEFAULTS
 
 
 _TAIWAN_ID_LETTER_CODES = {
@@ -280,6 +281,9 @@ class LineIdentityRuntimeConfigResponse(BaseModel):
     staff_schedule_liff_id: str | None = None
     staff_entry_liff_id: str | None = None
     staff_application_liff_id: str | None = None
+    liff_chat_messages: dict[str, str] = Field(
+        default_factory=lambda: dict(LIFF_CHAT_MESSAGE_DEFAULTS)
+    )
 
 
 class CanonicalLineReviewDecisionPreviewRequest(BaseModel):

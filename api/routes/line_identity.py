@@ -233,8 +233,40 @@ def identity_runtime_config():
             staff_schedule_liff_id=optional_liff_id("LINE_STAFF_SCHEDULE_LIFF_ID"),
             staff_entry_liff_id=optional_liff_id("LINE_STAFF_ENTRY_LIFF_ID"),
             staff_application_liff_id=optional_liff_id("LINE_STAFF_APPLICATION_LIFF_ID"),
+            liff_chat_messages=_load_liff_chat_messages(),
         )
     )
+
+
+def _load_liff_chat_messages() -> dict[str, str]:
+    import json
+    from pymysql import Error as PyMySQLError
+    from domains.line.configuration import LineConfigurationKind
+    from shared_kernel.identities import ActorContext
+    from subsystems.line.capabilities import LineCapability
+    from subsystems.line.configuration_store import read_raw_config
+    from subsystems.line.liff_chat_messages import (
+        LIFF_CHAT_MESSAGE_DEFAULTS,
+        resolve_liff_chat_messages,
+    )
+
+    actor = ActorContext("liff-runtime", (LineCapability.CONFIG_READ.value,))
+    try:
+        from api.dependencies.line_runtime import get_line_configuration_application
+
+        snapshot = get_line_configuration_application().get(
+            LineConfigurationKind.MESSAGE_TEMPLATES, actor
+        )
+        if snapshot.revision.value == 0 and snapshot.definition_json == "{}":
+            definition = read_raw_config("message_templates")
+        else:
+            definition = json.loads(snapshot.definition_json)
+        return resolve_liff_chat_messages(definition)
+    except (PyMySQLError, OSError, RuntimeError, ValueError, KeyError):
+        try:
+            return resolve_liff_chat_messages(read_raw_config("message_templates"))
+        except (OSError, RuntimeError, ValueError, KeyError):
+            return dict(LIFF_CHAT_MESSAGE_DEFAULTS)
 
 
 def _safe_line_public_base_url() -> str | None:
