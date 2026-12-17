@@ -242,16 +242,31 @@ def persist_missing_generation_rate_snapshots(cursor, generation_id: int) -> int
             source_identity = "beclass-effective-correction"
         else:
             cursor.execute(
-                "SELECT source.id AS source_id,source.staff_id,"
-                "rate.policy_version,rate.policy_kind,rate.hourly_rate_ntd "
-                "FROM scheduling_rebuild_lineage l "
-                "JOIN case_staff_assignments source ON source.id=l.old_assignment_identity "
-                "LEFT JOIN assignment_payroll_rate_snapshots rate ON rate.assignment_id=source.id "
-                "WHERE l.new_assignment_id=%s AND l.new_generation_id=%s "
-                "ORDER BY l.lineage_ordinal,l.id FOR UPDATE",
+                "SELECT old_assignment_identity "
+                "FROM scheduling_rebuild_lineage "
+                "WHERE new_assignment_id=%s AND new_generation_id=%s "
+                "ORDER BY lineage_ordinal,id FOR UPDATE",
                 (assignment_id, generation_id),
             )
-            lineage_sources = tuple(cursor.fetchall())
+            source_ids = [
+                source_id
+                for row in cursor.fetchall()
+                if (source_id := _parse_lineage_assignment_id(row.get("old_assignment_identity"))) is not None
+            ]
+            lineage_sources: tuple[dict[str, object], ...] = ()
+            if source_ids:
+                unique_ids = tuple(dict.fromkeys(source_ids))
+                placeholders = ",".join(["%s"] * len(unique_ids))
+                cursor.execute(
+                    "SELECT source.id AS source_id,source.staff_id,"
+                    "rate.policy_version,rate.policy_kind,rate.hourly_rate_ntd "
+                    "FROM case_staff_assignments source "
+                    "LEFT JOIN assignment_payroll_rate_snapshots rate ON rate.assignment_id=source.id "
+                    f"WHERE source.id IN ({placeholders}) FOR UPDATE",
+                    unique_ids,
+                )
+                by_id = {int(row["source_id"]): row for row in cursor.fetchall()}
+                lineage_sources = tuple(by_id[sid] for sid in source_ids if sid in by_id)
             same_staff = next(
                 (
                     src
@@ -294,6 +309,21 @@ def persist_missing_generation_rate_snapshots(cursor, generation_id: int) -> int
         ))
     insert_assignment_rate_snapshots(cursor, rows)
     return len(rows)
+
+
+def _parse_lineage_assignment_id(raw: object) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("assignment:"):
+            text = text[len("assignment:"):]
+        if text.isdigit():
+            parsed = int(text)
+            return parsed if parsed > 0 else None
+    return None
 
 
 def _safe_explicit_case_service_rate(cursor, case_no: str, *, lock: bool):

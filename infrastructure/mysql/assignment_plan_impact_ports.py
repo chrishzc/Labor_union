@@ -25,6 +25,7 @@ from subsystems.orders.terms_workflow import (
 from subsystems.scheduling.assignment_plan_impacts import (
     AssignmentPlanDomainImpact,
     FrozenClientFinanceAssignmentPayload,
+    FrozenPayrollAssignmentPayload,
     OrdersAssignmentImpactPayload,
     build_client_finance_assignment_impact,
     build_orders_assignment_impact,
@@ -75,6 +76,8 @@ class MySqlPayrollAssignmentImpactPort:
         scheduling_result,
     ) -> None:
         impact = _domain_impact(candidate)
+        if isinstance(impact.payload, FrozenPayrollAssignmentPayload):
+            return
         generation_id = getattr(scheduling_result, "generation_id", None)
         if impact.payload is None:
             if isinstance(generation_id, int) and generation_id > 0:

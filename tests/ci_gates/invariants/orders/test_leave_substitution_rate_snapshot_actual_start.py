@@ -34,6 +34,7 @@ from infrastructure.mysql.order_actual_start_repository import (
 from infrastructure.mysql.payroll_terms_writer import (
     load_actual_start_source_rate_snapshots,
     persist_actual_start_rate_snapshot_carry,
+    persist_missing_generation_rate_snapshots,
     resolve_actual_start_rate_snapshots,
 )
 from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
@@ -56,7 +57,10 @@ from subsystems.orders.terms_workflow import (
     SchedulingReplacementResult,
     TermsWorkflowFacts,
 )
-from subsystems.scheduling.assignment_plan_impacts import AssignmentPlanDomainImpact
+from subsystems.scheduling.assignment_plan_impacts import (
+    AssignmentPlanDomainImpact,
+    FrozenPayrollAssignmentPayload,
+)
 from subsystems.scheduling.assignment_plan_workflow import (
     AssignmentPlanPersistenceContext,
 )
@@ -133,7 +137,7 @@ class _SqliteMySqlConnection:
             CREATE TABLE scheduling_rebuild_lineage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 rebuild_event_id INTEGER NOT NULL,
-                old_assignment_identity INTEGER NOT NULL,
+                old_assignment_identity TEXT NOT NULL,
                 new_assignment_id INTEGER NOT NULL,
                 new_generation_id INTEGER NOT NULL,
                 lineage_ordinal INTEGER NOT NULL
@@ -297,7 +301,7 @@ def test_leave_substitution_noop_payroll_persists_snapshots_before_actual_start(
     db.conn.execute(
         "INSERT INTO scheduling_rebuild_lineage "
         "(rebuild_event_id, old_assignment_identity, new_assignment_id, new_generation_id, lineage_ordinal) "
-        "VALUES (501, 11, 21, 2, 1), (501, 11, 22, 2, 1)"
+        "VALUES (501, 'assignment:11', 21, 2, 1), (501, 'assignment:11', 22, 2, 2)"
     )
 
     fingerprint = fingerprint_payload({"case": case_no})
@@ -524,3 +528,84 @@ def test_resolve_actual_start_rate_snapshots_falls_back_to_case_policy_and_rejec
             resolve_actual_start_rate_snapshots(
                 cursor, (missing_assignment,), lock=False, case_no="CASE-MISSING"
             )
+
+
+def test_persist_missing_generation_rate_snapshots_parses_prefixed_lineage_without_case_policy() -> None:
+    db = _SqliteMySqlConnection()
+    case_no = "G05-PREFIX"
+    _seed_case(db, case_no=case_no, seed_case_policy=False)
+    db.conn.execute(
+        "INSERT INTO case_staff_assignments "
+        "(id, case_no, generation_id, candidate_key, staff_id, assignment_sequence, status) "
+        "VALUES (2, ?, 1, 'G05-PREFIX:g1:a1', 10, 1, 'replaced'), "
+        "       (3, ?, 2, 'G05-PREFIX:g2:a1', 10, 1, 'planned')",
+        (case_no, case_no),
+    )
+    db.conn.execute(
+        "INSERT INTO assignment_payroll_rate_snapshots "
+        "(assignment_id, policy_version, policy_kind, hourly_rate_ntd, source_identity_status) "
+        "VALUES (2, 1, 'citizen', 350, '一般市民')"
+    )
+    db.conn.execute(
+        "INSERT INTO scheduling_rebuild_lineage "
+        "(rebuild_event_id, old_assignment_identity, new_assignment_id, new_generation_id, lineage_ordinal) "
+        "VALUES (701, 'assignment:2', 3, 2, 1)"
+    )
+
+    with db.cursor() as cursor:
+        inserted = persist_missing_generation_rate_snapshots(cursor, 2)
+
+    assert inserted == 1
+    saved = dict(
+        db.conn.execute(
+            "SELECT * FROM assignment_payroll_rate_snapshots WHERE assignment_id = 3"
+        ).fetchone()
+    )
+    assert saved["policy_version"] == 1
+    assert saved["hourly_rate_ntd"] == 350
+    assert saved["source_identity_status"] == "carried-from:2"
+
+
+def test_frozen_payroll_impact_skips_missing_snapshot_persistence() -> None:
+    db = _SqliteMySqlConnection()
+    case_no = "G05-FROZEN"
+    _seed_case(db, case_no=case_no, seed_case_policy=False)
+    db.conn.execute(
+        "INSERT INTO case_staff_assignments "
+        "(id, case_no, generation_id, candidate_key, staff_id, assignment_sequence, status) "
+        "VALUES (10, ?, 2, 'G05-FROZEN:g2:a1', 20, 1, 'planned')",
+        (case_no,),
+    )
+    fingerprint = fingerprint_payload({"mode": "accounting_frozen", "case": case_no})
+    frozen_impact = AssignmentPlanDomainImpact(
+        1, 1, fingerprint, (), FrozenPayrollAssignmentPayload()
+    )
+    context = AssignmentPlanPersistenceContext(
+        IdempotencyKey("frozen-noop-1"),
+        ActorContext("admin"),
+        "frozen leave substitute",
+        CorrelationId("corr-frozen-noop-1"),
+        fingerprint,
+        fingerprint,
+        1,
+        (),
+    )
+    scheduling_result = SchedulingReplacementResult(
+        generation_id=2,
+        scheduling_version=2,
+        rebuild_event_id=801,
+        scheduling_receipt_id=802,
+        assignment_resolution=AssignmentIdentityResolution({f"{case_no}:g2:a1": 10}),
+    )
+
+    MySqlPayrollLeaveImpactPort(db).persist_leave_substitution(
+        frozen_impact, context, scheduling_result
+    )
+    MySqlPayrollAssignmentImpactPort(db).persist_assignment_plan(
+        frozen_impact, context, scheduling_result
+    )
+
+    rows = db.conn.execute(
+        "SELECT * FROM assignment_payroll_rate_snapshots WHERE assignment_id = 10"
+    ).fetchall()
+    assert rows == []

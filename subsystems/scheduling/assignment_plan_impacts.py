@@ -41,6 +41,11 @@ class FrozenClientFinanceAssignmentPayload:
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenPayrollAssignmentPayload:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class OrdersAssignmentImpactPayload:
     lifecycle: Any
     client_settlement_fingerprint: PreviewFingerprint
@@ -101,7 +106,7 @@ def build_payroll_assignment_impact(
                 "version": version,
             }),
             (),
-            None,
+            FrozenPayrollAssignmentPayload(),
         )
     candidate = (build_payroll_handover_impact if handover else build_payroll_cancellation_impact)(
         replace(facts.payroll, staff_payment_due_date=_staff_payment_due_date(
