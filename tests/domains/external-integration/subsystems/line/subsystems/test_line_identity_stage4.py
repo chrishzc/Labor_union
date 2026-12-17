@@ -370,13 +370,9 @@ def test_review_approval_requires_capability_and_binds_in_one_uow() -> None:
         application.decide(denied)
 
 
-@pytest.mark.parametrize("decision,expected_count", [
-    (LineReviewDecision.APPROVE, 1),
-    (LineReviewDecision.REJECT, 0),
-])
-def test_customer_binding_notification_is_in_review_transaction_and_exact_replay_is_quiet(decision, expected_count):
+@pytest.mark.parametrize("decision", [LineReviewDecision.APPROVE, LineReviewDecision.REJECT])
+def test_customer_binding_approval_commits_binding_without_enqueuing_push(decision):
     from domains.line.review import build_review_decision_candidate
-    from domains.line.delivery import LineRecipientType
 
     snapshot = replace(_pending_staff_review(), review_type=LineReviewType.CLIENT_REBIND,
                        subject_type=LineBindingSubjectType.CUSTOMER, line_user_id=LineUserId("U-mother"))
@@ -413,14 +409,9 @@ def test_customer_binding_notification_is_in_review_transaction_and_exact_replay
     assert service.decide(command).outcome is LineReviewCommandOutcome.CREATED
     assert uow.committed
     assert service.decide(command).outcome is LineReviewCommandOutcome.EXISTING
-    assert len(delivery.items) == expected_count
-    if expected_count:
-        notice, = delivery.items
-        assert notice.recipient.recipient_type is LineRecipientType.USER
-        assert notice.recipient.identity == snapshot.line_user_id
-        assert notice.idempotency_key.value == "customer-binding-approved:41"
-        assert notice.source_aggregate_identity == "41:2"
-        assert json.loads(notice.payload_json) == {"type": "text", "text": "您的 LINE 帳號已完成工會身分綁定。"}
+    assert delivery.items == []
+    if decision is LineReviewDecision.APPROVE:
+        assert uow.identities.bound
     else:
         assert not uow.identities.bound
 

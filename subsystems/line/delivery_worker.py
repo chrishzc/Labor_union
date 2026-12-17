@@ -27,10 +27,6 @@ from subsystems.line.delivery_contracts import (
 )
 from shared_kernel.identities import ActorContext
 from subsystems.line.ports import LineMessagingProviderPort, LineUnitOfWorkPort
-from subsystems.line.customer_binding_approval_notifications import (
-    SOURCE as CUSTOMER_BINDING_APPROVAL_SOURCE,
-    customer_binding_approval_is_current,
-)
 from subsystems.line.deposit_notifications import deposit_delivery_is_current
 from subsystems.line.service_start_day import start_day_delivery_is_current
 from subsystems.line.second_payment_notifications import second_payment_delivery_is_current
@@ -290,15 +286,6 @@ class LineDeliveryWorker:
                 unit_of_work.delivery_tasks.cancel(CancelLineDeliveryTaskCommand(
                     task.task_id, ActorContext(self._worker_identity),
                     IdempotencyKey(f"matching-confirmation-stale:{task.task_id.value}"), task.request.correlation_id,
-                ))
-                unit_of_work.commit()
-                return False
-            if (lease_valid and task.request.source_aggregate_type == CUSTOMER_BINDING_APPROVAL_SOURCE
-                    and not customer_binding_approval_is_current(unit_of_work, task.request)):
-                unit_of_work.delivery_tasks.cancel(CancelLineDeliveryTaskCommand(
-                    task.task_id, ActorContext(self._worker_identity),
-                    IdempotencyKey(f"customer-binding-approval-stale:{task.task_id.value}"),
-                    task.request.correlation_id,
                 ))
                 unit_of_work.commit()
                 return False

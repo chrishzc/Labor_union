@@ -55,7 +55,12 @@ CANDIDATE_INFORMATION_DELIVERY_SOURCES = frozenset({
 
 def retired_delivery_reason(request: LineDeliveryRequest) -> str | None:
     source = request.source_aggregate_type
-    if source in {"line_identity", "line_review_request", "provisional_registration"}:
+    if source in {
+        "line_identity",
+        "line_review_request",
+        "provisional_registration",
+        "customer_binding_review_approved",
+    }:
         return "liff_completion_push_retired"
     if source in RETIRED_CONTRACT_DELIVERY_SOURCES:
         return 'contract_document_delivery_retired' if source == 'contract_document_version' else 'contract_signing_reminder_retired'

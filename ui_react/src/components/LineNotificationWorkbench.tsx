@@ -10,6 +10,7 @@ import { ChevronDown, LayoutPanelTop, MessageSquare, RefreshCw, Search, ShieldCh
 import {
   FLOW_MANAGED_NOTIFICATION_EVENTS as FLOW_MANAGED_EVENTS,
   FLOW_PREVIEW_ONLY_IDS,
+  LIFF_CHAT_MESSAGE_IDS,
   LINE_MESSAGE_FLOWS,
   messageStageOrder,
   ORDER_GROUP_BIND_REPLY_TEMPLATES,
@@ -47,7 +48,15 @@ const PAYMENT_REMINDER_MESSAGE_IDS = new Set([
 const CANCELLATION_NOTICE_MESSAGE_IDS = new Set([
   'cancellation-notice-settlement', 'cancellation-notice-refund', 'cancellation-notice-collection',
 ]);
-const RETIRED_MESSAGE_IDS = new Set(['deposit-settled', 'payment-first-settled']);
+const RETIRED_MESSAGE_IDS = new Set([
+  'deposit-settled',
+  'payment-first-settled',
+  'service-registration',
+  'service-registration-unavailable',
+  'identity-customer-link',
+  'identity-staff-link',
+  'staff-leave-completed',
+]);
 const RETIRED_TEMPLATE_IDS = new Set([
   'customer_onboarding_welcome', 'new_user_d1', 'new_user_d2', 'new_user_d3',
   'LU96-M4-SAFE-ALERT-CARD-V1', 'LU96-M4-COMPLAINT-HIGH-CARD-V1',
@@ -69,6 +78,12 @@ const BUILTIN_RECIPIENTS: Record<string, string> = {
   'helper-staff-assistance-closed': '案件服務群組', 'helper-satisfaction-survey': '案件服務群組',
   'identity-bound-customer': '客戶私人聊天室', 'identity-bound-staff': '月嫂私人聊天室',
   'identity-bound-admin': '工會人員私人聊天室',
+  'liff-registration-submitted-citizen': '客戶 1:1 聊天室（LIFF 送出，0 Push 額度）',
+  'liff-registration-submitted-non-citizen': '客戶 1:1 聊天室（LIFF 送出，0 Push 額度）',
+  'liff-binding-completed-customer': '客戶 1:1 聊天室（LIFF 送出，0 Push 額度）',
+  'liff-binding-completed-staff': '月嫂 1:1 聊天室（LIFF 送出，0 Push 額度）',
+  'liff-staff-application-submitted': '月嫂 1:1 聊天室（LIFF 送出，0 Push 額度）',
+  'liff-binding-completed-admin': '工會人員 1:1 聊天室（LIFF 送出，0 Push 額度）',
   'card-customer-confirmation': '客戶私人聊天室', 'card-customer-profiles': '客戶私人聊天室',
   'card-candidate-information-package': '候選月嫂私人聊天室',
   'card-candidate-information-1': '候選月嫂私人聊天室', 'card-candidate-information-2': '候選月嫂私人聊天室',
@@ -373,7 +388,7 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
       .filter(item => item.order >= 0)
       .sort((left, right) => left.order - right.order)
       .map(({ entry }) => { assignedIds.add(entry.id); return entry; }),
-    })),
+    })).filter(stage => flow.id !== 'identity' || stage.entries.length > 0),
   }));
   const otherEntries = allEntries.filter(entry => !assignedIds.has(entry.id));
   if (otherEntries.length) sidebar.push({ id: 'other', label: '其他通知', stages: [{ label: '未歸入流程', entries: otherEntries }] });
@@ -440,7 +455,7 @@ export const LineNotificationWorkbench: FC<LineNotificationWorkbenchProps> = ({
                       {!stageEntries.length && <p className="notification-help">此步驟目前無訊息範本</p>}
                       {stageEntries.map(entry => <button type="button" key={entry.id} className="notification-message-item" aria-pressed={selected?.id === entry.id} data-notification-id={entry.id} aria-label={`${entry.data ? '編輯' : '查看'}${entry.name}內容`} disabled={saving} onClick={event => open(entry, event.currentTarget)}>
                         <span className="notification-message-icon" aria-hidden="true">{formatOf(entry) === 'flex' ? <LayoutPanelTop /> : <MessageSquare />}</span>
-                        <span><strong>{entry.name}</strong>{(CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) || (entry.rule?.enabled === false && !FLOW_MANAGED_EVENTS.has(entry.rule.eventCode))) && <small>{CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) ? '官方帳號手動發送' : '已停用'}</small>}</span>
+                        <span><strong>{entry.name}</strong>{(CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) || LIFF_CHAT_MESSAGE_IDS.has(entry.id) || (entry.rule?.enabled === false && !FLOW_MANAGED_EVENTS.has(entry.rule.eventCode))) && <small>{CANCELLATION_NOTICE_MESSAGE_IDS.has(entry.id) ? '官方帳號手動發送' : LIFF_CHAT_MESSAGE_IDS.has(entry.id) ? 'LIFF 送出 · 0 Push' : '已停用'}</small>}</span>
                       </button>)}
                     </div>
                   </li>;

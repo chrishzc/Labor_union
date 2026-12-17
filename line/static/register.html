@@ -608,6 +608,11 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
     let currentIdToken = "";
     let liffConfigRevision = "";
     let runtimePage = null;
+    const DEFAULT_LIFF_CHAT_MESSAGES = {
+        'liff-registration-submitted-citizen': '已完成市民需求調查填寫。',
+        'liff-registration-submitted-non-citizen': '已完成非市民到宅月子服務申請。',
+    };
+    let liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES };
     const isNonCitizen = document.body.dataset.registrationKind === 'non_citizen';
     const studioPreview = isNonCitizen && new URLSearchParams(location.search).get('studio_preview') === '1';
     const surveyFirstEntry = !isNonCitizen && new URLSearchParams(location.search).get('entry') === 'survey_first';
@@ -736,7 +741,37 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         const response = await fetch('/api/v1/line/identity/runtime-config');
         const result = await response.json();
         if (!response.ok || !result.data?.liff_id) throw new Error('目前無法使用 LINE 登入。請回 LINE 官方帳號聊天室聯絡工會。');
+        if (result.data?.liff_chat_messages && typeof result.data.liff_chat_messages === 'object') {
+            liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES, ...result.data.liff_chat_messages };
+        }
         return result.data.liff_id;
+    }
+
+    function formatLiffChatMessage(key, variables = {}) {
+        const raw = liffChatMessages?.[key];
+        const template = typeof raw === 'string' && raw.trim() ? raw : (DEFAULT_LIFF_CHAT_MESSAGES[key] || '');
+        if (!template) return '';
+        return template.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (_, name) => {
+            const value = variables[name];
+            return value === undefined || value === null ? '' : String(value);
+        }).trim();
+    }
+
+    async function notifyLiffChat(key, variables = {}) {
+        try {
+            const client = typeof liff !== 'undefined' ? liff : window.liff;
+            if (!client || typeof client.isInClient !== 'function' || !client.isInClient()) return;
+            const context = typeof client.getContext === 'function' ? client.getContext() : null;
+            if (context?.type !== 'utou') return;
+            const scopes = Array.isArray(context?.scope) ? context.scope : [];
+            if (!scopes.includes('chat_message.write')) return;
+            if (typeof client.sendMessages !== 'function') return;
+            const text = formatLiffChatMessage(key, variables);
+            if (!text) return;
+            await client.sendMessages([{ type: 'text', text }]);
+        } catch {
+            // Keep success screen unblocked if chat message delivery fails.
+        }
     }
 
     function showInitializationError(error) {
@@ -1645,6 +1680,12 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         const {response, result} = await postRegistrationResult('/api/v1/line/identity/registration/apply', body, {'Idempotency-Key': submissionId});
         if (response.ok) {
             renderRegistrationSuccess(result.data);
+            if (result.data?.identity_status === 'pending_approval') {
+                const messageKey = isNonCitizen
+                    ? 'liff-registration-submitted-non-citizen'
+                    : 'liff-registration-submitted-citizen';
+                void notifyLiffChat(messageKey, { registration_id: result.data.registration_id });
+            }
             return;
         }
         const errorCode = result?.detail?.error?.code || result?.detail?.code || result?.error?.code;

@@ -467,6 +467,37 @@
     const existingCaseEntry = getQueryParam('entry') === 'existing_case';
     const surveyFollowupEntry = getQueryParam('entry') === 'survey_followup';
     const bindingAttemptKey = 'line-binding-attempt:bind:' + (getQueryParam('flow_id') || '');
+    const DEFAULT_LIFF_CHAT_MESSAGES = {
+        'liff-binding-completed-customer': '已完成客戶 LINE 身分綁定。',
+    };
+    let liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES };
+
+    function formatLiffChatMessage(key, variables = {}) {
+        const raw = liffChatMessages?.[key];
+        const template = typeof raw === 'string' && raw.trim() ? raw : (DEFAULT_LIFF_CHAT_MESSAGES[key] || '');
+        if (!template) return '';
+        return template.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (_, name) => {
+            const value = variables[name];
+            return value === undefined || value === null ? '' : String(value);
+        }).trim();
+    }
+
+    async function notifyLiffChat(key, variables = {}) {
+        try {
+            const client = typeof liff !== 'undefined' ? liff : window.liff;
+            if (!client || typeof client.isInClient !== 'function' || !client.isInClient()) return;
+            const context = typeof client.getContext === 'function' ? client.getContext() : null;
+            if (context?.type !== 'utou') return;
+            const scopes = Array.isArray(context?.scope) ? context.scope : [];
+            if (!scopes.includes('chat_message.write')) return;
+            if (typeof client.sendMessages !== 'function') return;
+            const text = formatLiffChatMessage(key, variables);
+            if (!text) return;
+            await client.sendMessages([{ type: 'text', text }]);
+        } catch {
+            // Keep success screen unblocked if chat message delivery fails.
+        }
+    }
 
     function loadBindingLiff() {
         if (window.liff) return Promise.resolve(window.liff);
@@ -487,6 +518,9 @@
         const config = await response.json();
         const liffId = config.data?.liff_id;
         if (!response.ok || !liffId) throw new Error('目前無法使用 LINE 登入。請從 LINE 重新開啟此頁。');
+        if (config.data?.liff_chat_messages && typeof config.data.liff_chat_messages === 'object') {
+            liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES, ...config.data.liff_chat_messages };
+        }
         await sdk.init({liffId});
         return sdk;
     }
@@ -674,7 +708,7 @@
         document.getElementById('bindingResultLookup').hidden = true;
     }
 
-    function renderBindingReceipt(receipt, caseNo) {
+    function renderBindingReceipt(receipt, caseNo, { notifyChat = false } = {}) {
         sessionStorage.removeItem('line_flow_id_customer');
         clearBindingAttempt();
         if (receipt.status === 'existing') {
@@ -682,6 +716,9 @@
             return;
         }
         showBindingResult('綁定成功', '請返回 LINE 聊天室。若您只有客戶身分，系統會稍後更新客戶選單。若要更換身分，請聯繫工會人員解除原有綁定後，再重新綁定。', caseNo);
+        if (notifyChat && receipt.status === 'bound') {
+            void notifyLiffChat('liff-binding-completed-customer', { case_no: caseNo || '' });
+        }
     }
 
     function showBindingLookup(message) {
@@ -755,7 +792,7 @@
             || result.data.preview_fingerprint !== candidate.preview.preview_fingerprint) {
             throw new Error('目前無法完成綁定，請重新核對資料。');
         }
-        renderBindingReceipt(result.data, candidate.preview.candidate?.case_no);
+        renderBindingReceipt(result.data, candidate.preview.candidate?.case_no, { notifyChat: true });
     }
 
     async function handleFormSubmit(event) {
