@@ -59,7 +59,7 @@ _Fingerprint = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 class ActualStartAssignmentView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source_assignment_id: _PositiveId
+    source_assignment_id: _PositiveId | None
     staff_id: _PositiveId
     sequence: _PositiveId
     assigned_start_date: date
@@ -67,6 +67,22 @@ class ActualStartAssignmentView(BaseModel):
     service_dates: list[date]
     actual_hours: float = Field(ge=0, multiple_of=0.5)
     service_hours_overrides: list[tuple[date, Literal[4, 8]]]
+
+
+class ActualStartScheduleConflictView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    date: date
+    staff_id: _PositiveId
+    staff_name: str | None = None
+    conflict_type: Literal[
+        "case_schedule",
+        "unavailability_block",
+        "staff_ineligible",
+        "requires_review",
+    ]
+    conflict_case_no: str | None = None
+    message: str | None = None
 
 
 class ActualStartCandidateView(BaseModel):
@@ -153,7 +169,9 @@ class ActualStartReschedulePreviewView(BaseModel):
     actual_start: ActualStartCandidateView
     scheduling: ActualStartSchedulingView
     lifecycle_impact: ActualStartLifecycleImpactView
-    preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    can_apply: bool = True
+    conflicts: list[ActualStartScheduleConflictView] = Field(default_factory=list)
+    preview_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentResetView | None = None
     accounting_freeze_reminder: str | None = None
 

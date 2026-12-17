@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from domains.scheduling.assignment_plan import first_shift_conflict
+from domains.scheduling.assignment_plan import (
+    ShiftOccupancyConflict,
+    collect_shift_conflicts,
+)
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 
 from collections.abc import Mapping
@@ -44,6 +47,7 @@ from subsystems.orders.actual_start_workflow import (
     ActualStartQueryFacts,
     ActualStartReceiptPersistenceCommand,
     ActualStartRescheduleReceipt,
+    ActualStartScheduleConflict,
     ActualStartServiceDateAdjustmentReset,
     ActualStartWorkflowError,
     ActualStartWorkflowContext,
@@ -185,9 +189,12 @@ class MySqlOrderActualStartRepository:
             )
         return ActualStartWorkflowContext(shared_facts, reconfirmation)
 
-    def preflight_impacted_staff_ids(self, case_no: str) -> tuple[int, ...]:
+    def preflight_impacted_staff_ids(
+        self, case_no: str, extra_staff_ids: tuple[int, ...] = (),
+    ) -> tuple[int, ...]:
         with self._connection.cursor() as cursor:
-            return preflight_staff_ids(cursor, case_no)
+            base_ids = preflight_staff_ids(cursor, case_no)
+        return tuple(sorted(set(base_ids) | set(extra_staff_ids)))
 
     def load_for_apply(
         self,
@@ -498,37 +505,147 @@ class MySqlOrderActualStartRepository:
     def validate_replacement_rate_snapshots(
         self, assignments: tuple, *, lock: bool,
     ) -> None:
+        case_no = None
+        if assignments and isinstance(getattr(assignments[0], "candidate_key", None), str):
+            raw_key = assignments[0].candidate_key
+            if ":g" in raw_key:
+                case_no = raw_key.split(":g", 1)[0]
         with self._connection.cursor() as cursor:
             load_actual_start_source_rate_snapshots(
-                cursor, assignments, lock=lock,
+                cursor, assignments, lock=lock, case_no=case_no,
             )
 
-    def validate_replacement_availability(
-        self, candidate: SchedulingGenerationCandidate, *, actual_start_date: date,
+    def collect_replacement_conflicts(
+        self,
+        candidate: SchedulingGenerationCandidate,
+        *,
+        actual_start_date: date,
         lock: bool,
-    ) -> None:
+    ) -> tuple[ActualStartScheduleConflict, ...]:
         staff_ids = tuple(sorted({item.staff_id for item in candidate.assignments}))
+        if not staff_ids:
+            return ()
         with self._connection.cursor() as cursor:
             placeholders = ",".join("%s" for _ in staff_ids)
             cursor.execute(
-                "SELECT s.id,s.status,COALESCE(l.lifecycle_state,'active') AS lifecycle_state "
+                "SELECT s.id,s.name,s.status,COALESCE(l.lifecycle_state,'active') AS lifecycle_state "
                 "FROM staff s LEFT JOIN staff_lifecycle_states l ON l.staff_id=s.id "
                 f"WHERE s.id IN ({placeholders}) ORDER BY s.id"
                 + (" FOR UPDATE" if lock else ""),
                 staff_ids,
             )
             rows = tuple(cursor.fetchall())
-            if tuple(int(row["id"]) for row in rows) != staff_ids or any(
-                row["status"] != "active" or row["lifecycle_state"] == "retired"
-                for row in rows
-            ):
-                raise ValueError("actual_start_staff_ineligible_blocked")
-            occupied, _ = load_occupancy_snapshot(
-                cursor, staff_ids, candidate.case_no, lock=lock,
-                actual_start_date=actual_start_date,
+            staff_by_id = {int(row["id"]): row for row in rows}
+            conflicts: list[ActualStartScheduleConflict] = []
+            eligible_ids: list[int] = []
+            for staff_id in staff_ids:
+                row = staff_by_id.get(staff_id)
+                if (
+                    row is None
+                    or row["status"] != "active"
+                    or row["lifecycle_state"] == "retired"
+                ):
+                    staff_name = (
+                        str(row["name"]).strip()
+                        if row is not None and row.get("name")
+                        else None
+                    )
+                    for assignment in candidate.assignments:
+                        if assignment.staff_id != staff_id:
+                            continue
+                        for day in assignment.service_dates:
+                            conflicts.append(
+                                ActualStartScheduleConflict(
+                                    date=day,
+                                    staff_id=staff_id,
+                                    staff_name=staff_name,
+                                    conflict_type="staff_ineligible",
+                                    conflict_case_no=None,
+                                    message="月嫂目前狀態不可排班",
+                                )
+                            )
+                else:
+                    eligible_ids.append(staff_id)
+            if eligible_ids:
+                eligible_tuple = tuple(eligible_ids)
+                occupied, _ = load_occupancy_snapshot(
+                    cursor,
+                    eligible_tuple,
+                    candidate.case_no,
+                    lock=lock,
+                    actual_start_date=actual_start_date,
+                )
+                service_time = load_case_service_time(
+                    cursor, candidate.case_no, lock=lock
+                )
+                eligible_assignments = tuple(
+                    item for item in candidate.assignments if item.staff_id in eligible_tuple
+                )
+                for detail in collect_shift_conflicts(
+                    candidate.case_no, service_time, eligible_assignments, occupied
+                ):
+                    row = staff_by_id.get(detail.staff_id)
+                    staff_name = (
+                        str(row["name"]).strip()
+                        if row is not None and row.get("name")
+                        else None
+                    )
+                    source_case_no = detail.fact.source_case_no
+                    if source_case_no == "staff_unavailability":
+                        conflicts.append(
+                            ActualStartScheduleConflict(
+                                date=detail.date,
+                                staff_id=detail.staff_id,
+                                staff_name=staff_name,
+                                conflict_type="unavailability_block",
+                                conflict_case_no=None,
+                                message="月嫂已設定不可排班區塊",
+                            )
+                        )
+                    elif detail.classification is ShiftOccupancyConflict.REQUIRES_REVIEW:
+                        conflicts.append(
+                            ActualStartScheduleConflict(
+                                date=detail.date,
+                                staff_id=detail.staff_id,
+                                staff_name=staff_name,
+                                conflict_type="requires_review",
+                                conflict_case_no=source_case_no,
+                                message=f"既有班次來源或時段待核對（{source_case_no}）",
+                            )
+                        )
+                    else:
+                        conflicts.append(
+                            ActualStartScheduleConflict(
+                                date=detail.date,
+                                staff_id=detail.staff_id,
+                                staff_name=staff_name,
+                                conflict_type="case_schedule",
+                                conflict_case_no=source_case_no,
+                                message=f"與案件 {source_case_no} 排班衝突",
+                            )
+                        )
+        return tuple(
+            sorted(
+                conflicts,
+                key=lambda item: (
+                    item.date,
+                    item.staff_id,
+                    item.conflict_type,
+                    item.conflict_case_no or "",
+                ),
             )
-            service_time = load_case_service_time(cursor, candidate.case_no, lock=lock)
-        if first_shift_conflict(candidate.case_no, service_time, candidate.assignments, occupied):
+        )
+
+    def validate_replacement_availability(
+        self, candidate: SchedulingGenerationCandidate, *, actual_start_date: date,
+        lock: bool,
+    ) -> None:
+        conflicts = self.collect_replacement_conflicts(
+            candidate, actual_start_date=actual_start_date, lock=lock,
+        )
+        if any(item.conflict_type == "staff_ineligible" for item in conflicts):
+            raise ValueError("actual_start_staff_ineligible_blocked")
+        if conflicts:
             raise ValueError("actual_start_staff_schedule_conflict")
 
     def claim_actual_start_command(
@@ -630,6 +747,63 @@ class MySqlOrderActualStartRepository:
             cursor.execute(_ORDER_UPDATE_SQL, _order_update_values(command))
             if cursor.rowcount != 1:
                 raise RuntimeError("order_version_conflict")
+
+    def sync_confirmed_service_dates_after_actual_start(
+        self,
+        request: ActualStartApplyRequest,
+        preview: ActualStartPreview,
+        receipt: OrderTermsReceipt,
+        command_fingerprint: PreviewFingerprint,
+    ) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT version FROM confirmed_service_date_versions "
+                "WHERE case_no=%s AND is_current=1 FOR UPDATE",
+                (request.case_no,),
+            )
+            current = cursor.fetchone()
+        if current is None and not request.date_staff_overrides:
+            return
+        day_staff = sorted(
+            (day, assignment.staff_id)
+            for assignment in preview.scheduling.assignments
+            for day in assignment.service_dates
+        )
+        if not day_staff:
+            return
+        service_dates = tuple(day for day, _ in day_staff)
+        staff_ids = tuple(staff_id for _, staff_id in day_staff)
+        candidate = ConfirmedServiceDateCandidate(
+            request.case_no,
+            receipt.order_version,
+            receipt.scheduling_version,
+            service_dates,
+            len(service_dates),
+            int(current["version"]) if current is not None else None,
+        )
+        confirmation_key = fingerprint_payload({
+            "purpose": "actual_start_confirmed_dates_sync",
+            "idempotency_key": request.idempotency_key.value,
+        }).value
+        try:
+            MySqlServiceDateConfirmationRepository(self._connection).save(
+                candidate,
+                actor=request.actor.actor_id,
+                reason=request.reason or "實際開工日與排班調整同步服務日期",
+                idempotency_key=confirmation_key,
+                command_fingerprint=command_fingerprint.value,
+                staff_ids=staff_ids,
+            )
+        except IntegrityError as error:
+            if (
+                _mysql_error_code(error) == 1062
+                and "uq_confirmed_service_date_receipt_key" in str(error)
+            ):
+                raise ValueError("actual_start_adjustment_reset_idempotency_mismatch") from error
+            raise
+        MySqlMatchingScheduleConfirmationRepository(self._connection).invalidate_current_snapshot(
+            request.case_no
+        )
 
     def save_actual_start_receipt(
         self,

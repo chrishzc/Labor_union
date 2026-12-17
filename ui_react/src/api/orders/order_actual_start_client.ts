@@ -50,7 +50,7 @@ const LifecycleStatusSchema = z.enum([
 const DailyServiceHoursOverridesSchema = z.array(z.tuple([IsoDateSchema, z.union([z.literal(4), z.literal(8)])]));
 
 const ActualStartAssignmentSchema = z.strictObject({
-  source_assignment_id: PositiveIntegerSchema,
+  source_assignment_id: PositiveIntegerSchema.nullable(),
   staff_id: PositiveIntegerSchema,
   sequence: PositiveIntegerSchema,
   assigned_start_date: IsoDateSchema,
@@ -59,6 +59,22 @@ const ActualStartAssignmentSchema = z.strictObject({
   actual_hours: z.number().nonnegative().multipleOf(0.5),
   service_hours_overrides: DailyServiceHoursOverridesSchema.optional(),
 });
+
+export const ActualStartScheduleConflictSchema = z.strictObject({
+  date: IsoDateSchema,
+  staff_id: PositiveIntegerSchema,
+  staff_name: z.string().nullish(),
+  conflict_type: z.enum([
+    'case_schedule',
+    'unavailability_block',
+    'staff_ineligible',
+    'requires_review',
+  ]),
+  conflict_case_no: z.string().nullish(),
+  message: z.string().nullish(),
+});
+
+export const DateStaffOverridesSchema = z.record(IsoDateSchema, PositiveIntegerSchema);
 
 const ActualStartCandidateSchema = z.strictObject({
   case_no: z.string().min(1),
@@ -122,6 +138,7 @@ const LifecycleImpactSchema = z.strictObject({
 export const ActualStartPreviewPayloadSchema = z.strictObject({
   new_actual_start_date: IsoDateSchema,
   selected_service_dates: z.array(IsoDateSchema).min(1).optional(),
+  date_staff_overrides: DateStaffOverridesSchema.optional(),
 });
 
 const ServiceDateAdjustmentResetSchema = z.strictObject({
@@ -142,6 +159,7 @@ const ActualStartRescheduleApplyPayloadSchema = z.strictObject({
   operation: z.literal('reschedule'),
   new_actual_start_date: IsoDateSchema,
   selected_service_dates: z.array(IsoDateSchema).min(1).optional(),
+  date_staff_overrides: DateStaffOverridesSchema.optional(),
   expected_order_version: NonnegativeIntegerSchema,
   expected_scheduling_version: NonnegativeIntegerSchema,
   preview_fingerprint: FingerprintSchema,
@@ -184,8 +202,10 @@ const ActualStartReschedulePreviewSchema = z.strictObject({
   actual_start: ActualStartCandidateSchema,
   scheduling: SchedulingGenerationSchema,
   lifecycle_impact: LifecycleImpactSchema,
+  can_apply: z.boolean().optional(),
+  conflicts: z.array(ActualStartScheduleConflictSchema).optional(),
   service_date_adjustment_reset: ServiceDateAdjustmentResetSchema.nullish(),
-  preview_fingerprint: FingerprintSchema,
+  preview_fingerprint: FingerprintSchema.nullish(),
 });
 
 export const ActualStartPreviewSchema = z.discriminatedUnion('operation', [
@@ -236,6 +256,7 @@ const envelope = <T>(schema: z.ZodType<T>) => z.strictObject({
   error: z.string().nullable(),
 });
 
+export type ActualStartScheduleConflict = z.infer<typeof ActualStartScheduleConflictSchema>;
 export type ActualStartPreviewPayload = z.infer<typeof ActualStartPreviewPayloadSchema>;
 export type ActualStartApplyPayload = z.infer<typeof ActualStartApplyPayloadSchema>;
 export type ActualStartPreview = z.infer<typeof ActualStartPreviewSchema>;

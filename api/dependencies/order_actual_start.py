@@ -31,17 +31,19 @@ class ActualStartApplication:
     def preview(
         self, case_no: str, new_actual_start_date: date,
         selected_service_dates: tuple[date, ...] | None = None,
+        date_staff_overrides: tuple[tuple[date, int], ...] = (),
     ) -> ActualStartDateOnlyPreview | ActualStartPreview:
         query = self.repository.load_actual_start_query(case_no, for_update=False)
         if not query.has_formal_assignments:
-            if selected_service_dates is not None:
+            if selected_service_dates is not None or date_staff_overrides:
                 raise ValueError("actual_start_manual_dates_require_normal_reschedule")
             return self.workflow.preview_date_only(query, new_actual_start_date)
+        kwargs: dict[str, object] = {}
         if selected_service_dates is not None:
-            return self.workflow.preview(
-                case_no, new_actual_start_date, selected_service_dates=selected_service_dates,
-            )
-        return self.workflow.preview(case_no, new_actual_start_date)
+            kwargs["selected_service_dates"] = selected_service_dates
+        if date_staff_overrides:
+            kwargs["date_staff_overrides"] = date_staff_overrides
+        return self.workflow.preview(case_no, new_actual_start_date, **kwargs)
 
     def apply(self, request: ActualStartApplyRequest | ActualStartDateOnlyApplyRequest):
         if isinstance(request, ActualStartDateOnlyApplyRequest):

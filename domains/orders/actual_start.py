@@ -182,7 +182,7 @@ def _validate_scheduling_assignments_type(
 
 @dataclass(frozen=True, slots=True)
 class ActualStartAssignmentCandidate:
-    source_assignment_id: int
+    source_assignment_id: int | None
     staff_id: int
     sequence: int
     assigned_start_date: date
@@ -190,6 +190,7 @@ class ActualStartAssignmentCandidate:
     service_dates: tuple[date, ...]
     actual_hours: float | int
     service_hours_overrides: tuple[tuple[date, int], ...] = ()
+    lineage_source_assignment_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +241,7 @@ def build_actual_start_candidate(
     new_actual_start_date: date,
     service_hours_per_day: float | int,
     recalculated_service_dates: tuple[date, ...] | None = None,
+    date_staff_overrides: tuple[tuple[date, int], ...] = (),
 ) -> ActualStartCandidate:
     _validate_candidate_roots(order, scheduling, new_actual_start_date)
     require_positive_half_hour(service_hours_per_day, "service hours per day")
@@ -252,6 +254,13 @@ def build_actual_start_candidate(
         if recalculated_service_dates is not None
         else _shift_assignments(scheduling, shift_days, service_hours_per_day)
     )
+    if date_staff_overrides:
+        assignments = _apply_date_staff_overrides(
+            assignments,
+            new_actual_start_date,
+            service_hours_per_day,
+            date_staff_overrides,
+        )
     service_dates = _official_service_dates(assignments)
     return _build_candidate(
         order, scheduling, new_actual_start_date,
@@ -311,6 +320,8 @@ def _reconfirmation_payload(
 
 def to_scheduling_generation_candidate(
     actual_start: ActualStartCandidate,
+    *,
+    cancelled_assignment_ids: tuple[int, ...] | None = None,
 ) -> SchedulingGenerationCandidate:
     generation_number = actual_start.source_generation_number + 1
     assignments = tuple(
@@ -318,14 +329,27 @@ def to_scheduling_generation_candidate(
         for assignment in actual_start.assignments
     )
     buffers = tuple(_inactive_buffer(assignment) for assignment in assignments if assignment.service_dates)
+    if cancelled_assignment_ids is None:
+        cancelled_assignment_ids = tuple(
+            dict.fromkeys(
+                source_id
+                for assignment in assignments
+                for source_id in (
+                    assignment.lineage_source_assignment_ids
+                    or (
+                        (assignment.source_assignment_id,)
+                        if assignment.source_assignment_id is not None
+                        else ()
+                    )
+                )
+            )
+        )
     return SchedulingGenerationCandidate(
         case_no=actual_start.case_no,
         generation_number=generation_number,
         expected_aggregate_version=actual_start.expected_scheduling_version,
         resulting_aggregate_version=actual_start.expected_scheduling_version + 1,
-        cancelled_assignment_ids=tuple(
-            assignment.source_assignment_id for assignment in assignments
-        ),
+        cancelled_assignment_ids=cancelled_assignment_ids,
         assignments=assignments,
         buffers=buffers,
     )
@@ -358,6 +382,7 @@ def _to_scheduling_assignment(
         assigned_end_date=assignment.assigned_end_date,
         service_dates=assignment.service_dates,
         actual_hours=assignment.actual_hours,
+        lineage_source_assignment_ids=assignment.lineage_source_assignment_ids,
         service_hours_overrides=assignment.service_hours_overrides,
     )
 
@@ -640,7 +665,98 @@ def _replacement_assignment(assignment, start, end, service_dates, service_hours
         service_dates=service_dates,
         actual_hours=sum(overrides.get(day, service_hours_per_day) for day in service_dates),
         service_hours_overrides=tuple(overrides.items()),
+        lineage_source_assignment_ids=(assignment.assignment_id,),
     )
+
+
+def _apply_date_staff_overrides(
+    assignments: tuple[ActualStartAssignmentCandidate, ...],
+    new_actual_start_date: date,
+    service_hours_per_day: float | int,
+    date_staff_overrides: tuple[tuple[date, int], ...],
+) -> tuple[ActualStartAssignmentCandidate, ...]:
+    if not isinstance(date_staff_overrides, tuple):
+        raise TypeError("date staff overrides must be a tuple")
+    for item in date_staff_overrides:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not _is_date(item[0])
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+            or item[1] <= 0
+        ):
+            raise ValueError("actual_start_date_staff_overrides_invalid")
+    override_days = [day for day, _ in date_staff_overrides]
+    if override_days != sorted(set(override_days)):
+        raise ValueError("actual_start_date_staff_overrides_invalid")
+    override_map = dict(date_staff_overrides)
+    all_service_dates = _official_service_dates(assignments)
+    if not set(override_map).issubset(all_service_dates):
+        raise ValueError("actual_start_date_staff_overrides_invalid")
+
+    day_entries: list[tuple[date, int, int | None, int, int | None]] = []
+    for assignment in assignments:
+        hours_map = dict(assignment.service_hours_overrides)
+        for day in assignment.service_dates:
+            effective_staff_id = override_map.get(day, assignment.staff_id)
+            day_entries.append((
+                day,
+                effective_staff_id,
+                assignment.source_assignment_id,
+                assignment.staff_id,
+                hours_map.get(day),
+            ))
+    day_entries.sort(key=lambda item: item[0])
+
+    groups: list[list[tuple[date, int, int | None, int, int | None]]] = []
+    for entry in day_entries:
+        if groups and groups[-1][0][1] == entry[1]:
+            groups[-1].append(entry)
+        else:
+            groups.append([entry])
+
+    claimed_primary_ids: set[int] = set()
+    result: list[ActualStartAssignmentCandidate] = []
+    for sequence, group in enumerate(groups, start=1):
+        staff_id = group[0][1]
+        segment_dates = tuple(entry[0] for entry in group)
+        origin_ids = tuple(sorted({entry[2] for entry in group if entry[2] is not None}))
+        same_origin = len(origin_ids) == 1 and all(entry[3] == staff_id for entry in group)
+        if same_origin and origin_ids[0] not in claimed_primary_ids:
+            claimed_primary_ids.add(origin_ids[0])
+            source_assignment_id: int | None = origin_ids[0]
+        else:
+            source_assignment_id = None
+        assigned_start_date = (
+            min(new_actual_start_date, segment_dates[0])
+            if sequence == 1
+            else segment_dates[0]
+        )
+        assigned_end_date = segment_dates[-1]
+        overrides = tuple(
+            (entry[0], entry[4])
+            for entry in group
+            if entry[4] is not None
+        )
+        actual_hours = sum(
+            entry[4] if entry[4] is not None else service_hours_per_day
+            for entry in group
+        )
+        result.append(
+            ActualStartAssignmentCandidate(
+                source_assignment_id=source_assignment_id,
+                staff_id=staff_id,
+                sequence=sequence,
+                assigned_start_date=assigned_start_date,
+                assigned_end_date=assigned_end_date,
+                service_dates=segment_dates,
+                actual_hours=actual_hours,
+                service_hours_overrides=overrides,
+                lineage_source_assignment_ids=origin_ids,
+            )
+        )
+    return tuple(result)
 
 
 def _official_service_dates(
@@ -711,6 +827,11 @@ def _fingerprint_payload(
 def _assignment_payload(
     assignment: ActualStartAssignmentCandidate,
 ) -> dict[str, object]:
+    expected_default_lineage = (
+        (assignment.source_assignment_id,)
+        if assignment.source_assignment_id is not None
+        else ()
+    )
     return {
         "source_assignment_id": assignment.source_assignment_id,
         "staff_id": assignment.staff_id,
@@ -723,6 +844,10 @@ def _assignment_payload(
         "actual_hours": assignment.actual_hours,
         **({"service_hours_overrides": tuple((day.isoformat(), hours) for day, hours in assignment.service_hours_overrides)}
            if assignment.service_hours_overrides else {}),
+        **({"lineage_source_assignment_ids": assignment.lineage_source_assignment_ids}
+           if assignment.lineage_source_assignment_ids
+           and assignment.lineage_source_assignment_ids != expected_default_lineage
+           else {}),
     }
 
 

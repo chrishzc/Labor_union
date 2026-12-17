@@ -18,7 +18,7 @@ interface Props {
   showHolidays?: boolean;
   monthRange?: readonly [string, string];
   dayLabel?: (date: string) => string;
-  dayDetails?: (date: string) => { holidayName?: string | null; rest?: boolean; laterSegment?: boolean; annotation?: string };
+  dayDetails?: (date: string) => { holidayName?: string | null; rest?: boolean; laterSegment?: boolean; conflict?: boolean; annotation?: string };
   dayHours?: Readonly<Record<string, number>>;
   defaultDayHours?: number;
   staffSchedule?: { staffId: number; caseNo: string; actualStartDate?: string | null };
@@ -127,9 +127,10 @@ export const OrderServiceDateCalendar: FC<Props> = ({ month, onMonthChange, sele
           const occupancyText = occupancy ? `，${[...new Set(occupancy.map(item => item.label))].join('、')}` : '';
           const label = dayLabel?.(date);
           const occupied = occupancy && scheduleRequest;
-          const cellClass = `calendar-date-cell${selected ? ' selected' : ''}${selected && details?.laterSegment ? ' later-segment' : ''}`;
-          const dateButton = <button key={date} data-control-id="orders.date.service-date-select" type="button" aria-label={`${label ?? `服務日期 ${date}`}${occupancyText}`} aria-pressed={selected}
-            title={`${label ?? `${date}${holidayName ? ` ${holidayName}` : details?.rest ? ' 建議休假' : ''}${selected ? '（已選服務日）' : ''}`}${occupancyText}`}
+          const cellClass = `calendar-date-cell${selected ? ' selected' : ''}${selected && details?.laterSegment ? ' later-segment' : ''}${details?.conflict ? ' conflict' : ''}`;
+          const conflictHint = details?.conflict ? `（衝突${details.annotation ? `：${details.annotation}` : ''}）` : '';
+          const dateButton = <button key={date} data-control-id="orders.date.service-date-select" data-conflict={details?.conflict ? 'true' : undefined} type="button" aria-label={`${label ?? `服務日期 ${date}`}${conflictHint}${occupancyText}`} aria-pressed={selected}
+            title={`${label ?? `${date}${holidayName ? ` ${holidayName}` : details?.rest ? ' 建議休假' : ''}${selected ? '（已選服務日）' : ''}`}${conflictHint}${occupancyText}`}
             className={occupied ? 'service-date-select' : cellClass}
             disabled={isDateDisabled(date)} onClick={() => onToggle(date)}>
             <time dateTime={date} title={date}>{Number(date.slice(8))}</time>

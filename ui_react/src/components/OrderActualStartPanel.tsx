@@ -1,13 +1,17 @@
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useRef as useValidationRef } from 'react';
 import { useSaveValidation } from './useSaveValidation';
-import { useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
-import { useStaffIdentityLabels } from './StaffIdentityProvider';
+import { useStaffIdentityDirectory, useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderReadOnlyServiceDateCalendar, OrderServiceDateCalendar } from './OrderServiceDateCalendar';
 import { shiftCalendarDate } from '../../../line/static/service-date-calendar.js';
 import type { ActualStart } from '../api/orders/order_query_schemas';
-import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
+import {
+  orderActualStartClient,
+  type ActualStartPreview,
+  type ActualStartScheduleConflict,
+} from '../api/orders/order_actual_start_client';
 import { OrderMutationError, formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type ActualStartCommand } from '../adapters/orders/order_mutation_flow_store';
@@ -52,6 +56,7 @@ function actualStartErrorMessage(caught: unknown, fallback: string): string {
 
 export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyChange, onOpenServiceDates, onLeavePending, autoLoad = false, staffNames = {}, onEditStateChange }) => {
   const staffIdentity = useStaffIdentityLabels();
+  const staffDirectory = useStaffIdentityDirectory();
   const [query, setQuery] = useState<ActualStart | null>(null);
   const [date, setDate] = useState('');
   const [reason, setReason] = useState('');
@@ -60,6 +65,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   const [preview, setPreview] = useState<ActualStartPreview | null>(null);
   const [draftDates, setDraftDates] = useState<Record<string, string[]>>({});
   const [checkedDates, setCheckedDates] = useState<string[]>();
+  const [staffOverrides, setStaffOverrides] = useState<Record<string, number>>({});
+  const [substituteStaffId, setSubstituteStaffId] = useState('');
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [missingAssignments, setMissingAssignments] = useState(false);
@@ -72,6 +79,39 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   const flowPhase = flow?.status;
   const reset = preview?.service_date_adjustment_reset;
   const assignments = preview?.operation === 'reschedule' ? preview.scheduling.assignments : [];
+  const conflicts: readonly ActualStartScheduleConflict[] =
+    preview?.operation === 'reschedule' ? (preview.conflicts ?? []) : [];
+  const canApply = preview?.operation === 'reschedule'
+    ? preview.can_apply !== false && conflicts.length === 0 && Boolean(preview.preview_fingerprint)
+    : true;
+  const hasStaffOverrides = Object.keys(staffOverrides).length > 0;
+  const availableStaffOptions = useMemo(() => {
+    const merged = new Map<number, string>();
+    if (staffDirectory) {
+      for (const [id, person] of staffDirectory.people.entries()) {
+        merged.set(id, staffIdentity.label(id, person.name, person.unionNo));
+      }
+    }
+    for (const [rawId, name] of Object.entries(staffNames)) {
+      const id = Number(rawId);
+      if (Number.isInteger(id) && id > 0 && !merged.has(id)) {
+        merged.set(id, name);
+      }
+    }
+    return [...merged.entries()]
+      .sort(([leftId], [rightId]) => staffIdentity.compare(leftId, rightId))
+      .map(([id, label]) => ({ id, label }));
+  }, [staffDirectory, staffIdentity, staffNames]);
+  const substituteOptions = useMemo(() => {
+    if (conflicts.length === 0) return availableStaffOptions;
+    const conflictingIds = new Set(conflicts.map((item) => item.staff_id));
+    const filtered = availableStaffOptions.filter((option) => !conflictingIds.has(option.id));
+    return filtered.length > 0 ? filtered : availableStaffOptions;
+  }, [availableStaffOptions, conflicts]);
+  const conflictDates = useMemo(
+    () => [...new Set(conflicts.map((item) => item.date))].sort(),
+    [conflicts],
+  );
   const datesFor = (assignment: (typeof assignments)[number]) =>
     draftDates[assignment.candidate_key] ?? assignment.service_dates;
   const selectedDates = assignments.flatMap(datesFor);
@@ -106,7 +146,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
     activeCaseNo.current = caseNo;
     sequence.current += 1;
-    setQuery(null); setDate(''); setReason(''); setPreview(null); setPhase('idle'); setError(null); setMissingAssignments(false);
+    setQuery(null); setDate(''); setReason(''); setPreview(null); setDraftDates({}); setCheckedDates(undefined);
+    setStaffOverrides({}); setSubstituteStaffId(''); setPhase('idle'); setError(null); setMissingAssignments(false);
   }, [caseNo]);
   useEffect(() => {
     mounted.current = true;
@@ -129,7 +170,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     if (unresolved) return;
     if (flow?.status === 'observed') orderMutationFlowStore.clearActualStart(caseNo);
     const request = ++sequence.current;
-    setPhase('loading'); setError(null); setPreview(null); setMissingAssignments(false);
+    setPhase('loading'); setError(null); setPreview(null); setDraftDates({}); setCheckedDates(undefined);
+    setStaffOverrides({}); setSubstituteStaffId(''); setMissingAssignments(false);
     try {
       const data = await ordersQueryClient.getActualStart(caseNo);
       if (data.case_no !== caseNo) throw new Error('實際開始日查詢案件識別不一致。');
@@ -143,11 +185,11 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   useEffect(() => { if (autoLoad) void load(); }, [caseNo, autoLoad]);
   useEffect(() => {
     onEditStateChange?.({
-      dirty: edited || (preview !== null && checkedDates !== undefined)
+      dirty: edited || hasStaffOverrides || (preview !== null && checkedDates !== undefined)
         || (query !== null && date !== (query.current_actual_start_date ?? query.planned_start_date)),
       busy,
     });
-  }, [query, date, busy, edited, preview, checkedDates, onEditStateChange]);
+  }, [query, date, busy, edited, hasStaffOverrides, preview, checkedDates, onEditStateChange]);
 
   const confirm = async () => {
     if (!query || query.service_data_locked || busy) return;
@@ -158,6 +200,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     const request = ++sequence.current;
     setDraftDates({});
     setCheckedDates(undefined);
+    setStaffOverrides({});
+    setSubstituteStaffId('');
     setPhase('previewing'); setPreview(null); setError(null); setMissingAssignments(false);
     try {
       const data = await orderActualStartClient.preview(caseNo, { new_actual_start_date: date });
@@ -168,6 +212,9 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
         setPreview(data);
         setPhase('idle');
         return;
+      }
+      if (!data.preview_fingerprint) {
+        throw new Error('實際開始日預覽缺少指紋。');
       }
       await execute({
         payload: {
@@ -192,23 +239,33 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
   };
 
-  const checkEditedSchedule = async () => {
-    if (!query || query.service_data_locked || busy || !edited || !validSelection
-      || preview?.operation !== 'reschedule' || reset || actualStartPreviewInputDate(preview) !== date) return;
+  const repreviewDraft = async (
+    nextOverrides: Record<string, number>,
+    nextSelectedDates?: string[],
+    markChecked = false,
+  ) => {
+    if (!query || query.service_data_locked || busy || preview?.operation !== 'reschedule'
+      || reset || actualStartPreviewInputDate(preview) !== date) return;
     const request = ++sequence.current;
+    const hasOverrides = Object.keys(nextOverrides).length > 0;
     setPhase('previewing'); setError(null);
     try {
       const data = await orderActualStartClient.preview(caseNo, {
-        new_actual_start_date: date, selected_service_dates: selectedDates,
+        new_actual_start_date: date,
+        ...(nextSelectedDates ? { selected_service_dates: nextSelectedDates } : {}),
+        ...(hasOverrides ? { date_staff_overrides: nextOverrides } : {}),
       });
       if (!isActive(request, caseNo)) return;
       if (data.operation !== 'reschedule' || data.actual_start.case_no !== caseNo
         || actualStartPreviewInputDate(data) !== date || data.service_date_adjustment_reset
-        || data.scheduling.assignments.flatMap((assignment) => assignment.service_dates).join() !== selectedDates.join()) {
+        || (nextSelectedDates
+          && data.scheduling.assignments.flatMap((assignment) => assignment.service_dates).join() !== nextSelectedDates.join())) {
         throw new Error('排班預覽與所選日期不一致，請重新預覽。');
       }
       setDraftDates({});
-      setCheckedDates(selectedDates);
+      if (markChecked && nextSelectedDates) setCheckedDates(nextSelectedDates);
+      setStaffOverrides(nextOverrides);
+      setSubstituteStaffId('');
       setPreview(data);
     } catch (caught) {
       if (isActive(request, caseNo)) setError(actualStartErrorMessage(caught, '無法讀取排班預覽，本次未儲存。請重新開啟案件再試。'));
@@ -217,14 +274,57 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
   };
 
+  const reconcileStaffOverrides = (): Record<string, number> => {
+    if (!hasStaffOverrides) return {};
+    const nextOverrides: Record<string, number> = {};
+    for (const assignment of assignments) {
+      const currentDates = datesFor(assignment);
+      const isOverriddenSegment = assignment.source_assignment_id === null
+        || assignment.service_dates.some((day) => staffOverrides[day] === assignment.staff_id);
+      for (const day of currentDates) {
+        if (isOverriddenSegment) {
+          nextOverrides[day] = assignment.staff_id;
+        } else if (day in staffOverrides) {
+          nextOverrides[day] = staffOverrides[day];
+        }
+      }
+    }
+    return nextOverrides;
+  };
+
+  const checkEditedSchedule = async () => {
+    if (!edited || !validSelection) return;
+    await repreviewDraft(reconcileStaffOverrides(), selectedDates, true);
+  };
+
+  const applySubstituteOverrides = async (staffId: number, datesToOverride: readonly string[]) => {
+    if (!Number.isInteger(staffId) || staffId <= 0 || datesToOverride.length === 0) return;
+    const isEditing = edited && validSelection;
+    const nextOverrides: Record<string, number> = isEditing ? reconcileStaffOverrides() : { ...staffOverrides };
+    const allowedDates = isEditing ? new Set(selectedDates) : null;
+    for (const day of datesToOverride) {
+      if (!allowedDates || allowedDates.has(day)) {
+        nextOverrides[day] = staffId;
+      }
+    }
+    const nextDates = isEditing ? selectedDates : checkedDates;
+    await repreviewDraft(nextOverrides, nextDates, isEditing);
+  };
+
+  const clearSubstituteOverrides = async () => {
+    const nextDates = edited && validSelection ? selectedDates : checkedDates;
+    await repreviewDraft({}, nextDates, edited && validSelection);
+  };
+
   const applyPreview = async () => {
     if (!query || query.service_data_locked || busy || preview?.operation !== 'reschedule'
-      || edited || actualStartPreviewInputDate(preview) !== date) return;
+      || edited || !canApply || !preview.preview_fingerprint || actualStartPreviewInputDate(preview) !== date) return;
     const request = ++sequence.current;
     await execute({
       payload: {
         operation: 'reschedule', new_actual_start_date: preview.actual_start.new_actual_start_date,
         ...(checkedDates && { selected_service_dates: checkedDates }),
+        ...(hasStaffOverrides && { date_staff_overrides: staffOverrides }),
         expected_order_version: preview.order_version, expected_scheduling_version: preview.scheduling_version,
         preview_fingerprint: preview.preview_fingerprint, reason: reason.trim(),
       },
@@ -282,7 +382,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     orderMutationFlowStore.setActualStart(caseNo, { ...saved, status: 'observed', error: null });
     if (!isActive(request, caseNo)) return;
     setQuery(data); setDate(data.current_actual_start_date ?? data.planned_start_date); setReason('');
-    setPreview(null); setPhase('observed');
+    setStaffOverrides({}); setSubstituteStaffId(''); setPreview(null); setPhase('observed');
     onBusyChange?.(false); onObserved?.(receipt.operation);
   };
 
@@ -376,14 +476,16 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   };
   const draftRef = useUnsavedDraft('實際開始日期', {
     '實際開始日期': date, '原因': reason,
-    '服務日期': edited || (preview && checkedDates) ? selectedDates.join('、') : '',
+    '服務日期': edited || hasStaffOverrides || (preview && checkedDates)
+      ? `${selectedDates.join('、')}${hasStaffOverrides ? `|${Object.entries(staffOverrides).sort().map(([day, id]) => `${day}:${id}`).join(',')}` : ''}`
+      : '',
   }, {
     enabled: !!query,
     baseline: { '實際開始日期': query?.current_actual_start_date ?? query?.planned_start_date ?? '', '原因': '', '服務日期': '' },
     busy: requestPending,
     save: query && !unresolved && !query.service_data_locked && !reset
       ? query.has_formal_assignments
-        ? !edited && preview?.operation === 'reschedule' && actualStartPreviewInputDate(preview) === date ? applyPreview : undefined
+        ? !edited && preview?.operation === 'reschedule' && canApply && actualStartPreviewInputDate(preview) === date ? applyPreview : undefined
         : confirm
       : undefined,
   });
@@ -401,7 +503,18 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
           {query.service_data_locked && <p role="status">服務資料已鎖定，不可修改實際開始日。</p>}
           <><label>實際開始日期
             <input ref={saveFieldRef} aria-required="true" aria-label="更正實際開始日期" type="date" value={date} disabled={busy || query.service_data_locked}
-              onChange={(event) => { sequence.current += 1; setDate(event.target.value); setPreview(null); setError(null); setMissingAssignments(false); setPhase('idle'); }} />
+              onChange={(event) => {
+                sequence.current += 1;
+                setDate(event.target.value);
+                setPreview(null);
+                setDraftDates({});
+                setCheckedDates(undefined);
+                setStaffOverrides({});
+                setSubstituteStaffId('');
+                setError(null);
+                setMissingAssignments(false);
+                setPhase('idle');
+              }} />
           </label>{saveValidation.feedback}</>
           <label>原因（選填）<textarea maxLength={500} value={reason} disabled={busy || query.service_data_locked} onChange={event => setReason(event.target.value)} /></label>
           {!reset && <button type="button" disabled={busy || query.service_data_locked} onClick={() => void confirm()}>
@@ -429,17 +542,71 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
                         maximumDate={lastSelectableDate}
                         requiredDays={assignment.service_dates.length}
                         disabled={busy || Boolean(query?.service_data_locked)}
+                        dayDetails={(day) => {
+                          const conflict = conflicts.find(
+                            (item) => item.date === day && item.staff_id === assignment.staff_id,
+                          );
+                          return conflict
+                            ? { conflict: true, annotation: conflict.conflict_case_no ?? '不可排班' }
+                            : {};
+                        }}
                         onChange={(dates) => setDraftDates((current) => ({ ...current, [assignment.candidate_key]: dates }))}
                       />}
                   </section>
                 ))}
               </div>
+              {!reset && conflicts.length > 0 && (
+                <div role="alert" className="actual-start-conflicts">
+                  <p>草稿排班有 {conflicts.length} 筆檔期衝突，解決所有衝突後方可儲存：</p>
+                  <ul>
+                    {conflicts.map((conflict) => (
+                      <li key={`${conflict.staff_id}-${conflict.date}-${conflict.conflict_type}`}>
+                        {conflict.date}・{conflict.staff_name ?? staffNames[conflict.staff_id] ?? staffIdentity.label(conflict.staff_id)}：
+                        {conflict.message ?? (conflict.conflict_case_no ? `與案件 ${conflict.conflict_case_no} 排班衝突` : '排班衝突')}
+                      </li>
+                    ))}
+                  </ul>
+                  {substituteOptions.length > 0 && (
+                    <div className="actual-start-substitute-picker">
+                      <label>
+                        指派代班月嫂（{conflictDates[0]}{conflictDates.length > 1 ? `～${conflictDates.at(-1)}` : ''}，共 {conflictDates.length} 天）
+                        <select
+                          aria-label="選擇衝突日代班月嫂"
+                          value={substituteStaffId}
+                          disabled={busy || Boolean(query?.service_data_locked)}
+                          onChange={(event) => setSubstituteStaffId(event.target.value)}
+                        >
+                          <option value="">請選擇代班月嫂</option>
+                          {substituteOptions.map((option) => (
+                            <option key={option.id} value={String(option.id)}>{option.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={busy || !substituteStaffId || Boolean(query?.service_data_locked)}
+                        onClick={() => void applySubstituteOverrides(Number(substituteStaffId), conflictDates)}
+                      >
+                        指派代班並重新預覽
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {!reset && hasStaffOverrides && (
+                <p>
+                  已指定代班日期（{Object.keys(staffOverrides).length} 天）。
+                  <button type="button" disabled={busy || Boolean(query?.service_data_locked)} onClick={() => void clearSubstituteOverrides()}>
+                    清除代班指派
+                  </button>
+                </p>
+              )}
               {edited
                 ? <p>預計結束日 {selectedDates.toSorted().at(-1) ?? '未選'}。{!validSelection && '請補足或減少各段天數，並依人員順序排班，每天只排一段。'}</p>
                 : <p>正式結束：{preview.actual_end_date}；狀態：{preview.lifecycle_impact.before_status} → {preview.lifecycle_impact.after_status}</p>}
               {!reset && edited && <button type="button" disabled={busy || !validSelection || query?.service_data_locked}
                 onClick={() => void checkEditedSchedule()}>重新預覽調整後的排班</button>}
-              {!reset && <button type="button" disabled={busy || edited || query?.service_data_locked}
+              {!reset && <button type="button" disabled={busy || edited || !canApply || query?.service_data_locked}
                 onClick={() => void applyPreview()}>確認調整開始日與排班</button>}
             </>}
           {reset && !unresolved && <button type="button" disabled={busy || query?.service_data_locked}
@@ -465,21 +632,26 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
   );
 };
 
-function ActualStartScheduleCalendar({ minimumDate, maximumDate, dates, requiredDays, disabled, onChange }: {
+function ActualStartScheduleCalendar({ minimumDate, maximumDate, dates, requiredDays, disabled, dayDetails, onChange }: {
   minimumDate: string;
   maximumDate: string;
   dates: string[];
   requiredDays: number;
   disabled: boolean;
+  dayDetails?: (date: string) => { holidayName?: string | null; rest?: boolean; laterSegment?: boolean; conflict?: boolean; annotation?: string };
   onChange: (dates: string[]) => void;
 }) {
   const [month, setMonth] = useState((dates[0] ?? minimumDate).slice(0, 7));
+  const minMonth = minimumDate.slice(0, 7);
+  const maxMonth = maximumDate.slice(0, 7);
+  const activeMonth = month >= minMonth && month <= maxMonth ? month : (dates[0] ?? minimumDate).slice(0, 7);
   if (requiredDays === 0) return null;
   return <>
     <p>已排 {dates.length} 天，本段需排 {requiredDays} 天</p>
     <OrderServiceDateCalendar
-      month={month} onMonthChange={setMonth} monthRange={[minimumDate.slice(0, 7), maximumDate.slice(0, 7)]}
-      selectedDates={dates} isDateDisabled={(day) => disabled || day < minimumDate || day > maximumDate}
+      month={activeMonth} onMonthChange={setMonth} monthRange={[minMonth, maxMonth]}
+      selectedDates={dates} dayDetails={dayDetails}
+      isDateDisabled={(day) => disabled || day < minimumDate || day > maximumDate}
       onToggle={(day) => onChange(dates.includes(day) ? dates.filter((date) => date !== day) : [...dates, day].sort())}
     />
   </>;

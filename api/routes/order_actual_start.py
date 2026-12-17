@@ -54,6 +54,7 @@ class ActualStartPreviewBody(BaseModel):
 
     new_actual_start_date: date
     selected_service_dates: tuple[date, ...] | None = Field(default=None, min_length=1)
+    date_staff_overrides: dict[date, Annotated[int, Field(gt=0)]] | None = None
 
 
 class ActualStartApplyBody(ActualStartPreviewBody):
@@ -88,12 +89,15 @@ class ActualStartApplyBody(ActualStartPreviewBody):
                 any(value is not None for value in downstream + legacy_downstream)
                 or self.reason is not None
                 or self.selected_service_dates is not None
+                or self.date_staff_overrides is not None
             ):
                 raise ValueError("date_only_actual_start_has_downstream_fields")
             return self
         if any(value is None for value in downstream):
             raise ValueError("reschedule_actual_start_fields_required")
-        if self.reset_service_date_adjustments and self.selected_service_dates is not None:
+        if self.reset_service_date_adjustments and (
+            self.selected_service_dates is not None or self.date_staff_overrides is not None
+        ):
             raise ValueError("actual_start_manual_dates_require_normal_reschedule")
         return self
 
@@ -132,13 +136,21 @@ def preview_actual_start(
 ):
     del principal
     identity = CorrelationId(correlation_id)
+    overrides = (
+        tuple(sorted(body.date_staff_overrides.items()))
+        if body.date_staff_overrides
+        else ()
+    )
     return _call_endpoint(
         lambda: _preview_payload(
-            application.preview(case_no, body.new_actual_start_date)
-            if body.selected_service_dates is None
-            else application.preview(
-                case_no, body.new_actual_start_date, body.selected_service_dates,
+            application.preview(
+                case_no,
+                body.new_actual_start_date,
+                selected_service_dates=body.selected_service_dates,
+                date_staff_overrides=overrides,
             )
+            if body.selected_service_dates is not None or overrides
+            else application.preview(case_no, body.new_actual_start_date)
         ),
         "成功產生實際開工日預覽",
         identity,
@@ -204,6 +216,11 @@ def _apply_request(case_no, body, key, correlation, principal):
         CorrelationId(correlation),
         reset_service_date_adjustments=body.reset_service_date_adjustments,
         selected_service_dates=body.selected_service_dates,
+        date_staff_overrides=(
+            tuple(sorted(body.date_staff_overrides.items()))
+            if body.date_staff_overrides
+            else ()
+        ),
     )
 
 
@@ -238,6 +255,9 @@ def _preview_payload(preview) -> dict[str, Any]:
             "preview_fingerprint": preview.fingerprint.value,
             **reset,
         }
+    actual_start_payload = _materialize(preview.actual_start)
+    for item in actual_start_payload.get("assignments", ()):
+        item.pop("lineage_source_assignment_ids", None)
     return {
         "operation": "reschedule",
         "before_actual_start_date": preview.before_actual_start_date,
@@ -246,10 +266,14 @@ def _preview_payload(preview) -> dict[str, Any]:
         "order_version": preview.order_version,
         "scheduling_version": preview.scheduling_version,
         "scheduling_generation": preview.scheduling_generation,
-        "actual_start": _materialize(preview.actual_start),
+        "actual_start": actual_start_payload,
         "scheduling": _materialize(preview.scheduling),
         "lifecycle_impact": _materialize(preview.lifecycle_impact),
-        "preview_fingerprint": preview.fingerprint.value,
+        "can_apply": getattr(preview, "can_apply", True),
+        "conflicts": _materialize(getattr(preview, "conflicts", ())),
+        "preview_fingerprint": (
+            preview.fingerprint.value if preview.fingerprint is not None else None
+        ),
         **reset,
         **(
             {"accounting_freeze_reminder": preview.accounting_freeze_reminder}
@@ -431,6 +455,8 @@ def _raise_value_error(error, correlation_id):
         message = "此案件的排班資料無效，無法進行實際開工日確認。"
     elif code == "actual_start_manual_dates_require_normal_reschedule":
         message = "請重新預覽。本次操作須先確認正式排班或取消合併／分裂結果。"
+    elif code == "actual_start_date_staff_overrides_invalid":
+        message = "代班月嫂日期指派格式或服務日期範圍無效，請重新檢查後再試。"
     else:
         message = "實際開工日請求未通過驗證。"
         
