@@ -404,6 +404,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_12_08_optional_reason_checks_v1.json",
     "labor_union_2026_12_10_assignment_plan_receipt_versions_v1.json",
     "labor_union_2026_12_11_leave_substitution_receipt_versions_v1.json",
+    "labor_union_2026_12_17_contract_signing_date_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -7391,6 +7392,10 @@ def _canonical_artifact_descriptor(part_name: str) -> dict[str, Any]:
                 "collation_name": "utf8mb4_unicode_ci",
             },
         }
+    if part_name == "1095_contract_signing_date_and_versions.sql":
+        descriptor["parent_columns"]["orders"] = {
+            "contract_signing_date": _column_contract("date", "YES", None),
+        }
     if part_name == "1071_pending_order_terms_receipt_status.sql":
         descriptor["parent_columns"]["order_terms_apply_receipts"] = {
             "lifecycle_status": _column_contract("enum('洽談中','訂單成立','服務中','訂單完成','訂單取消','歷史訂單－服務完成','歷史訂單－帳務完成','待補件')", "NO"),
@@ -7813,6 +7818,7 @@ def _release_descriptor_metadata_state(
         "1092_optional_reason_checks.sql",
         "1093_assignment_plan_receipt_versions.sql",
         "1094_leave_substitution_receipt_versions.sql",
+        "1095_contract_signing_date_and_versions.sql",
     }:
         if released.get("parent_columns") != canonical.get("parent_columns"):
             raise UpgradeBlocked(
@@ -7912,6 +7918,7 @@ def _release_descriptor_metadata_state(
         "1092_optional_reason_checks.sql",
         "1093_assignment_plan_receipt_versions.sql",
         "1094_leave_substitution_receipt_versions.sql",
+        "1095_contract_signing_date_and_versions.sql",
     }:
         return _metadata_state_for_artifact(snapshot, canonical, part_name, defer_missing_triggers=defer_missing_triggers)
     predecessor_state = _modified_parent_predecessor_absent_state(

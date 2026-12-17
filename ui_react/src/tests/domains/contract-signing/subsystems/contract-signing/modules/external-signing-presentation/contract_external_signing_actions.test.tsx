@@ -20,6 +20,10 @@ vi.mock('../../../../../../../api/orders/contract_external_signing_client', asyn
       querySignedArchive: vi.fn(),
       querySignedArchiveResult: vi.fn(),
       archiveSignedFiles: vi.fn(),
+      getSigningDate: vi.fn(),
+      updateSigningDate: vi.fn(),
+      uploadSignedArchiveVersion: vi.fn(),
+      downloadSignedArchivePdf: vi.fn(),
       prepareStaffUnsignedPdf: vi.fn(),
       prepareClientUnsignedPdf: vi.fn(),
       recordHandoff: vi.fn(),
@@ -1005,5 +1009,169 @@ describe('ContractExternalSigningActions', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('請上傳 PDF 檔案，每份上限 20 MB。');
     expect(screen.getByRole('button', { name: '儲存簽署文件' })).toBeDisabled();
     expect(contractExternalSigningClient.archiveSignedFiles).not.toHaveBeenCalled();
+  });
+
+  it('shows red warning when signing date is unset without blocking printing or signing actions, and syncs deposit due date on save', async () => {
+    const baseState = {
+      case_no: 'CASE-001',
+      order_status: '訂單成立',
+      planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05',
+      service_days: 15,
+      contract_signing_date: null,
+      deposit_due_date: '2026-12-20',
+      deposit_due_date_frozen: false,
+      deposit_freeze_reason: null,
+      deposit_settled: false,
+      is_archived: false,
+      deposit_line_reminder_sent: false,
+      default_sync_deposit_due_date: true,
+    };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null, versions_by_target: {} });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue(baseState);
+    vi.mocked(contractExternalSigningClient.updateSigningDate).mockResolvedValue({
+      ...baseState,
+      contract_signing_date: '2026-12-15',
+      deposit_due_date: '2026-12-17',
+      deposit_due_date_updated: true,
+      cancelled_line_reminder_count: 1,
+    });
+    const onCommitted = vi.fn();
+
+    render(<ContractExternalSigningActions caseNo="CASE-001" onCommitted={onCommitted} />);
+
+    expect(await screen.findByText('尚未儲存簽約日期（不封鎖列印與送交）')).toBeVisible();
+    const printButton = screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ });
+    expect(printButton).toBeEnabled();
+    expect(screen.getAllByRole('button', { name: '核對資料' })[0]).toBeEnabled();
+
+    const syncCheckbox = screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ });
+    expect(syncCheckbox).toBeChecked();
+    expect(syncCheckbox).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '2026-12-15' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存簽約日期' }));
+
+    await waitFor(() => expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledWith(
+      'CASE-001',
+      { contract_signing_date: '2026-12-15', sync_deposit_due_date: true },
+    ));
+    expect(await screen.findByText(/訂金應繳日更新為 2026-12-17/)).toBeVisible();
+    expect(onCommitted).toHaveBeenCalledOnce();
+  });
+
+  it('keeps archived contracts unlocked, unchecks sync by default, protects settled deposit, and supports multi-version list & upload', async () => {
+    const fileV1 = 'cf_' + '1'.repeat(32);
+    const fileV2 = 'cf_' + '2'.repeat(32);
+    const clientV1 = 'cf_' + '3'.repeat(32);
+    const archivedVersions = {
+      client: [{
+        version_number: 1, file_id: clientV1, filename: 'client_v1.pdf',
+        return_date: '2026-12-14', signing_date_snapshot: '2026-12-14', note: '首次歸檔簽回',
+        uploaded_by: 'admin:1', uploaded_at: '2026-12-14T10:00:00Z', is_latest: true,
+      }],
+      'staff:41': [
+        {
+          version_number: 2, file_id: fileV2, filename: 'staff_v2.pdf',
+          return_date: '2026-12-17', signing_date_snapshot: '2026-12-17', note: '換人重簽',
+          uploaded_by: 'admin:1', uploaded_at: '2026-12-17T10:00:00Z', is_latest: true,
+        },
+        {
+          version_number: 1, file_id: fileV1, filename: 'staff_v1.pdf',
+          return_date: '2026-12-14', signing_date_snapshot: '2026-12-14', note: '首次歸檔簽回',
+          uploaded_by: 'admin:1', uploaded_at: '2026-12-14T10:00:00Z', is_latest: false,
+        },
+      ],
+    };
+    const archivedState = {
+      case_no: 'CASE-001',
+      order_status: '訂單成立',
+      planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05',
+      service_days: 15,
+      contract_signing_date: '2026-12-14',
+      deposit_due_date: '2026-12-16',
+      deposit_due_date_frozen: true,
+      deposit_freeze_reason: 'deposit_already_settled_or_allocated',
+      deposit_settled: true,
+      is_archived: true,
+      deposit_line_reminder_sent: true,
+      default_sync_deposit_due_date: false,
+    };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(completedQuery);
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue(archivedState);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({
+      staff_segments: [{ segment_id: 41, staff_id: 9 }],
+      files: [
+        { target: 'client', filename: 'client_v1.pdf', file_id: clientV1 },
+        { target: 'staff:41', filename: 'staff_v2.pdf', file_id: fileV2 },
+      ],
+      versions_by_target: archivedVersions,
+    });
+    vi.mocked(contractExternalSigningClient.downloadSignedArchivePdf).mockResolvedValue({
+      blob: new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }),
+      filename: 'client_v1.pdf',
+      mimeType: 'application/pdf',
+    });
+    const v3Id = 'cf_' + '4'.repeat(32);
+    vi.mocked(contractExternalSigningClient.uploadSignedArchiveVersion).mockResolvedValue({
+      target: 'client',
+      version: {
+        version_number: 2, file_id: v3Id, filename: 'client_v2.pdf',
+        return_date: '2026-12-17', signing_date_snapshot: '2026-12-14', note: '補簽',
+        uploaded_by: 'admin:1', uploaded_at: '2026-12-17T12:00:00Z', is_latest: true,
+      },
+      versions: [
+        {
+          version_number: 2, file_id: v3Id, filename: 'client_v2.pdf',
+          return_date: '2026-12-17', signing_date_snapshot: '2026-12-14', note: '補簽',
+          uploaded_by: 'admin:1', uploaded_at: '2026-12-17T12:00:00Z', is_latest: true,
+        },
+        archivedVersions.client[0]!,
+      ],
+      replayed: false,
+    });
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    render(<ContractExternalSigningActions caseNo="CASE-001" />);
+
+    expect(await screen.findByText('✓ 已歸檔完約（可重簽／更新版本）')).toBeVisible();
+    expect(screen.getByLabelText('簽約日期')).toBeEnabled();
+    expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeEnabled();
+    const syncCheckbox = screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ });
+    expect(syncCheckbox).not.toBeChecked();
+    expect(syncCheckbox).toBeDisabled();
+
+    // Single version (client) triggers direct download without opening version modal
+    fireEvent.click(screen.getByRole('button', { name: /下載契約 · 客戶服務契約/ }));
+    await waitFor(() => expect(contractExternalSigningClient.downloadSignedArchivePdf).toHaveBeenCalledWith('CASE-001', clientV1));
+
+    // Multiple versions (staff:41) opens version list modal sorted newest first by version
+    fireEvent.click(screen.getByRole('button', { name: /下載契約 · 月嫂委任契約/ }));
+    const verDialog = await screen.findByRole('dialog', { name: /下載契約版本清單/ });
+    expect(within(verDialog).getByText('staff_v2.pdf')).toBeVisible();
+    expect(within(verDialog).getByText('staff_v1.pdf')).toBeVisible();
+    const downloadBtns = within(verDialog).getAllByRole('button', { name: '下載此版本' });
+    fireEvent.click(downloadBtns[1]!);
+    await waitFor(() => expect(contractExternalSigningClient.downloadSignedArchivePdf).toHaveBeenCalledWith('CASE-001', fileV1));
+    fireEvent.click(within(verDialog).getAllByRole('button', { name: '關閉' })[0]!);
+
+    // Upload new version for client
+    fireEvent.click(screen.getByRole('button', { name: /更新版本 · 客戶服務契約/ }));
+    const uploadDialog = await screen.findByRole('dialog', { name: /更新版本/ });
+    const newPdf = new File(['%PDF-1.4\nv2\n%%EOF'], 'client_v2.pdf', { type: 'application/pdf' });
+    fireEvent.change(within(uploadDialog).getByLabelText('選擇新版本 PDF 檔案'), { target: { files: fileList(newPdf) } });
+    fireEvent.change(within(uploadDialog).getByLabelText('版本備註'), { target: { value: '補簽' } });
+    fireEvent.click(within(uploadDialog).getByRole('button', { name: /確認上傳為 v2/ }));
+
+    await waitFor(() => expect(contractExternalSigningClient.uploadSignedArchiveVersion).toHaveBeenCalledWith(
+      'CASE-001',
+      expect.objectContaining({ target: 'client', file: newPdf, note: '補簽' }),
+      expect.any(Object),
+    ));
+    createObjectUrlSpy.mockRestore();
+    revokeObjectUrlSpy.mockRestore();
   });
 });

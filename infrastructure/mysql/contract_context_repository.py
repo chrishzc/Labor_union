@@ -27,7 +27,7 @@ class MySqlContractContextRepository:
 _CASE_FACTS_SQL = """SELECT o.case_no,o.status,o.contract_identity,o.service_days,
 o.service_hours_per_day,o.service_start_time,o.service_end_time,o.service_end_day_offset,
 o.floor_fee,o.start_date,o.end_date,o.actual_start_date,
-o.actual_end_date,c.id AS client_id,c.name AS client_name,c.phone AS client_phone,
+o.actual_end_date,o.contract_signing_date,c.id AS client_id,c.name AS client_name,c.phone AS client_phone,
 c.city AS client_city,c.address AS client_address,c.identity_status AS client_identity_status,
 c.service_type,c.service_time,c.due_month,c.baby_info,c.delivery_type,c.residence_type,
 c.notes AS client_notes,o.custom_rest_dates,

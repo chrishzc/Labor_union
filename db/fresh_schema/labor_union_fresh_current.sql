@@ -2251,6 +2251,29 @@ CREATE TABLE `contract_signback_purge_operations` (
   CONSTRAINT `chk_signback_purge_completion` CHECK ((((`completion_id` is not null) or ((`completion_lifecycle_id` is null) and (`completion_receipt_id` is null) and (`completion_outbox_id` is null))) and ((`completion_lifecycle_id` is not null) or ((`completion_receipt_id` is null) and (`completion_outbox_id` is null)))))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE `contract_signed_archive_versions` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `case_no` varchar(50) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `target_key` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `version_number` int unsigned NOT NULL,
+  `file_id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `filename` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `return_date` date NOT NULL,
+  `signing_date_snapshot` date DEFAULT NULL,
+  `note` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `uploaded_by` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `uploaded_at_utc` datetime(6) NOT NULL,
+  `idempotency_key` varchar(120) COLLATE utf8mb4_unicode_ci NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_contract_signed_archive_version` (`case_no`,`target_key`,`version_number`),
+  UNIQUE KEY `uq_contract_signed_archive_idem` (`case_no`,`idempotency_key`),
+  KEY `idx_contract_signed_archive_lookup` (`case_no`,`target_key`,`return_date`,`version_number`),
+  CONSTRAINT `fk_contract_signed_archive_order` FOREIGN KEY (`case_no`) REFERENCES `orders` (`case_no`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `chk_contract_signed_archive_file_id` CHECK (regexp_like(`file_id`,_utf8mb4'^cf_[0-9a-f]{32}$')),
+  CONSTRAINT `chk_contract_signed_archive_target` CHECK (((`target_key` = _utf8mb4'client') or regexp_like(`target_key`,_utf8mb4'^staff:[1-9][0-9]*$'))),
+  CONSTRAINT `chk_contract_signed_archive_version_pos` CHECK ((`version_number` >= 1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE `contract_signing_command_receipts` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `idempotency_key` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -6304,6 +6327,7 @@ CREATE TABLE `orders` (
   `pricing_policy_id` bigint DEFAULT NULL,
   `pricing_override_event_id` bigint DEFAULT NULL,
   `pricing_revision` bigint NOT NULL DEFAULT '0',
+  `contract_signing_date` date DEFAULT NULL COMMENT '正式簽約日期（可選，NULL 表示尚未設定，歷史案件不回填）',
   PRIMARY KEY (`case_no`),
   KEY `client_id` (`client_id`),
   KEY `staff_id` (`staff_id`),
@@ -6884,7 +6908,7 @@ CREATE TABLE `scheduling_leave_substitution_receipts` (
   CONSTRAINT `fk_scheduling_leave_receipt_batch` FOREIGN KEY (`batch_key`) REFERENCES `scheduling_leave_substitution_batches` (`batch_key`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `fk_scheduling_leave_receipt_case` FOREIGN KEY (`case_no`) REFERENCES `orders` (`case_no`) ON DELETE RESTRICT ON UPDATE RESTRICT,
   CONSTRAINT `fk_scheduling_leave_receipt_scheduling` FOREIGN KEY (`scheduling_receipt_id`) REFERENCES `scheduling_command_receipts` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
-  CONSTRAINT `chk_scheduling_leave_receipt_fingerprints` CHECK ((regexp_like(`command_fingerprint`,_utf8mb4'^[0-9a-f]{64}$') and regexp_like(`preview_fingerprint`,_utf8mb4'^[0-9a-f]{64}$'))),
+  CONSTRAINT `chk_scheduling_leave_receipt_fingerprints` CHECK ((regexp_like(`command_fingerprint`,_ascii'^[0-9a-f]{64}$') and regexp_like(`preview_fingerprint`,_ascii'^[0-9a-f]{64}$'))),
   CONSTRAINT `chk_scheduling_leave_receipt_snapshots` CHECK (((json_type(`outcome_event_ids`) = _utf8mb4'ARRAY') and (json_type(`result_snapshot`) = _utf8mb4'OBJECT') and (char_length(trim(`correlation_id`)) > 0))),
   CONSTRAINT `chk_scheduling_leave_receipt_versions` CHECK (((`resulting_order_version` = (`expected_order_version` + 1)) and (`resulting_scheduling_version` = (`expected_scheduling_version` + 1)) and ((`resulting_client_finance_version` = `expected_client_finance_version`) or (`resulting_client_finance_version` = (`expected_client_finance_version` + 1))) and ((`resulting_payroll_version` = `expected_payroll_version`) or (`resulting_payroll_version` = (`expected_payroll_version` + 1)))))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -15,6 +15,7 @@ const StagingIdSchema = z.string().regex(/^cfs_[0-9a-f]{32}$/);
 const PreviewTokenSchema = z.string().regex(/^cp_[A-Za-z0-9_-]{43}$/);
 const FinalDocumentIdSchema = z.string().regex(/^cfd_[0-9a-f]{32}$/);
 const ControlledFileIdSchema = z.string().regex(/^cf_[0-9a-f]{32}$/);
+const IsoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const PdfMimeSchema = z.literal('application/pdf');
 const ZonedTimeSchema = z.string().datetime({ offset: true });
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -462,10 +463,55 @@ const SignedArchiveFileSchema = z.strictObject({
   filename: z.string().min(1),
   file_id: z.string().regex(/^cf_[0-9a-f]{32}$/),
 });
+export const SignedArchiveVersionSchema = z.strictObject({
+  version_number: z.number().int().positive(),
+  file_id: ControlledFileIdSchema,
+  filename: z.string().min(1).max(255),
+  return_date: IsoDateSchema,
+  signing_date_snapshot: IsoDateSchema.nullable(),
+  note: z.string().max(500).nullable(),
+  uploaded_by: z.string(),
+  uploaded_at: z.string(),
+  is_latest: z.boolean(),
+});
+export type SignedArchiveVersion = z.infer<typeof SignedArchiveVersionSchema>;
+
+export const ContractSigningDateStateSchema = z.strictObject({
+  case_no: z.string().min(1).max(50),
+  order_status: z.string(),
+  planned_start_date: IsoDateSchema.nullable(),
+  planned_end_date: IsoDateSchema.nullable(),
+  service_days: z.number().int().nonnegative().nullable(),
+  contract_signing_date: IsoDateSchema.nullable(),
+  deposit_due_date: IsoDateSchema.nullable(),
+  deposit_due_date_frozen: z.boolean(),
+  deposit_freeze_reason: z.string().nullable(),
+  deposit_settled: z.boolean(),
+  is_archived: z.boolean(),
+  deposit_line_reminder_sent: z.boolean(),
+  default_sync_deposit_due_date: z.boolean(),
+});
+export type ContractSigningDateState = z.infer<typeof ContractSigningDateStateSchema>;
+
+export const ContractSigningDateUpdateResultSchema = ContractSigningDateStateSchema.extend({
+  deposit_due_date_updated: z.boolean(),
+  cancelled_line_reminder_count: z.number().int().nonnegative(),
+});
+export type ContractSigningDateUpdateResult = z.infer<typeof ContractSigningDateUpdateResultSchema>;
+
+export const SignedArchiveVersionAppendSchema = z.strictObject({
+  target: z.string().regex(/^(client|staff:[1-9][0-9]*)$/),
+  version: SignedArchiveVersionSchema,
+  versions: z.array(SignedArchiveVersionSchema).min(1),
+  replayed: z.boolean(),
+});
+export type SignedArchiveVersionAppend = z.infer<typeof SignedArchiveVersionAppendSchema>;
+
 const SignedArchiveSchema = z.strictObject({ files: z.array(SignedArchiveFileSchema).min(1) });
 const SignedArchiveStatusSchema = z.strictObject({
   staff_segments: z.array(z.strictObject({ segment_id: z.number().int().positive(), staff_id: z.number().int().positive() })),
   files: z.array(SignedArchiveFileSchema).nullable(),
+  versions_by_target: z.record(z.string(), z.array(SignedArchiveVersionSchema)).optional(),
   rematch_event_id: z.number().int().positive().optional(),
 });
 export type SignedArchiveFile = z.infer<typeof SignedArchiveFileSchema>;
@@ -484,6 +530,94 @@ export const contractExternalSigningClient = {
     return decodePayload(envelope(SignedArchiveStatusSchema), await transport.get(
       basePath(caseNo) + '/signed-archive', { token: authToken(), signal, cache: 'no-store' },
     )).data;
+  },
+
+  async getSigningDate(caseNo: string, signal?: AbortSignal): Promise<ContractSigningDateState> {
+    const expectedCaseNo = canonicalCaseNo(caseNo);
+    const result = decodePayload(envelope(ContractSigningDateStateSchema), await transport.get(
+      basePath(expectedCaseNo) + '/signing-date', { token: authToken(), signal, cache: 'no-store' },
+    )).data;
+    if (result.case_no !== expectedCaseNo) {
+      throw new ApiHttpError(409, 'SIGNING_DATE_CASE_MISMATCH', '簽約日期查詢案件識別不一致。');
+    }
+    return result;
+  },
+
+  async updateSigningDate(
+    caseNo: string,
+    input: { contract_signing_date: string | null; sync_deposit_due_date: boolean },
+    signal?: AbortSignal,
+  ): Promise<ContractSigningDateUpdateResult> {
+    const expectedCaseNo = canonicalCaseNo(caseNo);
+    const result = decodePayload(envelope(ContractSigningDateUpdateResultSchema), await transport.put(
+      basePath(expectedCaseNo) + '/signing-date',
+      {
+        contract_signing_date: input.contract_signing_date === null ? null : IsoDateSchema.parse(input.contract_signing_date),
+        sync_deposit_due_date: input.sync_deposit_due_date,
+      },
+      { token: authToken(), signal },
+    )).data;
+    if (result.case_no !== expectedCaseNo) {
+      throw new ApiHttpError(409, 'SIGNING_DATE_CASE_MISMATCH', '簽約日期更新案件識別不一致。');
+    }
+    return result;
+  },
+
+  async uploadSignedArchiveVersion(
+    caseNo: string,
+    input: { target: string; file: File; return_date: string; note?: string | null },
+    identity: ExternalSigningCommandIdentity,
+    signal?: AbortSignal,
+  ): Promise<SignedArchiveVersionAppend> {
+    if (input.file.type && input.file.type.toLowerCase() !== 'application/pdf') {
+      throw new Error('請上傳 PDF 檔案，每份上限 20 MB。');
+    }
+    if (!input.file.name.toLowerCase().endsWith('.pdf') || input.file.size <= 0) {
+      throw new Error('請上傳 PDF 檔案，每份上限 20 MB。');
+    }
+    const form = new FormData();
+    form.set('target', input.target);
+    form.set('document', input.file, input.file.name);
+    form.set('return_date', IsoDateSchema.parse(input.return_date));
+    if (input.note && input.note.trim()) {
+      form.set('note', input.note.trim());
+    }
+    return decodePayload(
+      envelope(SignedArchiveVersionAppendSchema),
+      await transport.post(
+        basePath(caseNo) + '/signed-archive/versions',
+        form,
+        { ...stagingCommandOptions(identity, signal), timeoutMs: UPLOAD_TIMEOUT_MS },
+      ),
+    ).data;
+  },
+
+  async downloadSignedArchivePdf(caseNo: string, fileId: string, signal?: AbortSignal): Promise<PdfDownloadArtifact> {
+    ControlledFileIdSchema.parse(fileId);
+    const token = authToken();
+    const response = await applicationFetch(`${basePath(caseNo)}/signed-archive/download/${fileId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+    if (!response.ok) {
+      if (response.status === 401) {
+        window.dispatchEvent(new CustomEvent(ADMIN_SESSION_UNAUTHORIZED_EVENT, { detail: { rejectedToken: token } }));
+      }
+      throw await downloadError(response);
+    }
+    if (
+      response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/pdf'
+      || !response.headers.get('cache-control')?.toLowerCase().includes('no-store')
+    ) {
+      throw new ApiHttpError(422, 'SIGNED_PDF_MEDIA_INVALID', '簽署文件下載格式或快取設定不正確。');
+    }
+    const filename = filenameFromDisposition(response.headers.get('content-disposition'));
+    if (!filename?.toLowerCase().endsWith('.pdf')) {
+      throw new ApiHttpError(422, 'SIGNED_PDF_FILENAME_INVALID', '簽署文件檔名無效。');
+    }
+    const blob = await response.blob();
+    await assertPdfBytes(blob);
+    return { blob, filename, mimeType: 'application/pdf' };
   },
 
   async querySignedArchiveResult(caseNo: string, idempotencyKey: string, signal?: AbortSignal) {

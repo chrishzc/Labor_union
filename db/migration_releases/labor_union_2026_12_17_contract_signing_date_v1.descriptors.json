@@ -1,0 +1,146 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-contract-signing-date-2026-12-17-v1",
+  "descriptors": {
+    "1095_contract_signing_date_and_versions.sql": {
+      "tables": {
+        "contract_signed_archive_versions": {
+          "id": {
+            "column_type": "bigint unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": "auto_increment"
+          },
+          "case_no": {
+            "column_type": "varchar(50)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "target_key": {
+            "column_type": "varchar(64)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "version_number": {
+            "column_type": "int unsigned",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "file_id": {
+            "column_type": "varchar(64)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "filename": {
+            "column_type": "varchar(255)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "return_date": {
+            "column_type": "date",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "signing_date_snapshot": {
+            "column_type": "date",
+            "is_nullable": "YES",
+            "column_default": null,
+            "extra": ""
+          },
+          "note": {
+            "column_type": "varchar(500)",
+            "is_nullable": "YES",
+            "column_default": null,
+            "extra": ""
+          },
+          "uploaded_by": {
+            "column_type": "varchar(100)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "uploaded_at_utc": {
+            "column_type": "datetime(6)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          },
+          "idempotency_key": {
+            "column_type": "varchar(120)",
+            "is_nullable": "NO",
+            "column_default": null,
+            "extra": ""
+          }
+        }
+      },
+      "parent_columns": {
+        "orders": {
+          "contract_signing_date": {
+            "column_type": "date",
+            "is_nullable": "YES",
+            "column_default": null,
+            "extra": ""
+          }
+        }
+      },
+      "indexes": {
+        "contract_signed_archive_versions.PRIMARY": {
+          "non_unique": 0,
+          "columns": [
+            "id"
+          ]
+        },
+        "contract_signed_archive_versions.uq_contract_signed_archive_version": {
+          "non_unique": 0,
+          "columns": [
+            "case_no",
+            "target_key",
+            "version_number"
+          ]
+        },
+        "contract_signed_archive_versions.uq_contract_signed_archive_idem": {
+          "non_unique": 0,
+          "columns": [
+            "case_no",
+            "idempotency_key"
+          ]
+        },
+        "contract_signed_archive_versions.idx_contract_signed_archive_lookup": {
+          "non_unique": 1,
+          "columns": [
+            "case_no",
+            "target_key",
+            "return_date",
+            "version_number"
+          ]
+        }
+      },
+      "foreign_keys": {
+        "contract_signed_archive_versions.fk_contract_signed_archive_order": {
+          "columns": [
+            "case_no"
+          ],
+          "referenced_table": "orders",
+          "referenced_columns": [
+            "case_no"
+          ],
+          "update_rule": "RESTRICT",
+          "delete_rule": "RESTRICT"
+        }
+      },
+      "checks": {
+        "contract_signed_archive_versions.chk_contract_signed_archive_version_pos": "atom(version_number>=1)",
+        "contract_signed_archive_versions.chk_contract_signed_archive_target": "or(atom(target_key='client'),atom(regexp_like(target_key,'^staff:[1-9][0-9]*$')))",
+        "contract_signed_archive_versions.chk_contract_signed_archive_file_id": "atom(regexp_like(file_id,'^cf_[0-9a-f]{32}$'))"
+      },
+      "triggers": [],
+      "views": {}
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "contract": "migration-release-manifest/v1",
+  "release_id": "labor-union-contract-signing-date-2026-12-17-v1",
+  "release_metadata": {
+    "release_name": "Contract signing date and multi-version signed archive",
+    "application_version": "contract-signing-date-v1",
+    "published_at": "2026-12-17",
+    "description": "Add optional orders.contract_signing_date (no historical backfill) and append-only contract_signed_archive_versions."
+  },
+  "source_baseline": {
+    "minimum_mysql_version": "8.0",
+    "required_character_set": "utf8mb4",
+    "allowed_owned_object_states": [
+      "absent",
+      "exact"
+    ],
+    "forbidden_owned_object_states": [
+      "partial",
+      "drift"
+    ],
+    "source_must_be_read_only": true,
+    "maintenance_token_required": true,
+    "baseline_id": "labor-union-leave-substitution-receipt-versions-2026-12-11-v1"
+  },
+  "artifacts": [
+    {
+      "name": "1095_contract_signing_date_and_versions.sql",
+      "relative_path": "db/schema_parts/1095_contract_signing_date_and_versions.sql",
+      "sha256": "bbd27d715f43dc969c2f418f5987e6119a6b6f3f60438e2f71a85d505f07d8d6",
+      "dependencies": [],
+      "data_effect": "schema_only",
+      "rollback_policy": "discard-isolated-candidate-before-switch; keep-protected-source-backup",
+      "resumable_boundary_policy": "statement-sha256-with-durable-receipt"
+    }
+  ],
+  "backfills": [],
+  "verification_contracts": [
+    {
+      "verification_id": "contract-signing-date-and-versions-exact",
+      "phase": "post-schema",
+      "policy": "Verify nullable orders.contract_signing_date without backfilling historical cases and exact contract_signed_archive_versions table.",
+      "read_only": true,
+      "blocking": true
+    }
+  ],
+  "application_compatibility": {
+    "minimum_api_contract": "typed-api-v1",
+    "compatible_contracts": [
+      "contract-signing-date-v1"
+    ],
+    "required_restart_targets": [
+      "api"
+    ],
+    "watcher_worker_compatibility": "same-release-required",
+    "post_cutover_smoke_ids": [
+      "contract-signing-date-and-versions-exact"
+    ]
+  },
+  "descriptor_artifact": {
+    "name": "labor_union_2026_12_17_contract_signing_date_v1.descriptors.json",
+    "relative_path": "db/migration_releases/labor_union_2026_12_17_contract_signing_date_v1.descriptors.json",
+    "sha256": "3f5a2fdef4c4da2400c52a17e245a91c5273789def7712309e9283d6594d98e7",
+    "dependencies": []
+  },
+  "tool_archive_policy": {
+    "artifact_hash_algorithm": "sha256",
+    "backup_archive_policy": "permanent-release-archive",
+    "journal_archive_policy": "append-only-per-operation",
+    "mysqldump_required_options": [
+      "--single-transaction",
+      "--routines",
+      "--events",
+      "--triggers",
+      "--hex-blob"
+    ],
+    "receipt_archive_policy": "permanent-release-archive",
+    "restore_required_mode": "new-absent-candidate-only"
+  }
+}

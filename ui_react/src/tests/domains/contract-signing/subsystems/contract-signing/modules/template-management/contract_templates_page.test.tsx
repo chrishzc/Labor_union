@@ -204,4 +204,27 @@ describe('ContractTemplatesPage', () => {
     expect(client.save).not.toHaveBeenCalled();
     expect(client.read).toHaveBeenLastCalledWith(key, nextVersion.version_id);
   });
+
+  it('enables save when uploading a new Excel workbook with the same filename while inheriting mappings', async () => {
+    page(); await ready();
+    expect(screen.getByRole('button', { name: '保存版本' })).toBeDisabled();
+    const reuploaded = new File(['modified-same-name-xlsx'], '原始契約.xlsx');
+    vi.mocked(client.inspect).mockImplementation(async (_key, source) => ({
+      ...original,
+      filename: '原始契約.xlsx',
+      assignments: source.assignments,
+    }));
+    fireEvent.change(screen.getByLabelText('上傳 Excel 模板'), { target: { files: [reuploaded] } });
+    await screen.findByText(/沿用目前 2 個映射位置/);
+    const saveButton = screen.getByRole('button', { name: '保存版本' });
+    expect(saveButton).not.toBeDisabled();
+    vi.mocked(client.save).mockResolvedValue({ catalog: savedCatalog, version_id: nextVersion.version_id, replayed: false });
+    fireEvent.click(saveButton);
+    await screen.findByText('模板版本已保存，尚未啟用；既有契約不受影響。');
+    expect(vi.mocked(client.save).mock.calls[0]?.[1]).toMatchObject({
+      file: reuploaded,
+      sourceVersionId: null,
+      assignments: { B1: 'client_name', B2: 'contract_signed_date' },
+    });
+  });
 });

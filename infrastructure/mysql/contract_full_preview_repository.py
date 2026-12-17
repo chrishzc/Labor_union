@@ -477,6 +477,7 @@ def _common_facts(
         "notes": case.get("client_notes"),
         "start_date": case.get("start_date"),
         "end_date": case.get("end_date"),
+        "contract_signed_date": case.get("contract_signing_date"),
         "service_days": case.get("service_days"),
         "service_hours_per_day": case.get("service_hours_per_day"),
         "floor_fee": case.get("floor_fee"),
@@ -572,7 +573,7 @@ def _segment_staff_summary(plan: dict[str, object]) -> str | None:
 
 def _owner_values(facts: dict[str, object], owner: str) -> dict[str, object]:
     prefixes = {
-        "order": {"case_no", "start_date", "end_date", "service_days", "service_hours_per_day", "floor_fee", "special_holidays"},
+        "order": {"case_no", "start_date", "end_date", "service_days", "service_hours_per_day", "floor_fee", "special_holidays", "contract_signed_date"},
         "client": {
             "client_name", "client_birth_date", "client_identity_card", "phone", "address", "city", "service_time",
             "service_type", "baby_info", "delivery_type", "residence_type", "notes", "email", "identity_status",

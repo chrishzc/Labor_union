@@ -6,7 +6,7 @@ Description: 在 caller-owned MySQL 交易鎖定並保存外部簽約回報、re
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from typing import Any
@@ -256,6 +256,126 @@ class MySqlContractExternalSigningRepository:
             "VALUES (%s,%s,'archive_signed_contract',%s,%s,%s)",
             (case_no, key, fingerprint, _canonical_json({"files": files}), correlation_id),
         )
+
+    def order_contract_signing_date(self, case_no: str, *, for_update: bool = False) -> date | None:
+        row = self._one(
+            "SELECT contract_signing_date FROM orders WHERE case_no=%s" + _lock_suffix(for_update),
+            (case_no,),
+        )
+        if row is None:
+            return None
+        value = row.get("contract_signing_date")
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.date()
+        return value if isinstance(value, date) else date.fromisoformat(str(value)[:10])
+
+    def signed_archive_created_at(self, case_no: str) -> datetime | None:
+        row = self._one(
+            "SELECT created_at FROM contract_signing_command_receipts "
+            "WHERE case_no=%s AND command_kind='archive_signed_contract' "
+            "ORDER BY id DESC LIMIT 1",
+            (case_no,),
+        )
+        if row is None or row.get("created_at") is None:
+            return None
+        created = row["created_at"]
+        if isinstance(created, str):
+            created = datetime.fromisoformat(created)
+        return created if created.tzinfo is not None else created.replace(tzinfo=timezone.utc)
+
+    def signed_archive_versions(
+        self, case_no: str, target_key: str | None = None, *, for_update: bool = False
+    ) -> tuple[dict[str, object], ...]:
+        where = "case_no=%s"
+        params: tuple[object, ...] = (case_no,)
+        if target_key is not None:
+            where += " AND target_key=%s"
+            params = (case_no, target_key)
+        rows = self._all(
+            "SELECT id,case_no,target_key,version_number,file_id,filename,"
+            "return_date,signing_date_snapshot,note,uploaded_by,uploaded_at_utc,idempotency_key "
+            "FROM contract_signed_archive_versions "
+            f"WHERE {where} ORDER BY target_key ASC, version_number DESC" + _lock_suffix(for_update),
+            params,
+        )
+        return tuple(_version_row_dict(row) for row in rows)
+
+    def find_signed_archive_version_by_idempotency(
+        self, case_no: str, idempotency_key: str, *, for_update: bool = False
+    ) -> dict[str, object] | None:
+        row = self._one(
+            "SELECT id,case_no,target_key,version_number,file_id,filename,"
+            "return_date,signing_date_snapshot,note,uploaded_by,uploaded_at_utc,idempotency_key "
+            "FROM contract_signed_archive_versions "
+            "WHERE case_no=%s AND idempotency_key=%s LIMIT 1" + _lock_suffix(for_update),
+            (case_no, idempotency_key),
+        )
+        return None if row is None else _version_row_dict(row)
+
+    def save_signed_archive_version(
+        self,
+        *,
+        case_no: str,
+        target_key: str,
+        version_number: int,
+        file_id: str,
+        filename: str,
+        return_date: date,
+        signing_date_snapshot: date | None,
+        note: str | None,
+        uploaded_by: str,
+        uploaded_at_utc: datetime,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        row_id = self._insert(
+            "INSERT INTO contract_signed_archive_versions "
+            "(case_no,target_key,version_number,file_id,filename,return_date,"
+            "signing_date_snapshot,note,uploaded_by,uploaded_at_utc,idempotency_key) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                case_no,
+                target_key,
+                version_number,
+                file_id,
+                filename,
+                return_date,
+                signing_date_snapshot,
+                note,
+                uploaded_by,
+                uploaded_at_utc.astimezone(timezone.utc).replace(tzinfo=None),
+                idempotency_key,
+            ),
+        )
+        return {
+            "id": row_id,
+            "case_no": case_no,
+            "target_key": target_key,
+            "version_number": version_number,
+            "file_id": file_id,
+            "filename": filename,
+            "return_date": return_date.isoformat(),
+            "signing_date_snapshot": None if signing_date_snapshot is None else signing_date_snapshot.isoformat(),
+            "note": note,
+            "uploaded_by": uploaded_by,
+            "uploaded_at_utc": uploaded_at_utc.astimezone(timezone.utc),
+            "idempotency_key": idempotency_key,
+        }
+
+    def signed_archive_file_authorized(self, case_no: str, file_id: str) -> bool:
+        if self._one(
+            "SELECT 1 FROM contract_signed_archive_versions WHERE case_no=%s AND file_id=%s LIMIT 1",
+            (case_no, file_id),
+        ) is not None:
+            return True
+        stored = self.signed_archive(case_no)
+        if stored is not None:
+            return any(
+                isinstance(item, Mapping) and str(item.get("file_id")) == file_id
+                for item in stored[1].get("files", [])
+            )
+        return False
 
     def load_active_session_by_case(
         self, case_no: str, *, for_update: bool
@@ -1532,6 +1652,46 @@ _FINAL_RECEIPT_INSERT_SQL = (
     "correlation_id,applied_at_utc) "
     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,%s,%s,'completed',%s,%s,%s)"
 )
+
+
+def _version_row_dict(row: Mapping[str, object]) -> dict[str, object]:
+    ret_date = row.get("return_date")
+    ret_iso = (
+        ret_date.date().isoformat()
+        if isinstance(ret_date, datetime)
+        else ret_date.isoformat()
+        if isinstance(ret_date, date)
+        else str(ret_date)[:10]
+    )
+    snap = row.get("signing_date_snapshot")
+    snap_iso = (
+        None
+        if snap is None
+        else snap.date().isoformat()
+        if isinstance(snap, datetime)
+        else snap.isoformat()
+        if isinstance(snap, date)
+        else str(snap)[:10]
+    )
+    uploaded = row.get("uploaded_at_utc")
+    if isinstance(uploaded, str):
+        uploaded = datetime.fromisoformat(uploaded)
+    if isinstance(uploaded, datetime) and uploaded.tzinfo is None:
+        uploaded = uploaded.replace(tzinfo=timezone.utc)
+    return {
+        "id": int(row["id"]),
+        "case_no": str(row["case_no"]),
+        "target_key": str(row["target_key"]),
+        "version_number": int(row["version_number"]),
+        "file_id": str(row["file_id"]),
+        "filename": str(row["filename"]),
+        "return_date": ret_iso,
+        "signing_date_snapshot": snap_iso,
+        "note": None if row.get("note") is None else str(row["note"]),
+        "uploaded_by": str(row["uploaded_by"]),
+        "uploaded_at_utc": uploaded,
+        "idempotency_key": str(row["idempotency_key"]),
+    }
 
 
 __all__ = ["MySqlContractExternalSigningRepository"]

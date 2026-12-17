@@ -5,7 +5,7 @@ Description: 提供外部簽約查詢、人工回報、PDF staging、Apply、rec
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from io import BytesIO
@@ -773,6 +773,104 @@ def record_client_report(
     return _call(action, correlation_id)
 
 
+class ContractSigningDateUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    contract_signing_date: date | None = None
+    sync_deposit_due_date: bool = True
+
+
+class ContractSigningDateStateView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_no: str
+    order_status: str
+    planned_start_date: date | None
+    planned_end_date: date | None
+    service_days: int | None
+    contract_signing_date: date | None
+    deposit_due_date: date | None
+    deposit_due_date_frozen: bool
+    deposit_freeze_reason: str | None
+    deposit_settled: bool
+    is_archived: bool
+    deposit_line_reminder_sent: bool
+    default_sync_deposit_due_date: bool
+
+
+class ContractSigningDateUpdateResultView(ContractSigningDateStateView):
+    deposit_due_date_updated: bool
+    cancelled_line_reminder_count: int
+
+
+class SignedArchiveVersionView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version_number: int = Field(ge=1)
+    file_id: str = Field(pattern=r"^cf_[0-9a-f]{32}$")
+    filename: str = Field(min_length=1, max_length=255)
+    return_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    signing_date_snapshot: str | None = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    note: str | None = Field(max_length=500)
+    uploaded_by: str
+    uploaded_at: str
+    is_latest: bool
+
+
+class SignedArchiveVersionAppendView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target: str = Field(pattern=r"^(client|staff:[1-9][0-9]*)$")
+    version: SignedArchiveVersionView
+    versions: list[SignedArchiveVersionView] = Field(min_length=1)
+    replayed: bool
+
+
+ContractSigningDateStateResponse = BaseResponse[ContractSigningDateStateView]
+ContractSigningDateUpdateResponse = BaseResponse[ContractSigningDateUpdateResultView]
+SignedArchiveVersionAppendResponse = BaseResponse[SignedArchiveVersionAppendView]
+
+
+@router.get("/{case_no}/contract-external-signing/signing-date")
+def query_contract_signing_date(
+    response: Response,
+    case_no: str = ApiPath(pattern=_CASE),
+    _: AdminPrincipal = Depends(require_persisted_admin),
+    application: ContractExternalSigningApplication = Depends(_application),
+) -> ContractSigningDateStateResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def action():
+        state = application.signing_dates.query(case_no)
+        return BaseResponse(data=_public_signing_date_state(state))
+
+    return _call(action, "signing-date-query")
+
+
+@router.put("/{case_no}/contract-external-signing/signing-date")
+def update_contract_signing_date(
+    body: ContractSigningDateUpdateBody,
+    response: Response,
+    case_no: str = ApiPath(pattern=_CASE),
+    correlation_id: str = Header(default="signing-date-update", alias="X-Correlation-ID", pattern=_CORRELATION),
+    principal: AdminPrincipal = Depends(require_persisted_admin),
+    application: ContractExternalSigningApplication = Depends(_application),
+) -> ContractSigningDateUpdateResponse:
+    response.headers["Cache-Control"] = "no-store"
+
+    def action():
+        result = application.signing_dates.update(
+            case_no,
+            contract_signing_date=body.contract_signing_date,
+            sync_deposit_due_date=body.sync_deposit_due_date,
+            actor=admin_actor_context(principal),
+            correlation_id=CorrelationId(correlation_id),
+        )
+        return BaseResponse(data=_public_signing_date_update_result(result))
+
+    return _call(action, correlation_id)
+
+
 @router.get("/{case_no}/contract-external-signing/signed-archive")
 def query_signed_archive(
     response: Response,
@@ -838,6 +936,67 @@ def archive_signed_contract(
         return BaseResponse(data=result)
 
     return _call(action, correlation_id)
+
+
+@router.post("/{case_no}/contract-external-signing/signed-archive/versions")
+def append_signed_archive_version(
+    case_no: str = ApiPath(pattern=_CASE),
+    target: str = Form(pattern=r"^(client|staff:[1-9][0-9]*)$"),
+    document: UploadFile = File(),
+    return_date: date = Form(),
+    note: str | None = Form(default=None, max_length=500),
+    idempotency_key: str = Header(alias="Idempotency-Key", pattern=_IDEMPOTENCY),
+    correlation_id: str = Header(alias="X-Correlation-ID", pattern=_CORRELATION),
+    principal: AdminPrincipal = Depends(require_persisted_admin),
+    application: ContractExternalSigningApplication = Depends(_application),
+) -> SignedArchiveVersionAppendResponse:
+    def action():
+        filename = Path(document.filename or "").name
+        content = document.file.read(_MAX_PDF_BYTES + 1)
+        if (
+            not filename.lower().endswith(".pdf")
+            or document.content_type != "application/pdf"
+            or not content.startswith(b"%PDF-")
+            or len(content) > _MAX_PDF_BYTES
+        ):
+            raise ValueError("請上傳 PDF 檔案，每份上限 20 MB。")
+        result = application.final_documents.append_signed_archive_version(
+            case_no,
+            target,
+            filename,
+            content,
+            return_date=return_date,
+            note=note,
+            actor=admin_actor_context(principal),
+            idempotency_key=IdempotencyKey(idempotency_key),
+            correlation_id=CorrelationId(correlation_id),
+        )
+        return BaseResponse(data=SignedArchiveVersionAppendView.model_validate(result).model_dump(mode="json"))
+
+    return _call(action, correlation_id)
+
+
+@router.get("/{case_no}/contract-external-signing/signed-archive/download/{file_id}")
+def download_signed_archive_file(
+    case_no: str = ApiPath(pattern=_CASE),
+    file_id: str = ApiPath(pattern=r"^cf_[0-9a-f]{32}$"),
+    _: AdminPrincipal = Depends(require_persisted_admin),
+    application: ContractExternalSigningApplication = Depends(_application),
+):
+    def action():
+        application.final_documents.require_signed_archive_download_authorized(case_no, file_id)
+        content = application.controlled_files.download(file_id)
+        return Response(
+            content=content.content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": "attachment; filename*=UTF-8''" + quote(content.filename, safe=""),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    return _call(action, "signed-archive-download")
 
 
 @router.post("/{case_no}/contract-external-signing/final-document/staging")
@@ -1130,6 +1289,31 @@ def _public_full_preview(value) -> dict[str, Any]:
         "ready_to_print": value.ready_to_print,
     }
     return FullContractPreviewView.model_validate(payload).model_dump(mode="json")
+
+def _public_signing_date_state(value) -> dict[str, Any]:
+    return ContractSigningDateStateView.model_validate({
+        "case_no": value.case_no,
+        "order_status": value.order_status,
+        "planned_start_date": value.planned_start_date,
+        "planned_end_date": value.planned_end_date,
+        "service_days": value.service_days,
+        "contract_signing_date": value.contract_signing_date,
+        "deposit_due_date": value.deposit_due_date,
+        "deposit_due_date_frozen": value.deposit_due_date_frozen,
+        "deposit_freeze_reason": value.deposit_freeze_reason,
+        "deposit_settled": value.deposit_settled,
+        "is_archived": value.is_archived,
+        "deposit_line_reminder_sent": value.deposit_line_reminder_sent,
+        "default_sync_deposit_due_date": value.default_sync_deposit_due_date,
+    }).model_dump(mode="json")
+
+
+def _public_signing_date_update_result(result) -> dict[str, Any]:
+    payload = _public_signing_date_state(result.state)
+    payload["deposit_due_date_updated"] = result.deposit_due_date_updated
+    payload["cancelled_line_reminder_count"] = result.cancelled_line_reminder_count
+    return ContractSigningDateUpdateResultView.model_validate(payload).model_dump(mode="json")
+
 
 def _public_receipt(value: Mapping[str, Any]) -> dict[str, Any]:
     return ExternalSigningReceiptView.model_validate(value).model_dump(mode="json")
