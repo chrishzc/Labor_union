@@ -458,6 +458,14 @@ def _validate_external_occupancy(
     validate_shift_occupancy(facts.case_no, facts.service_time, assignments, facts.external_occupancy)
 
 
+@dataclass(frozen=True, slots=True)
+class ShiftConflictDetail:
+    date: date
+    staff_id: int
+    fact: StaffOccupancyFact
+    classification: ShiftOccupancyConflict
+
+
 def validate_shift_occupancy(
     case_no: str,
     service_time: ServiceTimeTerms | None,
@@ -474,6 +482,47 @@ def validate_shift_occupancy(
             f"既有班次來源或時段待核對（{conflict.source_case_no}，{conflict.occupancy_date}）。",
         )
     _raise_occupancy(f"staff {conflict.staff_id}: {conflict.source_case_no} on {conflict.occupancy_date}")
+
+
+def collect_shift_conflicts(
+    case_no: str,
+    service_time: ServiceTimeTerms | None,
+    assignments: tuple[AssignmentCandidate, ...],
+    occupancy: tuple[StaffOccupancyFact, ...],
+) -> tuple[ShiftConflictDetail, ...]:
+    """Collect every conflicting shift day without stopping at the first conflict."""
+    by_staff: dict[int, list[StaffOccupancyFact]] = {}
+    for fact in occupancy:
+        if not fact.reservation_only and (fact.source_case_no != case_no or not fact.source_confirmed):
+            by_staff.setdefault(fact.staff_id, []).append(fact)
+    seen: dict[tuple[date, int, str, ShiftOccupancyConflict], ShiftConflictDetail] = {}
+    for assignment in assignments:
+        overrides = dict(assignment.service_hours_overrides)
+        for day in assignment.service_dates:
+            for fact in by_staff.get(assignment.staff_id, ()):
+                if day in overrides and fact.all_day:
+                    if fact.occupancy_date <= day <= (fact.block_end or date.max):
+                        detail = ShiftConflictDetail(
+                            day, assignment.staff_id, fact, ShiftOccupancyConflict.BLOCKING
+                        )
+                        seen.setdefault(
+                            (day, assignment.staff_id, fact.source_case_no, ShiftOccupancyConflict.BLOCKING),
+                            detail,
+                        )
+                    continue
+                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time, fact)
+                if conflict is not None:
+                    detail = ShiftConflictDetail(day, assignment.staff_id, fact, conflict)
+                    seen.setdefault(
+                        (day, assignment.staff_id, fact.source_case_no, conflict),
+                        detail,
+                    )
+    return tuple(
+        sorted(
+            seen.values(),
+            key=lambda item: (item.date, item.staff_id, item.fact.source_case_no, item.classification.value),
+        )
+    )
 
 
 def first_shift_conflict(

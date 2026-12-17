@@ -181,37 +181,130 @@ def insert_assignment_rate_snapshots(cursor, rows) -> None:
             rows,
         )
 
-def load_actual_start_source_rate_snapshots(cursor, assignments, *, lock):
-    """Require one immutable Payroll snapshot for each source assignment."""
+def load_actual_start_source_rate_snapshots(
+    cursor, assignments, *, lock, case_no: str | None = None,
+):
+    """Require one immutable Payroll snapshot or valid case rate for each assignment."""
 
     snapshots = {}
+    resolved = resolve_actual_start_rate_snapshots(
+        cursor, assignments, lock=lock, case_no=case_no,
+    )
     for assignment in assignments:
         source_id = assignment.source_assignment_id
-        if (
-            source_id is None
-            or assignment.lineage_source_assignment_ids != (source_id,)
-            or source_id in snapshots
-        ):
-            raise ValueError("actual_start_rate_snapshot_lineage_invalid")
+        if source_id is not None:
+            key = getattr(assignment, "candidate_key", None) or f"source:{source_id}"
+            snapshots[source_id] = resolved[key][0]
+    return snapshots
+
+
+def resolve_actual_start_rate_snapshots(
+    cursor, assignments, *, lock, case_no: str | None = None,
+):
+    """Resolve immutable Payroll rate snapshots for same-staff and split segments."""
+
+    suffix = " FOR UPDATE" if lock else ""
+    source_snapshots = {}
+    case_policy_loaded = False
+    case_policy = None
+    case_source_identity = None
+    resolved = {}
+
+    def _load_source_snapshot(source_id: int):
+        if source_id in source_snapshots:
+            return source_snapshots[source_id]
         cursor.execute(
             "SELECT policy_version,policy_kind,hourly_rate_ntd "
             "FROM assignment_payroll_rate_snapshots WHERE assignment_id=%s"
-            + (" FOR UPDATE" if lock else ""),
+            + suffix,
             (source_id,),
         )
         rows = tuple(cursor.fetchall())
         if len(rows) != 1:
             raise ValueError("actual_start_rate_snapshot_missing_or_ambiguous")
-        snapshots[source_id] = rows[0]
-    return snapshots
+        source_snapshots[source_id] = rows[0]
+        return rows[0]
+
+    def _load_case_fallback(target_case_no: str | None):
+        nonlocal case_policy_loaded, case_policy, case_source_identity
+        if case_policy_loaded:
+            return case_policy, case_source_identity
+        case_policy_loaded = True
+        if not target_case_no:
+            return None, None
+        rate_override = load_explicit_case_service_rate(cursor, target_case_no, lock=lock)
+        if rate_override is not None:
+            case_policy = {
+                "policy_version": rate_override.policy_version,
+                "policy_kind": rate_override.policy_kind,
+                "hourly_rate_ntd": rate_override.hourly_rate_ntd,
+            }
+            case_source_identity = "beclass-effective-correction"
+            return case_policy, case_source_identity
+        cursor.execute(
+            "SELECT policy_version,policy_kind,hourly_rate_ntd "
+            "FROM case_payroll_rate_policy_snapshots WHERE case_no=%s" + suffix,
+            (target_case_no,),
+        )
+        rows = tuple(cursor.fetchall())
+        if len(rows) == 1:
+            case_policy = rows[0]
+            case_source_identity = "case-policy"
+        return case_policy, case_source_identity
+
+    for index, assignment in enumerate(assignments):
+        source_id = assignment.source_assignment_id
+        candidate_key = getattr(assignment, "candidate_key", None) or (
+            f"source:{source_id}" if source_id is not None else f"idx:{index}"
+        )
+        if source_id is not None:
+            if assignment.lineage_source_assignment_ids != (source_id,):
+                raise ValueError("actual_start_rate_snapshot_lineage_invalid")
+            resolved[candidate_key] = (
+                _load_source_snapshot(source_id),
+                f"carried-from:{source_id}",
+            )
+            continue
+
+        lineage_ids = assignment.lineage_source_assignment_ids
+        if not lineage_ids:
+            raise ValueError("actual_start_rate_snapshot_lineage_invalid")
+        inferred_case_no = case_no
+        if inferred_case_no is None and isinstance(getattr(assignment, "candidate_key", None), str):
+            raw_key = assignment.candidate_key
+            if ":g" in raw_key:
+                inferred_case_no = raw_key.split(":g", 1)[0]
+        policy, identity = _load_case_fallback(inferred_case_no)
+        if policy is not None and identity is not None:
+            resolved[candidate_key] = (policy, identity)
+            continue
+        lineage_policies = [_load_source_snapshot(item_id) for item_id in lineage_ids]
+        distinct = {
+            (
+                item["policy_version"],
+                item["policy_kind"],
+                item["hourly_rate_ntd"],
+            )
+            for item in lineage_policies
+        }
+        if len(distinct) != 1:
+            raise ValueError("actual_start_rate_snapshot_missing_or_ambiguous")
+        resolved[candidate_key] = (
+            lineage_policies[0],
+            f"carried-from:{lineage_ids[0]}",
+        )
+    return resolved
 
 
 def persist_actual_start_rate_snapshot_carry(cursor, scheduling_command, result) -> None:
-    """Copy exact source rates to replacement identities without Payroll root impact."""
+    """Copy exact source rates or case rate policy to replacement identities."""
 
     assignments = scheduling_command.candidate.assignments
-    snapshots = load_actual_start_source_rate_snapshots(
-        cursor, assignments, lock=True,
+    snapshots = resolve_actual_start_rate_snapshots(
+        cursor,
+        assignments,
+        lock=True,
+        case_no=getattr(scheduling_command.candidate, "case_no", None),
     )
     rows = []
     resolved = result.assignment_resolution.assignment_id_by_candidate_key
@@ -219,14 +312,13 @@ def persist_actual_start_rate_snapshot_carry(cursor, scheduling_command, result)
         assignment_id = resolved.get(assignment.candidate_key)
         if assignment_id is None:
             raise ValueError("actual_start_assignment_identity_missing")
-        source_id = assignment.source_assignment_id
-        policy = snapshots[source_id]
+        policy, source_identity = snapshots[assignment.candidate_key]
         rows.append((
             assignment_id,
             policy["policy_version"],
             policy["policy_kind"],
             policy["hourly_rate_ntd"],
-            f"carried-from:{source_id}",
+            source_identity,
         ))
     insert_assignment_rate_snapshots(cursor, rows)
 

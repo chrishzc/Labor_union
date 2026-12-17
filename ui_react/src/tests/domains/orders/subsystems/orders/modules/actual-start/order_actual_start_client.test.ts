@@ -298,4 +298,115 @@ describe('orderActualStartClient', () => {
     })).rejects.toThrow('Idempotency-Key 長度必須介於 1 至 191 字元');
     expect(post).not.toHaveBeenCalled();
   });
+
+  it('decodes draft conflict previews and forwards date_staff_overrides on preview and apply', async () => {
+    const conflictedPreview = {
+      ...previewFixture,
+      can_apply: false,
+      preview_fingerprint: null,
+      conflicts: [
+        {
+          date: '2026-09-03',
+          staff_id: 22,
+          staff_name: '林敏真',
+          conflict_type: 'case_schedule' as const,
+          conflict_case_no: '115000204',
+          message: '與案件 115000204 排班衝突',
+        },
+      ],
+    };
+    const splitPreview = {
+      ...previewFixture,
+      can_apply: true,
+      conflicts: [],
+      actual_start: {
+        ...previewFixture.actual_start,
+        assignments: [
+          {
+            source_assignment_id: 11,
+            staff_id: 22,
+            sequence: 1,
+            assigned_start_date: '2026-09-01',
+            assigned_end_date: '2026-09-02',
+            service_dates: ['2026-09-01', '2026-09-02'],
+            actual_hours: 16,
+          },
+          {
+            source_assignment_id: null,
+            staff_id: 33,
+            sequence: 2,
+            assigned_start_date: '2026-09-03',
+            assigned_end_date: '2026-09-03',
+            service_dates: ['2026-09-03'],
+            actual_hours: 8,
+          },
+        ],
+      },
+      scheduling: {
+        ...previewFixture.scheduling,
+        assignments: [
+          {
+            candidate_key: 'CASE/1:g3:a1',
+            source_assignment_id: 11,
+            staff_id: 22,
+            sequence: 1,
+            assigned_start_date: '2026-09-01',
+            assigned_end_date: '2026-09-02',
+            service_dates: ['2026-09-01', '2026-09-02'],
+            actual_hours: 16,
+            lineage_source_assignment_ids: [11],
+            double_pay_dates: [],
+          },
+          {
+            candidate_key: 'CASE/1:g3:a2',
+            source_assignment_id: null,
+            staff_id: 33,
+            sequence: 2,
+            assigned_start_date: '2026-09-03',
+            assigned_end_date: '2026-09-03',
+            service_dates: ['2026-09-03'],
+            actual_hours: 8,
+            lineage_source_assignment_ids: [11],
+            double_pay_dates: [],
+          },
+        ],
+      },
+    };
+    const overrides = { '2026-09-03': 33 };
+    const post = vi.spyOn(transport, 'post')
+      .mockResolvedValueOnce(envelope(conflictedPreview))
+      .mockResolvedValueOnce(envelope(splitPreview))
+      .mockResolvedValueOnce(envelope({
+        ...receiptFixture,
+        created_assignment_keys: ['CASE/1:g3:a1', 'CASE/1:g3:a2'],
+      }));
+
+    await expect(orderActualStartClient.preview('CASE/1', {
+      new_actual_start_date: '2026-09-01',
+    })).resolves.toEqual(conflictedPreview);
+
+    await expect(orderActualStartClient.preview('CASE/1', {
+      new_actual_start_date: '2026-09-01',
+      date_staff_overrides: overrides,
+    })).resolves.toEqual(splitPreview);
+    expect(post).toHaveBeenNthCalledWith(
+      2,
+      '/api/v1/orders/CASE%2F1/actual-start/preview',
+      { new_actual_start_date: '2026-09-01', date_staff_overrides: overrides },
+      expect.any(Object),
+    );
+
+    await expect(orderActualStartClient.apply('CASE/1', {
+      ...applyPayload,
+      date_staff_overrides: overrides,
+    }, { idempotencyKey: 'split-apply-1' })).resolves.toMatchObject({
+      created_assignment_keys: ['CASE/1:g3:a1', 'CASE/1:g3:a2'],
+    });
+    expect(post).toHaveBeenNthCalledWith(
+      3,
+      '/api/v1/orders/CASE%2F1/actual-start/apply',
+      { ...applyPayload, date_staff_overrides: overrides },
+      expect.any(Object),
+    );
+  });
 });
