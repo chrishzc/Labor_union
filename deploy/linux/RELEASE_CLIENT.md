@@ -19,12 +19,15 @@ deploy/linux/bin/union-update verify \
 | `public_key` | Ed25519 公鑰路徑 |
 | `base_url` / `source_directory` | 選一：固定 HTTPS origin 或離線資料夾。兩者從 `stable/` 與 `releases/` 讀取 |
 | `download_key_file` | 選填的 0600 憑證檔；HTTPS 客戶端僅向已設定 origin 傳送，不跟隨轉址 |
+| `readiness_timeout_seconds` / `rollback_readiness_timeout_seconds` | 選填整數秒（1–900），預設新版 120 秒、回滾後舊版 90 秒 |
 | `mode` | `auto` 或 `notify`；未設定時 `--auto` 只查檢查結果，不做切換 |
 | `snapshot`、`schema_gate`、`restart`、`readiness` | 四個本機受信任命令，為 argv 陣列，以絕對路徑起始。每個命令收到 `UNION_OLD_RELEASE` 和 `UNION_CANDIDATE_RELEASE` |
 
 `snapshot` 須先完成可用快照，`schema_gate` 須唯讀驗證兩版本與當前 schema 相容。無可靠驗證就讓它失敗；此工具不會執行 migration 或灌回 SQL。`restart` 須重啟預先配置的服務，`readiness` 須讀回實際本機服務，不可只回傳成功值。缺任何命令時不允許切換。
 
-`update --check` 只讀已簽清單，不下載壓縮檔。指定 `--version` 只接受清單內該版本；不根據版本字串猜下載路徑。變更版本使用排他鎖；服務重啟後最多探測 30 秒，失敗恢復舊指標並再探測舊服務。失敗版本保留供檢查，不自動覆寫或清理。作業系統強制終止或斷電時仍需確認實際指標和服務；本工具未提供跨程序的停電復原。
+`update --check` 只讀已簽清單，不下載壓縮檔。指定 `--version` 只接受清單內該版本；不根據版本字串猜下載路徑。變更版本使用排他鎖；重啟 hook 在 30 秒內返回；其後新版預設最多探測 120 秒。失敗時恢復舊指標、重新啟動，舊服務預設另輪詢最多 90 秒。失敗版本保留供檢查，不自動覆寫或清理。作業系統強制終止或斷電時仍需確認實際指標和服務；本工具未提供跨程序的停電復原。
+
+標準 hooks 的設定、舊 updater 過渡及正式維運見 [Ubuntu 維運備忘](UBUNTU_OPS.md)。
 
 已驗範圍是合成發版檔及本機受控命令。R2、正式公鑰、真的資料庫快照與 systemd 服務狀態須各自配置及驗收。
 
