@@ -484,3 +484,48 @@ def test_split_allows_uncredited_customer_gross_amount_when_paid_within_self_pay
         bank_candidate=False,
     )
     assert overpaid.staff_subsidy_reason == '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'
+
+
+@pytest.mark.parametrize("status,stage,complete,nominal,refund,allowed", [
+    ("訂單完成", "scheme", True, 26400, 2400, True),
+    ("訂單完成", "scheme", True, 26400, None, False),
+    ("訂單完成", "scheme", True, 26400, 2300, False),
+    ("訂單完成", "scheme", True, 26500, 2400, False),
+    ("訂單完成", "second", False, 26400, 2400, False),
+    ("訂單完成", "first", True, 26400, 2400, False),
+    ("訂單取消", "scheme", True, 26400, 2400, False),
+])
+def test_completed_advance_bank_handoff_keeps_closed_stage_nominal_separate_from_net_billing(
+    monkeypatch, status, stage, complete, nominal, refund, allowed,
+):
+    from domains.finance_import.statement_archive import CollectionProgress
+    from infrastructure.mysql import accounting_workspace_repository as workspace
+
+    case = SimpleNamespace(
+        scheme="advance", historical_stages=False, scheme_conflict=False,
+        funding=SimpleNamespace(total_ntd=24000), scheme_case_total_ntd=24000,
+        staff_receivable_ntd=None, subsidy_ntd=12000, customer_amount_ntd=nominal,
+        reconciled_subsidy_evidence=ReconciledSubsidyEvidence(receipts=(("finance-import-row:1", 26400),)),
+        full_subsidy=False, full_subsidy_eligibility=False, arrangement=None,
+        subsidy_plan=SimpleNamespace(confirmation_source="bank", selected_scheme="advance"),
+        cash_by_flow=None, staff_items=(), full_subsidy_client_cash=None,
+        collection_progress=CollectionProgress(stage, complete),
+    )
+
+    class OrderCursor(Cursor):
+        def execute(self, sql, parameters):
+            assert sql.startswith("SELECT")
+
+        def fetchone(self):
+            return {"status": status, "has_customer_subsidy_payable": True}
+
+    monkeypatch.setattr(workspace, "build_accounting_workspace",
+                        lambda *_args, **_kwargs: SimpleNamespace(query=lambda _: case))
+    monkeypatch.setattr(workspace, "_load_existing_advance_correction",
+                        lambda *_: (1, 12000, 12000, 0, refund))
+    decision = workspace.query_subsidy_payable_handoff(
+        SimpleNamespace(cursor=lambda: OrderCursor(())), "CASE",
+        proposed_scheme="advance", bank_candidate=True,
+    )
+    assert (decision.client_subsidy_reason is None) is allowed
+    assert case.customer_amount_ntd == nominal

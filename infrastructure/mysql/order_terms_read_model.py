@@ -223,6 +223,7 @@ def _materialize_contract_client_finance_facts(
         existing_subsidy_return_count=source.existing_subsidy_return_count,
         full_subsidy_client_cash=source.full_subsidy_client_cash,
         actual_end_date=source.actual_end_date,
+        formal_correction_net=(source.formal_correction_net if order_row.get("status") == "訂單完成" else None),
     )
 
 
@@ -1144,9 +1145,11 @@ def _select_client_obligations(cursor, case_no, lock):
 def _client_finance_source(
     terms_row, obligation_rows, rate_override=None, *, actual_end_date=None,
 ):
+    correction_net = terms_row.get("formal_correction_net_ntd")
     return ClientFinanceTermsSourceFacts(
         case_no=str(terms_row["case_no"]),
         actual_end_date=actual_end_date,
+        formal_correction_net=MoneyNTD(_integer_ntd(correction_net)) if correction_net is not None else None,
         account_version=int(terms_row["aggregate_version"]),
         payment_terms=ClientPaymentTerms(
             int(terms_row["deposit_service_days"]),
@@ -1190,6 +1193,7 @@ def _client_obligation(row):
         contracted_amount=MoneyNTD(_integer_ntd(row["contracted_amount_ntd"])),
         net_settled_amount=MoneyNTD(_integer_ntd(row["net_settled_amount_ntd"])),
         due_date=row["due_date"],
+        is_cancelled=row.get("status") == "cancelled",
         formal_history_exists=bool(row["formal_history_exists"]),
         net_receipt_amount=MoneyNTD(_integer_ntd(row["net_receipt_amount_ntd"])),
         automatic_amount=(MoneyNTD(_integer_ntd(row["automatic_amount_ntd"]))
@@ -1794,6 +1798,23 @@ _PREFLIGHT_STAFF_SQL = (
     "WHERE p.case_no=%s AND d.active_marker=1"
 )
 
+# Face amount of the current formal obligation event, not its unpaid balance.
+# This keeps reconciled correction rows and never treats a cash refund as a new correction.
+_FORMAL_CLIENT_CORRECTION_NET_SQL = (
+    "(SELECT SUM(CASE WHEN correction.direction='receivable_from_client' "
+    "THEN event.after_amount_ntd ELSE -event.after_amount_ntd END) "
+    "FROM client_obligations correction JOIN client_obligation_events event "
+    "ON event.id=correction.current_event_id AND event.case_no=correction.case_no "
+    "AND event.obligation_identity=correction.obligation_identity "
+    "JOIN client_obligations source ON source.obligation_identity=correction.source_obligation_identity "
+    "AND source.case_no=correction.case_no AND source.obligation_type IN ('deposit','first','second') "
+    "WHERE correction.case_no=a.case_no AND correction.status IN ('open','settled') "
+    "AND correction.obligation_identity LIKE 'client-correction:%%' "
+    "AND NOT EXISTS(SELECT 1 FROM client_receipt_overage_dispositions disposition "
+    "WHERE disposition.refund_obligation_identity=correction.obligation_identity) AND "
+    "((correction.obligation_type='adjustment' AND correction.direction='receivable_from_client') OR "
+    "(correction.obligation_type='refund' AND correction.direction='payable_to_client')))"
+)
 _CLIENT_PAYMENT_TERMS_FIELDS = (
     "t.policy_version,"
     "t.client_hourly_rate_ntd,t.deposit_service_days,t.deposit_due_date,"
@@ -1808,6 +1829,7 @@ _CLIENT_PAYMENT_TERMS_FIELDS = (
     "AND subsidy_return.status<>'cancelled') AS existing_subsidy_return_count,"
     "(e.source_event_identity LIKE 'deposit-gate-override:%%') "
     "AS deposit_gate_override_active"
+    "," + _FORMAL_CLIENT_CORRECTION_NET_SQL + " AS formal_correction_net_ntd"
 )
 _CLIENT_PAYMENT_TERMS_SQL = (
     "SELECT a.case_no,a.aggregate_version,clients.identity_status," + _CLIENT_PAYMENT_TERMS_FIELDS +
@@ -1838,7 +1860,7 @@ _CLIENT_NET_RECEIPT_AMOUNT_SQL = (
     "WHERE a.obligation_identity=o.obligation_identity AND l.case_no=o.case_no),0)"
 )
 _CLIENT_OBLIGATIONS_SELECT = (
-    "o.obligation_identity,o.obligation_type,o.direction,o.due_date,"
+    "o.obligation_identity,o.obligation_type,o.direction,o.due_date,o.status,"
     "CASE WHEN c.amount_mode='automatic' THEN c.effective_ntd END AS automatic_amount_ntd,"
     "CASE WHEN c.amount_mode='manual' THEN c.effective_ntd END AS manual_amount_ntd,"
     + _CLIENT_NET_RECEIPT_AMOUNT_SQL + " AS net_receipt_amount_ntd,"

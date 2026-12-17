@@ -109,6 +109,7 @@ class ExistingClientStageObligation:
     net_receipt_amount: MoneyNTD | None = None
     automatic_amount: MoneyNTD | None = None
     manual_amount: MoneyNTD | None = None
+    is_cancelled: bool = False
 
     def __post_init__(self) -> None:
         _validate_identity(self.obligation_identity, "obligation identity")
@@ -144,6 +145,7 @@ class ClientFinanceTermsFacts:
     confirmed_subsidy_amount: MoneyNTD | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     actual_end_date: date | None = None
+    formal_correction_net: MoneyNTD | None = None
 
     @property
     def charge_volume(self) -> DailyScheduleVolume:
@@ -194,6 +196,7 @@ class ClientFinanceTermsSourceFacts:
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     confirmed_split_subsidy_ntd: int | None = None
     actual_end_date: date | None = None
+    formal_correction_net: MoneyNTD | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -983,14 +986,36 @@ def _charge_days(service_dates):
     )
 
 
-def confirmed_zero_payment_stages(facts: ClientFinanceTermsFacts) -> frozenset[PaymentStage]:
-    """Accept zero only when formal terms agree with the recorded obligations."""
+def confirmed_zero_payment_stages(
+    facts: ClientFinanceTermsFacts, *, require_correction: bool = False,
+) -> frozenset[PaymentStage]:
+    """Prove zero stages without treating a pending refund as paid cash."""
     if facts.payment_terms.deposit_service_days and not facts.charge_days:
         return frozenset()
     stages = {plan.payment_stage: plan.amount for plan in _build_stage_plans(facts)}
-    if any(stages[item.payment_stage] != item.contracted_amount for item in facts.existing_obligations):
+    if not require_correction and all(
+        stages[item.payment_stage] == item.contracted_amount for item in facts.existing_obligations
+    ):
+        return frozenset(stage for stage, amount in stages.items() if amount.is_zero)
+
+    correction = facts.formal_correction_net
+    if correction is None or correction.is_zero:
         return frozenset()
-    return frozenset(stage for stage, amount in stages.items() if amount.is_zero)
+    effective = {item.payment_stage: item for item in facts.existing_obligations if not item.is_cancelled}
+    positive = {stage for stage, item in effective.items() if not item.contracted_amount.is_zero}
+    if any(not amount.is_zero and stage not in positive for stage, amount in stages.items()):
+        return frozenset()
+    # Only exact, fully settled source history can explain a frozen mismatch.
+    if any(
+        stages[stage] != item.contracted_amount
+        and (not item.formal_history_exists or item.net_settled_amount != item.contracted_amount)
+        for stage, item in effective.items()
+    ):
+        return frozenset()
+    original_total = sum(item.contracted_amount.amount for item in effective.values())
+    if original_total + correction.amount != sum(amount.amount for amount in stages.values()):
+        return frozenset()
+    return frozenset(stage for stage, amount in stages.items() if amount.is_zero and stage not in positive)
 
 
 def _build_stage_plans(
