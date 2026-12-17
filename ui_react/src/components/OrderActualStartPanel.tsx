@@ -274,19 +274,41 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
     }
   };
 
+  const reconcileStaffOverrides = (): Record<string, number> => {
+    if (!hasStaffOverrides) return {};
+    const nextOverrides: Record<string, number> = {};
+    for (const assignment of assignments) {
+      const currentDates = datesFor(assignment);
+      const isOverriddenSegment = assignment.source_assignment_id === null
+        || assignment.service_dates.some((day) => staffOverrides[day] === assignment.staff_id);
+      for (const day of currentDates) {
+        if (isOverriddenSegment) {
+          nextOverrides[day] = assignment.staff_id;
+        } else if (day in staffOverrides) {
+          nextOverrides[day] = staffOverrides[day];
+        }
+      }
+    }
+    return nextOverrides;
+  };
+
   const checkEditedSchedule = async () => {
     if (!edited || !validSelection) return;
-    await repreviewDraft(staffOverrides, selectedDates, true);
+    await repreviewDraft(reconcileStaffOverrides(), selectedDates, true);
   };
 
   const applySubstituteOverrides = async (staffId: number, datesToOverride: readonly string[]) => {
     if (!Number.isInteger(staffId) || staffId <= 0 || datesToOverride.length === 0) return;
-    const nextOverrides: Record<string, number> = { ...staffOverrides };
+    const isEditing = edited && validSelection;
+    const nextOverrides: Record<string, number> = isEditing ? reconcileStaffOverrides() : { ...staffOverrides };
+    const allowedDates = isEditing ? new Set(selectedDates) : null;
     for (const day of datesToOverride) {
-      nextOverrides[day] = staffId;
+      if (!allowedDates || allowedDates.has(day)) {
+        nextOverrides[day] = staffId;
+      }
     }
-    const nextDates = edited && validSelection ? selectedDates : checkedDates;
-    await repreviewDraft(nextOverrides, nextDates, edited && validSelection);
+    const nextDates = isEditing ? selectedDates : checkedDates;
+    await repreviewDraft(nextOverrides, nextDates, isEditing);
   };
 
   const clearSubstituteOverrides = async () => {
