@@ -83,6 +83,15 @@ class ClientObligationWriter:
         if self.cursor.rowcount != 1:
             raise RuntimeError("client_refund_due_date_conflict")
 
+    def replace_deposit_due_date(self, identity: str, due: date, event_id: int, prior_event_id: int) -> None:
+        self.cursor.execute(
+            "UPDATE client_obligations SET due_date=%s,current_event_id=%s,projection_version=projection_version+1 "
+            "WHERE obligation_identity=%s AND current_event_id=%s",
+            (due, event_id, identity, prior_event_id),
+        )
+        if self.cursor.rowcount != 1:
+            raise RuntimeError("client_obligation_conflict")
+
     def replace_unpaid_subsidy_return(self, parameters: tuple[Any, ...]) -> None:
         self.cursor.execute(
             'UPDATE client_obligations SET '

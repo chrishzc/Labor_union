@@ -10,6 +10,7 @@ from uuid import uuid4
 from infrastructure.mysql.client_ledger_allocation_sql import (
     ALLOCATION_REVERSAL_TYPES_SQL,
 )
+from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from shared_kernel.identities import ActorContext, CorrelationId
 
 
@@ -257,14 +258,12 @@ class MySqlContractSigningDateRepository:
                     ),
                 )
                 event_id = int(cursor.lastrowid)
-                cursor.execute(
-                    "UPDATE client_obligations "
-                    "SET due_date=%s, current_event_id=%s, projection_version=projection_version+1 "
-                    "WHERE obligation_identity=%s AND current_event_id=%s",
-                    (new_deposit_due_date, event_id, row["obligation_identity"], int(row["current_event_id"])),
+                ClientObligationWriter(cursor).replace_deposit_due_date(
+                    row["obligation_identity"],
+                    new_deposit_due_date,
+                    event_id,
+                    int(row["current_event_id"]),
                 )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("client_obligation_conflict")
                 expected_account_version = next_account_version
                 deposit_due_date_updated = True
 
