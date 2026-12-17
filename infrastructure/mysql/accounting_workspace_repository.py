@@ -502,11 +502,19 @@ def query_subsidy_payable_handoff(
                          and case.subsidy_plan is not None
                          and case.subsidy_plan.selected_scheme == 'advance'
                          and not case.scheme_conflict)
+    handoff_customer_amount = case.customer_amount_ntd
+    settled_original_stages = (
+        status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+        and total is not None and customer_paid is not None and customer_paid > total
+        and handoff_customer_amount == customer_paid
+        and (progress := case.collection_progress) is not None
+        and progress.sources_complete and progress.stage == 'scheme'
+    )
     candidate_has_correction = (
         bank_candidate and proposed_scheme == 'advance' and saved_advance
         and bool(row['has_customer_subsidy_payable']) and evidence is not None and not evidence.ambiguous
         and total is not None and customer_paid is not None and customer_paid > total
-        and case.customer_amount_ntd in (None, total)
+        and (handoff_customer_amount in (None, total) or settled_original_stages)
     )
     corrected_split_self_pay = None
     if (not bank_candidate and proposed_scheme == 'split' and not case.full_subsidy
@@ -518,6 +526,13 @@ def query_subsidy_payable_handoff(
             and _has_current_shortened_service_receipt(connection, case_no)):
         corrected_split_self_pay = total - case.subsidy_ntd
     proof = _load_existing_advance_correction(connection, case_no) if candidate_has_correction else (0, None, None, None, None)
+    if (candidate_has_correction and settled_original_stages
+            and total is not None and customer_paid is not None
+            and proof[4] == customer_paid - total):
+        # The UI retains the original frozen installments. Only the proved
+        # Terms refund reconciles that nominal amount to this handoff's net
+        # billing. The actual receipt and the refund liability stay separate.
+        handoff_customer_amount = total
     confirmed_scheme = case.scheme if case.scheme in {"split", "advance", "direct"} else None
     historical_paid_advance = (
         (proposed_scheme or confirmed_scheme) == 'advance' and case.historical_stages
@@ -536,7 +551,7 @@ def query_subsidy_payable_handoff(
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         confirmed_scheme,
         case.scheme, case.scheme_conflict, status, total,
-        case.subsidy_ntd, case.customer_amount_ntd, customer_paid,
+        case.subsidy_ntd, handoff_customer_amount, customer_paid,
         sum(item.actual_ntd for item in staff) if staff else None,
         None if cash is None else cash['PT'], None if cash is None else cash['RT'],
         None if cash is None else cash['G'], bool(row['has_customer_subsidy_payable']),

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+case "${UNION_CANDIDATE_RELEASE:?}" in /*) ;; *) exit 1 ;; esac
+release=$UNION_CANDIDATE_RELEASE
+# Let systemd parse the same EnvironmentFile as the app; do not source secrets as shell.
+exec /usr/bin/systemd-run --quiet --wait --collect --pipe     --property=Type=exec --property=RuntimeMaxSec=55s     --property=EnvironmentFile=/etc/union/union.env     --property=ProtectSystem=strict --property=ProtectHome=yes     --property=NoNewPrivileges=yes     --working-directory="$release" --setenv="PYTHONPATH=$release:$release/vendor"     --setenv=PYTHONDONTWRITEBYTECODE=1     "$release/runtime/bin/python3" -m scripts.check_runtime_database --windows-production
