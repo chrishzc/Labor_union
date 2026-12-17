@@ -174,6 +174,9 @@ def write_env(root: Path, name: str, values: dict[str, str], mode: int) -> None:
 OPS_STATUS = "var/lib/union/ops-status"
 OPS_STATE = "var/lib/union/ops-private"
 OPS_SOCKET = "union-ops-helper.socket"
+UPDATE_HOOK_DIR = "usr/local/libexec/union-hooks"
+UPDATE_HOOKS = ("snapshot", "schema-gate", "restart", "readiness")
+BACKUP_DIRS = ("var/lib/union/backups", "var/lib/union/backup-staging")
 OPS_ASSETS = {
     "bin/union-ops-helper": ("opt/union/bin/union-ops-helper", 0o755),
     **{f"systemd/{name}": (f"etc/systemd/system/{name}", 0o644) for name in
@@ -205,13 +208,15 @@ def wizard_native_files():
         *(f"/{path} {mode:04o}" for path, mode in OPS_ASSETS.values()
           if not path.startswith("etc/systemd/system/union-ops-")),
         f"/{OPS_STATUS}/ 0750", f"/{OPS_STATE}/ 0700",
+        *(f"/{UPDATE_HOOK_DIR}/{name} 0755" for name in UPDATE_HOOKS),
+        *(f"/{name}/ 0700" for name in BACKUP_DIRS),
     )
 
 
 def native_text_assets() -> dict[str, bytes]:
     """Read bootstrap assets before any write and keep their validated bytes."""
     contents = {}
-    for directory in ("bin", "systemd", "configs", "ops-dropins"):
+    for directory in ("bin", "systemd", "configs", "ops-dropins", "hooks"):
         for source in sorted((HERE / directory).iterdir()):
             name = f"{directory}/{source.name}"
             data = source.read_bytes()
@@ -229,6 +234,19 @@ def install_ops_assets(root: Path, assets: dict[str, bytes]) -> None:
             create_file(root, target, assets[source], mode)
     bound_mkdir(root, OPS_STATUS, 0o750)
     bound_mkdir(root, OPS_STATE, 0o700)
+    for name in BACKUP_DIRS:
+        path = bound_mkdir(root, name, 0o700)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise InstallBlocked("filesystem：備份目錄權限不符。")
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    bound_mkdir(root, UPDATE_HOOK_DIR, 0o755)
+    for name in UPDATE_HOOKS:
+        create_file(root, f"{UPDATE_HOOK_DIR}/{name}", assets[f"hooks/{name}"], 0o755, preserve=True)
     for source, (target, mode) in OPS_ASSETS.items():
         bound_mkdir(root, str(Path(target).parent), 0o755)
         create_file(root, target, assets[source], mode)
@@ -264,7 +282,7 @@ def upgrade_ops() -> None:
         info = path.lstat()
         if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
             raise InstallBlocked("ops：目前版本的維護元件權限不符。")
-    for name in OPS_ASSETS:
+    for name in (*OPS_ASSETS, *(f"hooks/{hook}" for hook in UPDATE_HOOKS)):
         source = local_path(root, str((HERE / name).relative_to(root)))
         info = source.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:

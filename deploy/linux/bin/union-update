@@ -28,6 +28,8 @@ NATIVE_ROOT = Path("/opt/union")
 MANIFEST_LIMIT = 64 * 1024
 ARCHIVE_LIMIT = 2 * 1024**3
 EXTRACT_LIMIT = 4 * 1024**3
+READINESS_TIMEOUT = 120
+ROLLBACK_READINESS_TIMEOUT = 90
 VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 
@@ -122,7 +124,9 @@ class ReleaseSource:
             return file.open("rb")
         url = self.https + "/" + path
         require(origin(url) == self.origin, "release object origin mismatch")
-        headers = {"X-Union-Update-Key": self.key} if self.key else {}
+        headers = {"User-Agent": "union-update/1.0"}
+        if self.key:
+            headers["X-Union-Update-Key"] = self.key
         return build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15)
 
     def metadata(self, name, limit):
@@ -338,25 +342,39 @@ def run_hook(cmd, old, candidate, timeout):
     return process.returncode == 0
 
 
-def switch_and_check(root, current, previous, candidate, commands):
+def configured_timeout(config, name, default):
+    seconds = config.get(name, default)
+    require(type(seconds) is int and 1 <= seconds <= 900,
+            f"{name} must be a whole number of seconds (1–900)")
+    return seconds
+
+
+def wait_ready(command, old, candidate, timeout):
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if run_hook(command, old, candidate, min(5, remaining)):
+            return True
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    return False
+
+
+def switch_and_check(root, current, previous, candidate, commands, *,
+                     readiness_timeout=READINESS_TIMEOUT,
+                     rollback_readiness_timeout=ROLLBACK_READINESS_TIMEOUT):
     target = root / candidate
     origin_path = root / current
     try:
         select(root, "previous", current)
         select(root, "current", candidate)
         require(run_hook(commands["restart"], origin_path, target, 30), "restart failed")
-        deadline = time.monotonic() + 30
-        while True:
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, "new release readiness timeout")
-            if run_hook(commands["readiness"], origin_path, target, min(5, remaining)):
-                break
-            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        require(wait_ready(commands["readiness"], origin_path, target, readiness_timeout),
+                "new release readiness timeout")
     except (UpdateError, KeyboardInterrupt, OSError) as exc:
         select(root, "current", current)
         select(root, "previous", previous)
         restarted = run_hook(commands["restart"], target, origin_path, 30)
-        healthy = restarted and run_hook(commands["readiness"], target, origin_path, 10)
+        healthy = restarted and wait_ready(commands["readiness"], target, origin_path,
+                                            rollback_readiness_timeout)
         if not healthy:
             raise UpdateError("previous pointer restored; previous service recovery did not pass") from exc
         raise HealthyRollback("candidate failed; previous release restored and healthy") from exc
@@ -365,6 +383,11 @@ def switch_and_check(root, current, previous, candidate, commands):
 def execute(args, config):
     root = Path(args.root).resolve()
     config["root"] = root
+    timeouts = {
+        "readiness_timeout": configured_timeout(config, "readiness_timeout_seconds", READINESS_TIMEOUT),
+        "rollback_readiness_timeout": configured_timeout(
+            config, "rollback_readiness_timeout_seconds", ROLLBACK_READINESS_TIMEOUT),
+    }
     guarded_dir(root)
     guarded_dir(root / "releases")
 
@@ -447,7 +470,7 @@ def execute(args, config):
                 os.rename(payload, root / candidate)
             # Keep an immutable rejected version for operator inspection;
             # a failed publisher must not overwrite the signed version.
-            switch_and_check(root, current, previous, candidate, commands)
+            switch_and_check(root, current, previous, candidate, commands, **timeouts)
         else:
             candidate = previous
             validate_payload(root / candidate, candidate.name)
@@ -455,7 +478,7 @@ def execute(args, config):
                     "snapshot failed; no release switched")
             require(run_hook(commands["schema_gate"], root / current, root / candidate, 60),
                     "schema gate failed; no release switched")
-            switch_and_check(root, current, previous, candidate, commands)
+            switch_and_check(root, current, previous, candidate, commands, **timeouts)
         print(f"release active and healthy: {candidate.name}")
 
 

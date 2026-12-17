@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Probe both native units and their local HTTP health after the restart job."""
+
+from http.client import HTTPConnection, HTTPException
+import subprocess
+
+UNITS = ("union-app.service", "union-worker.service")
+
+
+def ready():
+    def systemctl(*args, capture=False):
+        return subprocess.run(("/usr/bin/systemctl", *args), check=False, timeout=0.75,
+                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+
+    try:
+        # Do not mistake the old listener for the candidate while restart is queued.
+        jobs = systemctl("list-jobs", "--no-legend", "--no-pager", "--plain", *UNITS, capture=True)
+        if jobs.returncode != 0 or jobs.stdout.strip():
+            return False
+        # is-active with both units succeeds if ANY unit is active.
+        if any(systemctl("is-active", "--quiet", unit).returncode != 0 for unit in UNITS):
+            return False
+        connection = HTTPConnection("127.0.0.1", 8000, timeout=2)
+        try:
+            connection.request("GET", "/health")
+            return connection.getresponse().status == 200
+        finally:
+            connection.close()
+    except (OSError, HTTPException, subprocess.SubprocessError):
+        return False
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if ready() else 1)
