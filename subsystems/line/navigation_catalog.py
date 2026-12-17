@@ -6,6 +6,8 @@ Description: LINE 導覽與意圖目錄，提供確定性引導動作、自訂�
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +17,15 @@ CATALOG_SOURCE_IDENTITY = "LU96-M2-ROUTER-REPLY-SOURCE-V1"
 CATALOG_STORAGE_PATH = (
     Path(__file__).resolve().parents[2] / "document" / "line" / "AI客服引導動作別名.json"
 )
+
+
+def resolve_navigation_aliases_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return path
+    env_path = os.getenv("LINE_NAVIGATION_ALIASES_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return CATALOG_STORAGE_PATH
 FAQ_MENU_COMMAND = "常見問題"
 SERVICE_PROGRESS_COMMAND = "查詢服務進度"
 GROUP_POSTPONEMENT_COMMAND = "雙方合意延期"
@@ -175,7 +186,12 @@ _BASE_ALIASES: dict[str, list[str]] = {
 def load_persisted_aliases(
     path: Path | None = None,
 ) -> tuple[int, dict[str, list[str]]]:
-    file_path = path or CATALOG_STORAGE_PATH
+    writable_path = resolve_navigation_aliases_path(path)
+    file_path = (
+        writable_path
+        if (path is not None or writable_path.exists() or not CATALOG_STORAGE_PATH.exists())
+        else CATALOG_STORAGE_PATH
+    )
     if not file_path.exists():
         return CATALOG_REVISION, {k: list(v) for k, v in _BASE_ALIASES.items()}
     try:
@@ -203,19 +219,30 @@ def save_persisted_aliases(
     routes: dict[str, list[str]],
     path: Path | None = None,
 ) -> None:
-    file_path = path or CATALOG_STORAGE_PATH
-    temp_path = file_path.with_suffix(".json.tmp")
+    file_path = resolve_navigation_aliases_path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "revision": revision,
         "routes": routes,
     }
-    with temp_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    temp_path.replace(file_path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{file_path.stem}-",
+        suffix=".tmp",
+        dir=file_path.parent,
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_name, file_path)
+    except Exception:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
 
 
-_cached_catalog: tuple[int, tuple[LineNavigationEntry, ...]] | None = None
+_cached_catalog: tuple[Path, int, tuple[LineNavigationEntry, ...]] | None = None
 
 
 def _invalidate_cache() -> None:
@@ -225,8 +252,9 @@ def _invalidate_cache() -> None:
 
 def catalog_entries(path: Path | None = None) -> tuple[LineNavigationEntry, ...]:
     global _cached_catalog
-    if path is None and _cached_catalog is not None:
-        return _cached_catalog[1]
+    resolved = resolve_navigation_aliases_path(path)
+    if path is None and _cached_catalog is not None and _cached_catalog[0] == resolved:
+        return _cached_catalog[2]
 
     revision, routes = load_persisted_aliases(path)
     entries: list[LineNavigationEntry] = []
@@ -246,14 +274,15 @@ def catalog_entries(path: Path | None = None) -> tuple[LineNavigationEntry, ...]
             )
     result = tuple(entries)
     if path is None:
-        _cached_catalog = (revision, result)
+        _cached_catalog = (resolved, revision, result)
     return result
 
 
 def get_current_revision(path: Path | None = None) -> int:
     global _cached_catalog
-    if path is None and _cached_catalog is not None:
-        return _cached_catalog[0]
+    resolved = resolve_navigation_aliases_path(path)
+    if path is None and _cached_catalog is not None and _cached_catalog[0] == resolved:
+        return _cached_catalog[1]
     rev, _ = load_persisted_aliases(path)
     return rev
 
@@ -349,6 +378,7 @@ __all__ = [
     "get_current_revision",
     "load_persisted_aliases",
     "reset_route_aliases",
+    "resolve_navigation_aliases_path",
     "route_aliases",
     "save_persisted_aliases",
     "update_route_aliases",

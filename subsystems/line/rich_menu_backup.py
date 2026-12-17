@@ -28,6 +28,30 @@ _DEFINITION_ID_TO_KEY = {
 }
 
 
+def resolve_rich_menu_id_backup_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return path
+    env_path = os.getenv("LINE_RICH_MENU_IDS_BACKUP_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    env_root = os.getenv("LINE_CONFIG_ROOT", "").strip()
+    if env_root:
+        return Path(env_root) / "rich_menu_ids.json"
+    return DEFAULT_IDS_BACKUP_PATH
+
+
+def resolve_readable_rich_menu_id_backup_path(path: Path | None = None) -> Path:
+    target = resolve_rich_menu_id_backup_path(path)
+    if (
+        path is None
+        and not target.exists()
+        and target != DEFAULT_IDS_BACKUP_PATH
+        and DEFAULT_IDS_BACKUP_PATH.exists()
+    ):
+        return DEFAULT_IDS_BACKUP_PATH
+    return target
+
+
 def write_rich_menu_id_backup(
     audience_role: str,
     rich_menu_id: str,
@@ -38,12 +62,22 @@ def write_rich_menu_id_backup(
     key = _ROLE_TO_KEY.get(audience_role) or _DEFINITION_ID_TO_KEY.get(audience_role)
     if not key or not rich_menu_id:
         return
-    target_path = path or DEFAULT_IDS_BACKUP_PATH
+    target_path = resolve_rich_menu_id_backup_path(path)
+    seed_path = target_path
+    if (
+        path is None
+        and not target_path.exists()
+        and target_path != DEFAULT_IDS_BACKUP_PATH
+        and DEFAULT_IDS_BACKUP_PATH.exists()
+    ):
+        seed_path = DEFAULT_IDS_BACKUP_PATH
     try:
-        existing = json.loads(target_path.read_text(encoding="utf-8"))
+        existing = json.loads(seed_path.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            existing = {}
     except (OSError, ValueError):
         existing = {}
-    if existing.get(key) == rich_menu_id:
+    if existing.get(key) == rich_menu_id and target_path.exists():
         return
     existing[key] = rich_menu_id
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,6 +88,8 @@ def write_rich_menu_id_backup(
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(existing, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, target_path)
     except Exception:
         Path(temporary).unlink(missing_ok=True)
@@ -71,7 +107,7 @@ def read_rich_menu_id_backup(
     )
     if not key:
         return None
-    target_path = path or DEFAULT_IDS_BACKUP_PATH
+    target_path = resolve_readable_rich_menu_id_backup_path(path)
     try:
         data = json.loads(target_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -87,5 +123,7 @@ def read_rich_menu_id_backup(
 __all__ = [
     "DEFAULT_IDS_BACKUP_PATH",
     "read_rich_menu_id_backup",
+    "resolve_readable_rich_menu_id_backup_path",
+    "resolve_rich_menu_id_backup_path",
     "write_rich_menu_id_backup",
 ]

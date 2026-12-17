@@ -302,6 +302,8 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         ("etc/union", 0o750), ("etc/union/secrets", 0o700), ("opt/union", 0o755),
         ("opt/union/releases", 0o755), ("opt/union/bin", 0o755), ("var/lib/union", 0o755),
         ("var/lib/union/storage", 0o750), ("var/lib/union/runtime", 0o750),
+        ("var/lib/union/runtime/line-config", 0o750), ("var/lib/union/runtime/line-ai", 0o750),
+        ("var/lib/union/runtime/secrets", 0o700),
         ("var/lib/union/logs", 0o755), (RUNTIME_FAILURE_LOG_DIR, 0o750),
         ("var/lib/union/backups", 0o700), ("var/lib/union/backup-staging", 0o700), ("var/lib/redis-main", 0o750), ("var/lib/redis-registration", 0o750),
     ):
@@ -332,6 +334,10 @@ def prepare(root: Path, external: dict[str, str], *, recovery_keys=None) -> None
         "CONTROLLED_FILE_STORAGE_ROOT": "/var/lib/union/storage",
         "UNION_RUNTIME_FAILURE_LOG_DIR": f"/{RUNTIME_FAILURE_LOG_DIR}",
         "ADMIN_ENTRY_TARGET_STATE_PATH": "/var/lib/union/runtime/admin-entry-targets.json",
+        "LINE_CONFIG_ROOT": "/var/lib/union/runtime/line-config",
+        "LINE_AI_QA_CATALOG_PATH": "/var/lib/union/runtime/line-ai/ai_qa_catalog.jsonl",
+        "LINE_NAVIGATION_ALIASES_PATH": "/var/lib/union/runtime/line-ai/navigation_aliases.json",
+        "GEMINI_API_KEY_FILE": "/var/lib/union/runtime/secrets/gemini_api_key",
         "REACT_ADMIN_CURRENT_ARTIFACT_DIR": "/opt/union/current/ui_react/dist",
         "REACT_ADMIN_PREVIOUS_ARTIFACT_DIR": "/opt/union/previous/ui_react/dist",
         "REACT_ADMIN_ACTIVE_SELECTOR": "current",
@@ -492,7 +498,13 @@ def set_runtime_ownership() -> None:
     passwd_account("union-intake")
     passwd_account("union-verifier")
     redis = pwd.getpwnam("redis")
-    for path in ("/var/lib/union/storage", "/var/lib/union/runtime"):
+    for path in (
+        "/var/lib/union/storage",
+        "/var/lib/union/runtime",
+        "/var/lib/union/runtime/line-config",
+        "/var/lib/union/runtime/line-ai",
+        "/var/lib/union/runtime/secrets",
+    ):
         os.chown(path, app.pw_uid, app.pw_gid)
     set_failure_log_ownership(Path("/"), app.pw_uid, app.pw_gid)
     set_ops_ownership(Path("/"), app.pw_gid)
