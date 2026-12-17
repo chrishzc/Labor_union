@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 from domains.client_finance.obligation_planning import (
     ClientSettlementProjection,
@@ -73,6 +73,21 @@ class ActualStartServiceDateAdjustmentReset:
 
 
 @dataclass(frozen=True, slots=True)
+class ActualStartScheduleConflict:
+    date: date
+    staff_id: int
+    conflict_type: Literal[
+        "case_schedule",
+        "unavailability_block",
+        "staff_ineligible",
+        "requires_review",
+    ]
+    staff_name: str | None = None
+    conflict_case_no: str | None = None
+    message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ActualStartPreview:
     before_actual_start_date: date | None
     after_actual_start_date: date
@@ -87,9 +102,11 @@ class ActualStartPreview:
     lifecycle_impact: LifecycleImpactCandidate
     reconfirmation: ActualStartReconfirmationCandidate
     unpersisted_source_assignment_ids: tuple[int, ...]
-    fingerprint: PreviewFingerprint
+    fingerprint: PreviewFingerprint | None
     service_date_adjustment_reset: ActualStartServiceDateAdjustmentReset | None = None
     accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
+    can_apply: bool = field(default=True, kw_only=True)
+    conflicts: tuple[ActualStartScheduleConflict, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,12 +228,14 @@ class ActualStartApplyRequest:
     correlation_id: CorrelationId
     reset_service_date_adjustments: bool = False
     selected_service_dates: tuple[date, ...] | None = None
+    date_staff_overrides: tuple[tuple[date, int], ...] = ()
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _CASE_NUMBER_MAXIMUM_LENGTH)
         require_canonical_text(self.reason, "change reason", _REASON_MAXIMUM_LENGTH, allow_empty=True)
         if not isinstance(self.new_actual_start_date, date):
             raise TypeError("new actual start date must be a date")
+        _validate_date_staff_overrides_shape(self.date_staff_overrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,12 +461,15 @@ class ActualStartWorkflow:
         *,
         recalculated_service_dates: tuple[date, ...] | None = None,
         selected_service_dates: tuple[date, ...] | None = None,
+        date_staff_overrides: tuple[tuple[date, int], ...] = (),
     ) -> ActualStartPreview:
         return self._build_preview(
             self._repository.load_for_preview(case_no),
             new_date,
             recalculated_service_dates,
             selected_service_dates=selected_service_dates,
+            date_staff_overrides=date_staff_overrides,
+            fail_on_conflicts=False,
         )
 
     def preview_historical_source(
@@ -514,7 +536,9 @@ class ActualStartWorkflow:
     ) -> OrderTermsReceipt:
         """Apply under a caller-owned outer transaction without a nested commit."""
         command_fingerprint = _command_fingerprint(request)
-        staff_ids = self._repository.preflight_impacted_staff_ids(request.case_no)
+        override_staff_ids = tuple(sorted({staff_id for _, staff_id in request.date_staff_overrides}))
+        base_staff_ids = self._repository.preflight_impacted_staff_ids(request.case_no)
+        staff_ids = tuple(sorted(set(base_staff_ids) | set(override_staff_ids)))
         replay = self._claim_or_replay(request, command_fingerprint)
         if replay is not None:
             return replay
@@ -625,7 +649,8 @@ class ActualStartWorkflow:
                 request, ErrorCategory.CONFLICT, "actual_start_mode_changed",
                 "The Actual Start operation mode changed after Preview.",
             )
-        _validate_locked_staff_set(request, context.shared_facts, staff_ids)
+        override_staff_ids = tuple(sorted({staff_id for _, staff_id in request.date_staff_overrides}))
+        _validate_locked_staff_set(request, context.shared_facts, staff_ids, override_staff_ids)
         _validate_versions(request, context.shared_facts)
         preview = self._build_preview(
             context,
@@ -633,8 +658,14 @@ class ActualStartWorkflow:
             recalculated_service_dates,
             lock_calendar=True,
             selected_service_dates=request.selected_service_dates,
+            date_staff_overrides=request.date_staff_overrides,
+            fail_on_conflicts=True,
         )
-        if preview.fingerprint != request.preview_fingerprint:
+        if (
+            not preview.can_apply
+            or preview.fingerprint is None
+            or preview.fingerprint != request.preview_fingerprint
+        ):
             raise _workflow_error(request, ErrorCategory.CONFLICT, "stale_preview", "The business facts changed after Preview.")
         _validate_reset_confirmation(request, preview.service_date_adjustment_reset)
         return preview
@@ -642,7 +673,10 @@ class ActualStartWorkflow:
     def _build_preview(
         self, context, new_date, recalculated_service_dates=None,
         *, lock_calendar=False, selected_service_dates: tuple[date, ...] | None = None,
+        date_staff_overrides: tuple[tuple[date, int], ...] = (),
+        fail_on_conflicts: bool = True,
     ):
+        _validate_date_staff_overrides_shape(date_staff_overrides)
         facts = context.shared_facts
         calendar_version = None
         normal_replacement = recalculated_service_dates is None
@@ -653,6 +687,8 @@ class ActualStartWorkflow:
             and new_date != (facts.lifecycle.actual_start_date or facts.order.terms.planned_start_date)
             and any(item.service_hours_overrides for item in assignments)
         )
+        if reset_required and date_staff_overrides:
+            raise ValueError("actual_start_manual_dates_require_normal_reschedule")
         if (
             normal_replacement and not reset_required and selected_service_dates is None
             and new_date == facts.lifecycle.actual_start_date
@@ -702,17 +738,35 @@ class ActualStartWorkflow:
             new_date,
             recalculated_service_dates,
             assignments if reset is not None else None,
+            date_staff_overrides=date_staff_overrides,
         )
+        conflicts: tuple[ActualStartScheduleConflict, ...] = ()
         if normal_replacement:
             self._repository.validate_replacement_rate_snapshots(
                 scheduling.assignments,
                 lock=lock_calendar,
             )
-            self._repository.validate_replacement_availability(
-                scheduling,
-                actual_start_date=actual_start.actual_start_date,
-                lock=lock_calendar,
+            collect_conflicts = _optional_repo_method(
+                self._repository, "collect_replacement_conflicts"
             )
+            if collect_conflicts is not None:
+                conflicts = tuple(
+                    collect_conflicts(
+                        scheduling,
+                        actual_start_date=actual_start.actual_start_date,
+                        lock=lock_calendar,
+                    )
+                )
+                if fail_on_conflicts and conflicts:
+                    if any(item.conflict_type == "staff_ineligible" for item in conflicts):
+                        raise ValueError("actual_start_staff_ineligible_blocked")
+                    raise ValueError("actual_start_staff_schedule_conflict")
+            else:
+                self._repository.validate_replacement_availability(
+                    scheduling,
+                    actual_start_date=actual_start.actual_start_date,
+                    lock=lock_calendar,
+                )
         client_settlement = _existing_client_settlement(facts)
         lifecycle = _actual_start_lifecycle(
             facts,
@@ -731,6 +785,7 @@ class ActualStartWorkflow:
             context.unpersisted_source_assignment_ids,
             calendar_version,
             reset,
+            conflicts=conflicts,
         )
 
     def _persist(
@@ -754,6 +809,12 @@ class ActualStartWorkflow:
                 actor=request.actor, command_fingerprint=command_fingerprint,
             )
             receipt = ActualStartRescheduleReceipt.with_adjustment_reset(receipt, reset)
+        else:
+            sync_confirmed = _optional_repo_method(
+                self._repository, "sync_confirmed_service_dates_after_actual_start"
+            )
+            if sync_confirmed is not None:
+                sync_confirmed(request, preview, receipt, command_fingerprint)
         sync_accounting = getattr(self._repository, "synchronize_accounting_after_actual_start", None)
         if sync_accounting is not None:
             sync_accounting(request, preview, receipt, event_id)
@@ -765,6 +826,8 @@ def _actual_start_candidates(
     facts: TermsWorkflowFacts, new_date: date,
     recalculated_service_dates: tuple[date, ...] | None = None,
     assignments: tuple[ActualStartAssignmentFacts, ...] | None = None,
+    *,
+    date_staff_overrides: tuple[tuple[date, int], ...] = (),
 ) -> tuple[ActualStartCandidate, SchedulingGenerationCandidate]:
     scheduling = _actual_start_scheduling_facts(facts)
     if assignments is not None:
@@ -775,8 +838,12 @@ def _actual_start_candidates(
         new_date,
         facts.order.terms.service_hours_per_day,
         recalculated_service_dates,
+        date_staff_overrides=date_staff_overrides,
     )
-    return actual_start, to_scheduling_generation_candidate(actual_start)
+    return actual_start, to_scheduling_generation_candidate(
+        actual_start,
+        cancelled_assignment_ids=tuple(item.assignment_id for item in scheduling.assignments),
+    )
 
 
 def _date_only_preview(facts, new_date, *, correlation_id=None):
@@ -1077,6 +1144,8 @@ def _preview_result(
     unpersisted_source_assignment_ids,
     calendar_version=None,
     reset: ActualStartServiceDateAdjustmentReset | None = None,
+    *,
+    conflicts: tuple[ActualStartScheduleConflict, ...] = (),
 ):
     status_value = (
         lifecycle.after_status.value
@@ -1097,18 +1166,22 @@ def _preview_result(
         )
         else None
     )
-    payload = _preview_fingerprint_payload(
-        facts,
-        actual_start,
-        client_settlement,
-        lifecycle,
-        reconfirmation,
-        calendar_version,
-    )
-    if reset is not None:
-        payload["service_date_adjustment_reset"] = reset.fingerprint_payload()
-    if accounting_freeze_reminder is not None:
-        payload["accounting_freeze_reminder"] = accounting_freeze_reminder
+    can_apply = not conflicts
+    fingerprint: PreviewFingerprint | None = None
+    if can_apply:
+        payload = _preview_fingerprint_payload(
+            facts,
+            actual_start,
+            client_settlement,
+            lifecycle,
+            reconfirmation,
+            calendar_version,
+        )
+        if reset is not None:
+            payload["service_date_adjustment_reset"] = reset.fingerprint_payload()
+        if accounting_freeze_reminder is not None:
+            payload["accounting_freeze_reminder"] = accounting_freeze_reminder
+        fingerprint = fingerprint_payload(payload)
     return ActualStartPreview(
         facts.lifecycle.actual_start_date,
         actual_start.actual_start_date,
@@ -1123,9 +1196,11 @@ def _preview_result(
         lifecycle,
         reconfirmation,
         unpersisted_source_assignment_ids,
-        fingerprint_payload(payload),
+        fingerprint,
         reset,
         accounting_freeze_reminder=accounting_freeze_reminder,
+        can_apply=can_apply,
+        conflicts=conflicts,
     )
 
 
@@ -1195,11 +1270,37 @@ def _validate_version(request, expected, current, domain):
     raise _workflow_error(request, ErrorCategory.CONFLICT, code, f"The {domain} version changed before Apply.")
 
 
-def _validate_locked_staff_set(request, facts, staff_ids):
-    current = {segment.staff_id for segment in facts.scheduling.segments}
+def _validate_locked_staff_set(request, facts, staff_ids, override_staff_ids: tuple[int, ...] = ()):
+    current = {segment.staff_id for segment in facts.scheduling.segments} | set(override_staff_ids)
     if current.issubset(set(staff_ids)):
         return
     raise _workflow_error(request, ErrorCategory.CONFLICT, "scheduling_lock_set_stale", "The impacted caregiver set expanded after preflight.")
+
+
+def _validate_date_staff_overrides_shape(overrides: object) -> None:
+    if not isinstance(overrides, tuple):
+        raise TypeError("date staff overrides must be a tuple")
+    for item in overrides:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], date)
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+            or item[1] <= 0
+        ):
+            raise ValueError("actual_start_date_staff_overrides_invalid")
+    days = [day for day, _ in overrides]
+    if days != sorted(set(days)):
+        raise ValueError("actual_start_date_staff_overrides_invalid")
+
+
+def _optional_repo_method(repository: object, name: str):
+    if name in getattr(repository, "__dict__", {}) or getattr(type(repository), name, None) is not None:
+        method = getattr(repository, name, None)
+        if callable(method):
+            return method
+    return None
 
 
 def _command_fingerprint(request: ActualStartApplyRequest) -> PreviewFingerprint:
@@ -1208,6 +1309,10 @@ def _command_fingerprint(request: ActualStartApplyRequest) -> PreviewFingerprint
         payload["reset_service_date_adjustments"] = True
     if request.selected_service_dates is not None:
         payload["selected_service_dates"] = [day.isoformat() for day in request.selected_service_dates]
+    if request.date_staff_overrides:
+        payload["date_staff_overrides"] = [
+            [day.isoformat(), staff_id] for day, staff_id in request.date_staff_overrides
+        ]
     return fingerprint_payload(payload)
 
 
@@ -1239,6 +1344,7 @@ __all__ = [
     "ActualStartPersistenceCommand",
     "ActualStartPreview",
     "ActualStartReceiptPersistenceCommand",
+    "ActualStartScheduleConflict",
     "ActualStartWorkflowContext",
     "ActualStartWorkflow",
     "ActualStartWorkflowError",

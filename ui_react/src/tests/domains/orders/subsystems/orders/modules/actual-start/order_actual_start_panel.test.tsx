@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OrderActualStartPanel } from '../../../../../../../components/OrderActualStartPanel';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
@@ -254,4 +254,523 @@ it('allows leaving an unknown outcome and reopening it with the original command
   await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('結果仍未確認'));
   expect(apply.mock.calls[1]).toEqual(apply.mock.calls[0]);
+});
+
+it('shows draft conflict calendar with disabled apply, resolves conflict by assigning substitute staff, and submits overrides', async () => {
+  const queryFacts = {
+    case_no: '115000118',
+    current_actual_start_date: null,
+    planned_start_date: '2027-01-18',
+    service_data_locked: false,
+    order_version: 1,
+    scheduling_version: 2,
+    scheduling_generation: 1,
+    client_finance_version: 3,
+    payroll_version: 4,
+    has_formal_assignments: true,
+  };
+  const updatedFacts = {
+    ...queryFacts,
+    current_actual_start_date: '2027-01-25',
+    order_version: 2,
+    scheduling_version: 3,
+    scheduling_generation: 2,
+  };
+  vi.spyOn(ordersQueryClient, 'getActualStart')
+    .mockResolvedValueOnce(queryFacts)
+    .mockResolvedValueOnce(updatedFacts);
+
+  const conflictedPreview = {
+    operation: 'reschedule' as const,
+    before_actual_start_date: null,
+    after_actual_start_date: '2027-01-25',
+    actual_end_date: '2027-01-28',
+    order_version: 1,
+    scheduling_version: 2,
+    scheduling_generation: 1,
+    can_apply: false,
+    preview_fingerprint: null,
+    conflicts: [
+      {
+        date: '2027-01-27',
+        staff_id: 10,
+        staff_name: '林敏真',
+        conflict_type: 'case_schedule' as const,
+        conflict_case_no: '115000204',
+        message: '與案件 115000204 排班衝突',
+      },
+      {
+        date: '2027-01-28',
+        staff_id: 10,
+        staff_name: '林敏真',
+        conflict_type: 'case_schedule' as const,
+        conflict_case_no: '115000204',
+        message: '與案件 115000204 排班衝突',
+      },
+    ],
+    actual_start: {
+      case_no: '115000118',
+      kind: 'first_confirmation' as const,
+      expected_order_version: 1,
+      expected_scheduling_version: 2,
+      source_generation_number: 1,
+      original_actual_start_date: null,
+      original_scheduling_root_date: '2027-01-18',
+      new_actual_start_date: '2027-01-25',
+      shift_days: 7,
+      assignments: [
+        {
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+          actual_hours: 32,
+        },
+      ],
+      official_service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+      actual_end_date: '2027-01-28',
+      fingerprint: 'a'.repeat(64),
+    },
+    scheduling: {
+      case_no: '115000118',
+      generation_number: 2,
+      expected_aggregate_version: 2,
+      resulting_aggregate_version: 3,
+      cancelled_assignment_ids: [11],
+      assignments: [
+        {
+          candidate_key: '115000118:g2:a1',
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+          actual_hours: 32,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+      ],
+      buffers: [],
+    },
+    lifecycle_impact: {
+      case_no: '115000118',
+      before_status: '訂單成立' as const,
+      after_status: '訂單成立' as const,
+      actual_end_date: '2027-01-28',
+      completion_instant: '2027-01-28T17:00:00+08:00',
+      business_date: '2027-01-10',
+      service_completion_reached: false,
+      service_data_lock_was_present: false,
+      service_data_lock_should_exist: false,
+      alert_codes: [],
+      fingerprint: 'b'.repeat(64),
+    },
+  };
+
+  const resolvedPreview = {
+    ...conflictedPreview,
+    can_apply: true,
+    conflicts: [],
+    preview_fingerprint: 'c'.repeat(64),
+    actual_start: {
+      ...conflictedPreview.actual_start,
+      assignments: [
+        {
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-26',
+          service_dates: ['2027-01-25', '2027-01-26'],
+          actual_hours: 16,
+        },
+        {
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-27', '2027-01-28'],
+          actual_hours: 16,
+        },
+      ],
+    },
+    scheduling: {
+      ...conflictedPreview.scheduling,
+      assignments: [
+        {
+          candidate_key: '115000118:g2:a1',
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-26',
+          service_dates: ['2027-01-25', '2027-01-26'],
+          actual_hours: 16,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+        {
+          candidate_key: '115000118:g2:a2',
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-27', '2027-01-28'],
+          actual_hours: 16,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+      ],
+    },
+  };
+
+  const previewSpy = vi.spyOn(orderActualStartClient, 'preview')
+    .mockResolvedValueOnce(conflictedPreview)
+    .mockResolvedValueOnce(resolvedPreview);
+  const applySpy = vi.spyOn(orderActualStartClient, 'apply').mockResolvedValue({
+    operation: 'reschedule',
+    case_no: '115000118',
+    order_version: 2,
+    scheduling_version: 3,
+    scheduling_generation: 2,
+    lifecycle_status: '訂單成立',
+    service_data_lock_formed: false,
+    cancelled_assignment_ids: [11],
+    created_assignment_keys: ['115000118:g2:a1', '115000118:g2:a2'],
+    official_service_day_count: 4,
+    official_service_hours: 32,
+    preview_fingerprint: 'c'.repeat(64),
+  });
+
+  render(
+    <OrderActualStartPanel
+      caseNo="115000118"
+      staffNames={{ 10: '林敏真', 20: '王代班' }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: '讀取實際開始日' }));
+  fireEvent.change(await screen.findByLabelText('更正實際開始日期'), {
+    target: { value: '2027-01-25' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '預覽日期與逐段排班' }));
+
+  expect(await screen.findByText(/草稿排班有 2 筆檔期衝突/)).toBeInTheDocument();
+  expect(screen.getAllByText(/與案件 115000204 排班衝突/)).toHaveLength(2);
+  const applyButton = screen.getByRole('button', { name: '確認調整開始日與排班' });
+  expect(applyButton).toBeDisabled();
+
+  fireEvent.change(screen.getByLabelText('選擇衝突日代班月嫂'), {
+    target: { value: '20' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '指派代班並重新預覽' }));
+
+  await waitFor(() => expect(previewSpy).toHaveBeenNthCalledWith(2, '115000118', {
+    new_actual_start_date: '2027-01-25',
+    date_staff_overrides: { '2027-01-27': 20, '2027-01-28': 20 },
+  }));
+  expect(await screen.findByRole('heading', { name: '王代班' })).toBeInTheDocument();
+  expect(screen.queryByText(/草稿排班有.*筆檔期衝突/)).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '確認調整開始日與排班' })).toBeEnabled();
+
+  fireEvent.click(screen.getByRole('button', { name: '確認調整開始日與排班' }));
+  expect(await screen.findByText('實際開始日已完成正式回讀：2027-01-25')).toBeInTheDocument();
+  expect(applySpy).toHaveBeenCalledWith(
+    '115000118',
+    expect.objectContaining({
+      operation: 'reschedule',
+      new_actual_start_date: '2027-01-25',
+      date_staff_overrides: { '2027-01-27': 20, '2027-01-28': 20 },
+      preview_fingerprint: 'c'.repeat(64),
+    }),
+    { idempotencyKey: expect.any(String) },
+  );
+});
+
+it('reconciles substitute date_staff_overrides when calendar dates are edited after substitute assignment', async () => {
+  const queryFacts = {
+    case_no: '115000118',
+    current_actual_start_date: null,
+    planned_start_date: '2027-01-18',
+    service_data_locked: false,
+    order_version: 1,
+    scheduling_version: 2,
+    scheduling_generation: 1,
+    client_finance_version: 3,
+    payroll_version: 4,
+    has_formal_assignments: true,
+  };
+  vi.spyOn(ordersQueryClient, 'getActualStart')
+    .mockResolvedValueOnce(queryFacts)
+    .mockResolvedValueOnce({
+      ...queryFacts,
+      current_actual_start_date: '2027-01-25',
+      order_version: 2,
+      scheduling_version: 3,
+      scheduling_generation: 2,
+    });
+
+  const baseLifecycle = {
+    case_no: '115000118',
+    before_status: '訂單成立' as const,
+    after_status: '訂單成立' as const,
+    actual_end_date: '2027-01-28',
+    completion_instant: '2027-01-28T17:00:00+08:00',
+    business_date: '2027-01-10',
+    service_completion_reached: false,
+    service_data_lock_was_present: false,
+    service_data_lock_should_exist: false,
+    alert_codes: [],
+    fingerprint: 'b'.repeat(64),
+  };
+
+  const conflictedPreview = {
+    operation: 'reschedule' as const,
+    before_actual_start_date: null,
+    after_actual_start_date: '2027-01-25',
+    actual_end_date: '2027-01-28',
+    order_version: 1,
+    scheduling_version: 2,
+    scheduling_generation: 1,
+    can_apply: false,
+    preview_fingerprint: null,
+    conflicts: [
+      {
+        date: '2027-01-27',
+        staff_id: 10,
+        staff_name: '林敏真',
+        conflict_type: 'case_schedule' as const,
+        conflict_case_no: '115000204',
+        message: '與案件 115000204 排班衝突',
+      },
+      {
+        date: '2027-01-28',
+        staff_id: 10,
+        staff_name: '林敏真',
+        conflict_type: 'case_schedule' as const,
+        conflict_case_no: '115000204',
+        message: '與案件 115000204 排班衝突',
+      },
+    ],
+    actual_start: {
+      case_no: '115000118',
+      kind: 'first_confirmation' as const,
+      expected_order_version: 1,
+      expected_scheduling_version: 2,
+      source_generation_number: 1,
+      original_actual_start_date: null,
+      original_scheduling_root_date: '2027-01-18',
+      new_actual_start_date: '2027-01-25',
+      shift_days: 7,
+      assignments: [
+        {
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+          actual_hours: 32,
+        },
+      ],
+      official_service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+      actual_end_date: '2027-01-28',
+      fingerprint: 'a'.repeat(64),
+    },
+    scheduling: {
+      case_no: '115000118',
+      generation_number: 2,
+      expected_aggregate_version: 2,
+      resulting_aggregate_version: 3,
+      cancelled_assignment_ids: [11],
+      assignments: [
+        {
+          candidate_key: '115000118:g2:a1',
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-28'],
+          actual_hours: 32,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+      ],
+      buffers: [],
+    },
+    lifecycle_impact: baseLifecycle,
+  };
+
+  const splitPreview = {
+    ...conflictedPreview,
+    can_apply: true,
+    conflicts: [],
+    preview_fingerprint: 'c'.repeat(64),
+    actual_start: {
+      ...conflictedPreview.actual_start,
+      assignments: [
+        {
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-26',
+          service_dates: ['2027-01-25', '2027-01-26'],
+          actual_hours: 16,
+        },
+        {
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-27', '2027-01-28'],
+          actual_hours: 16,
+        },
+      ],
+    },
+    scheduling: {
+      ...conflictedPreview.scheduling,
+      assignments: [
+        {
+          candidate_key: '115000118:g2:a1',
+          source_assignment_id: 11,
+          staff_id: 10,
+          sequence: 1,
+          assigned_start_date: '2027-01-25',
+          assigned_end_date: '2027-01-26',
+          service_dates: ['2027-01-25', '2027-01-26'],
+          actual_hours: 16,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+        {
+          candidate_key: '115000118:g2:a2',
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-28',
+          service_dates: ['2027-01-27', '2027-01-28'],
+          actual_hours: 16,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+      ],
+    },
+  };
+
+  const shiftedSplitPreview = {
+    ...splitPreview,
+    actual_end_date: '2027-01-29',
+    preview_fingerprint: 'd'.repeat(64),
+    actual_start: {
+      ...splitPreview.actual_start,
+      official_service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-29'],
+      actual_end_date: '2027-01-29',
+      assignments: [
+        splitPreview.actual_start.assignments[0],
+        {
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-29',
+          service_dates: ['2027-01-27', '2027-01-29'],
+          actual_hours: 16,
+        },
+      ],
+    },
+    scheduling: {
+      ...splitPreview.scheduling,
+      assignments: [
+        splitPreview.scheduling.assignments[0],
+        {
+          candidate_key: '115000118:g2:a2',
+          source_assignment_id: null,
+          staff_id: 20,
+          sequence: 2,
+          assigned_start_date: '2027-01-27',
+          assigned_end_date: '2027-01-29',
+          service_dates: ['2027-01-27', '2027-01-29'],
+          actual_hours: 16,
+          lineage_source_assignment_ids: [11],
+          double_pay_dates: [],
+        },
+      ],
+    },
+    lifecycle_impact: { ...baseLifecycle, actual_end_date: '2027-01-29' },
+  };
+
+  const previewSpy = vi.spyOn(orderActualStartClient, 'preview')
+    .mockResolvedValueOnce(conflictedPreview)
+    .mockResolvedValueOnce(splitPreview)
+    .mockResolvedValueOnce(shiftedSplitPreview);
+  const applySpy = vi.spyOn(orderActualStartClient, 'apply').mockResolvedValue({
+    operation: 'reschedule',
+    case_no: '115000118',
+    order_version: 2,
+    scheduling_version: 3,
+    scheduling_generation: 2,
+    lifecycle_status: '訂單成立',
+    service_data_lock_formed: false,
+    cancelled_assignment_ids: [11],
+    created_assignment_keys: ['115000118:g2:a1', '115000118:g2:a2'],
+    official_service_day_count: 4,
+    official_service_hours: 32,
+    preview_fingerprint: 'd'.repeat(64),
+  });
+
+  render(
+    <OrderActualStartPanel
+      caseNo="115000118"
+      staffNames={{ 10: '林敏真', 20: '王代班' }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: '讀取實際開始日' }));
+  fireEvent.change(await screen.findByLabelText('更正實際開始日期'), {
+    target: { value: '2027-01-25' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '預覽日期與逐段排班' }));
+  expect(await screen.findByText(/草稿排班有 2 筆檔期衝突/)).toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText('選擇衝突日代班月嫂'), {
+    target: { value: '20' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '指派代班並重新預覽' }));
+  const subHeading = await screen.findByRole('heading', { name: '王代班' });
+  const subSection = subHeading.closest('section');
+  if (!subSection) throw new Error('expected substitute section');
+
+  fireEvent.click(within(subSection).getByRole('button', { name: /服務日期 2027-01-28/ }));
+  fireEvent.click(within(subSection).getByRole('button', { name: /服務日期 2027-01-29/ }));
+  fireEvent.click(screen.getByRole('button', { name: '重新預覽調整後的排班' }));
+
+  await waitFor(() => expect(previewSpy).toHaveBeenNthCalledWith(3, '115000118', {
+    new_actual_start_date: '2027-01-25',
+    selected_service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-29'],
+    date_staff_overrides: { '2027-01-27': 20, '2027-01-29': 20 },
+  }));
+
+  const applyButton = await screen.findByRole('button', { name: '確認調整開始日與排班' });
+  await waitFor(() => expect(applyButton).toBeEnabled());
+  fireEvent.click(applyButton);
+
+  expect(await screen.findByText('實際開始日已完成正式回讀：2027-01-25')).toBeInTheDocument();
+  expect(applySpy).toHaveBeenCalledWith(
+    '115000118',
+    expect.objectContaining({
+      operation: 'reschedule',
+      new_actual_start_date: '2027-01-25',
+      selected_service_dates: ['2027-01-25', '2027-01-26', '2027-01-27', '2027-01-29'],
+      date_staff_overrides: { '2027-01-27': 20, '2027-01-29': 20 },
+      preview_fingerprint: 'd'.repeat(64),
+    }),
+    { idempotencyKey: expect.any(String) },
+  );
 });
