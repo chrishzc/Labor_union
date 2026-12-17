@@ -11,6 +11,9 @@ import re
 from typing import Any
 
 from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
+from infrastructure.mysql.client_reminder_collection import (
+    reminder_subsidy_candidate_sql,
+)
 from subsystems.orders.stage_projection_query import MAXIMUM_PAGE_SIZE
 
 
@@ -114,6 +117,15 @@ SELECT o.case_no,
            + COALESCE(client_recovery.open_count, 0) AS client_obligation_count,
        COALESCE(client_fact.client_open_count, 0)
            + COALESCE(client_recovery.open_count, 0) AS client_open_count,
+       COALESCE(client_fact.client_open_refund_count, 0) AS client_open_refund_count,
+       EXISTS (
+           SELECT 1
+             FROM client_over_refund_recoveries subsidy_recovery
+            WHERE subsidy_recovery.case_no = o.case_no
+              AND subsidy_recovery.status IN ('open', 'partially_recovered')
+              AND subsidy_recovery.amount_due_ntd > 0
+       ) AS client_has_open_recovery,
+       """ + reminder_subsidy_candidate_sql("o") + """ AS client_subsidy_candidate,
        UNIX_TIMESTAMP(client_fact.client_updated_at) AS client_updated_at,
        COALESCE(staff_fact.staff_obligation_count, 0)
            + COALESCE(staff_recovery.open_count, 0) AS staff_obligation_count,
@@ -420,7 +432,8 @@ SELECT o.case_no,
   LEFT JOIN (
        SELECT case_no,
               SUM(status IN ('open','settled')) AS client_obligation_count,
-              SUM(status = 'open') AS client_open_count,
+              SUM(status = 'open' AND obligation_type <> 'subsidy_return') AS client_open_count,
+              SUM(status = 'open' AND obligation_type = 'refund') AS client_open_refund_count,
               MAX(updated_at) AS client_updated_at
          FROM client_obligations GROUP BY case_no
   ) client_fact ON client_fact.case_no = o.case_no
@@ -580,7 +593,66 @@ WITH projection_cases AS (
                     result_limit,
                 ),
             )
-            return _settlement_timestamps(cursor.fetchall() or ())
+            return _finalize_projection_rows(self._connection, cursor.fetchall() or ())
+
+
+def _query_subsidy_accounting_batch(
+    connection: Any, cases: Mapping[str, str],
+) -> Mapping[str, Any]:
+    from infrastructure.mysql.case_list_accounting_repository import (
+        query_case_list_accounting_batch,
+    )
+
+    return query_case_list_accounting_batch(connection, cases)
+
+
+def _subsidy_clears_client_receivables(source: Any) -> bool:
+    if source is None or source.accounting_read_failed:
+        return False
+    if source.customer_collection:
+        return all(item.remaining_ntd <= 0 for item in source.customer_collection)
+    progress = source.accounting.collection_progress
+    return bool(
+        source.accounting.full_subsidy
+        and progress is not None
+        and progress.sources_complete is True
+        and progress.remaining_ntd == 0
+    )
+
+
+def _apply_subsidy_client_settlement(
+    connection: Any, rows: tuple[dict[str, object], ...],
+) -> tuple[Mapping[str, object], ...]:
+    candidates = {
+        str(row["case_no"]): str(row["lifecycle_status"])
+        for row in rows
+        if (
+            bool(row.get("client_subsidy_candidate"))
+            and int(row.get("client_open_count") or 0) > 0
+            and int(row.get("client_open_refund_count") or 0) == 0
+            and not bool(row.get("client_has_open_recovery"))
+        )
+    }
+    sources = _query_subsidy_accounting_batch(connection, candidates) if candidates else {}
+    for row in rows:
+        case_no = row.get("case_no")
+        if (
+            isinstance(case_no, str)
+            and case_no in candidates
+            and _subsidy_clears_client_receivables(sources.get(case_no))
+        ):
+            row["client_open_count"] = 0
+        for helper_key in (
+            "client_open_refund_count",
+            "client_has_open_recovery",
+            "client_subsidy_candidate",
+        ):
+            row.pop(helper_key, None)
+    return tuple(rows)
+
+
+def _finalize_projection_rows(connection: Any, rows: Any) -> tuple[Mapping[str, object], ...]:
+    return _apply_subsidy_client_settlement(connection, _settlement_timestamps(rows))
 
 
 def _settlement_timestamps(rows):

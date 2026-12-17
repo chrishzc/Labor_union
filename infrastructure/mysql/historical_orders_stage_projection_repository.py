@@ -10,8 +10,8 @@ from infrastructure.mysql.orders_stage_projection_repository import (
     _PAGE_SQL,
     _candidate_filters,
     _cursor,
+    _finalize_projection_rows,
     _limit,
-    _settlement_timestamps,
 )
 
 
@@ -85,7 +85,7 @@ class MySqlHistoricalAwareOrdersStageProjectionRepository(MySqlOrdersStageProjec
                     result_limit,
                 ),
             )
-            return _settlement_timestamps(cursor.fetchall() or ())
+            return _finalize_projection_rows(self._connection, cursor.fetchall() or ())
 
 
 __all__ = ["MySqlHistoricalAwareOrdersStageProjectionRepository"]
