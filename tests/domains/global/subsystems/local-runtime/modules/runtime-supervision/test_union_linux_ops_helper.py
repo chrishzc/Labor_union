@@ -162,7 +162,6 @@ def test_updater_status_hides_superseded_failed_or_rolled_back_operation(
     native, monkeypatch, current, op_status, target, expect_hidden
 ):
     import runpy
-    ready(native, monkeypatch)
     updater = runpy.run_path(str(LINUX / "bin/union-update"))
     op = {
         "operation_id": "a" * 32,
