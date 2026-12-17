@@ -10,13 +10,16 @@ import {
   createExternalSigningCommandIdentity,
   type ContractExternalSigningQuery,
   type ContractPreparationQuery,
+  type ContractSigningDateState,
   type ExternalSigningCommandIdentity,
   type ExternalSigningReceipt,
   type FinalDocumentPreview,
   type FinalDocumentReadback,
+  type PdfDownloadArtifact,
+  type SignedArchiveFile,
+  type SignedArchiveVersion,
   type SignedDocumentTarget,
   type SignedDocumentUpload,
-  type SignedArchiveFile,
 } from '../api/orders/contract_external_signing_client';
 import { ApiHttpError, ApiNetworkError, ApiTimeoutError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
@@ -132,6 +135,47 @@ function assertFinalReadbackMatchesCase(caseNo: string, readback: FinalDocumentR
 
 const MAX_SIGNED_PDF_BYTES = 20 * 1024 * 1024;
 
+function todayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function addDaysIso(isoDate: string, days: number): string | null {
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  const dt = new Date(Date.UTC(parts[0]!, parts[1]! - 1, parts[2]! + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function previewDepositDueDate(
+  signingDate: string,
+  plannedStartDate: string | null,
+): { date: string; capped: boolean } | null {
+  if (!signingDate) return null;
+  const plus2 = addDaysIso(signingDate, 2);
+  if (!plus2) return null;
+  const capped = Boolean(plannedStartDate && plus2 > plannedStartDate);
+  return {
+    date: capped && plannedStartDate ? plannedStartDate : plus2,
+    capped,
+  };
+}
+
+function triggerPdfDownload(artifact: PdfDownloadArtifact): void {
+  const url = URL.createObjectURL(artifact.blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = artifact.filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 type SignedArchiveActivity =
   | { type: 'initializing' | 'blocked' | 'submitting' | 'checking' }
   | { type: 'idle'; caseNo: string; actorId: number | null }
@@ -211,6 +255,19 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   const [testingFiles, setTestingFiles] = useState<string[]>([]);
   const [completedReadback, setCompletedReadback] = useState<FinalDocumentReadback | null>(null);
   const [reviewTarget, setReviewTarget] = useState<{ scope: 'client' | 'staff'; segmentId: number | null } | null>(null);
+  const [signingDateState, setSigningDateState] = useState<ContractSigningDateState | null>(null);
+  const [draftSigningDate, setDraftSigningDate] = useState('');
+  const [syncDepositChecked, setSyncDepositChecked] = useState(true);
+  const [savingSigningDate, setSavingSigningDate] = useState(false);
+  const [signingDateError, setSigningDateError] = useState<string | null>(null);
+  const [signingDateRevision, setSigningDateRevision] = useState(0);
+  const [versionListTarget, setVersionListTarget] = useState<string | null>(null);
+  const [uploadVersionTarget, setUploadVersionTarget] = useState<string | null>(null);
+  const [uploadVersionFile, setUploadVersionFile] = useState<File | null>(null);
+  const [uploadReturnDate, setUploadReturnDate] = useState(() => todayIsoDate());
+  const [uploadNote, setUploadNote] = useState('');
+  const [uploadingVersion, setUploadingVersion] = useState(false);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const handoffFlow = useSyncExternalStore(
     subscribeExternalSigningHandoff,
     () => orderMutationFlowStore.getExternalSigningHandoff(caseNo),
@@ -278,6 +335,157 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     }
     return () => controller.abort();
   }, [caseNo, archiveActorId, confirmSignedArchive]);
+
+  useEffect(() => {
+    setSigningDateState(null);
+    setDraftSigningDate('');
+    setSigningDateError(null);
+    setVersionListTarget(null);
+    setUploadVersionTarget(null);
+    if (typeof contractExternalSigningClient.getSigningDate !== 'function') return;
+    const controller = new AbortController();
+    void Promise.resolve(contractExternalSigningClient.getSigningDate(caseNo, controller.signal))
+      .then((state) => {
+        if (controller.signal.aborted || !state) return;
+        setSigningDateState(state);
+        setDraftSigningDate(state.contract_signing_date ?? '');
+        setSyncDepositChecked(state.default_sync_deposit_due_date);
+      })
+      .catch(() => {
+        // Non-blocking: missing or transient signing-date metadata must never block contract workflow.
+      });
+    return () => controller.abort();
+  }, [caseNo, revision]);
+
+  const reloadMetadataPreview = useCallback(async () => {
+    const segments = query
+      ? query.staff_targets.map(row => row.matching_segment_id)
+      : preparationSegments;
+    const controller = new AbortController();
+    const results = await Promise.allSettled([
+      previewContractFields(caseNo, 'client', null, controller.signal),
+      ...segments.map(segmentId => previewContractFields(caseNo, 'staff', segmentId, controller.signal)),
+    ]);
+    if (controller.signal.aborted) return;
+    const metadata: Record<string, ContractMetadata> = {};
+    results.forEach((result, index) => {
+      if (result.status !== 'fulfilled') return;
+      const fields = result.value.field_values;
+      const field = (k: string) => {
+        const val = fields[k];
+        return typeof val === 'string' || typeof val === 'number' ? String(val) : Array.isArray(val) ? val.join('、') : '';
+      };
+      const scope = index === 0 ? 'client' : 'staff';
+      const start = field(scope === 'client' ? 'B24' : 'B7'), end = field(scope === 'client' ? 'D24' : 'D7'), days = field(scope === 'client' ? 'F24' : 'G7');
+      metadata[index === 0 ? 'client' : `staff:${segments[index - 1]}`] = {
+        name: field(scope === 'client' ? 'B8' : 'C4'),
+        staffId: index === 0 ? undefined : query ? Number(query.staff_targets[index - 1]?.staff_subject_reference) : preparation?.staff_segments[index - 1]?.staff_id,
+        period: start && end ? `${start} ～ ${end}${days ? ` · ${days} 日` : ''}` : '服務期間待核對',
+      };
+    });
+    if (Object.keys(metadata).length > 0) setContractMetadata(metadata);
+  }, [caseNo, query, preparation, preparationSegments]);
+
+  const saveSigningDate = async () => {
+    if (!draftSigningDate || savingSigningDate) return;
+    if (typeof contractExternalSigningClient.updateSigningDate !== 'function') return;
+    setSavingSigningDate(true);
+    setSigningDateError(null);
+    setNotice(null);
+    try {
+      const updated = await contractExternalSigningClient.updateSigningDate(caseNo, {
+        contract_signing_date: draftSigningDate,
+        sync_deposit_due_date: !signingDateState?.deposit_due_date_frozen && syncDepositChecked,
+      });
+      setSigningDateState(updated);
+      setDraftSigningDate(updated.contract_signing_date ?? '');
+      setSigningDateRevision(prev => prev + 1);
+      await reloadMetadataPreview();
+      if (updated.deposit_due_date_updated) {
+        const cancelNote = updated.cancelled_line_reminder_count > 0
+          ? `（已取消 ${updated.cancelled_line_reminder_count} 筆待發 LINE 提醒）`
+          : '';
+        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}，訂金應繳日更新為 ${updated.deposit_due_date}${cancelNote}。`);
+        await onCommitted?.();
+      } else if (updated.deposit_due_date_frozen) {
+        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}；訂金應繳日受保護維持 ${updated.deposit_due_date ?? '原設定'}。`);
+      } else {
+        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}（B7／B185 已同步）。`);
+      }
+    } catch (error) {
+      setSigningDateError(safeErrorMessage(error));
+    } finally {
+      setSavingSigningDate(false);
+    }
+  };
+
+  const refreshArchiveStatus = useCallback(async (signal?: AbortSignal) => {
+    const value = await contractExternalSigningClient.querySignedArchive(caseNo, signal);
+    if (signal?.aborted) return value;
+    setArchiveStatus(value);
+    if (value.files !== null) {
+      setArchiveActivity({ type: 'committed', files: value.files, revision });
+    }
+    return value;
+  }, [caseNo, revision]);
+
+  const downloadArchiveFile = async (fileId: string) => {
+    if (downloadingFileId) return;
+    setDownloadingFileId(fileId);
+    setArchiveError(null);
+    try {
+      const artifact = await contractExternalSigningClient.downloadSignedArchivePdf(caseNo, fileId);
+      triggerPdfDownload(artifact);
+      setNotice(`已開始下載：${artifact.filename}`);
+    } catch (error) {
+      setArchiveError(safeErrorMessage(error));
+    } finally {
+      setDownloadingFileId(null);
+    }
+  };
+
+  const versionIdentityKey = (target: string) =>
+    `ver-${target.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 32);
+
+  const openUploadVersionModal = (target: string) => {
+    setUploadVersionTarget(target);
+    setUploadVersionFile(null);
+    setUploadReturnDate(todayIsoDate());
+    setUploadNote('');
+    setArchiveError(null);
+    identities.current.delete(versionIdentityKey(target));
+  };
+
+  const submitNewArchiveVersion = async () => {
+    if (!uploadVersionTarget || !uploadVersionFile || !uploadReturnDate || uploadingVersion) return;
+    if (typeof contractExternalSigningClient.uploadSignedArchiveVersion !== 'function') return;
+    setUploadingVersion(true);
+    setArchiveError(null);
+    const key = versionIdentityKey(uploadVersionTarget);
+    const identity = currentIdentity(identities.current, key);
+    try {
+      const result = await contractExternalSigningClient.uploadSignedArchiveVersion(
+        caseNo,
+        {
+          target: uploadVersionTarget,
+          file: uploadVersionFile,
+          return_date: uploadReturnDate,
+          note: uploadNote.trim() || null,
+        },
+        identity,
+      );
+      identities.current.delete(key);
+      setUploadVersionTarget(null);
+      setUploadVersionFile(null);
+      await refreshArchiveStatus();
+      setNotice(`已上傳 ${result.version.filename}（v${result.version.version_number}），所有歷史版本皆完整保留。`);
+      await onCommitted?.();
+    } catch (error) {
+      setArchiveError(safeErrorMessage(error));
+    } finally {
+      setUploadingVersion(false);
+    }
+  };
 
   useEffect(() => {
     const recheckCommitted = archiveActivity.type === 'committed' && archiveActivity.revision !== revision;
@@ -859,11 +1067,132 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
 
 
 
+  const archiveCompleted = archivedFiles !== null || completedReadback !== null || query?.state === 'completed' || (signingDateState?.is_archived ?? false);
+  const effectiveArchivedFiles = archivedFiles ?? [];
+  const versionsForTarget = (targetKey: string): SignedArchiveVersion[] => {
+    const list = archiveStatus?.versions_by_target?.[targetKey];
+    if (list && list.length > 0) {
+      return [...list].sort((a, b) => b.version_number - a.version_number);
+    }
+    return [];
+  };
+  const targetDisplayTitle = (targetKey: string): string => {
+    if (targetKey === 'client') {
+      const name = metadataLabel('client');
+      return name ? `客戶服務契約 · ${name}` : '客戶服務契約';
+    }
+    const label = metadataLabel(targetKey)
+      || staffIdentity.label(archiveSegments?.find(seg => `staff:${seg.segment_id}` === targetKey)?.staff_id ?? null);
+    return label ? `月嫂委任契約 · ${label}` : '月嫂委任契約';
+  };
+  const handleDownloadTarget = (file: SignedArchiveFile) => {
+    const versions = versionsForTarget(file.target);
+    if (versions.length >= 2) {
+      setVersionListTarget(file.target);
+      return;
+    }
+    const fileId = versions[0]?.file_id ?? file.file_id;
+    void downloadArchiveFile(fileId);
+  };
+  const signingDateFrozen = signingDateState?.deposit_due_date_frozen ?? false;
+  const freezeDescription = signingDateState?.deposit_freeze_reason === 'deposit_already_settled_or_allocated'
+    ? '訂金已入帳／已有核銷，原訂金應繳日受保護不異動。'
+    : signingDateState?.deposit_freeze_reason === 'order_in_service_or_completed'
+      ? '案件已進入服務中或已完成，原訂金應繳日受保護不異動。'
+      : '';
+  const liveDepositPreview = previewDepositDueDate(
+    draftSigningDate,
+    signingDateState?.planned_start_date ?? null,
+  );
+  const signingDateUnsaved = signingDateState !== null && !signingDateState.contract_signing_date;
+  const signingDateDirty = signingDateState !== null
+    && Boolean(draftSigningDate)
+    && draftSigningDate !== (signingDateState.contract_signing_date ?? '');
+
   return (
     <section aria-label="外部平台簽約與最終 PDF" data-control-id="orders.contract-external-signing.actions" className="contract-signing-workflow">
       <section className="contract-documents-card" aria-label="契約文件">
         <ol className="contract-signing-progress" aria-label="簽約進度">{['列印契約', '送交簽署', '回收簽署文件'].map((label, index) => <li key={label} className={index < phase ? 'complete' : index === phase ? 'current' : ''} aria-current={index === phase ? 'step' : undefined}><span>{index < phase ? '✓' : index + 1}</span>{label}</li>)}</ol>
-        <header className="contract-documents-heading"><h3>契約文件</h3></header>
+        <header className="contract-documents-heading contract-documents-heading-with-date">
+          <div className="contract-heading-left">
+            <div className="contract-heading-title-row">
+              <h3>契約文件</h3>
+              {archiveCompleted && <span className="contract-document-status complete">✓ 已歸檔完約（可重簽／更新版本）</span>}
+            </div>
+            {signingDateState && (
+              <div className="contract-saved-dates-strip">
+                <span>
+                  已儲存簽約日期：
+                  <strong className={signingDateState.contract_signing_date ? 'is-set' : 'is-unset'}>
+                    {signingDateState.contract_signing_date ?? '未設定（B7／B185 留白）'}
+                  </strong>
+                </span>
+                <span>
+                  訂金應繳日：
+                  <strong>{signingDateState.deposit_due_date ?? '未設定'}</strong>
+                  {signingDateFrozen ? '（已凍結保護）' : ''}
+                  {signingDateState.deposit_line_reminder_sent ? ' · 訂金 LINE 提醒已寄出（不自動重發）' : ''}
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="contract-signing-date-panel">
+            <div className="contract-signing-date-controls">
+              <label htmlFor={`signing-date-${caseNo}`}>簽約日期</label>
+              <input
+                id={`signing-date-${caseNo}`}
+                type="date"
+                aria-label="簽約日期"
+                value={draftSigningDate}
+                disabled={savingSigningDate}
+                onChange={event => setDraftSigningDate(event.target.value)}
+              />
+              <button
+                type="button"
+                className="formal-recommendation-primary"
+                disabled={savingSigningDate || !draftSigningDate}
+                onClick={() => void saveSigningDate()}
+              >{savingSigningDate ? '儲存中…' : '儲存簽約日期'}</button>
+            </div>
+            <label className="contract-sync-deposit-toggle">
+              <input
+                type="checkbox"
+                checked={!signingDateFrozen && syncDepositChecked}
+                disabled={savingSigningDate || signingDateFrozen}
+                onChange={event => setSyncDepositChecked(event.target.checked)}
+              />
+              <span>
+                {signingDateFrozen
+                  ? '同步更新訂金應繳日（已凍結，不異動）'
+                  : '同步更新訂金應繳日（簽約日 + 2 天）'}
+              </span>
+            </label>
+            {signingDateState && (
+              <small className="contract-signing-date-formula">
+                {signingDateFrozen
+                  ? freezeDescription
+                  : !syncDepositChecked && archiveCompleted
+                    ? '已歸檔完約預設不勾選，避免換人重簽誤改訂金日或重發 LINE。'
+                    : liveDepositPreview
+                      ? `儲存後訂金應繳日將為 ${liveDepositPreview.date}${liveDepositPreview.capped ? `（已依預計開始日 ${signingDateState.planned_start_date} 上限截斷）` : ''}`
+                      : '公式：min(簽約日 + 2 天, 預計服務開始日)'}
+              </small>
+            )}
+            {signingDateError && <p role="alert" className="contract-signing-date-error">{signingDateError}</p>}
+          </div>
+        </header>
+        {signingDateUnsaved && (
+          <div role="status" className="contract-signing-date-warning">
+            <strong>尚未儲存簽約日期（不封鎖列印與送交）</strong>
+            <p>列印與「核對資料」皆讀取已儲存值，不會自動帶入今天；未儲存前契約 B7／B185 將保持空白，您仍可直接列印、送交簽署或儲存簽署文件。</p>
+          </div>
+        )}
+        {!signingDateUnsaved && signingDateDirty && (
+          <div role="status" className="contract-signing-date-warning">
+            <strong>簽約日期已修改但尚未儲存</strong>
+            <p>目前編輯中的日期尚未儲存，列印與「核對資料」仍會帶入原先已儲存的簽約日期。</p>
+          </div>
+        )}
         {metadataError && <p role="alert">{metadataError}</p>}
         {!query && uiState.type === 'ready' && preparationSegments.length === 0 && <p role="status">目前尚未選定可列印契約的月嫂，請先建立推薦方案。</p>}
         <div className="contract-documents-list">{documentRows.map(row => <article className="contract-document-row" key={row.key}>
@@ -885,7 +1214,116 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
           ? '交接已記錄。'
           : '可記錄已送交外部簽署平台。'}</p></div><div className="contract-signing-action-controls"><span className={`contract-document-status ${handoffRecorded ? 'complete' : ''}`}>{handoffRecorded ? '交接已記錄' : '待記錄'}</span>{!handoffFlow && <button className="formal-recommendation-primary" type="button" disabled={busy || finalProtected || (!query && !preparation) || signingBlocked} onClick={() => void recordHandoff()}>記錄已送交簽署平台</button>}</div></div>
       </section>
-      {reviewTarget && <CandidateInquiryDialog title={`核對資料 · ${reviewTarget.scope === 'client' ? '客戶服務契約' : '月嫂委任契約'}`} side onClose={() => setReviewTarget(null)}><div className="contract-review-body"><OrderContractPreview key={`${caseNo}:${reviewTarget.scope}:${reviewTarget.segmentId}`} caseNo={caseNo} revision={revision} initialScope={reviewTarget.scope} targetSegmentId={reviewTarget.segmentId} targetStaffId={contractMetadata[`staff:${reviewTarget.segmentId}`]?.staffId} staffLabels={documentRows.filter(row => row.scope === 'staff').map(row => metadataLabel(row.key) || '月嫂資料待確認')} showScopeControls={false} /></div><footer className="contract-review-footer"><small>完整條文可透過瀏覽器列印查看，並另存為 PDF。</small><button className="formal-recommendation-primary" type="button" disabled={busy} onClick={() => void printContract(reviewTarget.scope, reviewTarget.segmentId)}>瀏覽器列印</button></footer></CandidateInquiryDialog>}
+      {reviewTarget && <CandidateInquiryDialog title={`核對資料 · ${reviewTarget.scope === 'client' ? '客戶服務契約' : '月嫂委任契約'}`} side onClose={() => setReviewTarget(null)}><div className="contract-review-body"><OrderContractPreview key={`${caseNo}:${reviewTarget.scope}:${reviewTarget.segmentId}`} caseNo={caseNo} revision={revision + signingDateRevision} initialScope={reviewTarget.scope} targetSegmentId={reviewTarget.segmentId} targetStaffId={contractMetadata[`staff:${reviewTarget.segmentId}`]?.staffId} staffLabels={documentRows.filter(row => row.scope === 'staff').map(row => metadataLabel(row.key) || '月嫂資料待確認')} showScopeControls={false} /></div><footer className="contract-review-footer"><small>完整條文可透過瀏覽器列印查看，並另存為 PDF。</small><button className="formal-recommendation-primary" type="button" disabled={busy} onClick={() => void printContract(reviewTarget.scope, reviewTarget.segmentId)}>瀏覽器列印</button></footer></CandidateInquiryDialog>}
+      {versionListTarget && (() => {
+        const versions = versionsForTarget(versionListTarget);
+        const latestVer = versions[0]?.version_number;
+        return (
+          <CandidateInquiryDialog
+            title={`下載契約版本清單 · ${targetDisplayTitle(versionListTarget)}（共 ${versions.length} 個版本）`}
+            onClose={() => setVersionListTarget(null)}
+          >
+            <div className="contract-signing-confirm-body contract-version-list-body">
+              <p>所有歷史歸檔版本皆採 append-only 保留，請依<strong>簽回日期</strong>選擇要下載的契約版本：</p>
+              <ul className="contract-version-list">
+                {versions.map(ver => {
+                  const isLatest = ver.version_number === latestVer;
+                  return (
+                    <li key={`${ver.version_number}:${ver.file_id}`} className={`contract-version-item ${isLatest ? 'is-latest' : ''}`}>
+                      <div>
+                        <div className="contract-version-head">
+                          <span className={`contract-document-status ${isLatest ? 'complete' : ''}`}>v{ver.version_number}{isLatest ? ' · 目前最新' : ' · 歷史保留'}</span>
+                          <span>簽回日期：{ver.return_date}</span>
+                        </div>
+                        <p className="contract-version-filename">{ver.filename}</p>
+                        <small>簽約日：{ver.signing_date_snapshot ?? '（未紀錄）'} ｜ 備註：{ver.note ?? '—'}</small>
+                      </div>
+                      <button
+                        type="button"
+                        className={isLatest ? 'formal-recommendation-primary' : ''}
+                        disabled={downloadingFileId !== null}
+                        onClick={() => void downloadArchiveFile(ver.file_id)}
+                      >{downloadingFileId === ver.file_id ? '下載中…' : '下載此版本'}</button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+            <footer className="contract-signing-confirm-footer">
+              <button type="button" onClick={() => setVersionListTarget(null)}>關閉</button>
+            </footer>
+          </CandidateInquiryDialog>
+        );
+      })()}
+      {uploadVersionTarget && (() => {
+        const existing = versionsForTarget(uploadVersionTarget);
+        const nextVer = (existing[0]?.version_number ?? 1) + 1;
+        return (
+          <CandidateInquiryDialog
+            title={`更新版本 · ${targetDisplayTitle(uploadVersionTarget)}（將存為 v${nextVer}）`}
+            onClose={() => !uploadingVersion && setUploadVersionTarget(null)}
+          >
+            <div className="contract-signing-confirm-body contract-upload-version-body">
+              <p>既有歷史版本不會被覆蓋；本次上傳將新增為 <strong>v{nextVer}（目前最新）</strong>。</p>
+              <label className="contract-return-file">
+                選擇已簽署 PDF 檔案
+                <input
+                  type="file"
+                  aria-label="選擇新版本 PDF 檔案"
+                  accept="application/pdf,.pdf"
+                  disabled={uploadingVersion}
+                  onChange={event => {
+                    const selected = event.target.files?.item(0) ?? null;
+                    if (selected) {
+                      const validMime = !selected.type || selected.type.toLowerCase() === 'application/pdf';
+                      if (!selected.name.toLowerCase().endsWith('.pdf') || !validMime || selected.size <= 0 || selected.size > MAX_SIGNED_PDF_BYTES) {
+                        event.target.value = '';
+                        setArchiveError('請上傳 PDF 檔案，每份上限 20 MB。');
+                        setUploadVersionFile(null);
+                        return;
+                      }
+                    }
+                    setArchiveError(null);
+                    setUploadVersionFile(selected);
+                  }}
+                />
+              </label>
+              {uploadVersionFile && <p className="contract-return-checked">已選擇：{uploadVersionFile.name}</p>}
+              <label className="contract-upload-field">
+                簽回日期
+                <input
+                  type="date"
+                  aria-label="簽回日期"
+                  value={uploadReturnDate}
+                  disabled={uploadingVersion}
+                  onChange={event => setUploadReturnDate(event.target.value)}
+                />
+              </label>
+              <label className="contract-upload-field">
+                版本備註（選填）
+                <input
+                  type="text"
+                  aria-label="版本備註"
+                  maxLength={500}
+                  placeholder="例如：換人重簽、客戶補簽日期修正"
+                  value={uploadNote}
+                  disabled={uploadingVersion}
+                  onChange={event => setUploadNote(event.target.value)}
+                />
+              </label>
+            </div>
+            <footer className="contract-signing-confirm-footer">
+              <button type="button" disabled={uploadingVersion} onClick={() => setUploadVersionTarget(null)}>取消</button>
+              <button
+                type="button"
+                className="formal-recommendation-primary"
+                disabled={uploadingVersion || !uploadVersionFile || !uploadReturnDate}
+                onClick={() => void submitNewArchiveVersion()}
+              >{uploadingVersion ? '上傳中…' : `確認上傳為 v${nextVer}`}</button>
+            </footer>
+          </CandidateInquiryDialog>
+        );
+      })()}
 
       <section className="contract-return-card" aria-label="回收簽署文件">
         <header className="contract-documents-heading">
@@ -920,7 +1358,46 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
               <p>{testingCompleted ? '已保存 TEST ONLY 占位文件。' : '已歸檔工會人員確認的已簽契約。'}</p>
             </div>
             <ul className="contract-signed-list">{archivedFiles !== null
-              ? archivedFiles.map(file => <li key={file.file_id}>{file.filename}</li>)
+              ? effectiveArchivedFiles.map(file => {
+                const versions = versionsForTarget(file.target);
+                const latest = versions[0];
+                const versionNum = latest?.version_number ?? 1;
+                const displayFilename = latest?.filename ?? file.filename;
+                const title = targetDisplayTitle(file.target);
+                return (
+                  <li key={file.target} className="contract-signed-item">
+                    <div className="contract-signed-item-info">
+                      <div className="contract-signed-item-head">
+                        <strong>{title}</strong>
+                        <span className="contract-document-status complete">v{versionNum}</span>
+                        {versions.length > 1 && <span className="contract-version-count">共 {versions.length} 版</span>}
+                      </div>
+                      <span className="contract-signed-filename">{displayFilename}</span>
+                      {latest && (
+                        <small className="contract-signed-meta">
+                          簽回日期：{latest.return_date} ｜ 簽約日：{latest.signing_date_snapshot ?? '（未紀錄）'}{latest.note ? ` ｜ 備註：${latest.note}` : ''}
+                        </small>
+                      )}
+                    </div>
+                    <div className="contract-signed-item-actions">
+                      <button
+                        type="button"
+                        aria-label={`下載契約 · ${title}`}
+                        disabled={downloadingFileId !== null}
+                        onClick={() => handleDownloadTarget(file)}
+                      >{versions.length >= 2 ? `下載契約（${versions.length} 版）` : '下載契約'}</button>
+                      {typeof contractExternalSigningClient.uploadSignedArchiveVersion === 'function' && (
+                        <button
+                          type="button"
+                          aria-label={`更新版本 · ${title}`}
+                          disabled={uploadingVersion}
+                          onClick={() => openUploadVersionModal(file.target)}
+                        >更新版本</button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })
               : completedMembers.length > 0
                 ? completedMembers.map(member => <li key={member.controlled_file_id}>{member.filename}</li>)
                 : <li>{completedReadback?.filename}</li>}</ul>

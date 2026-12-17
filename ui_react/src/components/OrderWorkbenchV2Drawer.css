@@ -1025,6 +1025,36 @@
 .contract-signing-progress .complete { color: #436849; border-color: #b8cbb2; }
 .contract-documents-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
 .contract-documents-heading h3 { margin: 0; font-size: 18px; }
+.contract-documents-heading-with-date { align-items: flex-start; flex-wrap: wrap; gap: 16px; }
+.contract-heading-left { display: grid; gap: 8px; min-width: 0; }
+.contract-heading-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.contract-saved-dates-strip { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: #6d5b4d; }
+.contract-saved-dates-strip strong.is-set { color: #3d6344; }
+.contract-saved-dates-strip strong.is-unset { color: #b42318; }
+.contract-signing-date-panel { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid #eadfd6; border-radius: 10px; background: #fffaf5; max-width: 100%; }
+.contract-signing-date-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.contract-signing-date-controls label { font-size: 13px; font-weight: 600; color: #4a3a2d; }
+.contract-signing-date-controls input[type="date"] { padding: 6px 10px; border: 1px solid #d5c4b4; border-radius: 8px; background: #fff; font: inherit; font-size: 13px; }
+.contract-sync-deposit-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #5c4a3c; cursor: pointer; }
+.contract-signing-date-formula { font-size: 12px; color: #837061; }
+.contract-signing-date-error { margin: 4px 0 0; font-size: 12.5px; color: #b42318; }
+.contract-signing-date-warning { border: 1px solid #f4b4ae; border-radius: 9px; background: #fef3f2; color: #912018; padding: 12px 14px; margin-bottom: 14px; font-size: 13px; }
+.contract-signing-date-warning strong { display: block; margin-bottom: 4px; }
+.contract-signing-date-warning p { margin: 0; line-height: 1.5; }
+.contract-signed-item { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
+.contract-signed-item-info { display: grid; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.contract-signed-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.contract-version-count { font-size: 12px; color: #837061; }
+.contract-signed-filename { font-weight: 600; color: #382c22; overflow-wrap: anywhere; }
+.contract-signed-meta { font-size: 12px; color: #806d60; }
+.contract-signed-item-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.contract-version-list { list-style: none; padding: 0; margin: 12px 0; display: grid; gap: 10px; border: 0; background: transparent; }
+.contract-version-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; border: 1px solid #eadfd6; border-radius: 10px; background: #fffdfa; flex-wrap: wrap; }
+.contract-version-item.is-latest { border-color: #b8cbb2; background: #f6faf5; }
+.contract-version-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; font-size: 12.5px; color: #6d5b4d; }
+.contract-version-filename { margin: 2px 0; font-weight: 600; color: #382c22; overflow-wrap: anywhere; }
+.contract-upload-field { display: grid; gap: 6px; margin-top: 12px; font-size: 13px; color: #4a3a2d; }
+.contract-upload-field input { padding: 8px 10px; border: 1px solid #d5c4b4; border-radius: 8px; font: inherit; }
 .contract-documents-list { display: grid; gap: 10px; }
 .contract-document-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 16px; align-items: center; padding: 16px; border: 1px solid #e9ded6; border-radius: 10px; background: #fffdfa; }
 .contract-document-row strong { font-size: 16px; }

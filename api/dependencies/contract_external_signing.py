@@ -20,6 +20,9 @@ from infrastructure.db.contract_external_signing_repository import (
 from infrastructure.mysql.contract_full_preview_repository import (
     MySqlFullContractProjectionRepository,
 )
+from infrastructure.mysql.contract_signing_date_repository import (
+    MySqlContractSigningDateRepository,
+)
 from infrastructure.mysql.contract_signing_document_query_repository import MySqlContractSigningDocumentQueryRepository
 from infrastructure.db.contract_unsigned_pdf_repository import (
     MySqlContractUnsignedPdfRepository,
@@ -53,6 +56,7 @@ from subsystems.contract_signing.document_query import ContractSigningDocumentQu
 from subsystems.contract_signing.full_contract_preview import FullContractPreviewApplication
 from subsystems.contract_signing.full_contract_preview import FullContractPreviewError
 from subsystems.contract_signing.full_contract_preview import projection_fingerprint
+from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
 from subsystems.contract_signing.final_document_preview_token import (
     HmacFinalDocumentPreviewTokenCodec,
 )
@@ -100,6 +104,7 @@ class ContractExternalSigningApplication:
     staff_documents: StaffContractSigningApplication
     unsigned_persistence: UnsignedContractPdfPersistenceWorkflow
     document_query: ContractSigningDocumentQueryApplication
+    signing_dates: ContractSigningDateWorkflow | None = None
 
     def load_facts(self, case_no: str):
         facts = self.repository.load_active_session_by_case(case_no, for_update=False)
@@ -403,6 +408,10 @@ def get_contract_external_signing_application() -> Iterator[ContractExternalSign
             document_query=ContractSigningDocumentQueryApplication(
                 MySqlContractSigningDocumentQueryRepository(connection)
             ),
+            signing_dates=ContractSigningDateWorkflow(
+                MySqlContractSigningDateRepository(connection),
+                unit_of_work_factory,
+            ),
         )
     finally:
         connection.close()
@@ -460,7 +469,6 @@ def _load_external_staff_template_facts(
             "契約模板或文件產生發生技術問題，不能產生未簽 PDF。",
         )
     facts = dict(projection.facts)
-    facts["contract_signed_date"] = now.date()
     facts["__today__"] = now.date()
     fingerprint = projection_fingerprint(
         {

@@ -6,6 +6,7 @@ Description: 以單一 outer UoW 編排最終 PDF、Orders completion、receipt 
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from typing import Callable, Literal, Mapping, NotRequired, Protocol, TypedDict
@@ -258,9 +259,56 @@ class SignedArchiveSegment(TypedDict):
     staff_id: int
 
 
+_ARCHIVE_TARGET_PATTERN = re.compile(r"^(client|staff:[1-9][0-9]*)$")
+_MAX_VERSION_NOTE_LENGTH = 500
+
+
+def _format_version_entry(row: Mapping[str, object], *, is_latest: bool) -> dict[str, object]:
+    uploaded = row.get("uploaded_at_utc")
+    uploaded_str = (
+        uploaded.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        if isinstance(uploaded, datetime)
+        else str(uploaded or "")
+    )
+    return {
+        "version_number": int(row["version_number"]),
+        "file_id": str(row["file_id"]),
+        "filename": str(row["filename"]),
+        "return_date": str(row["return_date"]),
+        "signing_date_snapshot": row.get("signing_date_snapshot"),
+        "note": row.get("note"),
+        "uploaded_by": str(row.get("uploaded_by") or ""),
+        "uploaded_at": uploaded_str,
+        "is_latest": is_latest,
+    }
+
+
+def _legacy_fallback_version(
+    member: Mapping[str, object], created_at: datetime | None, today: date
+) -> dict[str, object]:
+    ret = (created_at.date() if isinstance(created_at, datetime) else today).isoformat()
+    uploaded = (
+        created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        if isinstance(created_at, datetime)
+        else f"{ret}T00:00:00Z"
+    )
+    return {
+        "version_number": 1,
+        "file_id": str(member["file_id"]),
+        "filename": str(member["filename"]),
+        "return_date": ret,
+        "signing_date_snapshot": None,
+        "note": "歷史歸檔文件",
+        "uploaded_by": "system",
+        "uploaded_at": uploaded,
+        "is_latest": True,
+    }
+
+
 class SignedArchiveStatus(TypedDict):
     staff_segments: tuple[SignedArchiveSegment, ...]
     files: object
+    versions_by_target: NotRequired[dict[str, list[dict[str, object]]]]
     rematch_event_id: NotRequired[int]
 
 
@@ -433,9 +481,66 @@ class FinalSignedContractWorkflow:
         if segments is None:
             raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
         stored = self._repository.signed_archive(case_no)
+        raw_files = None if stored is None else stored[1]["files"]
+        list_versions = getattr(self._repository, "signed_archive_versions", None)
+        version_rows = tuple(list_versions(case_no)) if callable(list_versions) else ()
+        grouped: dict[str, list[dict[str, object]]] = {}
+        for row in version_rows:
+            grouped.setdefault(str(row["target_key"]), []).append(dict(row))
+
+        versions_by_target: dict[str, list[dict[str, object]]] = {}
+        for target_key, rows in grouped.items():
+            ordered = sorted(rows, key=lambda r: int(r["version_number"]), reverse=True)
+            latest_ver = int(ordered[0]["version_number"])
+            versions_by_target[target_key] = [
+                _format_version_entry(r, is_latest=int(r["version_number"]) == latest_ver)
+                for r in ordered
+            ]
+
+        if isinstance(raw_files, list):
+            created_loader = getattr(self._repository, "signed_archive_created_at", None)
+            created_at = created_loader(case_no) if callable(created_loader) else None
+            updated_files: list[dict[str, object]] = []
+            for member in raw_files:
+                if not isinstance(member, Mapping):
+                    continue
+                target_key = str(member["target"])
+                if target_key not in versions_by_target:
+                    versions_by_target[target_key] = [
+                        _legacy_fallback_version(member, created_at, self._clock.today())
+                    ]
+                latest = versions_by_target[target_key][0]
+                updated_files.append({
+                    "target": target_key,
+                    "filename": str(latest["filename"]),
+                    "file_id": str(latest["file_id"]),
+                })
+            seen_targets = {str(f["target"]) for f in updated_files}
+            for target_key, vers in versions_by_target.items():
+                if target_key not in seen_targets and vers:
+                    updated_files.append({
+                        "target": target_key,
+                        "filename": str(vers[0]["filename"]),
+                        "file_id": str(vers[0]["file_id"]),
+                    })
+            files_view: object = updated_files
+        elif versions_by_target:
+            files_view = [
+                {
+                    "target": target_key,
+                    "filename": str(vers[0]["filename"]),
+                    "file_id": str(vers[0]["file_id"]),
+                }
+                for target_key, vers in versions_by_target.items()
+                if vers
+            ]
+        else:
+            files_view = raw_files
+
         status: SignedArchiveStatus = {
             "staff_segments": segments,
-            "files": None if stored is None else stored[1]["files"],
+            "files": files_view,
+            "versions_by_target": versions_by_target,
         }
         if rematch_event_id is not None:
             status["rematch_event_id"] = rematch_event_id
@@ -536,8 +641,220 @@ class FinalSignedContractWorkflow:
                 idempotency_key=IdempotencyKey(key), business_date=self._clock.today(),
             )
             self._repository.save_signed_archive(case_no, key, fingerprint, members, correlation_id.value)
+            save_version = getattr(self._repository, "save_signed_archive_version", None)
+            if callable(save_version):
+                signing_date_loader = getattr(self._repository, "order_contract_signing_date", None)
+                signing_date_snapshot = signing_date_loader(case_no, for_update=True) if callable(signing_date_loader) else None
+                now_utc = datetime.now(timezone.utc)
+                today_date = self._clock.today()
+                for member in members:
+                    ver_idem = "sav:" + hashlib.sha256(f"{key}:{member['target']}:1".encode()).hexdigest()[:64]
+                    save_version(
+                        case_no=case_no,
+                        target_key=str(member["target"]),
+                        version_number=1,
+                        file_id=str(member["file_id"]),
+                        filename=str(member["filename"]),
+                        return_date=today_date,
+                        signing_date_snapshot=signing_date_snapshot,
+                        note="首次歸檔簽回",
+                        uploaded_by=actor.actor_id,
+                        uploaded_at_utc=now_utc,
+                        idempotency_key=ver_idem,
+                    )
             unit_of_work.commit()
             return {"files": members}
+
+    def append_signed_archive_version(
+        self,
+        case_no: str,
+        target: str,
+        filename: str,
+        content: bytes,
+        *,
+        return_date: date,
+        note: str | None,
+        actor: ActorContext,
+        idempotency_key: IdempotencyKey,
+        correlation_id: CorrelationId,
+    ) -> dict[str, object]:
+        """Append a new signed PDF version for one target without overwriting previous versions."""
+        require_canonical_text(case_no, "case number", 50)
+        if _ARCHIVE_TARGET_PATTERN.fullmatch(target) is None:
+            raise ValueError("契約對象識別格式不正確。")
+        cleaned_note = note.strip() if isinstance(note, str) and note.strip() else None
+        if cleaned_note is not None and len(cleaned_note) > _MAX_VERSION_NOTE_LENGTH:
+            raise ValueError("版本備註長度不得超過 500 字。")
+        content_digest = hashlib.sha256(content).hexdigest()
+        stored_idem = "sav:" + hashlib.sha256(
+            f"{actor.actor_id}:{target}:{idempotency_key.value}".encode("utf-8")
+        ).hexdigest()[:64]
+
+        existing_segments = self._repository.signed_archive_segments(case_no)
+        if existing_segments is None:
+            raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
+        if self._repository.signed_archive(case_no) is None and not self._repository.signed_archive_versions(case_no):
+            raise FinalDocumentWorkflowError("final_contract_document_not_found", category="not_found")
+
+        find_idem = self._repository.find_signed_archive_version_by_idempotency
+        replayed_row = find_idem(case_no, stored_idem)
+        if replayed_row is not None:
+            if (
+                replayed_row["target_key"] != target
+                or replayed_row["filename"] != filename
+                or replayed_row["return_date"] != return_date.isoformat()
+            ):
+                raise FinalDocumentWorkflowError("contract_signature_idempotency_conflict")
+            all_rows = self._repository.signed_archive_versions(case_no, target)
+            latest_v = max((int(r["version_number"]) for r in all_rows), default=int(replayed_row["version_number"]))
+            versions = [
+                _format_version_entry(r, is_latest=int(r["version_number"]) == latest_v)
+                for r in all_rows
+            ]
+            return {
+                "target": target,
+                "version": _format_version_entry(
+                    replayed_row, is_latest=int(replayed_row["version_number"]) == latest_v
+                ),
+                "versions": versions,
+                "replayed": True,
+            }
+
+        with self._unit_of_work_factory() as unit_of_work:
+            if not self._repository.lock_case(case_no):
+                raise FinalDocumentWorkflowError("contract_signing_case_not_found", category="not_found")
+            replayed_locked = find_idem(case_no, stored_idem, for_update=True)
+            if replayed_locked is not None:
+                if (
+                    replayed_locked["target_key"] != target
+                    or replayed_locked["filename"] != filename
+                    or replayed_locked["return_date"] != return_date.isoformat()
+                ):
+                    raise FinalDocumentWorkflowError("contract_signature_idempotency_conflict")
+                all_rows = self._repository.signed_archive_versions(case_no, target, for_update=True)
+                latest_v = max((int(r["version_number"]) for r in all_rows), default=int(replayed_locked["version_number"]))
+                unit_of_work.commit()
+                return {
+                    "target": target,
+                    "version": _format_version_entry(
+                        replayed_locked, is_latest=int(replayed_locked["version_number"]) == latest_v
+                    ),
+                    "versions": [
+                        _format_version_entry(r, is_latest=int(r["version_number"]) == latest_v)
+                        for r in all_rows
+                    ],
+                    "replayed": True,
+                }
+
+            existing_rows = list(self._repository.signed_archive_versions(case_no, target, for_update=True))
+            stored_archive = self._repository.signed_archive(case_no, for_update=True)
+            if not existing_rows and stored_archive is not None:
+                legacy_member = next(
+                    (
+                        m for m in stored_archive[1].get("files", [])
+                        if isinstance(m, Mapping) and str(m.get("target")) == target
+                    ),
+                    None,
+                )
+                if legacy_member is not None:
+                    created_at = self._repository.signed_archive_created_at(case_no) or datetime.now(timezone.utc)
+                    backfill_idem = "sav-legacy:" + hashlib.sha256(
+                        f"{case_no}:{target}:{legacy_member['file_id']}".encode("utf-8")
+                    ).hexdigest()[:64]
+                    inserted_v1 = self._repository.save_signed_archive_version(
+                        case_no=case_no,
+                        target_key=target,
+                        version_number=1,
+                        file_id=str(legacy_member["file_id"]),
+                        filename=str(legacy_member["filename"]),
+                        return_date=created_at.date(),
+                        signing_date_snapshot=None,
+                        note="歷史歸檔文件",
+                        uploaded_by="system",
+                        uploaded_at_utc=created_at,
+                        idempotency_key=backfill_idem,
+                    )
+                    existing_rows.append(inserted_v1)
+
+            allowed_targets = {"client", *(f"staff:{seg['segment_id']}" for seg in existing_segments)}
+            if existing_rows:
+                allowed_targets.add(target)
+            if stored_archive is not None:
+                for m in stored_archive[1].get("files", []):
+                    if isinstance(m, Mapping) and m.get("target"):
+                        allowed_targets.add(str(m["target"]))
+            if target not in allowed_targets:
+                raise FinalDocumentWorkflowError("final_signed_contract_target_mismatch")
+
+            next_version = max((int(r["version_number"]) for r in existing_rows), default=0) + 1
+            object_key = f"signed-archive-v:{target}:{next_version}"
+            folder = f"contract-signing/{case_no}"
+            staging_key = IdempotencyKey(f"sav-stage:{stored_idem}:{content_digest[:12]}")
+            uploaded = self._controlled_files.stage(StageControlledFile(
+                ControlledFileOwner.CONTRACT_SIGNING,
+                ControlledFilePurpose.FINAL_SIGNED_CONTRACT,
+                case_no,
+                object_key,
+                folder,
+                filename,
+                "application/pdf",
+                content,
+                staging_key,
+                actor,
+                correlation_id,
+            ))
+            intent = ControlledFileIntent(
+                uploaded.staging_id,
+                ControlledFileOwner.CONTRACT_SIGNING,
+                ControlledFilePurpose.FINAL_SIGNED_CONTRACT,
+                case_no,
+                object_key,
+                folder,
+            )
+            preview = self._controlled_files.preview(intent)
+            readback = self._controlled_files.apply_borrowed(ApplyControlledFile(
+                intent,
+                preview.expected_staging_version,
+                preview.preview_fingerprint,
+                IdempotencyKey(f"{staging_key.value}:apply"),
+                actor,
+                correlation_id,
+            )).readback
+            signing_date_snapshot = self._repository.order_contract_signing_date(case_no, for_update=True)
+            now_utc = datetime.now(timezone.utc)
+            saved = self._repository.save_signed_archive_version(
+                case_no=case_no,
+                target_key=target,
+                version_number=next_version,
+                file_id=readback.file_id,
+                filename=readback.filename,
+                return_date=return_date,
+                signing_date_snapshot=signing_date_snapshot,
+                note=cleaned_note,
+                uploaded_by=actor.actor_id,
+                uploaded_at_utc=now_utc,
+                idempotency_key=stored_idem,
+            )
+            all_rows = sorted(
+                [*existing_rows, saved],
+                key=lambda r: int(r["version_number"]),
+                reverse=True,
+            )
+            unit_of_work.commit()
+            return {
+                "target": target,
+                "version": _format_version_entry(saved, is_latest=True),
+                "versions": [
+                    _format_version_entry(r, is_latest=int(r["version_number"]) == next_version)
+                    for r in all_rows
+                ],
+                "replayed": False,
+            }
+
+    def require_signed_archive_download_authorized(self, case_no: str, file_id: str) -> None:
+        require_canonical_text(case_no, "case number", 50)
+        if not self._repository.signed_archive_file_authorized(case_no, file_id):
+            raise FinalDocumentWorkflowError("final_contract_document_not_found", category="not_found")
 
     def _require_archive_not_superseded(self, case_no: str, key: str, *, for_update: bool = False) -> None:
         if self._repository.signed_archive_was_superseded(case_no, key, for_update=for_update):

@@ -174,11 +174,10 @@ class FullContractPreviewApplication:
                 "contract_preview_template_unavailable",
                 "核准契約模板目前無法使用。",
             ) from None
-        # Contract Signing owns only this command snapshot date; all business
-        # values remain in the typed owner projection.
+        # Contract Signing reads persisted contract_signing_date from the order projection;
+        # when unset, B7/B185 remain blank (never auto-filled with today) and only warn.
         facts = dict(projection.facts)
         snapshot_date = self._clock.today()
-        facts["contract_signed_date"] = snapshot_date
         facts["__today__"] = snapshot_date
         mapping_path = template.mapping_path or approved_template_mapping_path(template_key)
         blockers, warnings, field_states = _mapping_validation(

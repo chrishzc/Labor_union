@@ -131,6 +131,18 @@ class MySqlDepositNotificationRepository:
                         automatic = cursor.fetchone()
                     if automatic:
                         delivery = automatic
+                    elif delivery is None:
+                        with self._connection.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT processing_status FROM line_delivery_tasks "
+                                "WHERE source_aggregate_type=%s "
+                                "AND SUBSTRING_INDEX(source_aggregate_identity,':',1)=%s "
+                                "AND processing_status='sent' ORDER BY id DESC LIMIT 1",
+                                (REMINDER, payment.case_no),
+                            )
+                            prior_sent = cursor.fetchone()
+                        if prior_sent:
+                            delivery = prior_sent
                 # Settled cases without a new notification intent are historical; do not backfill them.
                 if payment.settled:
                     with self._connection.cursor() as cursor:

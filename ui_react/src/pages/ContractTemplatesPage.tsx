@@ -43,8 +43,14 @@ export function ContractTemplatesPage() {
   const baselineAssignments = (baseline['欄位映射'] as Record<string, string> | undefined) ?? {};
   const fieldName = (mappedKey: string | undefined) => mappedKey ? (fields.get(mappedKey)?.label ?? mappedKey) : '未映射';
   const unsavedChanges: UnsavedChange[] = !preview ? [] : [
-    ...((file?.name ?? preview.filename ?? '') !== String(baseline['Excel 模板'] ?? '')
-      ? [{ label: 'Excel 模板', before: String(baseline['Excel 模板'] ?? '') || '未填寫', after: (file?.name ?? preview.filename ?? '') || '未填寫' }] : []),
+    ...(file !== null || (preview.filename ?? '') !== String(baseline['Excel 模板'] ?? '')
+      ? [{
+        label: 'Excel 模板',
+        before: String(baseline['Excel 模板'] ?? '') || '未填寫',
+        after: file !== null && file.name === String(baseline['Excel 模板'] ?? '')
+          ? `${file.name}（新上傳）`
+          : (file?.name ?? preview.filename ?? '') || '未填寫',
+      }] : []),
     ...((preview.worksheet_name ?? '') !== String(baseline['工作表'] ?? '')
       ? [{ label: '工作表', before: String(baseline['工作表'] ?? '') || '未填寫', after: (preview.worksheet_name ?? '') || '未填寫' }] : []),
     ...Array.from(new Set([...Object.keys(baselineAssignments), ...Object.keys(assignments)])).sort()

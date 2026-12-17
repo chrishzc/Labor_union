@@ -43,6 +43,11 @@ import {
 } from '../../api/orders/order_mutation_schemas';
 import { OfficeScheduleQuote } from '../../api/orders/order_mutation_client';
 import {
+  ContractSigningDateStateSchema,
+  ContractSigningDateUpdateResultSchema,
+  SignedArchiveVersionAppendSchema,
+} from '../../api/orders/contract_external_signing_client';
+import {
   TermsPreviewSchema as IntakeTermsPreviewSchema,
   TermsReceiptSchema as IntakeTermsReceiptSchema,
   ClientNamePreviewSchema as IntakeClientNamePreviewSchema,
@@ -256,4 +261,10 @@ export const orderContractBindings = [
     'ActiveWaitingDepositPlanSchema', ActiveWaitingDepositPlanSchema),
   response('post', '/api/v1/orders/{case_no}/cancellation/apply',
     'OrderCancellationReceiptSchema', OrderCancellationReceiptSchema),
+  response('get', '/api/v1/orders/{case_no}/contract-external-signing/signing-date',
+    'ContractSigningDateStateSchema', ContractSigningDateStateSchema),
+  response('put', '/api/v1/orders/{case_no}/contract-external-signing/signing-date',
+    'ContractSigningDateUpdateResultSchema', ContractSigningDateUpdateResultSchema),
+  response('post', '/api/v1/orders/{case_no}/contract-external-signing/signed-archive/versions',
+    'SignedArchiveVersionAppendSchema', SignedArchiveVersionAppendSchema),
 ] as const;
