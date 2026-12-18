@@ -73,7 +73,7 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
     const controller = new AbortController();
     setDirectoryLoading(true);
     setDirectoryError(null);
-    loadAllStaffDirectoryPages(staffDirectory.queryPage, { pageSize: 200 }, { signal: controller.signal })
+    loadAllStaffDirectoryPages(staffDirectory.queryPage.bind(staffDirectory), { pageSize: 200 }, { signal: controller.signal })
       .then((page) => {
         if (controller.signal.aborted) return;
         const sorted = [...page.items].sort((left, right) =>
@@ -134,6 +134,14 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
     });
   }, [staffList, searchQuery]);
 
+  useEffect(() => {
+    if (directoryLoading || !searchQuery.trim()) return;
+    if (filteredStaff.length === 0) return;
+    if (selectedStaffId === null || !filteredStaff.some((item) => item.id === selectedStaffId)) {
+      setSelectedStaffId(filteredStaff[0].id);
+    }
+  }, [directoryLoading, filteredStaff, searchQuery, selectedStaffId]);
+
   const sendAuthToIframe = useCallback(() => {
     const targetWindow = iframeRef.current?.contentWindow;
     const token = getToken();
@@ -185,16 +193,6 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
 
       <div className="staff-liff-preview-controls">
         <div className="staff-liff-preview-field">
-          <label htmlFor="staff-liff-preview-search">搜尋月嫂（公會編號或姓名）</label>
-          <input
-            id="staff-liff-preview-search"
-            type="search"
-            placeholder="例如：E038 或 林敏真"
-            value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
-          />
-        </div>
-        <div className="staff-liff-preview-field">
           <label htmlFor="staff-liff-preview-select">
             選擇月嫂（{filteredStaff.length} / {staffList.length}）
           </label>
@@ -207,13 +205,27 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
             }}
             disabled={directoryLoading}
           >
-            {filteredStaff.length === 0 && <option value="">無符合的月嫂</option>}
+            {directoryLoading ? (
+              <option value="">正在載入月嫂清單…</option>
+            ) : (
+              filteredStaff.length === 0 && <option value="">無符合的月嫂</option>
+            )}
             {filteredStaff.map((staff) => (
               <option key={staff.id} value={String(staff.id)}>
                 {staffDisplayLabel(staff.union_no, staff.name ?? `月嫂 #${staff.id}`)} (#{staff.id})
               </option>
             ))}
           </select>
+        </div>
+        <div className="staff-liff-preview-field">
+          <label htmlFor="staff-liff-preview-search">快速篩選（公會編號或姓名，選填）</label>
+          <input
+            id="staff-liff-preview-search"
+            type="search"
+            placeholder="例如：E038 或 林敏真"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+          />
         </div>
       </div>
 
