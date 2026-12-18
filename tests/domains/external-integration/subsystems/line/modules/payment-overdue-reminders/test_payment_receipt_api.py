@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from api.routes.line_payment_overdue_reminders import router
 from api.routes import line_payment_receipt_notifications as route
 from api.dependencies.admin_auth import require_admin
 from domains.line.delivery import LineDeliveryRequest, LineMessageKind, LineRecipient, LineRecipientType
@@ -37,7 +36,7 @@ def http():
     def send(expected,actor):
         if state['stale']:raise PaymentReceiptConflict('payment_receipt_changed')
         calls.append(expected);return 1,'completed'
-    app=FastAPI();app.include_router(router)
+    app=FastAPI();app.include_router(route.router, prefix="/api/v1/line/payment-overdue-reminders")
     app.dependency_overrides[require_admin]=lambda:AdminPrincipal(1,'synthetic','人員','system_admin')
     app.dependency_overrides[route.application]=lambda:SimpleNamespace(list=lambda *_:((PaymentReceiptTodo(PAYMENT,True,None,None),),1),send=send)
     with TestClient(app) as client:yield client,calls,state,app

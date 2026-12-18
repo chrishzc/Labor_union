@@ -57,7 +57,7 @@ from api.schemas.assignment_plan import (
 )
 from api.schemas.base import BaseResponse
 from api.dependencies.payment_overdue_reminders import get_payment_overdue_reminders
-from api.routes import line_payment_overdue_reminders as overdue_reminder_routes
+from api.schemas.notification_tasks import PaymentSnapshot, ReminderPageView, ReminderReceiptView
 from api.routes import line_order_groups as order_group_routes
 from api.schemas.line_order_groups import OpeningGreetingSkipPageView, PaidOrderGroupTodoPageView
 from subsystems.line.order_group_application import LineOrderGroupQueryApplication
@@ -149,7 +149,8 @@ class _MobileTodoPageRequest(_LiffAuthRequest):
     page_size: int = Field(default=25, ge=1, le=50)
 
 
-class _MobileOverdueReminderSend(overdue_reminder_routes.ReminderSend):
+class _MobileOverdueReminderSend(PaymentSnapshot):
+    idempotency_key: str = Field(min_length=1, max_length=100)
     line_id_token: str = Field(min_length=1, max_length=4096)
 
 
@@ -399,7 +400,7 @@ def profile(
     return BaseResponse(data=_admin_view(principal))
 
 
-@router.post('/payment-overdue-reminders', response_model=BaseResponse[overdue_reminder_routes.ReminderPageView])
+@router.post('/payment-overdue-reminders', response_model=BaseResponse[ReminderPageView])
 def mobile_payment_overdue_reminders(payload: _MobileTodoPageRequest,
                                     application=Depends(get_payment_overdue_reminders)):
     _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
@@ -412,7 +413,7 @@ def mobile_payment_overdue_reminders(payload: _MobileTodoPageRequest,
     )
 
 
-@router.post('/payment-overdue-reminders/send', response_model=BaseResponse[overdue_reminder_routes.ReminderReceiptView])
+@router.post('/payment-overdue-reminders/send', response_model=BaseResponse[ReminderReceiptView])
 def mobile_send_payment_overdue_reminder(payload: _MobileOverdueReminderSend,
                                        application=Depends(get_payment_overdue_reminders)):
     _mobile_admin_context(payload.line_id_token, LineCapability.CUSTOMER_SERVICE_HANDLE)
