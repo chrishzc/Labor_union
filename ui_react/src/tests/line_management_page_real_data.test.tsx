@@ -73,8 +73,12 @@ describe('LINE 管理頁真實資料呈現', () => {
     vi.mocked(identity.previewRevocation).mockResolvedValue({ ...REVOCATION_PREVIEW_FIXTURE, binding: staff, blockers: ['line_identity_revocation_in_progress'] });
     render(<LineManagementPage lineIdentity={identity} />);
     fireEvent.click(screen.getByRole('button', { name: '身分與授權' }));
-    await screen.findByText('測試月嫂乙');
-    fireEvent.change(screen.getByRole('combobox', { name: '篩選身分角色' }), { target: { value: 'staff' } });
+    await waitFor(() => expect(identity.listBindings).toHaveBeenLastCalledWith(expect.objectContaining({ subject_type: 'staff' }), expect.any(Object)));
+    const roleGroup = screen.getByRole('group', { name: '身分分類' });
+    fireEvent.click(within(roleGroup).getByRole('button', { name: /客戶/ }));
+    await waitFor(() => expect(identity.listBindings).toHaveBeenLastCalledWith(expect.objectContaining({ subject_type: 'customer' }), expect.any(Object)));
+    await screen.findByText(BOUND_IDENTITY_FIXTURE.subject_name);
+    fireEvent.click(within(roleGroup).getByRole('button', { name: /月嫂/ }));
     await waitFor(() => expect(identity.listBindings).toHaveBeenLastCalledWith(expect.objectContaining({ subject_type: 'staff' }), expect.any(Object)));
     const row = await screen.findByRole('row', { name: /測試月嫂乙/ });
     fireEvent.click(within(row).getByRole('button', { name: '解除綁定' }));

@@ -9,11 +9,11 @@ import { RefreshCw, Search } from 'lucide-react';
 import type { LineIdentityClient } from '../api/line_identity/line_identity_client';
 import { LineIdentityClientError } from '../api/line_identity/line_identity_errors';
 import type {
-  LineBindingSubjectType, LineIdentityBindingView, LineIdentityBindingPageView,
+  LineBindingSubjectType, LineIdentityBindingSort, LineIdentityBindingView, LineIdentityBindingPageView,
   LineIdentityCandidate,
   LineIdentityCandidatePage, LineIdentityReplacementPreviewView,
   LineIdentityReviewView, LineIdentityReviewPageView, LineIdentityReviewDecision,
-  LineIdentityReviewPreviewView, LineIdentityReviewType, UnboundPairingCandidatesView,
+  LineIdentityReviewPreviewView, LineIdentityReviewType, LineIdentityRoleCounts, UnboundPairingCandidatesView,
   UnboundProvisionalCandidate, UnboundOrderCandidate,
 } from '../api/line_identity/line_identity_schemas';
 import { adaptLineIdentityReplacementPreview, adaptLineIdentityRevocationPreview, maskLineUserId } from '../adapters/line_identity/line_identity_adapter';
@@ -23,6 +23,15 @@ import './LineIdentityWorkbench.css';
 type Client = Partial<LineIdentityClient>;
 type Section = 'bindings' | 'reviews' | 'pairing';
 const roles: Record<LineBindingSubjectType, string> = { customer: '客戶', staff: '月嫂', admin: '內部人員' };
+const rolePillOrder: readonly LineBindingSubjectType[] = ['staff', 'customer', 'admin'];
+const sortOptions: readonly { value: LineIdentityBindingSort; label: string }[] = [
+  { value: 'updated_desc', label: '排序：更新時間（由新到舊）' },
+  { value: 'updated_asc', label: '排序：更新時間（由舊到新）' },
+  { value: 'code_asc', label: '排序：編號（由小到大）' },
+  { value: 'code_desc', label: '排序：編號（由大到小）' },
+];
+const isValidSort = (value: string | null): value is LineIdentityBindingSort =>
+  value === 'updated_desc' || value === 'updated_asc' || value === 'code_asc' || value === 'code_desc';
 const reviewTypes = { client_rebind: '客戶重新綁定', staff_verification: '月嫂身分驗證', admin_binding: '內部人員綁定' };
 const reviewTypeFilters = ['client_rebind', 'admin_binding'] as const;
 const pageSize = 25;
@@ -157,7 +166,9 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
   const subjectLabel = useLineSubjectLabels();
   const initial = useRef(new URLSearchParams(window.location.hash.split('?', 2)[1] ?? '')).current;
   const initialRole = initial.get('binding_role');
-  const [role, setRole] = useState<LineBindingSubjectType | 'all'>(initialRole === 'customer' || initialRole === 'staff' || initialRole === 'admin' ? initialRole : 'all');
+  const initialSort = initial.get('binding_sort');
+  const [role, setRole] = useState<LineBindingSubjectType>(initialRole === 'customer' || initialRole === 'staff' || initialRole === 'admin' ? initialRole : 'staff');
+  const [sort, setSort] = useState<LineIdentityBindingSort>(isValidSort(initialSort) ? initialSort : 'updated_desc');
   const [search, setSearch] = useState(initial.get('binding_q') ?? ''); const [page, setPage] = useState(() => { const value=Number(initial.get('binding_page'));return Number.isSafeInteger(value)&&value>0?value:1; });
   const [result, setResult] = useState<LineIdentityBindingPageView | null>(null); const [loading, setLoading] = useState(true); const [listError, setListError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<LineIdentityBindingView | null>(null);
@@ -171,15 +182,15 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
   useEffect(() => {
     const [route,query='']=window.location.hash.split('?',2);if(!['#line-management','#/line-management','#line','#/line'].includes(route))return;
     const params=new URLSearchParams(query);const set=(key:string,value:string,fallback:string)=>value===fallback||!value?params.delete(key):params.set(key,value);
-    set('binding_q',search,'');set('binding_role',role,'all');set('binding_page',String(page),'1');const suffix=params.toString();window.history.replaceState(window.history.state,'',`${window.location.pathname}${window.location.search}${route}${suffix?`?${suffix}`:''}`);
-  },[role,search,page]);
+    set('binding_q',search,'');set('binding_role',role,'staff');set('binding_sort',sort,'updated_desc');set('binding_page',String(page),'1');const suffix=params.toString();window.history.replaceState(window.history.state,'',`${window.location.pathname}${window.location.search}${route}${suffix?`?${suffix}`:''}`);
+  },[role,sort,search,page]);
   useEffect(() => {
     const abort = new AbortController();
     setLoading(true);
     setListError(null);
     setResult(null);
 
-    const query = { subject_type: role === 'all' ? undefined : role, search: search.trim() || undefined, page, page_size: pageSize };
+    const query = { subject_type: role, search: search.trim() || undefined, sort, page, page_size: pageSize };
     let timer: number;
     async function readBindings(refreshingMenu: boolean): Promise<void> {
       let continueRefreshing = refreshingMenu;
@@ -209,7 +220,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
       abort.abort();
       window.clearTimeout(timer);
     };
-  }, [client, role, search, page, reload]);
+  }, [client, role, sort, search, page, reload]);
   useEffect(() => () => {
     rowController.current?.abort();
   }, []);
@@ -320,8 +331,56 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
     }
   };
 
+  const roleCounts: LineIdentityRoleCounts = result?.role_counts ?? {
+    staff: role === 'staff' ? result?.total ?? 0 : 0,
+    customer: role === 'customer' ? result?.total ?? 0 : 0,
+    admin: role === 'admin' ? result?.total ?? 0 : 0,
+  };
+  const toggleColumnSort = (column: 'code' | 'updated') => {
+    setSort(previous => column === 'code'
+      ? (previous === 'code_asc' ? 'code_desc' : 'code_asc')
+      : (previous === 'updated_desc' ? 'updated_asc' : 'updated_desc'));
+    setPage(1);
+  };
+  const trimmedSearch = search.trim();
+  const codeArrow = sort === 'code_asc' ? '↑' : sort === 'code_desc' ? '↓' : '↕';
+  const updatedArrow = sort === 'updated_asc' ? '↑' : sort === 'updated_desc' ? '↓' : '↕';
+  const codeAriaSort = sort === 'code_asc' ? 'ascending' : sort === 'code_desc' ? 'descending' : 'none';
+  const updatedAriaSort = sort === 'updated_asc' ? 'ascending' : sort === 'updated_desc' ? 'descending' : 'none';
+
   return <>
-    <div className="identity-filters"><SearchField value={search} onChange={value=>{setSearch(value);setPage(1);}} label="搜尋姓名或案件編號" /><select aria-label="篩選身分角色" value={role} onChange={event=>{setRole(event.target.value as typeof role);setPage(1);}}><option value="all">全部身分角色</option>{Object.entries(roles).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></div>
+    <div className="identity-filter-area">
+      <div className="identity-role-pills" role="group" aria-label="身分分類">
+        <span className="identity-group-label">身分分類</span>
+        {rolePillOrder.map(key => (
+          <button
+            type="button"
+            key={key}
+            className={`identity-role-pill${role === key ? ' active' : ''}`}
+            aria-pressed={role === key}
+            onClick={() => { if (key !== role) { setRole(key); setPage(1); } }}
+          >
+            <span>{roles[key]}</span>
+            <span className="identity-pill-count">{roleCounts[key]}</span>
+          </button>
+        ))}
+      </div>
+      <div className="identity-controls-row">
+        <SearchField value={search} onChange={value=>{setSearch(value);setPage(1);}} label="搜尋姓名或案件編號" />
+        <select
+          className="identity-sort-select"
+          aria-label="排序方式"
+          value={sort}
+          onChange={event => { setSort(event.target.value as LineIdentityBindingSort); setPage(1); }}
+        >
+          {sortOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>
+      </div>
+    </div>
+    {result && <div className="identity-result-meta">
+      <span>{trimmedSearch ? `${roles[role]}：符合搜尋 ${result.total} 筆（此分類共 ${roleCounts[role]} 筆）` : `${roles[role]}：共 ${result.total} 筆`}</span>
+      {trimmedSearch && <button type="button" className="identity-reset-link" onClick={() => { setSearch(''); setPage(1); }}>清除搜尋</button>}
+    </div>}
     {rowNotice && <p className="identity-message" role="status">{rowNotice}</p>}
     {rowError && !confirmation && <p className="identity-message identity-error" role="alert">{rowError}</p>}
     {Object.values(unverified).map(({ item }) => <div key={bindingKey(item)} className="identity-message">
@@ -329,7 +388,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
       <button type="button" className="identity-button" disabled={rowBusy} onClick={() => void runRowAction(item, 'read')}>重新查詢綁定狀態</button>
     </div>)}
     {loading && <p className="identity-message" role="status">正在載入身分綁定…</p>}{listError && <p className="identity-message identity-error" role="alert">{listError}</p>}
-    {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th>對象</th><th>角色</th><th>狀態</th><th>更新時間</th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small>{item.line_display_name && <small className="identity-secondary">LINE：{item.line_display_name}</small>}</td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
+    {result && (result.items.length ? <><div className="identity-table-scroll"><table className="identity-table identity-binding-table" data-control-id="line.identity.table"><caption className="sr-only">LINE 身分綁定清單</caption><thead><tr><th aria-sort={codeAriaSort}><button type="button" className={`identity-sort-th${sort === 'code_asc' || sort === 'code_desc' ? ' active' : ''}`} onClick={() => toggleColumnSort('code')}>對象（編號） <span className="identity-sort-arrow" aria-hidden="true">{codeArrow}</span></button></th><th>角色</th><th>狀態</th><th aria-sort={updatedAriaSort}><button type="button" className={`identity-sort-th${sort === 'updated_asc' || sort === 'updated_desc' ? ' active' : ''}`} onClick={() => toggleColumnSort('updated')}>更新時間 <span className="identity-sort-arrow" aria-hidden="true">{updatedArrow}</span></button></th><th>操作</th></tr></thead><tbody>{result.items.map(item=><tr key={`${item.line_user_id}:${item.subject_type}`}><td><strong>{subjectLabel(item)}</strong><small className="identity-secondary">{item.subject_type === 'staff' ? '' : reference(item)}</small>{item.line_display_name && <small className="identity-secondary">LINE：{item.line_display_name}</small>}</td><td data-label="角色">{roles[item.subject_type]}</td><td data-label="狀態"><div className="identity-binding-status"><div><Status item={item} /></div>
         {item.status === 'bound' && client.resyncMenu && <button type="button" className="identity-button"
           disabled={rowBusy || !!unverified[bindingKey(item)] || (item.rich_menu_sync_status === 'pending' && !item.rich_menu_sync_stale)}
           onClick={() => void runRowAction(item, 'resync')}>重新同步選單</button>}
@@ -343,7 +402,7 @@ function BindingPanel({ client, reload, onChanged, unverified, onUnverified }: {
       {(item.status === 'revoked' || item.status === 'revocation_pending') && client.deleteRevokedBinding && <button type="button" className="identity-button identity-delete-action"
         disabled={rowBusy || !!unverified[bindingKey(item)] || !item.updated_at}
         onClick={() => { setRowError(null); setConfirmDelete(true); setConfirmation(item); }}>刪除停用資料</button>}
-    </div></td></tr>)}</tbody></table></div><Pagination page={result.page} pageSize={result.page_size} total={result.total} onPage={setPage} /></> : <Empty filtered={!!search.trim()||role!=='all'} label="目前沒有身分綁定紀錄" onClear={()=>{setSearch('');setRole('all');setPage(1);}} />)}
+    </div></td></tr>)}</tbody></table></div><Pagination page={result.page} pageSize={result.page_size} total={result.total} onPage={setPage} /></> : <Empty filtered={!!trimmedSearch} label="目前沒有身分綁定紀錄" onClear={()=>{setSearch('');setPage(1);}} />)}
     {replacement && <ReplacementDialog item={replacement} client={client} onClose={() => setReplacement(null)} onChanged={(warning) => { setReplacement(null); setRowNotice(warning ? `綁定對象已更正，並已重新查詢確認。${warning}` : '綁定對象已更正，並已重新查詢確認。'); onChanged(); }} />}
     {confirmation && <dialog ref={confirmationDialog} className="identity-confirmation" aria-labelledby="identity-confirmation-title"
       onCancel={event => { event.preventDefault(); if (!rowBusy) setConfirmation(null); }}>

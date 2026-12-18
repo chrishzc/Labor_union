@@ -19,6 +19,7 @@ from infrastructure.mysql.nas_mutations import call_mutation
 from shared_kernel.identities import ExpectedVersion
 from subsystems.line.identity_management_contracts import (
     LineIdentityBindingListQuery,
+    LineIdentityBindingSort,
     LineIdentityCandidateQuery,
     LineIdentityCandidatePage,
     LineIdentityBindingReminder,
@@ -299,16 +300,34 @@ class MySqlLineIdentityManagementRepository:
     def list(self, query: LineIdentityBindingListQuery) -> LineIdentityBindingPage:
         clauses, parameters = _filters(query)
         where = " AND ".join(clauses)
+        count_clauses, count_parameters = _filters(query, include_subject_type=False)
+        counts_where = " AND ".join(count_clauses)
         offset = (query.page - 1) * query.page_size
+        order_by = _order_by_sql(query.sort)
+        role_counts = {
+            LineBindingSubjectType.STAFF: 0,
+            LineBindingSubjectType.CUSTOMER: 0,
+            LineBindingSubjectType.ADMIN: 0,
+        }
         with self._connection.cursor() as cursor:
             cursor.execute(_COUNT_SQL.format(where=where), parameters)
             total = int((cursor.fetchone() or {}).get("total") or 0)
+            cursor.execute(_ROLE_COUNTS_SQL.format(where=counts_where), count_parameters)
+            for row in cursor.fetchall() or ():
+                try:
+                    role_key = LineBindingSubjectType(str(row["subject_type"]))
+                except ValueError:
+                    continue
+                if role_key in role_counts:
+                    role_counts[role_key] = int(row.get("total") or 0)
             cursor.execute(
-                _LIST_SQL.format(where=where),
+                _LIST_SQL.format(where=where, order_by=order_by),
                 (*parameters, query.page_size, offset),
             )
             items = tuple(_binding_view(row) for row in cursor.fetchall() or ())
-        return LineIdentityBindingPage(items, total, query.page, query.page_size)
+        return LineIdentityBindingPage(
+            items, total, query.page, query.page_size, role_counts=role_counts
+        )
 
     def detail(self, line_user_id: LineUserId, subject_type=None) -> LineIdentityBindingManagementView:
         with self._connection.cursor() as cursor:
@@ -619,21 +638,52 @@ class MySqlLineIdentityManagementRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError("line_identity_revocation_state_conflict")
 
-def _filters(query: LineIdentityBindingListQuery) -> tuple[list[str], tuple[Any, ...]]:
+def _filters(
+    query: LineIdentityBindingListQuery, *, include_subject_type: bool = True
+) -> tuple[list[str], tuple[Any, ...]]:
     clauses = ["b.subject_type IS NOT NULL", "b.subject_reference IS NOT NULL"]
     parameters: list[Any] = []
     if query.status is not None:
         clauses.append("b.binding_status=%s")
         parameters.append(query.status.value)
-    if query.subject_type is not None:
+    if include_subject_type and query.subject_type is not None:
         clauses.append("b.subject_type=%s")
         parameters.append(query.subject_type.value)
     if query.search.strip():
         pattern = f"%{query.search.strip()}%"
-        clauses.append("(b.line_user_id LIKE %s OR " + _SUBJECT_NAME_SQL + " LIKE %s OR b.subject_reference LIKE %s "
-                       "OR (b.subject_type='customer' AND EXISTS (SELECT 1 FROM orders o WHERE o.client_id=c.id AND o.case_no LIKE %s)))")
-        parameters.extend((pattern,) * 4)
+        clauses.append(
+            "(b.line_user_id LIKE %s OR "
+            + _SUBJECT_NAME_SQL
+            + " LIKE %s OR b.subject_reference LIKE %s "
+            "OR (b.subject_type='staff' AND s.union_no LIKE %s) "
+            "OR (b.subject_type='customer' AND EXISTS (SELECT 1 FROM orders o WHERE o.client_id=c.id AND o.case_no LIKE %s)))"
+        )
+        parameters.extend((pattern,) * 5)
     return clauses, tuple(parameters)
+
+
+_CODE_SORT_EXPR = (
+    "CASE "
+    "WHEN b.subject_type='staff' THEN COALESCE(NULLIF(s.union_no,''), b.subject_reference) "
+    "WHEN b.subject_type='customer' THEN COALESCE("
+    "NULLIF((SELECT o.case_no FROM orders o WHERE o.client_id=c.id ORDER BY o.created_at DESC,o.case_no DESC LIMIT 1),''), "
+    "b.subject_reference) "
+    "ELSE b.subject_reference END"
+)
+
+
+def _order_by_sql(sort: LineIdentityBindingSort) -> str:
+    if sort is LineIdentityBindingSort.UPDATED_ASC:
+        return "b.updated_at_utc ASC, b.line_user_id ASC"
+    if sort in (LineIdentityBindingSort.CODE_ASC, LineIdentityBindingSort.CODE_DESC):
+        direction = "ASC" if sort is LineIdentityBindingSort.CODE_ASC else "DESC"
+        return (
+            f"REGEXP_REPLACE(({_CODE_SORT_EXPR}), '[0-9]+$', '') {direction}, "
+            f"CAST(COALESCE(NULLIF(REGEXP_SUBSTR(({_CODE_SORT_EXPR}), '[0-9]+$'), ''), '0') AS UNSIGNED) {direction}, "
+            f"({_CODE_SORT_EXPR}) {direction}, "
+            "b.updated_at_utc DESC, b.line_user_id ASC"
+        )
+    return "b.updated_at_utc DESC, b.line_user_id ASC"
 
 
 # Kept cohesive because this is one database-row-to-typed-view mapping boundary.
@@ -892,12 +942,13 @@ _BASE_SELECT = (
     "AND latest.aggregate_identity=CAST(reset.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci)) "
     "ORDER BY latest.id DESC LIMIT 1) "
 )
-_LIST_SQL = _BASE_SELECT + "WHERE {where} ORDER BY b.updated_at_utc DESC LIMIT %s OFFSET %s"
+_LIST_SQL = _BASE_SELECT + "WHERE {where} ORDER BY {order_by} LIMIT %s OFFSET %s"
 _DETAIL_SQL = _BASE_SELECT + "WHERE b.line_user_id=%s"
 _SELECTED_ROLE_SQL = (
     "SELECT selected_identity_role FROM line_platform_users WHERE line_user_id=%s"
 )
 _COUNT_SQL = "SELECT COUNT(*) AS total " + _BINDINGS_FROM_SQL + "WHERE {where}"
+_ROLE_COUNTS_SQL = "SELECT b.subject_type, COUNT(*) AS total " + _BINDINGS_FROM_SQL + "WHERE {where} GROUP BY b.subject_type"
 _TERMINAL_CLOSURE_CASE_SQL = (
     "SELECT o.case_no,o.status,o.lifecycle_version,c.line_user_id "
     "FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s"
