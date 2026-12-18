@@ -255,3 +255,54 @@ def test_liff_submission_recovery_in_browser(scenario):
             2 if scenario in {"known-conflict", "not-received", "absent-reopen"} else 1
         )
         browser.close()
+
+
+def test_review_detail_includes_staff_union_no_and_name(monkeypatch):
+    closed = []
+    record = {
+        "id": 3,
+        "staff_id": 2,
+        "status": "pending",
+        "version": 1,
+        "review": {"bank": {"before": {"account_last4": "0001"}, "after": {"account_last4": "0002"}}},
+    }
+    monkeypatch.setattr(
+        route,
+        "staff_profile_change_staging",
+        lambda: SimpleNamespace(get=lambda app_id, include_content=False: record if app_id == 3 else None),
+    )
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params):
+            assert params == (2,)
+
+        def fetchone(self):
+            return {"union_no": " E002 ", "name": " 林美玲 "}
+
+    monkeypatch.setattr(
+        route,
+        "get_connection",
+        lambda: SimpleNamespace(cursor=lambda: _Cursor(), close=lambda: closed.append(True)),
+    )
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[route.require_registry_writer] = lambda: object()
+
+    with TestClient(app) as client:
+        res = client.get("/api/v1/admin/staff-profile-change-requests/3")
+        assert res.status_code == 200
+        data = res.json()["data"]
+        assert data["staff_union_no"] == "E002"
+        assert data["staff_name"] == "林美玲"
+        assert closed == [True]
+
+        monkeypatch.setattr(route, "get_connection", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
+        fallback = client.get("/api/v1/admin/staff-profile-change-requests/3").json()["data"]
+        assert fallback["staff_union_no"] is None
+        assert fallback["staff_name"] is None

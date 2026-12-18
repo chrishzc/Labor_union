@@ -118,6 +118,47 @@ REMINDER_MANAGEMENT_CAPABILITIES: dict[Source, str] = {
 }
 
 
+def _load_staff_identities(staff_ids: set[int]) -> dict[int, tuple[str | None, str | None]]:
+    if not staff_ids:
+        return {}
+    ordered = sorted(staff_ids)
+    placeholders = ",".join("%s" for _ in ordered)
+    try:
+        connection = get_connection()
+    except Exception:
+        return {}
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT id, union_no, name FROM staff WHERE id IN ({placeholders})",
+                tuple(ordered),
+            )
+            rows = cursor.fetchall() or ()
+        result: dict[int, tuple[str | None, str | None]] = {}
+        for row in rows:
+            sid = int(row["id"])
+            union_no = str(row.get("union_no") or "").strip() or None
+            name = str(row.get("name") or "").strip() or None
+            result[sid] = (union_no, name)
+        return result
+    except Exception:
+        return {}
+    finally:
+        connection.close()
+
+
+def _format_staff_person(
+    staff_id: int,
+    identities: dict[int, tuple[str | None, str | None]],
+) -> str:
+    union_no, name = identities.get(staff_id, (None, None))
+    if union_no and name:
+        return f"{union_no} {name}"
+    if name:
+        return f"{name} (#{staff_id})"
+    return f"月嫂 #{staff_id}"
+
+
 def _catalog(principal, *, mobile=False):
     return [
         NotificationSourceView(source=source, label=SOURCES[source][0], group=SOURCES[source][1],
@@ -319,9 +360,12 @@ def _read_source(source, cursor, principal):
                                 next_cursor=cursor + 1 if (cursor + 1) * SIZE < len(rows) else None)
     elif source == Source.STAFF_PROFILE:
         rows, next_cursor = staff_profile_change_staging().pending(cursor, SIZE)
+        staff_ids = {int(row["staff_id"]) for row in rows}
+        identities = _load_staff_identities(staff_ids)
         items = [_item(source, row['id'], '月嫂資料異動待審核', '月嫂已提出資料異動。',
                        '請核對異動前後內容。', reference_id=row['id'],
-                       person=f"月嫂 #{row['staff_id']}", expected_version=row['version'], occurrence=(row['version'],)) for r in rows for row in (r,)]
+                       person=_format_staff_person(int(row['staff_id']), identities),
+                       expected_version=row['version'], occurrence=(row['version'],)) for r in rows for row in (r,)]
         return NotificationPage(items=items, next_cursor=next_cursor if rows else None)
     elif source == Source.IMPORT_FIELDS:
         connection = get_connection()
