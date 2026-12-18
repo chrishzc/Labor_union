@@ -607,7 +607,13 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     status = "目前狀態:已簽約已定案" if contract_completed else "目前狀態:未簽約未定案"
     assert status in first and status in second
     assert "訂單資訊－1" in first and "測試服務地址" in first and "NT$ 5,000" in first
-    assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
+    if contract_completed:
+        assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
+    else:
+        assert "案件專屬匯款帳號" not in first
+        assert "複製帳號" not in first
+        assert '"type": "clipboard"' not in first
+        assert account not in first
     assert "訂單資訊－2" in second and "代購食材" in second and account not in second
     assert "table-images" not in request.payload_json
     if saved_dates and not contract_completed:
@@ -782,3 +788,127 @@ def test_all_payment_reminder_cards_render_bank_account_box_and_clipboard():
     assert "99781699000179" in dep_115_json
     assert "clipboard" in dep_115_json
     assert "📋 複製帳號 (永豐807)" in dep_115_json
+
+
+def test_case_information_hides_bank_account_and_masks_deposit_due_date_before_signing(monkeypatch):
+    """未簽約時預計訂金繳款日顯示「未簽約」並隱藏匯款帳號；已簽約後正常顯示；None 維持相容。"""
+    from subsystems.line import case_information_query
+    from subsystems.line.case_information_query import (
+        CustomerCaseInformation,
+        load_case_information_card,
+    )
+    from subsystems.line.service_start_messages import (
+        case_information_card,
+        customer_case_information_card,
+    )
+    from subsystems.orders.order_information import CandidateInformationSection
+
+    sections_one = (
+        CandidateInformationSection(
+            "服務約定",
+            (("案件編號 (case_no)", "115000214"), ("服務人員姓名", "林月嫂")),
+        ),
+        CandidateInformationSection(
+            "客戶付款約定",
+            (
+                ("訂金金額", "NT$ 12,000"),
+                ("預計訂金繳款日", "2026-12-18"),
+                ("第一期金額", "NT$ 18,000"),
+                ("預計第一期繳款日", "2027-01-01"),
+            ),
+        ),
+    )
+    sections_two = (
+        CandidateInformationSection("飲食偏好", (("代購食材", "不限"),)),
+    )
+    bank_info = {
+        "bank_name": "永豐銀行",
+        "bank_code": "807",
+        "virtual_account": "99781699115214",
+        "account_note": "案件專屬虛擬帳號",
+    }
+
+    # 1. load_case_information_card 在 contract_completed=False 時不查銀行帳號、不顯示帳號且訂金繳款日顯示「未簽約」
+    bank_calls = []
+    monkeypatch.setattr(
+        case_information_query,
+        "resolve_case_bank_account_info",
+        lambda _cursor, case_no: bank_calls.append(case_no) or bank_info,
+    )
+    unsigned_uow = SimpleNamespace(
+        _connection=SimpleNamespace(cursor=lambda: nullcontext(object())),
+        order_information=SimpleNamespace(
+            load_customer_case_information=lambda _case_no: CustomerCaseInformation(
+                "林月嫂", "王小姐", sections_one, sections_two
+            )
+        ),
+        deposit_notifications=SimpleNamespace(contract_completed=lambda _case_no: False),
+    )
+    unsigned_card = load_case_information_card(unsigned_uow, "115000214")
+    unsigned_json = json.dumps(unsigned_card, ensure_ascii=False)
+    assert bank_calls == []
+    assert "案件專屬匯款帳號" not in unsigned_json
+    assert "複製帳號" not in unsigned_json
+    assert "99781699115214" not in unsigned_json
+    assert '"text": "預計訂金繳款日"' in unsigned_json
+    assert '"text": "未簽約"' in unsigned_json
+    assert "2026-12-18" not in unsigned_json
+
+    # 2. 即使直接呼叫 customer_case_information_card 誤傳 bank_account_info，contract_completed=False 仍強制隱藏
+    forced_unsigned = customer_case_information_card(
+        "115000214",
+        "林月嫂",
+        sections_one,
+        sections_two,
+        client_name="王小姐",
+        bank_account_info=bank_info,
+        contract_completed=False,
+    )
+    forced_unsigned_json = json.dumps(forced_unsigned, ensure_ascii=False)
+    assert "案件專屬匯款帳號" not in forced_unsigned_json
+    assert "複製帳號" not in forced_unsigned_json
+    assert "99781699115214" not in forced_unsigned_json
+    assert '"text": "未簽約"' in forced_unsigned_json
+    assert "2026-12-18" not in forced_unsigned_json
+
+    # 3. contract_completed=True 時顯示實際預計訂金繳款日、匯款帳號與複製按鈕
+    signed_uow = SimpleNamespace(
+        _connection=SimpleNamespace(cursor=lambda: nullcontext(object())),
+        order_information=unsigned_uow.order_information,
+        deposit_notifications=SimpleNamespace(contract_completed=lambda _case_no: True),
+    )
+    signed_card = load_case_information_card(signed_uow, "115000214")
+    signed_json = json.dumps(signed_card, ensure_ascii=False)
+    assert bank_calls == ["115000214"]
+    assert '"text": "2026-12-18"' in signed_json
+    assert "案件專屬匯款帳號" in signed_json
+    assert "99781699115214" in signed_json
+    assert "📋 複製帳號 (永豐807)" in signed_json
+
+    # 4. contract_completed=None 維持既有相容行為（仍顯示原繳款日與匯款帳號）
+    compat_single = case_information_card(
+        "115000214",
+        "林月嫂",
+        sections_one,
+        bank_account_info=bank_info,
+        contract_completed=None,
+    )
+    compat_single_json = json.dumps(compat_single, ensure_ascii=False)
+    assert '"text": "2026-12-18"' in compat_single_json
+    assert "案件專屬匯款帳號" in compat_single_json
+    assert "99781699115214" in compat_single_json
+
+    compat_dual = customer_case_information_card(
+        "115000214",
+        "林月嫂",
+        sections_one,
+        sections_two,
+        client_name="王小姐",
+        bank_account_info=bank_info,
+        contract_completed=None,
+    )
+    compat_dual_json = json.dumps(compat_dual, ensure_ascii=False)
+    assert '"text": "2026-12-18"' in compat_dual_json
+    assert "案件專屬匯款帳號" in compat_dual_json
+    assert "99781699115214" in compat_dual_json
+

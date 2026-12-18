@@ -23,8 +23,16 @@ def load_case_information_card(unit_of_work: Any, case_no: str) -> dict[str, Any
     view = unit_of_work.order_information.load_customer_case_information(case_no)
     if view is None:
         return None
-    with unit_of_work._connection.cursor() as cursor:
-        bank_account = resolve_case_bank_account_info(cursor, case_no)
+    deposit_notifications = getattr(unit_of_work, "deposit_notifications", None)
+    is_signed = (
+        bool(deposit_notifications.contract_completed(case_no))
+        if deposit_notifications is not None
+        else False
+    )
+    bank_account = None
+    if is_signed:
+        with unit_of_work._connection.cursor() as cursor:
+            bank_account = resolve_case_bank_account_info(cursor, case_no)
     return customer_case_information_card(
         case_no,
         view.staff_name,
@@ -32,5 +40,5 @@ def load_case_information_card(unit_of_work: Any, case_no: str) -> dict[str, Any
         view.information_two,
         client_name=view.client_name,
         bank_account_info=bank_account,
-        contract_completed=unit_of_work.deposit_notifications.contract_completed(case_no),
+        contract_completed=is_signed,
     )
