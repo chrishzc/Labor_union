@@ -700,7 +700,7 @@ def case_information_card(
     }
 
     bank_box_added = False
-    bank_box = _build_bank_account_box(bank_account_info)
+    bank_box = None if contract_completed is False else _build_bank_account_box(bank_account_info)
 
     if not sections:
         body_contents.append({
@@ -746,6 +746,13 @@ def case_information_card(
                 else:
                     label, val = str(r), ''
 
+                if (
+                    contract_completed is False
+                    and sec_title == '客戶付款約定'
+                    and str(label) == '預計訂金繳款日'
+                ):
+                    val = '未簽約'
+
                 if idx > 0:
                     rows_box_contents.append({'type': 'separator', 'margin': 'xs', 'color': '#F1F5F9'})
 
@@ -761,8 +768,8 @@ def case_information_card(
                     'spacing': 'sm',
                     'margin': 'xs',
                     'contents': [
-                        {'type': 'text', 'text': str(label), 'size': 'xs', 'color': '#64748B', 'flex': 4, 'wrap': True},
-                        {'type': 'text', 'text': str(val), 'size': val_size, 'weight': 'bold', 'color': val_color, 'align': 'end', 'wrap': True, 'flex': 6},
+                        {'type': 'text', 'text': str(label), 'size': 'xs', 'color': '#64748B', 'flex': 5, 'wrap': True},
+                        {'type': 'text', 'text': str(val), 'size': val_size, 'weight': 'bold', 'color': val_color, 'align': 'end', 'wrap': True, 'flex': 5},
                     ],
                 })
 
@@ -846,16 +853,22 @@ def customer_case_information_card(
     *,
     client_name: str | None,
     bank_account_info: Any,
-    contract_completed: bool,
+    contract_completed: bool | None = None,
 ) -> dict[str, Any]:
     """Present current customer data as two cards without image URLs."""
+    effective_bank_account = None if contract_completed is False else bank_account_info
+    alt_text = (
+        f'案件 {case_no} 的訂單資訊'
+        if contract_completed is False
+        else f'案件 {case_no} 的訂單資訊與匯款帳號'
+    )
     return {
         'type': 'flex',
-        'altText': f'案件 {case_no} 的訂單資訊與匯款帳號',
+        'altText': alt_text,
         'contents': {'type': 'carousel', 'contents': [
             case_information_card(
                 case_no, staff_name, information_one,
-                client_name=client_name, bank_account_info=bank_account_info,
+                client_name=client_name, bank_account_info=effective_bank_account,
                 title='訂單資訊－1｜服務條件與費用', contract_completed=contract_completed,
             )['contents'],
             case_information_card(

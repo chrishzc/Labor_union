@@ -142,6 +142,8 @@ class CandidateContactEventState:
             "info_2_sent",
             "info_3_sent",
             "willingness_changed",
+            "candidate_selected",
+            "candidate_withdrawn",
         }:
             raise ValueError("event_type_invalid")
         if self.event_type == "candidates_added":
