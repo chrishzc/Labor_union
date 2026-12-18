@@ -13,6 +13,7 @@ import {
   PairProvisionalRegistrationResultViewSchema,
   UnboundPairingCandidatesViewSchema,
 } from '../../api/line_identity/line_identity_schemas';
+import { StaffLiffPreviewContextSchema } from '../../api/line_staff_liff_preview/staff_liff_preview_schemas';
 
 function response(
   method: 'get' | 'post',
@@ -125,5 +126,11 @@ export const lineIdentityContractBindings = [
     '/api/v1/line/identity/reviews/{request_id}/{decision}/apply',
     'LineIdentityReviewViewSchema',
     LineIdentityReviewViewSchema,
+  ),
+  response(
+    'get',
+    '/api/v1/line/admin/staff-liff-preview/{staff_id}/context',
+    'StaffLiffPreviewContextSchema',
+    StaffLiffPreviewContextSchema,
   ),
 ] as const;

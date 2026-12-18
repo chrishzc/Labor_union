@@ -1620,7 +1620,10 @@ const StaffRosterPage: React.FC = () => {
       >
         {selectedStaff && (
           <div className="staff-drawer-content">
-            <button type="button" className="staff-next-btn" disabled={interactionLocked} onClick={() => requestLeave(() => { window.location.hash = `reports?staff_id=${selectedStaff.id}`; })}>查看表現分析</button>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button type="button" className="staff-next-btn" disabled={interactionLocked} onClick={() => requestLeave(() => { window.location.hash = `reports?staff_id=${selectedStaff.id}`; })}>查看表現分析</button>
+              <button type="button" className="staff-next-btn" disabled={interactionLocked} onClick={() => requestLeave(() => { window.location.hash = `line-management?tab=staff_liff_preview&staff_id=${selectedStaff.id}`; })}>月嫂 LIFF 預覽</button>
+            </div>
             {/* 完整資格主檔：個資、履歷、銀行與接案條件 */}
               <section className="staff-drawer-section" data-surface-id="staff.qualification-master" aria-label="完整資格主檔">
                 <h2 className="staff-management-title">📋 完整資格主檔</h2>

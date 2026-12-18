@@ -331,6 +331,21 @@ class MySqlCustomerServiceRepository:
             cursor.execute(_STAFF_SUBJECT_SQL, (line_user_id,))
             return cursor.fetchone()
 
+    def staff_preview_context(self, staff_id: int) -> dict[str, Any] | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(_STAFF_PREVIEW_CONTEXT_SQL, (staff_id,))
+            row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "staff_id": int(row["staff_id"]),
+            "union_no": row.get("union_no"),
+            "staff_name": str(row.get("staff_name") or ""),
+            "status": row.get("status"),
+            "has_line_user_id": bool(row.get("has_line_user_id")),
+            "binding_resolved": bool(row.get("binding_resolved")),
+        }
+
     def staff_orders(self, staff_id: int, keyword: str, closure_filter: str = "all") -> list[dict[str, Any]]:
         pattern = f"%{keyword}%"
         if closure_filter == "all":
@@ -495,6 +510,14 @@ _STAFF_SUBJECT_SQL = (
     "WHERE b.line_user_id=%s AND b.subject_type='staff' AND b.binding_status='bound' "
     "LIMIT 1"
 )
+_STAFF_PREVIEW_CONTEXT_SQL = (
+    "SELECT s.id AS staff_id,s.union_no,s.name AS staff_name,s.status,"
+    "(s.line_user_id IS NOT NULL AND TRIM(s.line_user_id)<>'') AS has_line_user_id,"
+    "EXISTS (SELECT 1 FROM line_identity_role_bindings b "
+    "WHERE b.subject_type='staff' AND b.binding_status='bound' "
+    "AND CAST(b.subject_reference AS UNSIGNED)=s.id) AS binding_resolved "
+    "FROM staff s WHERE s.id=%s LIMIT 1"
+)
 _OPEN_ORDER_STATUSES_SQL = "('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中')"
 _CLOSED_ORDER_STATUSES_SQL = "('訂單完成','訂單取消','成立後未服務','歷史訂單－未服務','歷史訂單－服務完成','歷史訂單－帳務完成')"
 
@@ -513,12 +536,14 @@ _STAFF_ORDER_SQL = (
     "WHERE a.case_no=p.case_no AND (a.status IS NULL OR a.status<>'cancelled')) "
     "AND " + CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE + ") "
     "SELECT o.case_no,c.name client_name,c.phone client_phone,c.city,c.address,"
-    "o.status order_status,o.start_date,o.end_date,o.service_days,o.service_hours_per_day,"
+    "o.status order_status,o.start_date,o.end_date,o.actual_start_date,o.actual_end_date,"
+    "o.service_days,o.service_hours_per_day,"
     "c.due_month,c.service_start_date,c.service_time,c.residence_type,c.delivery_type,c.service_type,"
     + BIRTH_COUNT_SQL + " AS multi_birth_count,c.notes "
     "FROM visible_cases v JOIN orders o ON o.case_no=v.case_no JOIN clients c ON c.id=o.client_id"
     + BIRTH_COUNT_JOINS
-    + "WHERE (o.case_no LIKE %s OR c.name LIKE %s){status_clause} ORDER BY o.start_date DESC,o.case_no DESC LIMIT 20"
+    + "WHERE (o.case_no LIKE %s OR c.name LIKE %s){status_clause} "
+    "ORDER BY COALESCE(o.actual_start_date,o.start_date) DESC,o.case_no DESC LIMIT 20"
 )
 
 

@@ -88,6 +88,7 @@ from api.routes import (
     line_faq_layout,
     line_identity,
     line_service_help,
+    line_staff_liff_preview,
     line_staff_self_service,
     service_start,
     line_mobile_admin,
@@ -324,6 +325,7 @@ app.include_router(line_order_groups.router)
 app.include_router(line_payment_overdue_reminders.router)
 app.include_router(knowledge_retrieval.router)
 app.include_router(line_staff_self_service.router)
+app.include_router(line_staff_liff_preview.router)
 app.include_router(service_start.router)
 app.include_router(staff_leave_intake.router)
 app.include_router(staff_leave_management.router)

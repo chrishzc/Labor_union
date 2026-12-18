@@ -30,6 +30,7 @@
     .order-meta { font-size: 16px; font-weight: 600; color: #54443b; line-height: 1.45; }
     .order-hint { display: inline-block; align-self: flex-start; margin-top: 2px; padding: 4px 12px; border-radius: 999px; background: #fcebdd; color: #8c320e; font-size: 15px; font-weight: 800; }
     .order-details { margin-top: 14px; border-top: 1.5px solid #f2e6dc; padding-top: 10px; }
+    .admin-preview-banner { margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; border: 2px solid #d97706; background: #fffbeb; color: #92400e; font-size: 14px; font-weight: 800; line-height: 1.5; }
     .grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
     .item { border-bottom: 1px solid #f2ede9; padding: 10px 0; font-size: 17px; }
     .item b { display: block; color: #54443b; font-size: 15px; margin-bottom: 4px; font-weight: 700; }
@@ -58,6 +59,23 @@ let lineIdToken = "";
 let flowId = "";
 let identityReady = false;
 let currentClosureFilter = "open";
+const _previewParams = new URLSearchParams(location.search);
+const _previewStaffRaw = _previewParams.get("staff_id") || "";
+const isAdminPreview = _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw);
+const adminPreviewStaffId = isAdminPreview ? Number(_previewStaffRaw) : 0;
+let adminPreviewToken = "";
+let adminPreviewInitialized = false;
+
+function ensureAdminPreviewBanner() {
+  if (!isAdminPreview || document.getElementById("adminPreviewBanner")) return;
+  const banner = document.createElement("div");
+  banner.id = "adminPreviewBanner";
+  banner.className = "admin-preview-banner";
+  banner.setAttribute("role", "status");
+  banner.textContent = `管理員唯讀預覽模式（月嫂 #${adminPreviewStaffId}）— 僅供除錯檢視，已停用所有送出與修改動作`;
+  const main = document.querySelector("main") || document.body;
+  main.prepend(banner);
+}
 
 function loadLiffSdk() {
   if (typeof liff !== "undefined") return Promise.resolve(liff);
@@ -87,6 +105,7 @@ function responseErrorCode(data) {
 }
 
 function reauthenticateLine() {
+  if (isAdminPreview) return;
   try { liff.logout(); } catch (_) {}
   const redirect = new URL("/line-identity", location.origin);
   redirect.searchParams.set("target", "staff_order_search");
@@ -123,20 +142,30 @@ function appendOrderField(root, label, value) {
 }
 
 function formatOrderDateSummary(item) {
-  if (item.start_date && item.end_date) return `${item.start_date} 至 ${item.end_date}`;
-  if (item.start_date) return `${item.start_date} 起`;
+  const effectiveStart = item.actual_start_date || item.start_date;
+  const effectiveEnd = item.actual_end_date || item.end_date;
+  if (effectiveStart && effectiveEnd) return `${effectiveStart} 至 ${effectiveEnd}`;
+  if (effectiveStart) return `${effectiveStart} 起`;
   if (item.service_start_date) return `預計 ${item.service_start_date}`;
   return "尚未排定日期";
 }
 
 function buildOrderDetailsGrid(item) {
+  const effectiveStart = item.actual_start_date || item.start_date;
+  const effectiveEnd = item.actual_end_date || item.end_date;
+  const hasActualDiff = Boolean(
+    (item.actual_start_date || item.actual_end_date) &&
+    (item.start_date || item.end_date) &&
+    (effectiveStart !== item.start_date || effectiveEnd !== item.end_date)
+  );
   const rows = [
     ["案件編號", item.case_no],
     ["客戶姓名", item.client_name],
     ["客戶電話", item.client_phone],
     ["服務地址", `${valueText(item.city)} ${valueText(item.address)}`],
     ["案件狀態", item.order_status],
-    ["服務期間", `${valueText(item.start_date)} 至 ${valueText(item.end_date)}`],
+    ["服務期間", `${valueText(effectiveStart)} 至 ${valueText(effectiveEnd)}`],
+    ...(hasActualDiff ? [["原預定期間", `${valueText(item.start_date)} 至 ${valueText(item.end_date)}`]] : []),
     ["服務天數", item.service_days],
     ["每日時數", item.service_hours_per_day],
     ["預產期/預計月份", item.due_month],
@@ -211,6 +240,31 @@ function renderResults(items) {
 async function init() {
   const searchButton = document.getElementById("searchBtn");
   searchButton.disabled = true;
+  if (isAdminPreview) {
+    ensureAdminPreviewBanner();
+    document.getElementById("reauthenticate").hidden = true;
+    searchButton.textContent = "等待預覽授權...";
+    showStatus("正在連線管理員唯讀預覽授權...");
+    window.addEventListener("message", async (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || data.type !== "union:staff-liff-preview-auth" || typeof data.token !== "string" || !data.token.trim()) return;
+      const nextToken = data.token.trim();
+      if (adminPreviewInitialized && adminPreviewToken === nextToken) return;
+      adminPreviewToken = nextToken;
+      adminPreviewInitialized = true;
+      identityReady = true;
+      searchButton.disabled = false;
+      searchButton.textContent = "篩選訂單";
+      document.getElementById("tabOpen").disabled = false;
+      document.getElementById("tabClosed").disabled = false;
+      await loadOrders(document.getElementById("keyword").value.trim());
+    });
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({type: "union:staff-liff-preview-ready", staff_id: adminPreviewStaffId}, window.location.origin);
+    }
+    return;
+  }
   searchButton.textContent = "正在確認 LINE 身分...";
   const params = new URLSearchParams(location.search);
   flowId = params.get("flow_id") || "";
@@ -257,20 +311,25 @@ async function loadOrders(keyword = "") {
   }
   showStatus("查詢中...");
   try {
-    const response = await fetch("/api/v1/line/staff-self-service/orders", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({
-        keyword,
-        closure_filter: currentClosureFilter,
-        flow_id: flowId,
-        line_id_token: lineIdToken,
-      })
-    });
+    const response = isAdminPreview
+      ? await fetch(`/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/orders?keyword=${encodeURIComponent(keyword)}&closure_filter=${encodeURIComponent(currentClosureFilter)}`, {
+          method: "GET",
+          headers: {"Authorization": `Bearer ${adminPreviewToken}`},
+        })
+      : await fetch("/api/v1/line/staff-self-service/orders", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            keyword,
+            closure_filter: currentClosureFilter,
+            flow_id: flowId,
+            line_id_token: lineIdToken,
+          })
+        });
     const data = await response.json();
     if (!response.ok || !data.success) {
       showStatus(data.message || data.detail?.message || data.detail?.error?.message || "無法查詢訂單。請稍後再按「篩選訂單」。", true);
-      document.getElementById("reauthenticate").hidden = !responseErrorCode(data).startsWith("liff_");
+      document.getElementById("reauthenticate").hidden = isAdminPreview || !responseErrorCode(data).startsWith("liff_");
       document.getElementById("results").replaceChildren();
       return;
     }

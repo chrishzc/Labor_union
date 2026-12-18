@@ -64,6 +64,8 @@ class StaffOrderView(BaseModel):
     order_status: str | None = None
     start_date: date | None = None
     end_date: date | None = None
+    actual_start_date: date | None = None
+    actual_end_date: date | None = None
     service_days: int | None = None
     service_hours_per_day: float | None = Field(default=None, gt=0, le=24, multiple_of=0.5)
     due_month: str | None = None
@@ -80,6 +82,16 @@ class StaffOrderPageView(BaseModel):
     staff_id: int
     staff_name: str
     items: list[StaffOrderView]
+
+
+class StaffLiffPreviewContextView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    staff_id: int = Field(gt=0)
+    union_no: str | None = None
+    staff_name: str
+    status: str | None = None
+    has_line_user_id: bool
+    binding_resolved: bool
 
 
 class StaffScheduleDayView(BaseModel):

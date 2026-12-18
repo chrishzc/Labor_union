@@ -35,6 +35,7 @@ Description: 提供已驗證月嫂依目標付款月份查詢本人逐案薪資�
     dd { margin: 0; text-align: right; font-weight: 800; color: #241c18; }
     .transactions { margin: 16px 0 0; padding: 14px 18px; border-left: 4px solid #973b17; background: #fbf9f6; border-radius: 0 10px 10px 0; font-size: 15px; }
     .transactions li { margin-top: 8px; }
+    .admin-preview-banner { margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; border: 2px solid #d97706; background: #fffbeb; color: #92400e; font-size: 14px; font-weight: 800; line-height: 1.5; }
     @media (max-width: 560px) { .controls { grid-template-columns: 1fr; } .summary { display: block; } .amount { margin-top: 10px; font-size: 32px; } }
   </style>
 </head>
@@ -61,6 +62,23 @@ Description: 提供已驗證月嫂依目標付款月份查詢本人逐案薪資�
 let lineIdToken = "";
 let flowId = "";
 let identityReady = false;
+const _previewParams = new URLSearchParams(location.search);
+const _previewStaffRaw = _previewParams.get("staff_id") || "";
+const isAdminPreview = _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw);
+const adminPreviewStaffId = isAdminPreview ? Number(_previewStaffRaw) : 0;
+let adminPreviewToken = "";
+let adminPreviewInitialized = false;
+
+function ensureAdminPreviewBanner() {
+  if (!isAdminPreview || document.getElementById("adminPreviewBanner")) return;
+  const banner = document.createElement("div");
+  banner.id = "adminPreviewBanner";
+  banner.className = "admin-preview-banner";
+  banner.setAttribute("role", "status");
+  banner.textContent = `管理員唯讀預覽模式（月嫂 #${adminPreviewStaffId}）— 僅供除錯檢視，已停用所有送出與修改動作`;
+  const main = document.querySelector("main") || document.body;
+  main.prepend(banner);
+}
 
 function loadLiffSdk() {
   if (typeof liff !== "undefined") return Promise.resolve(liff);
@@ -97,10 +115,11 @@ function responseErrorCode(data) {
 }
 
 function showReauthenticationFor(data) {
-  document.getElementById("reauthenticate").hidden = !responseErrorCode(data).startsWith("liff_");
+  document.getElementById("reauthenticate").hidden = isAdminPreview || !responseErrorCode(data).startsWith("liff_");
 }
 
 function reauthenticateLine() {
+  if (isAdminPreview) return;
   try { liff.logout(); } catch (_) {}
   const redirect = new URL("/line-identity", location.origin);
   redirect.searchParams.set("target", "staff_payout");
@@ -221,9 +240,13 @@ async function loadPayouts() {
   document.getElementById("results").replaceChildren();
   showStatus("薪資明細載入中...");
   try {
-    const response = await fetch(`/api/v1/line/staff-self-service/payouts?year=${year}&month=${month}`, {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(identityPayload()),
-    });
+    const response = isAdminPreview
+      ? await fetch(`/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/payouts?year=${year}&month=${month}`, {
+          method: "GET", headers: {"Authorization": `Bearer ${adminPreviewToken}`},
+        })
+      : await fetch(`/api/v1/line/staff-self-service/payouts?year=${year}&month=${month}`, {
+          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(identityPayload()),
+        });
     const result = await responseData(response);
     if (!response.ok || result.success === false || !result.data) {
       showStatus(responseMessage(result, "無法讀取薪資明細。請稍後再按「查詢薪資明細」。"), true);
@@ -241,6 +264,28 @@ async function loadPayouts() {
 async function init() {
   const month = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Taipei",year:"numeric",month:"2-digit"}).format(new Date());
   document.getElementById("monthInput").value = month;
+  if (isAdminPreview) {
+    ensureAdminPreviewBanner();
+    document.getElementById("reauthenticate").hidden = true;
+    document.getElementById("loadPayouts").disabled = true;
+    showStatus("正在連線管理員唯讀預覽授權...");
+    window.addEventListener("message", async (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || data.type !== "union:staff-liff-preview-auth" || typeof data.token !== "string" || !data.token.trim()) return;
+      const nextToken = data.token.trim();
+      if (adminPreviewInitialized && adminPreviewToken === nextToken) return;
+      adminPreviewToken = nextToken;
+      adminPreviewInitialized = true;
+      identityReady = true;
+      document.getElementById("loadPayouts").disabled = false;
+      await loadPayouts();
+    });
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({type: "union:staff-liff-preview-ready", staff_id: adminPreviewStaffId}, window.location.origin);
+    }
+    return;
+  }
   flowId = new URLSearchParams(location.search).get("flow_id") || "";
   try {
     const [result, sdk] = await Promise.all([
