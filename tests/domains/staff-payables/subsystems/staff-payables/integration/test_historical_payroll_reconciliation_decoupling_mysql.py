@@ -1996,11 +1996,18 @@ def test_star_case5_ap_export_guardrails_for_payment_month_and_missing_account_m
     synchronize_historical_payroll(mysql_connection, september_case, dry_run=False)
     mysql_connection.commit()
 
+    from domains.staff_payables.reconciliation import StaffPayableStatus
+    from subsystems.staff_payables.accounts_payable_export import aggregate_accounts_payable_rows
+
     export_source = MySqlStaffPayableExportSource(mysql_connection)
     export_candidates = export_source.load(date(2026, 8, 31))
     exported_cases = {row.case_no for row in export_candidates}
     assert september_case not in exported_cases
-    assert no_acct_case not in exported_cases
+    no_acct_fact = next(row for row in export_candidates if row.case_no == no_acct_case)
+    assert no_acct_fact.status is StaffPayableStatus.ANOMALY
+    assert no_acct_case not in {
+        case for row in aggregate_accounts_payable_rows(export_candidates, ()) for case in row.case_numbers
+    }
 
     payable, = export_source.load_case(september_case, date(2026, 8, 31))
     assert payable.amount_due is not None and payable.amount_due.amount == 48000
