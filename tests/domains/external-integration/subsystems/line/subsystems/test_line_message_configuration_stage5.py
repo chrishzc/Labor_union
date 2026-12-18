@@ -14,10 +14,9 @@ import pytest
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.configuration import LineConfigurationKind, LineConfigurationSnapshot
-from domains.line.identities import LineConfigurationRevision, LineUserId
+from domains.line.identities import LineConfigurationRevision
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.line.configuration_application import LineConfigurationApplication
-from subsystems.line.follow_schedule_application import enqueue_follow_schedule
 from subsystems.line.message_configuration import (
     LineMessageConfigurationError,
     follow_schedule_steps,
@@ -118,34 +117,6 @@ def test_template_render_requires_declared_required_variables() -> None:
 
     welcome = render_message_template(templates, "customer_onboarding_welcome", {"url": "https://example.test/register"})
     assert "本帳號採自助服務，一般留言不會有專員回覆" in json.loads(welcome.payload_json)["text"]
-
-
-def test_retired_follow_schedule_enqueues_no_delivery_tasks() -> None:
-    configurations = ConfigurationRepository(
-        {
-            LineConfigurationKind.MESSAGE_TEMPLATES: _snapshot(
-                LineConfigurationKind.MESSAGE_TEMPLATES,
-                "message_templates",
-            ),
-            LineConfigurationKind.MESSAGE_SCHEDULES: _snapshot(
-                LineConfigurationKind.MESSAGE_SCHEDULES,
-                "message_schedules",
-            ),
-        }
-    )
-    deliveries = RecordingRepository()
-    uow = FakeUow(configurations=configurations, delivery_tasks=deliveries)
-    inbox = SimpleNamespace(
-        event=SimpleNamespace(
-            event_id=SimpleNamespace(value="event-follow-1"),
-            occurred_at=FOLLOWED_AT,
-        )
-    )
-
-    count = enqueue_follow_schedule(inbox, uow, LineUserId("U-stage5"))
-
-    assert count == 0
-    assert deliveries.items == []
 
 
 def test_configuration_apply_requires_capability_and_commits_revision() -> None:
