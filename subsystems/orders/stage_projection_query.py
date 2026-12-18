@@ -5,17 +5,17 @@ Description: 依生命週期範圍讀取跨 owner 根事實，產生 Orders 七�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal
 import hashlib
 import json
-from typing import Literal, Mapping, Protocol
+from typing import Callable, Literal, Mapping, Protocol
 
 from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
 from domains.orders.terms import ServiceTimeTerms
 from domains.scheduling.current_projection import AssignmentLifecycleStatus, project_service_period_status
-from shared_kernel.clock import BusinessClock, SystemBusinessClock
+from shared_kernel.clock import BusinessClock, SystemBusinessClock, TAIPEI_TIME_ZONE
 from shared_kernel.validation import require_canonical_text, require_positive_integer
 
 
@@ -176,9 +176,11 @@ class OrderOperationalTimelinePage:
 
 
 class OrderStageProjectionQueryService:
-    def __init__(self, repository: OrderStageProjectionRepository, clock: BusinessClock | None = None) -> None:
+    def __init__(self, repository: OrderStageProjectionRepository, clock: BusinessClock | None = None, *,
+                 read_staff_due: Callable[[tuple[str, ...], date], Mapping[str, str]] | None = None) -> None:
         self._repository = repository
         self._clock = clock or SystemBusinessClock()
+        self._read_staff_due = read_staff_due
 
     def query(self, request: StageProjectionQuery) -> OrderOperationalTimelinePage:
         rows = self._repository.fetch_page(
@@ -195,7 +197,20 @@ class OrderStageProjectionQueryService:
         if not isinstance(rows, tuple) or len(rows) > request.page_size + 1:
             raise OrderStageProjectionContractError("repository page is not bounded")
         evaluated_at = self._clock.now()
-        items = tuple(_timeline(row, evaluated_at) for row in rows[: request.page_size])
+        visible = rows[:request.page_size]
+        due: Mapping[str, str] = {}
+        if self._read_staff_due is not None:
+            cases = tuple(
+                dict.fromkeys(
+                    row["case_no"] for row in visible
+                    if isinstance(row, Mapping) and set(row) == _ROW_FIELDS
+                    and isinstance(row["case_no"], str)
+                    and _nonnegative_int(row, "staff_open_count") > 0
+                )
+            )
+            if cases:
+                due = self._read_staff_due(cases, evaluated_at.astimezone(TAIPEI_TIME_ZONE).date())
+        items = tuple(_timeline(row, evaluated_at, due) for row in visible)
         identities = tuple(item.case_no for item in items)
         identity_keys = tuple(identity.casefold() for identity in identities)
         if identity_keys != tuple(sorted(identity_keys)) or len(identity_keys) != len(set(identity_keys)):
@@ -215,14 +230,14 @@ _STAGE_CODES = (
 )
 
 
-def _timeline(row: object, evaluated_at: datetime) -> OrderOperationalTimeline:
+def _timeline(row: object, evaluated_at: datetime, staff_due: Mapping[str, str] | None = None) -> OrderOperationalTimeline:
     if not isinstance(row, Mapping) or set(row) != _ROW_FIELDS:
         raise OrderStageProjectionContractError("repository row fields are not canonical")
     case_no = _text(row, "case_no", 50)
     lifecycle_status = _lifecycle_status(row)
     replacement_resume_step = _replacement_resume_step(row)
     order_version = _nonnegative_int(row, "order_version")
-    stages = _stages(row, case_no, evaluated_at)
+    stages = _stages(row, case_no, evaluated_at, (staff_due or {}).get(case_no))
     steps = _steps(row, case_no, stages)
     current_step_ordinal = (
         None
@@ -260,14 +275,14 @@ def _timeline(row: object, evaluated_at: datetime) -> OrderOperationalTimeline:
     )
 
 
-def _stages(row: Mapping[str, object], case_no: str, evaluated_at: datetime) -> tuple[StageProjection, ...]:
+def _stages(row: Mapping[str, object], case_no: str, evaluated_at: datetime, staff_due: str | None = None) -> tuple[StageProjection, ...]:
     intake = _intake_stage(row, case_no)
     matching = _matching_stage(row, case_no)
     review = _client_review_stage(row, case_no)
     contract = _contract_stage(row, case_no)
     dates = _date_stage(row, case_no)
     service = _service_stage(row, case_no, evaluated_at)
-    settlement = _settlement_stage(row, case_no)
+    settlement = _settlement_stage(row, case_no, staff_due)
     return intake, matching, review, contract, dates, service, settlement
 
 
@@ -489,7 +504,13 @@ _COMPLETED_COMPLETION_STATUSES = frozenset(
 )
 
 
-def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjection:
+_SETTLEMENT_BLOCKER_MESSAGES: Mapping[str, str] = {
+    "client_settlement": "本案有客戶款項尚未結清",
+    "staff_payout": "本案有月嫂款項尚未結清，請核對應付明細",
+}
+
+
+def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: str | None = None) -> StageProjection:
     lifecycle_status = _lifecycle_status(row)
     established_unserved = lifecycle_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED
     completion_identity = None if established_unserved else row["service_completion_identity"]
@@ -511,6 +532,8 @@ def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjectio
     )
     client = _obligation_part("client_settlement", "Client Finance", row, "client_obligation_count", "client_open_count", "finance_version", "client_updated_at", empty_is_settled=established_unserved)
     staff = _obligation_part("staff_payout", "Staff Payables", row, "staff_obligation_count", "staff_open_count", "staff_payables_version", "staff_updated_at", empty_is_settled=established_unserved)
+    if staff.status == "blocked" and staff_due == "not_due":
+        staff = replace(staff, status="in_progress")
     parts = (service, client, staff)
     statuses = {part.status for part in parts}
     if statuses == {"completed"}:
@@ -525,9 +548,9 @@ def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjectio
         _notice(
             f"{part.code}_not_complete",
             (
-                "本案有客戶款項尚未結清"
-                if part.code == "client_settlement"
-                else f"{part.source.owner} 子投影尚未完成。"
+                "本案有月嫂款項已逾期尚未結清"
+                if part.code == "staff_payout" and staff_due == "overdue"
+                else _SETTLEMENT_BLOCKER_MESSAGES.get(part.code, f"{part.source.owner} 子投影尚未完成。")
             ),
         )
         for part in parts

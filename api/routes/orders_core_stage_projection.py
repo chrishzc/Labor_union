@@ -16,7 +16,7 @@ from api.dependencies.historical_order_adoption_evidence import (
 )
 from api.dependencies.orders_stage_projection import (
     OrdersStageProjectionApplication,
-    get_orders_stage_projection_application,
+    get_desktop_orders_stage_projection_application,
 )
 from api.error_contracts import internal_query_error, typed_http_error
 from api.schemas.base import BaseResponse
@@ -76,7 +76,7 @@ def get_order_core_stage_timelines(
     workbench_scope: Annotated[WorkbenchScope | None, Query()] = None,
     if_none_match: str | None = Header(None, alias="If-None-Match"),
     principal: AdminPrincipal = Depends(require_system_admin),
-    application: OrdersStageProjectionApplication = Depends(get_orders_stage_projection_application),
+    application: OrdersStageProjectionApplication = Depends(get_desktop_orders_stage_projection_application),
 ):
     del principal
     try:

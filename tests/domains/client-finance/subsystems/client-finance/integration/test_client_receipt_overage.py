@@ -1,3 +1,6 @@
+from datetime import date
+
+
 from domains.client_finance.reconciliation import (
     ClientObligation,
     IncomingBankFact,
@@ -221,3 +224,78 @@ def test_overage_preview_and_apply_create_pending_refund_without_an_account() ->
     repository.append_ledger_entries.assert_called_once_with(candidate)
     repository.append_allocations.assert_called_once_with(candidate)
     unit.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("status,service_end,expected", [
+    ("訂單完成", date(2026, 12, 4), date(2027, 1, 15)),
+    ("訂單完成", None, None),
+    ("訂單取消", date(2026, 12, 4), None),
+    ("服務中", date(2026, 12, 4), None),
+])
+def test_new_receipt_overage_establishes_same_due_in_event_and_obligation(
+    monkeypatch, status, service_end, expected,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from infrastructure.mysql import client_receipt_reconciliation_repository as receipts
+
+    class Cursor:
+        lastrowid = 17
+
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sql, parameters):
+            self.calls.append((sql, parameters))
+
+        def fetchone(self):
+            sql, parameters = self.calls[-1]
+            assert "effective_end_date FROM orders" in sql and "MAX(due_work.work_date)" in sql
+            assert parameters == ("SYN-OVERAGE-CASE",)
+            eligible = ("訂單完成", "歷史訂單－服務完成", "歷史訂單－帳務完成")
+            assert all(s in sql for s in eligible)
+            return {"effective_end_date": service_end} if status in eligible else None
+
+    cursor = Cursor()
+    monkeypatch.setattr(receipts, "_mysql_cursor", lambda _: nullcontext(cursor))
+    monkeypatch.setattr(receipts, "_child_key", lambda *args: "fixture-key")
+    monkeypatch.setattr(receipts, "_insert_refund_recipient_snapshot", lambda *args, **kwargs: None)
+    repo = receipts.MySqlClientReceiptReconciliationRepository(None)
+    repo._request = SimpleNamespace(
+        selection=SimpleNamespace(case_no="SYN-OVERAGE-CASE"),
+        expected_account_version=SimpleNamespace(value=4),
+        actor=SimpleNamespace(actor_id="fixture-admin"), reason="synthetic overage",
+    )
+    repo._ledger_entry_ids = {"fixture-bank": 4}
+    repo._bank_metadata = {"fixture-bank": SimpleNamespace(row_id=3, amount_ntd=12500)}
+    candidate = SimpleNamespace(
+        status=receipts.ReconciliationStatus.OVERAGE,
+        settlement_identity=SimpleNamespace(value="a" * 64),
+        allocations=(SimpleNamespace(
+            bank_fact_identity="fixture-bank", obligation_identity="fixture-deposit",
+            amount=SimpleNamespace(amount=12000),
+        ),),
+    )
+    repo.establish_overage_refund(candidate, 5)
+    event, obligation, disposition = cursor.calls[1:]
+    assert "INSERT INTO client_obligation_events" in event[0]
+    assert "INSERT INTO client_obligations" in obligation[0]
+    assert "INSERT INTO client_receipt_overage_dispositions" in disposition[0]
+    assert event[1][2:4] == (500, expected)
+    assert obligation[1][3:5] == (500, expected)
+    assert disposition[1][4] == obligation[1][0] == event[1][0]
+    assert disposition[1][5] == 500
+
+
+def test_non_overage_does_not_enter_refund_establishment():
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.client_receipt_reconciliation_repository import (
+        MySqlClientReceiptReconciliationRepository,
+    )
+
+    # No request or connection is present; a normal balance must not enter the path.
+    MySqlClientReceiptReconciliationRepository(None).establish_overage_refund(
+        SimpleNamespace(status="ordinary-receipt"), 5,
+    )

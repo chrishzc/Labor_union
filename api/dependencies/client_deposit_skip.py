@@ -18,7 +18,7 @@ def _dispatch_automatic_first_schedule_best_effort(connection: object, case_no: 
         with connection.cursor() as cursor:  # type: ignore[attr-defined]
             cursor.execute(
                 "SELECT p.id FROM caregiver_matching_plans p "
-                "WHERE p.case_no=%s AND p.is_active=1 AND p.status IN ('proposed','accepted') "
+                "WHERE p.case_no=%s AND p.is_active=1 AND p.status='accepted' "
                 f"AND {_CURRENT_ROUND_RECOMMENDATION_SQL} "
                 "ORDER BY p.id DESC LIMIT 1",
                 (case_no,),

@@ -352,6 +352,18 @@ def automatic_first_database(monkeypatch):
             mysql_adapter.close_connection_pools()
 
 
+def _accept_original_matching_plan(connection, case_no: str) -> None:
+    # Supply the accepted plan as a fixture fact without adding a manual gate.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE caregiver_matching_plans SET status='accepted' WHERE case_no=%s "
+            "AND is_active=1 AND status='proposed'",
+            (case_no,),
+        )
+        assert cursor.rowcount == 1
+    connection.commit()
+
+
 def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(automatic_first_database):
     from api.dependencies.service_arrangement_automation import build_service_arrangement_automation
     from api.dependencies.durable_job_handlers import default_job_handlers
@@ -367,6 +379,13 @@ def test_automatic_first_schedule_uses_original_paid_case_without_manual_gates(a
             service_dates=(date(2030, 1, 1), date(2030, 1, 2)),
         )
         automation = build_service_arrangement_automation(connection)
+        assert all(case != case_no for case, _ in automation.source.pending("", 100))
+        assert automation.dispatch_pending() == 0
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS count FROM background_jobs")
+            assert cursor.fetchone() == {"count": 0}
+        _accept_original_matching_plan(connection, case_no)
+
         pending = automation.source.pending("", 100)
         plan_id = next(plan for case, plan in pending if case == case_no)
         assert automation.dispatch_pending() == 1
@@ -422,6 +441,7 @@ def test_automatic_first_schedule_retries_mysql_lock_timeout(automatic_first_dat
     days = (date(2030, 1, 1), date(2030, 1, 2))
     with mysql_adapter.get_connection() as connection, mysql_adapter.get_connection() as locker:
         staff_id = _seed_waiting_lock_case(connection, case_no=case_no, original_only=True, service_dates=days)
+        _accept_original_matching_plan(connection, case_no)
         automation = build_service_arrangement_automation(connection)
         assert automation.dispatch_pending() == 1
         pending = automation.source.pending("", 100)

@@ -129,3 +129,39 @@ def test_subsidy_accounting_freeze_detects_historical_payout_event(monkeypatch):
 
     assert is_subsidy_plan_accounting_frozen(Cursor(), "historically-paid", lock=True)
     assert not is_subsidy_plan_accounting_frozen(Cursor(), "unpaid", lock=True)
+
+
+def test_due_date_refresh_does_not_write_frozen_general_refunds(monkeypatch):
+    from types import SimpleNamespace
+
+    from infrastructure.mysql import accounting_due_date as due
+
+    class Cursor:
+        def execute(self, sql, parameters):
+            assert sql.startswith("SELECT"), sql
+            assert parameters == ("SYN-REFUND-CASE",)
+
+        def fetchone(self):
+            return {"aggregate_version": 4}
+
+        def fetchall(self):
+            return [
+                {"obligation_identity": key, "obligation_type": "refund", "due_date": None,
+                 "source_obligation_identity": "fixture-stage", "current_event_id": 3,
+                 "after_amount_ntd": 500, "cancellation_refund": False}
+                for key in ("root-closed", "already-partly-paid", "unrelated-general-refund")
+            ]
+
+    visited = []
+
+    def allow(key):
+        visited.append(key)
+        return False
+
+    monkeypatch.setattr(due, "classify_client_obligation_mutability",
+                        lambda *_args, **_kwargs: SimpleNamespace(permits_repricing=allow))
+    assert due._sync_general_refunds(
+        Cursor(), "SYN-REFUND-CASE", date(2026, 12, 4), cancelled=False,
+        only_missing=True, actor="fixture-admin", dry_run=False, include_subsidy_refunds=False,
+    ) == 0
+    assert visited == ["root-closed", "already-partly-paid", "unrelated-general-refund"]

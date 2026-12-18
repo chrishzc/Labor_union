@@ -64,7 +64,15 @@ def _setup_db() -> sqlite3.Connection:
         CREATE TABLE orders (
             case_no TEXT PRIMARY KEY,
             client_id INTEGER NOT NULL,
-            status TEXT NOT NULL
+            status TEXT NOT NULL,
+            actual_end_date TEXT,
+            end_date TEXT
+        );
+        CREATE TABLE staff_schedule (
+            case_no TEXT,
+            work_date TEXT,
+            effective_marker INTEGER,
+            is_work_day INTEGER
         );
         CREATE TABLE clients (
             id INTEGER PRIMARY KEY,
@@ -153,7 +161,7 @@ def _wire_source_methods(source: MySqlMonthlyAccountingSource, conn: sqlite3.Con
 def test_cancelled_order_excludes_unsettled_original_stage_receivables() -> None:
     conn = _setup_db()
     conn.execute("INSERT INTO clients VALUES (1, '測試客戶')")
-    conn.execute("INSERT INTO orders VALUES ('115000124', 1, '訂單取消')")
+    conn.execute("INSERT INTO orders (case_no, client_id, status) VALUES ('115000124', 1, '訂單取消')")
     conn.executemany(
         "INSERT INTO client_obligations VALUES (?, '115000124', 'receivable_from_client', ?, 'open', ?)",
         [
@@ -191,7 +199,7 @@ def test_cancelled_order_excludes_unsettled_original_stage_receivables() -> None
 def test_all_cancelled_order_statuses_exclude_original_stage_receivables(cancelled_status: str) -> None:
     conn = _setup_db()
     conn.execute("INSERT INTO clients VALUES (1, '測試客戶')")
-    conn.execute("INSERT INTO orders VALUES ('115000200', 1, ?)", (cancelled_status,))
+    conn.execute("INSERT INTO orders (case_no, client_id, status) VALUES ('115000200', 1, ?)", (cancelled_status,))
     conn.executemany(
         "INSERT INTO client_obligations VALUES (?, '115000200', 'receivable_from_client', ?, 'open', ?)",
         [
@@ -222,7 +230,7 @@ def test_all_cancelled_order_statuses_exclude_original_stage_receivables(cancell
 def test_cancelled_order_retains_cancellation_adjustment_refund_and_staff_payables() -> None:
     conn = _setup_db()
     conn.execute("INSERT INTO clients VALUES (1, '測試客戶')")
-    conn.execute("INSERT INTO orders VALUES ('115000201', 1, '訂單取消')")
+    conn.execute("INSERT INTO orders (case_no, client_id, status) VALUES ('115000201', 1, '訂單取消')")
     conn.executemany(
         "INSERT INTO client_obligations VALUES (?, '115000201', ?, ?, 'open', ?)",
         [
@@ -286,7 +294,7 @@ def test_cancelled_order_retains_cancellation_adjustment_refund_and_staff_payabl
 def test_normal_orders_preserve_open_stage_receivables(normal_status: str) -> None:
     conn = _setup_db()
     conn.execute("INSERT INTO clients VALUES (1, '測試客戶')")
-    conn.execute("INSERT INTO orders VALUES ('115000300', 1, ?)", (normal_status,))
+    conn.execute("INSERT INTO orders (case_no, client_id, status) VALUES ('115000300', 1, ?)", (normal_status,))
     conn.executemany(
         "INSERT INTO client_obligations VALUES (?, '115000300', 'receivable_from_client', ?, 'open', ?)",
         [

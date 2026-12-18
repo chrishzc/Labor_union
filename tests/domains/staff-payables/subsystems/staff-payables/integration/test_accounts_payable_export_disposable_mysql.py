@@ -240,7 +240,7 @@ def test_monthly_refunds_include_month_end_and_overdue_remaining_with_staff_paya
             cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'monthend',1200)")
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'Synthetic caregiver','')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','synthetic-staff')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,branch_code,account_no) VALUES (1,7,1,'012','0345','synthetic-staff')")
             cursor.execute(
                 "INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,"
                 "due_date,direction,status,payroll_version) VALUES ('staff:1','STAFF-1',7,4200,'2026-10-15','payable_to_staff','open',1)"
@@ -248,6 +248,7 @@ def test_monthly_refunds_include_month_end_and_overdue_remaining_with_staff_paya
         refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
         staff = MySqlStaffPayableExportSource(connection).load(date(2026, 10, 15))
         assert {item.obligation_identity for item in refunds} == {'midmonth', 'monthend', 'paid'}
+        assert staff[0].bank_code == '0120345'
         assert {row.payment_type for row in aggregate_accounts_payable_rows(staff, refunds)} == {'staff_payable', 'client_refund'}
         assert sum(item.amount.amount for item in refunds) == 4300
         with connection.cursor() as cursor:
@@ -271,7 +272,7 @@ def test_historical_accounting_marker_excludes_only_the_marked_case_from_mysql_e
         refund_amounts = {"client_refund": 1200, "client_subsidy_return": 2400}
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'Synthetic caregiver','')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','TEST-ACCOUNT')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,account_no) VALUES (1,7,1,'012','TEST-ACCOUNT')")
             cursor.execute("INSERT INTO orders(case_no) VALUES ('MARKED'),('UNMARKED')")
             cursor.execute(
                 "INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,"
@@ -357,7 +358,7 @@ def _create_minimum_schema(connection):
         "confirmation_kind VARCHAR(30))",
         "CREATE TABLE staff_bank_accounts("
         "id BIGINT PRIMARY KEY,staff_id BIGINT,is_primary TINYINT,"
-        "bank_code VARCHAR(10),account_no VARCHAR(50))",
+        "bank_code VARCHAR(10),branch_code VARCHAR(10) DEFAULT NULL,account_no VARCHAR(50))",
     )
     with connection.cursor() as cursor:
         marker_schema = PROJECT_ROOT / "db" / "schema_parts" / "241_finance_case_accounting_markers.sql"
@@ -493,7 +494,7 @@ def test_full_subsidy_direct_scheme_staff_payable_never_reaches_export_rows():
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'月嫂甲',''),(8,'月嫂乙','')")
             cursor.execute("INSERT INTO orders(case_no,staff_payment_due_date) VALUES ('CASE-FULL','2026-10-15'),('CASE-CITIZEN','2026-10-15')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','synthetic-a'),(2,8,1,'012','synthetic-b')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,account_no) VALUES (1,7,1,'012','synthetic-a'),(2,8,1,'012','synthetic-b')")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:full','CASE-FULL',7,12000,'2026-10-15','payable_to_staff','open',1)")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:citizen','CASE-CITIZEN',8,30000,'2026-10-15','payable_to_staff','open',1)")
         citizen_facts = SubsidyHandoffFacts(

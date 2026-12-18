@@ -9,7 +9,7 @@
 
 台新成功證據同時承接 Government Subsidy 既有 allocation 與現行整期 entry/member，沿用正式核銷與沖正的案件關聯。
 
-月份查詢組合各 owner 正式到期款與已提交銀行事實；銀行來源單筆只計一次，人工原始明細不列現金，歷史案件標記整案排除統計。跨統計範圍而無正式分配金額的銀行款不拆算，現金結果回 unavailable/null，到期款查詢可繼續。案件歷史人工核銷僅寫 application metadata，保存當下原金額快照、原因、人員與時間，不改 owner 金額或 Orders。
+月份查詢組合各 owner 正式到期款與已提交銀行事實；銀行來源單筆只計一次，人工原始明細不列現金。有歷史人工核銷標記的案件，已存在的正式應付（含已付款與未核銷）仍依正式到期日列入每月帳務及其報表 XLSX；歷史應收、前期逾期應收與銀行現金仍沿原規則排除，不改實際應付清冊、現金需求或出款。跨統計範圍而無正式分配金額的銀行款不拆算，現金結果回 unavailable/null，到期款查詢可繼續。案件歷史人工核銷僅寫 application metadata，保存當下原金額快照、原因、人員與時間，不改 owner 金額或 Orders。
 
 ## Implementation
 - `subsystems/finance_import/case_list_query.py` 按搜尋結果批次讀取同案階段。`infrastructure/mysql/case_list_accounting_repository.py` 從現有資料表讀取收款進度所需的事實，`subsystems/finance_import/case_list_accounting.py` 與單案帳務共用判定規則。
@@ -36,7 +36,7 @@
 - shared: `api/schemas/base.py`, `ui_react/src/api/shared/exact_ntd.ts` — transport preserves whole NTD above the browser's safe integer range.
 - `ui_react/src/api/finance_import/finance_accounting_client.ts`
 - `ui_react/src/api/finance_import/monthly_accounting_client.ts`
-- `subsystems/finance_import/monthly_accounting.py`、`infrastructure/mysql/monthly_accounting_repository.py` — 沿用正式案件帳務，候選範圍包含月嫂分期到期日；唯讀投影分期、同月備款與未排期應付。銀行現金流仍走原已核銷來源，不從備款反推。
+- `subsystems/finance_import/monthly_accounting.py`、`infrastructure/mysql/monthly_accounting_repository.py` — 沿用正式案件帳務，候選範圍包含月嫂分期到期日；唯讀投影分期、同月備款與未排期應付。銀行現金流仍走原已核銷來源，不從備款反推。只有月份查詢另讀符合範圍的在服月嫂估算；未有有效正式月嫂應付、可確認一般自費或代墊路線、服務結束日及金額時才顯示獨立預估。服務結束日沿既有有效日期規則，直付、拆分或缺足夠來源不推估。預估不進正式應付、待付、銀行帳戶合計或匯出；應收查詢不讀預估。
 - `ui_react/src/components/FinanceMonthlyAccounting.tsx`、`FinanceMonthlyAccounting.css` — 照 API 呈現月度永豐／台新備款與未排期應付，不在前端猜付款銀行。見 [22B 每月帳務畫面配置](../../../../../requirements/22B_帳務差額處置與工作台UI正式規格.md#每月帳務畫面配置)。
 - `ui_react/src/components/FinanceReceivableItems.tsx` — 按到期月份列出正式應收款，未定日期款分到待確認；同一 typed Query 不建立第二份案件總額。
 - `ui_react/src/pages/FinancePage.tsx` — 進行中案件（預設）、銀行對帳、政府補助清單、每月帳務；所有案件入口開同一右側抽屜，原核銷與查證工具保留可達入口。

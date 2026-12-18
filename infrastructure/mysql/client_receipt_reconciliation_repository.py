@@ -256,12 +256,14 @@ class MySqlClientReceiptReconciliationRepository:
         refund_identity = _overage_refund_identity(seed)
         source_identity = f"receipt-overage:{seed}"
         with _mysql_cursor(self._connection) as cursor:
+            overage_due_date = _resolve_completed_overage_refund_due_date(cursor, request.selection.case_no)
             cursor.execute(
                 _OVERAGE_REFUND_EVENT_INSERT_SQL,
                 (
                     refund_identity,
                     request.selection.case_no,
                     surplus,
+                    overage_due_date,
                     source_identity,
                     obligation_identity,
                     request.expected_account_version.value,
@@ -282,6 +284,7 @@ class MySqlClientReceiptReconciliationRepository:
                     event_id,
                     resulting_version,
                 ),
+                due_date=overage_due_date,
             )
             _insert_refund_recipient_snapshot(
                 cursor, refund_identity, request.selection.case_no, "receipt_overage",
@@ -1117,13 +1120,28 @@ _OUTBOX_INSERT_SQL = (
     "(case_no,intent_type,intent_key,payload_snapshot) "
     "VALUES (%s,%s,%s,%s)"
 )
+def _resolve_completed_overage_refund_due_date(cursor: DictCursor, case_no: str) -> date | None:
+    """Read the service anchor for a newly established receipt-overage refund."""
+    from domains.client_finance.obligation_planning import refund_due_date
+    from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+
+    cursor.execute(
+        f"SELECT {effective_end_date_sql()} AS effective_end_date FROM orders o "
+        "WHERE o.case_no=%s AND o.status IN ('訂單完成','歷史訂單－服務完成','歷史訂單－帳務完成')",
+        (case_no,),
+    )
+    row = cursor.fetchone()
+    end_date = row["effective_end_date"] if row is not None else None
+    return refund_due_date(end_date) if end_date is not None else None
+
+
 _OVERAGE_REFUND_EVENT_INSERT_SQL = (
     "INSERT INTO client_obligation_events "
     "(obligation_identity,case_no,obligation_type,direction,event_type,"
     "before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,"
     "source_event_identity,source_obligation_identity,expected_account_version,"
     "idempotency_key,actor,reason) "
-    "VALUES (%s,%s,'refund','payable_to_client','established',0,%s,NULL,NULL,"
+    "VALUES (%s,%s,'refund','payable_to_client','established',0,%s,NULL,%s,"
     "%s,%s,%s,%s,%s,%s)"
 )
 _OVERAGE_DISPOSITION_INSERT_SQL = (

@@ -64,7 +64,8 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         order_status_allows_accounting_close=state.order_status_allows_accounting_close,
         staff_settlement=partial(query_staff_case_settlement, connection),
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
-                            if include_staff_availability else None))
+                            if include_staff_availability else None),
+        proven_correction_refund=partial(_proven_correction_refund_ntd, connection))
 
 
 def query_reconciled_subsidy_evidence(
@@ -548,6 +549,34 @@ def query_subsidy_payable_handoff(
             customer_paid = split_cash
     if proposed_scheme is not None and not (bank_candidate and full_subsidy_eligibility is True):
         confirmed_scheme = proposed_scheme
+    proven_general_refund_ntd: int | None = None
+    untouched_advance_subsidy_liability = False
+    if (not bank_candidate and confirmed_scheme == 'advance'
+            and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+            and evidence is not None and not evidence.ambiguous
+            and total is not None and customer_paid is not None and customer_paid > total
+            and (advance_progress := case.collection_progress) is not None
+            and advance_progress.sources_complete and advance_progress.stage == 'scheme'
+            and handoff_customer_amount is not None):
+        correction_refund_ntd, proven_general_refund_ntd = _proven_advance_refunds(connection, case_no)
+        if handoff_customer_amount - correction_refund_ntd == total:
+            handoff_customer_amount = total
+    # A receipt overage reconciles the customer's advance, not the separate subsidy
+    # liability. On the bank path independently prove that liability was not touched.
+    if (candidate_has_correction and confirmed_scheme == 'advance'
+            and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+            and total is not None and customer_paid is not None
+            and case.subsidy_ntd is not None and case.subsidy_ntd > 0
+            and proof[4] != customer_paid - total
+            and (bank_progress := case.collection_progress) is not None
+            and bank_progress.sources_complete and bank_progress.stage == 'scheme'
+            and (handoff_customer_amount == total or settled_original_stages)
+            and _has_untouched_advance_subsidy_liability(connection, case_no, case.subsidy_ntd)):
+        _, proved_refund = _proven_advance_refunds(connection, case_no)
+        if proved_refund == customer_paid - total:
+            proven_general_refund_ntd = proved_refund
+            untouched_advance_subsidy_liability = True
+            handoff_customer_amount = total
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         confirmed_scheme,
         case.scheme, case.scheme_conflict, status, total,
@@ -561,7 +590,35 @@ def query_subsidy_payable_handoff(
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),
         saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
         corrected_split_self_pay, case.full_subsidy_client_cash,
-        unallocated_service_funding=unallocated_service_funding))
+        unallocated_service_funding=unallocated_service_funding,
+        proven_general_refund_ntd=proven_general_refund_ntd,
+        untouched_advance_subsidy_liability=untouched_advance_subsidy_liability))
+
+
+def _has_untouched_advance_subsidy_liability(connection, case_no: str, subsidy_ntd: int) -> bool:
+    """Prove the original liability and reject all settlement or revision history."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) AS verified_subsidy_returns FROM client_obligations b "
+            "JOIN client_obligation_events e ON e.id=b.current_event_id "
+            "AND e.case_no=b.case_no AND e.obligation_identity=b.obligation_identity "
+            "AND e.obligation_type=b.obligation_type AND e.direction=b.direction "
+            "WHERE b.case_no=%s AND b.obligation_type='subsidy_return' "
+            "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd=%s "
+            "AND e.event_type='established' AND e.before_amount_ntd=0 AND e.after_amount_ntd=b.amount_due_ntd "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligations other WHERE other.case_no=b.case_no "
+            "AND other.obligation_type='subsidy_return' AND other.obligation_identity<>b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligation_events history "
+            "WHERE history.obligation_identity=b.obligation_identity AND history.id<>e.id) "
+            "AND NOT EXISTS(SELECT 1 FROM client_ledger_obligation_allocations allocation "
+            "WHERE allocation.obligation_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_finance_noncash_events noncash "
+            "WHERE noncash.target_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM finance_case_accounting_markers marker WHERE marker.case_no=b.case_no)",
+            (case_no, subsidy_ntd),
+        )
+        row = cursor.fetchone()
+    return bool(row and row["verified_subsidy_returns"] == 1)
 
 
 def _has_current_shortened_service_receipt(connection, case_no):
@@ -631,6 +688,54 @@ def proven_split_customer_self_pay_ntd(connection, case) -> int | None:
     if pending_or_paid is None or not 0 < pending_or_paid <= evidence.customer_received:
         return None
     return evidence.customer_received - pending_or_paid
+
+
+def _proven_overage_refund_ntd(connection, case_no: str) -> int:
+    """Use same-case immutable dispositions, with remaining + net-paid conservation."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.obligation_identity,o.amount_due_ntd,o.status,d.overage_amount_ntd,"
+            "(SELECT COALESCE(SUM(CASE WHEN l.entry_type='refund' THEN a.amount_ntd "
+            "WHEN l.entry_type IN ('reversal','refund_reversal') AND prior.entry_type='refund' "
+            "AND prior.case_no=l.case_no THEN -a.amount_ntd ELSE 0 END),0) "
+            "FROM client_ledger_obligation_allocations a "
+            "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+            "LEFT JOIN client_ledger_entries prior ON prior.id=l.reversal_of_entry_id "
+            "WHERE l.case_no=o.case_no AND a.obligation_identity=o.obligation_identity) AS net_paid_ntd "
+            "FROM client_receipt_overage_dispositions d "
+            "JOIN client_obligations o ON o.obligation_identity=d.refund_obligation_identity "
+            "JOIN client_ledger_entries received ON received.id=d.receipt_ledger_entry_id "
+            "AND received.case_no=d.case_no AND received.entry_type='receipt' "
+            "WHERE d.case_no=%s AND o.case_no=d.case_no AND o.obligation_type='refund' "
+            "AND o.source_obligation_identity=d.receivable_obligation_identity "
+            "AND o.direction='payable_to_client' AND o.status IN ('open','settled')",
+            (case_no,),
+        )
+        rows = tuple(cursor.fetchall())
+    total = 0
+    for item in rows:
+        remaining = int(item['amount_due_ntd'])
+        net_paid = int(item['net_paid_ntd'])
+        original = int(item['overage_amount_ntd'])
+        if (original <= 0 or min(remaining, net_paid) < 0
+                or (item['status'] == 'settled') != (remaining == 0)
+                or remaining + net_paid != original):
+            return 0  # A contradictory proved row may not establish the case total.
+        total += original
+    return total
+
+
+def _proven_advance_refunds(connection, case_no: str) -> tuple[int, int | None]:
+    """Return correction and total only for a proven receipt-overage case."""
+    overage = _proven_overage_refund_ntd(connection, case_no)
+    if overage <= 0:
+        return 0, None
+    correction = _proven_correction_refund_ntd(connection, case_no) or 0
+    return correction, correction + overage
+
+
+def query_proven_general_refund_ntd(connection, case_no: str) -> int | None:
+    return _proven_advance_refunds(connection, case_no)[1]
 
 
 def _proven_correction_refund_ntd(connection, case_no):

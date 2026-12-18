@@ -34,6 +34,8 @@ class SubsidyHandoffFacts:
     corrected_split_self_pay_ntd: int | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     unallocated_service_funding: bool = False
+    proven_general_refund_ntd: int | None = None
+    untouched_advance_subsidy_liability: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,10 +135,24 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
             and facts.customer_amount_ntd in (None, facts.total_ntd)
             and facts.correction_refund_ntd == facts.customer_paid_ntd - facts.total_ntd
         )
+        advance_excess_explained = (
+            not full
+            and (not facts.bank_candidate or (
+                facts.saved_advance and facts.has_customer_subsidy_payable
+                and facts.untouched_advance_subsidy_liability
+            ))
+            and facts.order_status == '訂單完成'
+            and not facts.customer_evidence_ambiguous
+            and facts.total_ntd is not None
+            and facts.customer_paid_ntd is not None
+            and facts.customer_paid_ntd > facts.total_ntd
+            and facts.customer_amount_ntd == facts.total_ntd
+            and facts.proven_general_refund_ntd == facts.customer_paid_ntd - facts.total_ntd
+        )
         if full or facts.customer_evidence_ambiguous or (facts.customer_paid_ntd != facts.total_ntd and not (
             facts.bank_candidate and facts.has_customer_subsidy_payable
             and facts.customer_paid_ntd is not None and 0 <= facts.customer_paid_ntd < facts.total_ntd
-        ) and not correction_explained):
+        ) and not correction_explained and not advance_excess_explained):
             client_reason = '客戶實際墊款依據不足，保留既有款項並待確認。'
         elif (facts.staff_subsidy_paid_ntd or 0) > 0:
             client_reason = '補助已有轉交月嫂紀錄，與退客戶安排矛盾；請由原帳務流程核對。'

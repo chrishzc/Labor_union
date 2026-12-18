@@ -292,14 +292,14 @@ def test_projection_api_preserves_null_amounts_and_exact_estimate_contract():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from api.routes.orders_stage_projection import router
-    from api.dependencies.orders_stage_projection import get_orders_stage_projection_application
+    from api.dependencies.orders_stage_projection import get_desktop_orders_stage_projection_application
     from api.dependencies.order_government_subsidy_projection import get_order_government_subsidy_projection_repository
     from api.dependencies.admin_auth import require_system_admin
     from subsystems.access.authentication_session import AdminPrincipal
     api = FastAPI()
     api.include_router(router)
     api.dependency_overrides[require_system_admin] = lambda: AdminPrincipal(1, "test-admin", "驗證", "system_admin")
-    api.dependency_overrides[get_orders_stage_projection_application] = lambda: _Source(_timeline("CASE-GAP"))
+    api.dependency_overrides[get_desktop_orders_stage_projection_application] = lambda: _Source(_timeline("CASE-GAP"))
     facts = replace(_facts("CASE-GAP"), estimated_subsidy_amount_ntd=12000)
     api.dependency_overrides[get_order_government_subsidy_projection_repository] = lambda: _Repository({facts.case_no: facts})
     result = TestClient(api).get('/api/orders/government-subsidy-projections')
