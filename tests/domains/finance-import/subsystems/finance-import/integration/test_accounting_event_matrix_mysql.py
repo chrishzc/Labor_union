@@ -785,7 +785,18 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
             }
     assert checked(http.get(all_url))['items'][0]['order']['case_no'] == case
     after_month, = checked(http.get(monthly_url))['rows']
-    assert not any(item['case_no'] == case for item in after_month['items'])
+    # The marker excludes historic cash, receivables and forecasts, not any
+    # obligations already established as formal monthly payables.
+    before_formal = {
+        item['identity']: (item['expected_ntd'], item['actual_ntd'])
+        for item in before_month['items'] if item['case_no'] == case and item['direction'] == 'payable'
+    }
+    month_items = [item for item in after_month['items'] if item['case_no'] == case]
+    assert refund in before_formal
+    assert len(month_items) == len(before_formal)
+    assert all(item['direction'] == 'payable' and item['remaining_ntd'] == 0 for item in month_items)
+    assert {item['identity']: (item['expected_ntd'], item['actual_ntd']) for item in month_items} == before_formal
+    assert not any(item['case_no'] == case for item in after_month['forecast_items'])
     assert not any(case in item['cases'] for item in after_month['bank_facts'])
     assert {row['payment_type'] for row in checked(http.get(payables_url))['rows'] if case in row['case_numbers']} == {
         'staff_payable', 'client_refund',
