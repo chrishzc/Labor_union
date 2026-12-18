@@ -6,6 +6,7 @@ from calendar import monthrange
 from datetime import date
 from decimal import Decimal
 
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount,
     effective_staff_obligation_balance,
@@ -69,7 +70,10 @@ def _load_units(cursor, staff_id):
     portion_units = {}
     for row in cursor.fetchall():
         identity = str(row["obligation_identity"])
-        anomaly = str(row["projection_status"]) == "anomaly"
+        root_settled = bool(row.get("root_settled"))
+        historical_settled = bool(row.get("historical_settled"))
+        externally_settled = root_settled or historical_settled
+        anomaly = False if externally_settled else str(row["projection_status"]) == "anomaly"
         portions = ()
         if row["has_installments"]:
             portions = query_staff_funding_portions(
@@ -84,13 +88,27 @@ def _load_units(cursor, staff_id):
                 due_date = _date(portion.due_date) if portion.due_date is not None else None
                 key = (int(row["assignment_id"]), str(row["case_no"]), due_date)
                 portion_units[(identity, portion.funding_kind)] = key
+                paid = portion.amount_ntd if externally_settled else portion.settled_ntd
+                remaining = 0 if externally_settled else portion.remaining_ntd
                 _add_unit(units, key, row, portion.amount_ntd,
-                          portion.settled_ntd, portion.remaining_ntd, anomaly)
+                          paid, remaining, anomaly)
         else:
             due_date = _date(row["due_date"]) if row["due_date"] is not None else None
             key = (int(row["assignment_id"]), str(row["case_no"]), due_date)
-            _add_unit(units, key, row, int(row["total_payable_ntd"]),
-                      int(row["net_paid_ntd"]), int(row["balance_ntd"]), anomaly)
+            total = int(row["total_payable_ntd"])
+            net_paid = int(row["net_paid_ntd"])
+            if externally_settled:
+                root_settled_ntd = int(row.get("root_settled_ntd") or 0)
+                paid = (
+                    total
+                    if (historical_settled or root_settled_ntd <= 0)
+                    else min(total, net_paid + root_settled_ntd)
+                )
+                remaining = 0
+            else:
+                paid = net_paid
+                remaining = int(row["balance_ntd"])
+            _add_unit(units, key, row, total, paid, remaining, anomaly)
     return units, portion_units
 
 
@@ -220,10 +238,29 @@ SELECT obligations.assignment_id,
        COALESCE(projection.status, 'payable') AS projection_status,
        {effective_staff_obligation_amount("obligations")} AS effective_total_ntd,
        EXISTS(SELECT 1 FROM staff_obligation_installments installments
-              WHERE installments.obligation_identity = obligations.obligation_identity) AS has_installments
+              WHERE installments.obligation_identity = obligations.obligation_identity) AS has_installments,
+       NOT ({root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}) AS root_settled,
+       COALESCE((
+           SELECT SUM(root_line.settled_ntd)
+             FROM finance_case_accounting_markers m,
+                  JSON_TABLE(
+                    m.accounting_snapshot, '$.amounts[*]' COLUMNS (
+                      line_identity VARCHAR(255) PATH '$.identity',
+                      settled_ntd BIGINT PATH '$.root_settled_ntd' DEFAULT '0' ON EMPTY
+                    )
+                  ) root_line
+            WHERE m.case_no = obligations.case_no
+              AND CAST(root_line.line_identity AS BINARY) = CAST(obligations.obligation_identity AS BINARY)
+              AND root_line.settled_ntd > 0
+       ), 0) AS root_settled_ntd,
+       (historical_confirmation.obligation_identity IS NOT NULL) AS historical_settled
 FROM staff_obligations obligations
 LEFT JOIN staff_payable_projections projection
   ON projection.obligation_identity = obligations.obligation_identity
+LEFT JOIN historical_staff_payout_projections historical_confirmation
+  ON historical_confirmation.obligation_identity = obligations.obligation_identity
+ AND historical_confirmation.amount_snapshot_ntd = obligations.amount_due_ntd
+ AND historical_confirmation.obligation_payroll_version = obligations.payroll_version
 WHERE obligations.staff_id = %s
   AND {_SELF_SERVICE_PAYABLE_FILTER}
 ORDER BY obligations.due_date ASC, obligations.case_no ASC,

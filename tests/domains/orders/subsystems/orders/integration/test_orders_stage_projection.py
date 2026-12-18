@@ -1134,7 +1134,7 @@ def test_historical_projection_pages_exact_cases_and_statuses_before_fact_joins(
     assert "o.case_no IN (%s, %s)" in candidates
     assert "o.status IN (%s)" in candidates
     assert "ORDER BY o.case_no\n LIMIT %s" in candidates
-    assert "FROM page_client_obligations GROUP BY case_no" in facts
+    assert "FROM page_client_obligations co GROUP BY co.case_no" in facts
     assert "JOIN projection_plans plan ON plan.id = fact.plan_id" in facts
     assert connection.last_cursor.params == (
         "CASE-001", "all", "訂單完成", "歷史訂單－帳務完成",

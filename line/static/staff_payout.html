@@ -163,7 +163,7 @@ function renderPaymentCard(item) {
   detailRow(details, "已付金額", money(item.amount_paid));
   detailRow(details, "還沒付的金額", money(item.amount_remaining));
   detailRow(details, "預計付款日", item.due_date || "還沒確定");
-  detailRow(details, "實際付款日", item.paid_at || "尚未付款");
+  detailRow(details, "實際付款日", item.paid_at || (item.payment_status === "completed" ? "已由工會核銷結清" : "尚未付款"));
   const feeNotice = document.createElement("p");
   feeNotice.className = "hint";
   feeNotice.style.margin = "10px 0 0";

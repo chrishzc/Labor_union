@@ -5,6 +5,7 @@ from infrastructure.mysql.client_reminder_collection import (
 )
 from infrastructure.mysql.split_shortening_coverage_sql import payment_not_awaiting_split_shortening_coverage
 from infrastructure.mysql.overdue_payment_query_repository import _payment
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.order_notification_continuation_query_repository import (
     notification_continuation_columns, notification_continuation_from_row,
 )
@@ -31,6 +32,7 @@ _FROM = (
     "WHERE other.case_no=o.case_no AND other.obligation_type='second' AND other.direction=o.direction "
     "AND other.status<>'cancelled' AND other.obligation_identity<>o.obligation_identity)) "
     + " AND " + payment_not_awaiting_split_shortening_coverage() + " "
+    + f" AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)} "
 )
 
 

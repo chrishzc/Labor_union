@@ -8,6 +8,7 @@ from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleV
 from domains.orders.lifecycle import OrderLifecycleStatus
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 
 from subsystems.client_finance.subsidy_return_query import SubsidyReturnCaseFacts
 
@@ -139,13 +140,14 @@ LEFT JOIN client_payment_terms terms ON terms.case_no=o.case_no
 LEFT JOIN historical_service_day_projections day_projection ON day_projection.case_no=o.case_no
 LEFT JOIN historical_service_day_events day_event ON day_event.id=day_projection.current_event_id
 LEFT JOIN (
-  SELECT case_no,COUNT(*) AS return_count,
-         SUM(status='open') AS open_return_count,SUM(status='settled') AS settled_return_count,
-         SUM(CASE WHEN status='open' THEN amount_due_ntd ELSE 0 END) AS formal_amount_ntd,
-         MIN(CASE WHEN status='open' THEN due_date END) AS formal_due_date,
-         COUNT(DISTINCT CASE WHEN status='open' THEN due_date END) AS due_date_count,
-         SUM(status='open' AND due_date IS NULL) AS missing_due_count
-  FROM client_obligations WHERE obligation_type='subsidy_return' AND direction='payable_to_client'
-  GROUP BY case_no
+  SELECT co.case_no,COUNT(*) AS return_count,
+         SUM(co.status='open' AND {root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)}) AS open_return_count,
+         SUM(co.status='settled' OR (co.status='open' AND NOT ({root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)}))) AS settled_return_count,
+         SUM(CASE WHEN co.status='open' AND {root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)} THEN co.amount_due_ntd ELSE 0 END) AS formal_amount_ntd,
+         MIN(CASE WHEN co.status='open' AND {root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)} THEN co.due_date END) AS formal_due_date,
+         COUNT(DISTINCT CASE WHEN co.status='open' AND {root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)} THEN co.due_date END) AS due_date_count,
+         SUM(co.status='open' AND {root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)} AND co.due_date IS NULL) AS missing_due_count
+  FROM client_obligations co WHERE co.obligation_type='subsidy_return' AND co.direction='payable_to_client'
+  GROUP BY co.case_no
 ) payable ON payable.case_no=o.case_no
 """

@@ -8,12 +8,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from shared_kernel.performance import MAXIMUM_PAGE_SIZE
 
 
 _MAXIMUM_ASSIGNMENT_ROWS = 32
 
-_ORDERS_CARD_PROJECTION_SQL = """
+_ORDERS_CARD_PROJECTION_SQL = f"""
 SELECT o.case_no,
        o.client_id,
        c.db_updated_at AS client_source_version,
@@ -134,6 +135,7 @@ SELECT o.case_no,
          FROM client_obligations obligation
         WHERE obligation.obligation_type = 'deposit'
           AND obligation.direction = 'receivable_from_client'
+          AND {root_obligation_is_open_sql('obligation.case_no', 'obligation.obligation_identity', include_legacy=True)}
         GROUP BY obligation.case_no
   ) deposit ON deposit.case_no = o.case_no
   LEFT JOIN client_deposit_settlement_projection deposit_projection

@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 
 from infrastructure.mysql.client_ledger_allocation_sql import current_stage_receipt_total
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.client_finance.second_payment_query import SecondPaymentFinancialFacts
 
 
@@ -21,7 +22,9 @@ class MySqlSecondPaymentQueryRepository:
             cursor.execute('SELECT o.obligation_identity,o.amount_due_ntd,o.current_event_id,o.status,e.after_amount_ntd '
                            'FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id '
                            "WHERE o.case_no=%s AND o.obligation_type='second' AND o.direction='receivable_from_client' "
-                           "AND o.status<>'cancelled' ORDER BY o.obligation_identity" + suffix, (case_no,))
+                           "AND o.status<>'cancelled' "
+                           f"AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)} "
+                           "ORDER BY o.obligation_identity" + suffix, (case_no,))
             stages = cursor.fetchall()
         if len(stages) != 1 or int(stages[0]['after_amount_ntd']) <= 0:
             return None

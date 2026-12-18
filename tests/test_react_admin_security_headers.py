@@ -107,6 +107,7 @@ def test_admin_responses_have_required_security_headers(tmp_path: Path) -> None:
         assert "default-src 'self'" in csp
         assert "frame-ancestors 'none'" in csp
         assert "script-src 'self'" in csp
+        assert "img-src 'self' data: blob:" in csp
         assert "unsafe-eval" not in csp
         assert "http://" not in csp
         assert "https://" not in csp

@@ -4,6 +4,7 @@ from infrastructure.mysql.client_reminder_collection import (
     read_collection_fence, reminder_subsidy_candidate_sql,
 )
 from infrastructure.mysql.split_shortening_coverage_sql import payment_not_awaiting_split_shortening_coverage
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.client_finance.overdue_payment_query import OverdueClientPayment
 from infrastructure.mysql.order_notification_continuation_query_repository import (
     historical_case_sql, notification_continuation_eligible_sql,
@@ -21,6 +22,7 @@ _FROM = (
     + notification_continuation_eligible_sql('orders_root') + ' '
     + "AND o.status='open' AND o.amount_due_ntd>0 AND e.after_amount_ntd>0 AND o.due_date IS NOT NULL"
     + " AND " + payment_not_awaiting_split_shortening_coverage() + " "
+    + f" AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)} "
 )
 _SUBSIDY_CANDIDATE = reminder_subsidy_candidate_sql("orders_root")
 _SELECT = ('SELECT o.case_no,o.obligation_type,o.obligation_identity,o.projection_version,'

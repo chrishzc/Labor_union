@@ -3,6 +3,7 @@
 from datetime import date
 from contextlib import closing, contextmanager
 from decimal import Decimal
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -75,7 +76,7 @@ _SCHEMA = """
     CREATE TABLE staff_obligations (
         assignment_id INTEGER, case_no TEXT, staff_id INTEGER, due_date TEXT,
         obligation_identity TEXT, amount_due_ntd INTEGER, direction TEXT, status TEXT,
-        source_obligation_identity TEXT
+        source_obligation_identity TEXT, payroll_version INTEGER DEFAULT 0
     );
     CREATE TABLE staff_payable_projections (
         obligation_identity TEXT, obligation_amount_ntd INTEGER,
@@ -95,16 +96,43 @@ _SCHEMA = """
     CREATE TABLE staff_payout_obligation_links (
         obligation_identity TEXT, payout_event_id INTEGER, allocated_amount_ntd INTEGER
     );
+    CREATE TABLE finance_case_accounting_markers (
+        case_no TEXT, accounting_snapshot TEXT
+    );
+    CREATE TABLE historical_staff_payout_projections (
+        obligation_identity TEXT, amount_snapshot_ntd INTEGER, obligation_payroll_version INTEGER
+    );
 """
 
 
+def _mysql_root_sql_to_sqlite(sql: str) -> str:
+    sql = sql.replace("%s", "?").replace("AS BINARY)", "AS TEXT)")
+    sql = re.sub(
+        r"JSON_TABLE\(\s*m\.accounting_snapshot,\s*'\$\.amounts\[\*\]'\s*COLUMNS\s*\(\s*"
+        r"line_identity\s+VARCHAR\(255\)\s+PATH\s+'\$\.identity',\s*"
+        r"settled_ntd\s+BIGINT\s+PATH\s+'\$\.root_settled_ntd'\s+DEFAULT\s+'0'\s+ON\s+EMPTY\s*\)\s*\)\s*root_line",
+        "json_each(m.accounting_snapshot, '$.amounts') root_line",
+        sql,
+        flags=re.DOTALL,
+    )
+    sql = sql.replace("root_line.line_identity", "json_extract(root_line.value, '$.identity')")
+    return sql.replace(
+        "root_line.settled_ntd",
+        "COALESCE(CAST(json_extract(root_line.value, '$.root_settled_ntd') AS INTEGER), 0)",
+    )
+
+
 def _repository(database):
+    database.create_function(
+        "GREATEST", -1, lambda *xs: None if any(x is None for x in xs) else max(xs)
+    )
+
     @contextmanager
     def cursor():
         with closing(database.cursor()) as current:
             yield SimpleNamespace(
-                execute=lambda sql, params: current.execute(sql.replace("%s", "?"), params),
-                fetchall=current.fetchall,
+                execute=lambda sql, params: current.execute(_mysql_root_sql_to_sqlite(sql), params),
+                fetchall=lambda: [dict(row) for row in current.fetchall()],
             )
 
     return MySqlStaffPayoutSelfServiceRepository(SimpleNamespace(cursor=cursor))
@@ -129,7 +157,10 @@ def test_query_preserves_payment_status_and_canonical_remaining(
     with closing(sqlite3.connect(":memory:")) as database:
         database.row_factory = sqlite3.Row
         database.executescript(_SCHEMA + """
-            INSERT INTO staff_obligations VALUES
+            INSERT INTO staff_obligations (
+                assignment_id, case_no, staff_id, due_date, obligation_identity,
+                amount_due_ntd, direction, status, source_obligation_identity
+            ) VALUES
                 (17, 'CASE-7', 3, '2026-08-15', 'obligation:17', 3000, 'payable_to_staff', 'open', NULL),
                 (18, 'OTHER-STAFF', 4, '2026-08-15', 'obligation:18', 9000, 'payable_to_staff', 'open', NULL),
                 (19, 'OTHER-MONTH', 3, '2026-09-15', 'obligation:19', 9000, 'payable_to_staff', 'open', NULL);
@@ -169,7 +200,10 @@ def test_handover_difference_links_do_not_inflate_original_paid_transactions() -
     with closing(sqlite3.connect(":memory:")) as database:
         database.row_factory = sqlite3.Row
         database.executescript(_SCHEMA + """
-            INSERT INTO staff_obligations VALUES
+            INSERT INTO staff_obligations (
+                assignment_id, case_no, staff_id, due_date, obligation_identity,
+                amount_due_ntd, direction, status, source_obligation_identity
+            ) VALUES
                 (17, 'CASE-7', 3, '2026-08-15', 'obligation:17', 3000, 'payable_to_staff', 'open', NULL),
                 (17, 'CASE-7', 3, '2026-08-15', 'staff-handover:17', 600, 'payable_to_staff', 'open', 'obligation:17');
             INSERT INTO staff_payable_projections VALUES ('obligation:17', 3000, 2700, 300, 'partially_paid');
@@ -180,8 +214,9 @@ def test_handover_difference_links_do_not_inflate_original_paid_transactions() -
                 ('obligation:17', 1, 3000), ('obligation:17', 2, 300), ('staff-handover:17', 1, 600);
         """)
         item, = _repository(database).query_by_staff_and_payment_month(3, 2026, 8)
-        assert item.total_payable == Decimal("3000")
+        assert item.total_payable == Decimal("3600")
         assert item.amount_paid == Decimal("2700")
+        assert item.amount_remaining == Decimal("900")
         assert [transaction.amount for transaction in item.transactions] == [Decimal("3000"), Decimal("-300")]
 
 
@@ -189,7 +224,10 @@ def test_unscheduled_obligations_stay_out_of_month_list_and_query_separately() -
     with closing(sqlite3.connect(":memory:")) as database:
         database.row_factory = sqlite3.Row
         database.executescript(_SCHEMA + """
-            INSERT INTO staff_obligations VALUES
+            INSERT INTO staff_obligations (
+                assignment_id, case_no, staff_id, due_date, obligation_identity,
+                amount_due_ntd, direction, status, source_obligation_identity
+            ) VALUES
                 (17, 'CASE-SCHEDULED', 3, '2026-08-15', 'obligation:17', 3000, 'payable_to_staff', 'open', NULL),
                 (18, 'CASE-UNDATED', 3, NULL, 'obligation:18', 24000, 'payable_to_staff', 'open', NULL),
                 (19, 'CASE-OTHER-STAFF', 4, NULL, 'obligation:19', 9000, 'payable_to_staff', 'open', NULL);
@@ -211,7 +249,10 @@ def _cross_month_database(subsidy_due="2026-12-15"):
     database = sqlite3.connect(":memory:")
     database.row_factory = sqlite3.Row
     database.executescript(_SCHEMA + f"""
-        INSERT INTO staff_obligations VALUES
+        INSERT INTO staff_obligations (
+            assignment_id, case_no, staff_id, due_date, obligation_identity,
+            amount_due_ntd, direction, status, source_obligation_identity
+        ) VALUES
             (17, 'CASE-492', 3, '2026-11-15', 'obligation:17', 48000, 'payable_to_staff', 'open', NULL),
             (18, 'CASE-OTHER-STAFF', 4, '2026-12-15', 'obligation:18', 9000, 'payable_to_staff', 'open', NULL);
         INSERT INTO staff_payable_projections VALUES
