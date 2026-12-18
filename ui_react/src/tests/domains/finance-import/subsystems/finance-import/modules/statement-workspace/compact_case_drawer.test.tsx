@@ -3013,3 +3013,16 @@ it('整案已結清標籤只依後端正式結清結果', async () => {
   expect(await screen.findByText('整案已結清')).toBeVisible();
   expect(screen.queryByText('本案尚未結清')).not.toBeInTheDocument();
 });
+
+
+it('帳務參數顯示已證明的客戶應繳淨額，不覆蓋原期款', async () => {
+  vi.mocked(financeAccountingClient.query).mockResolvedValue({
+    ...facts(),
+    customer_amount_ntd: 36000,
+    net_customer_amount_ntd: 19200,
+  });
+  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+  const card = await screen.findByLabelText('帳務計價依據與核心參數');
+  await waitFor(() => expect(card).toHaveTextContent(/客戶應繳\s*NT\$\s*19,200/));
+  expect(card).not.toHaveTextContent(/客戶應繳\s*NT\$\s*36,000/);
+});

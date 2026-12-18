@@ -1124,7 +1124,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    pricingError={state.pricingError}
    onRetryPricing={()=>setPendingAccountingRefresh(true)}
    multiBirthCount={multiBirthCount}
-   customerAmountNtd={data.customer_amount_ntd ?? data.receivable_ntd}
+   customerAmountNtd={data.net_customer_amount_ntd ?? data.customer_amount_ntd ?? data.receivable_ntd}
    staffAmountNtd={isEstablishedUnserved?staffPayableTotal:data.staff_receivable_ntd}
    caseTotalNtd={caseTotal}
  />

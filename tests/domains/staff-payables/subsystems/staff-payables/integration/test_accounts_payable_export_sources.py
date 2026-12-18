@@ -472,3 +472,72 @@ def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_c
     assert calls == [(case, "split", 7, True) for case in cases if case not in {"FROZEN", "BAD-SCHEDULE"}]
     assert any(item.case_no == "BAD-SCHEDULE" and "正式排班資料不完整" in item.reason
                for item in result.blocked_settlement_cases)
+
+
+def test_staff_payables_sql_selects_branch_code_for_seven_digit_bank_code():
+    assert "MAX(bank_accounts.branch_code) AS branch_code" in _STAFF_PAYABLES_SQL
+
+
+@pytest.mark.parametrize(
+    "bank_code,branch_code,expected",
+    [
+        ("807", "0123", "8070123"),
+        ("005", "0041", "0050041"),
+        ("7000021", None, "7000021"),
+        ("7000021", "0021", "7000021"),
+        ("807", "8070123", "8070123"),
+        ("812", "", "812"),
+    ],
+)
+def test_staff_fact_combines_bank_code_and_branch_code_into_seven_digit_export_code(
+    bank_code, branch_code, expected
+):
+    row = {
+        **_partially_paid_staff_row(),
+        "bank_code": bank_code,
+        "branch_code": branch_code,
+    }
+    fact = _staff_fact(row)
+    assert fact.bank_code == expected
+
+
+def test_accounts_payable_workbook_preserves_seven_digit_staff_bank_code_as_text():
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from subsystems.staff_payables.accounts_payable_export import (
+        aggregate_accounts_payable_rows,
+        build_accounts_payable_workbook,
+    )
+
+    fact = _staff_fact({**_partially_paid_staff_row(), "bank_code": "005", "branch_code": "0123"})
+    rows = aggregate_accounts_payable_rows((fact,), ())
+    workbook = load_workbook(BytesIO(build_accounts_payable_workbook(rows)))
+    cell = workbook.active["E3"]
+    assert cell.value == "0050123"
+    assert cell.data_type == "s"
+
+
+@pytest.mark.parametrize("bank_code,branch_code", [
+    ("005", "8070123"),
+    ("005", "ABCD"),
+    ("0050123", "9999"),
+    ("００５", "0123"),
+])
+def test_invalid_staff_bank_branch_is_excluded_from_transfer_workbook(bank_code, branch_code):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from subsystems.staff_payables.accounts_payable_export import (
+        aggregate_accounts_payable_rows,
+        build_accounts_payable_workbook,
+    )
+
+    row = {**_partially_paid_staff_row(), "bank_code": bank_code, "branch_code": branch_code}
+    fact = _staff_fact(row)
+    assert fact.status is StaffPayableStatus.ANOMALY
+    assert fact.block_reason
+    audit = _formal_case_audit_item({**row, "amount_due_ntd": 100, "order_due_date": row["due_date"]}, row["due_date"])
+    assert audit.disposition == "blocked"
+    rows = aggregate_accounts_payable_rows((fact,), ())
+    assert rows == ()
+    workbook = load_workbook(BytesIO(build_accounts_payable_workbook(rows)))
+    assert workbook.active["E3"].value is None

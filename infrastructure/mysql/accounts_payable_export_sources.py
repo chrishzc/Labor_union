@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import replace
@@ -318,7 +319,12 @@ def _staff_payment_route(row, case):
 
 def _staff_fact(row) -> StaffPayableExportFact:
     status = _staff_status(row)
-    bank_code = _canonical_bank_value(row.get("bank_code"), status)
+    composed_bank_code = _compose_staff_bank_code(row.get("bank_code"), row.get("branch_code"))
+    # Non-exportable historical statuses still retain their original bank facts.
+    bank_code = _canonical_bank_value(
+        composed_bank_code or (row.get("bank_code") if status is not StaffPayableStatus.ANOMALY else ""),
+        status,
+    )
     bank_account = _canonical_bank_value(row.get("account_no"), status)
     return StaffPayableExportFact(
         obligation_identity=str(row["obligation_identity"]),
@@ -424,8 +430,11 @@ def _staff_export_block_reason(row, status: StaffPayableStatus) -> str | None:
 
 
 def _staff_recipient_is_ready(row) -> bool:
-    return _integer(row["primary_account_count"], "primary account count") == 1 and all(
-        _clean_text(row.get(key)) for key in ("recipient_name", "bank_code", "account_no")
+    return (
+        _integer(row["primary_account_count"], "primary account count") == 1
+        and bool(_clean_text(row.get("recipient_name")))
+        and bool(_clean_text(row.get("account_no")))
+        and bool(_compose_staff_bank_code(row.get("bank_code"), row.get("branch_code")))
     )
 
 
@@ -462,6 +471,22 @@ def _export_refund_type(obligation_type: object) -> str:
     if obligation_type == "refund":
         return "customer_refund"
     raise ValueError("client payable obligation type is not exportable")
+
+
+def _compose_staff_bank_code(bank_code_raw, branch_code_raw) -> str:
+    bank_code = _clean_text(bank_code_raw)
+    branch_code = _clean_text(branch_code_raw)
+    if not re.fullmatch(r"[0-9]{3}(?:[0-9]{4})?", bank_code):
+        return ""
+    if not branch_code:
+        return bank_code
+    if re.fullmatch(r"[0-9]{4}", branch_code):
+        complete_code = bank_code[:3] + branch_code
+    elif re.fullmatch(r"[0-9]{7}", branch_code) and branch_code.startswith(bank_code[:3]):
+        complete_code = branch_code
+    else:
+        return ""
+    return complete_code if len(bank_code) == 3 or complete_code == bank_code else ""
 
 
 def _canonical_bank_value(value, status: StaffPayableStatus) -> str:
@@ -506,6 +531,7 @@ SELECT obligations.obligation_identity,
        COALESCE(projection.status, 'payable') AS payout_status,
        COUNT(bank_accounts.id) AS primary_account_count,
        MAX(bank_accounts.bank_code) AS bank_code,
+       MAX(bank_accounts.branch_code) AS branch_code,
        MAX(bank_accounts.account_no) AS account_no
 FROM staff_obligations obligations
 JOIN staff ON staff.id = obligations.staff_id
@@ -558,6 +584,7 @@ SELECT obligations.obligation_identity,
        historical_confirmation.confirmation_kind AS historical_confirmation_kind,
        COUNT(bank_accounts.id) AS primary_account_count,
        MAX(bank_accounts.bank_code) AS bank_code,
+       MAX(bank_accounts.branch_code) AS branch_code,
        MAX(bank_accounts.account_no) AS account_no
 FROM staff_obligations obligations
 JOIN orders ON orders.case_no = obligations.case_no

@@ -263,6 +263,7 @@ class CaseAccounting:
     customer_collection_and_plan_complete: bool = False
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
+    net_customer_amount_ntd: int | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     client_net_payable_ntd: int | None = None
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
@@ -331,7 +332,8 @@ class AccountingWorkspace:
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
                  subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
                  order_status_allows_accounting_close: Callable[..., bool] | None = None,
-                 staff_settlement=None):
+                 staff_settlement=None,
+                 proven_correction_refund: Callable[[str], int | None] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -348,6 +350,7 @@ class AccountingWorkspace:
         self.staff_availability = staff_availability
         self.staff_settlement = staff_settlement
         self.order_status_allows_accounting_close = order_status_allows_accounting_close
+        self.proven_correction_refund = proven_correction_refund
 
     def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
         return terms.historical_stages or (
@@ -626,6 +629,13 @@ class AccountingWorkspace:
             if include_sources and subsidy and subsidy > 0 and terms.service_end_date else None
         )
         projected_collection = {row.identity: row for row in collection.customer_collection}
+        net_customer_amount: int | None = None
+        if (include_sources and self.proven_correction_refund is not None
+                and collection.customer_amount is not None and gross_total is not None
+                and 0 <= gross_total < collection.customer_amount):
+            difference = collection.customer_amount - gross_total
+            if self.proven_correction_refund(case_no) == difference:
+                net_customer_amount = gross_total
         return CaseAccounting(
             case_no, client_name,
             sum(item.expected_ntd for item in incoming) if incoming else None,
@@ -667,6 +677,7 @@ class AccountingWorkspace:
             historical_stages=terms.historical_stages,
             accounting_close_eligible=include_sources and self._accounting_close_eligible(case_no, terms),
             full_subsidy_eligibility=collection.eligibility,
+            net_customer_amount_ntd=net_customer_amount,
             accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,
             staff_accounting_availability=staff_availability,

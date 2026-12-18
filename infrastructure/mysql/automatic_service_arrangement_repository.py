@@ -13,7 +13,9 @@ from domains.scheduling.assignment_plan import AssignmentPlanIntent, AssignmentP
 from infrastructure.mysql.contract_full_preview_repository import _special_holiday_dates
 from infrastructure.mysql.order_terms_read_model import _select_confirmed_service_dates, select_order
 from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
-from subsystems.scheduling.automatic_service_arrangement import AutomaticArrangementProposal
+from shared_kernel.fingerprints import PreviewFingerprint
+from shared_kernel.identities import IdempotencyKey
+from subsystems.scheduling.automatic_service_arrangement import AutomaticArrangementProposal, automatic_arrangement_identity
 from subsystems.scheduling.holiday_calendar_query import HolidayCalendarUnavailable
 
 
@@ -73,7 +75,7 @@ def read_original_first_schedule(
         return AutomaticArrangementProposal(case_no, expected_plan_id or 0, 0, False, 0, None)
     suffix = ' FOR UPDATE' if lock else ''
     cursor.execute("SELECT p.id,p.version FROM caregiver_matching_plans p WHERE p.case_no=%s "
-                   "AND p.is_active=1 AND p.status IN ('proposed','accepted') AND "
+                   "AND p.is_active=1 AND p.status='accepted' AND "
                    + _CURRENT_ROUND_RECOMMENDATION_SQL + suffix, (case_no,))
     plans = cursor.fetchall()
     if len(plans) != 1 or (expected_plan_id is not None and int(plans[0]['id']) != expected_plan_id):
@@ -125,6 +127,7 @@ def read_original_first_schedule(
 
 def require_automatic_first_schedule_intent(
     connection: Any, cursor: Any, case_no: str, intent: AssignmentPlanIntent, *, lock: bool,
+    queued_identity: tuple[IdempotencyKey, PreviewFingerprint] | None = None,
 ) -> None:
     order = select_order(cursor, case_no, lock=lock)
     cursor.execute('SELECT schedule.id FROM scheduling_aggregates a '
@@ -136,6 +139,10 @@ def require_automatic_first_schedule_intent(
     proposal = read_original_first_schedule(connection, cursor, order, lock=lock)
     if not proposal.confirmed:
         raise ValueError('automatic_first_schedule_deposit_required')
+    if queued_identity is not None:
+        key, preview = queued_identity
+        if automatic_arrangement_identity(proposal, preview.value) != key.value:
+            raise ValueError('automatic_first_schedule_source_changed')
     if proposal.intent != intent:
         raise ValueError('automatic_first_schedule_source_changed')
 
@@ -161,9 +168,9 @@ class MySqlAutomaticServiceArrangementSource:
             raise ValueError('automatic arrangement page size is invalid')
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT o.case_no,COALESCE(MAX(p.id),0) AS plan_id FROM orders o "
-                "LEFT JOIN caregiver_matching_plans p ON p.case_no=o.case_no AND p.is_active=1 "
-                "AND p.status IN ('proposed','accepted') AND " + _CURRENT_ROUND_RECOMMENDATION_SQL + " WHERE o.case_no>%s "
+                "SELECT o.case_no,MAX(p.id) AS plan_id FROM orders o "
+                "JOIN caregiver_matching_plans p ON p.case_no=o.case_no AND p.is_active=1 "
+                "AND p.status='accepted' AND " + _CURRENT_ROUND_RECOMMENDATION_SQL + " WHERE o.case_no>%s "
                 "AND o.status IN ('洽談中','訂單成立') "
                 "AND NOT EXISTS (SELECT 1 FROM order_service_data_locks lock_row WHERE lock_row.case_no=o.case_no) "
                 "AND NOT EXISTS (SELECT 1 FROM scheduling_aggregates a JOIN staff_schedule schedule "

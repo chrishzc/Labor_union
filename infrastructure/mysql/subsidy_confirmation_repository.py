@@ -655,14 +655,22 @@ def _has_positive_staff_subsidy_portions(case: CaseAccounting) -> bool:
                for item in case.staff_items for portion in item.funding_portions)
 
 
-def _has_verified_advance_cash(case: CaseAccounting) -> bool:
+def _has_verified_advance_cash(
+    case: CaseAccounting, *, proven_general_refund_ntd: int | None = None,
+) -> bool:
     evidence = case.reconciled_subsidy_evidence
     return bool(
         case.historical_marker is None and evidence is not None and not evidence.ambiguous
         and not (evidence.staff_payouts or evidence.customer_refunds)
         and case.scheme_case_total_ntd is not None
         and case.scheme_case_total_ntd > 0
-        and evidence.customer_received == case.scheme_case_total_ntd
+        and (
+            evidence.customer_received == case.scheme_case_total_ntd
+            or (
+                evidence.customer_received > case.scheme_case_total_ntd
+                and proven_general_refund_ntd == evidence.customer_received - case.scheme_case_total_ntd
+            )
+        )
     )
 
 
@@ -702,7 +710,7 @@ def preview_manual_subsidy_plan(
     allow_unpaid_refund_adjustment: bool = False,
 ) -> SubsidyPlanPreview:
     from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
-    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_subsidy_payable_handoff
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace, query_proven_general_refund_ntd, query_subsidy_payable_handoff
     from subsystems.finance_import.accounting_workspace import SubsidyPlanPayable, has_pending_subsidy_return
     from domains.client_finance.obligation_planning import confirmed_subsidy_return_plan
     from infrastructure.mysql.payroll_installments import is_unpaid_client_only_installment, query_subsidy_completion_date
@@ -847,11 +855,18 @@ def preview_manual_subsidy_plan(
         ):
             only = True
             manual_reminder = ACCOUNTING_FREEZE_REMINDER
+            proven_general_refund_ntd = (
+                query_proven_general_refund_ntd(connection, case_no)
+                if (scheme == 'advance' and evidence is not None
+                    and case.scheme_case_total_ntd is not None
+                    and evidence.customer_received > case.scheme_case_total_ntd)
+                else None
+            )
             if (scheme == 'advance' and handoff.service_completed and handoff_reason is None
                     and case.subsidy_ntd is not None and case.subsidy_ntd > 0
                     and not has_pending_subsidy_return(case)
                     and (not has_staff_subsidy_portions or bool(obsolete_portions))
-                    and _has_verified_advance_cash(case)
+                    and _has_verified_advance_cash(case, proven_general_refund_ntd=proven_general_refund_ntd)
                     and _only_self_pay_funding(cast(DictCursor, cursor), case_no, lock=for_update)):
                 only = False
                 isolated_refund = True
