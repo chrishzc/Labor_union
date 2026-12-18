@@ -15,6 +15,7 @@ from typing import Literal, Protocol
 from urllib.parse import urlencode
 
 from domains.line.delivery import LineDeliveryRequest, LineDeliveryTaskSnapshot, LineMessageKind, LineRecipient, LineRecipientType
+from domains.line.delivery_idempotency import daily_versioned_delivery_key, resolve_delivery_key
 from domains.line.identities import LineGroupId, LineSourceType, LineUserId
 from domains.line.canonical_payload import canonical_line_payload_json
 from shared_kernel.fingerprints import fingerprint_payload
@@ -118,12 +119,23 @@ class DepositNotificationApplication:
         from subsystems.line.ports import LineAuditIntent
 
         require_line_capability(actor, LineCapability.TASK_SEND)
-        key = IdempotencyKey('deposit-reminder:' + sha256(f'{actor.actor_id}:{idempotency_key.value}'.encode()).hexdigest())
+        now = self._now()
         with self._uow_factory() as uow:
             payment = uow.deposit_payments.get(case_no, lock=True)
             if payment is None:
                 raise DepositNotificationConflict('deposit_payment_not_available')
-            existing = uow.deposit_notifications.existing_delivery(key)
+            base_key = daily_versioned_delivery_key(
+                'deposit-reminder',
+                target=case_no,
+                version=payment.obligation_version,
+                now=now,
+            )
+            lookup_repo = (
+                uow.delivery_tasks
+                if hasattr(uow.delivery_tasks, 'get_by_idempotency_key')
+                else uow.deposit_notifications
+            )
+            key, existing = resolve_delivery_key(lookup_repo, base_key)
             if existing is not None:
                 if (existing.request.source_aggregate_identity.split(':', 1)[0] != case_no
                         or existing.request.source_aggregate_type != REMINDER):

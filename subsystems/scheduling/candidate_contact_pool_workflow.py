@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping
 
+from domains.line.delivery_idempotency import resolve_delivery_key, versioned_delivery_key
 from domains.line.delivery import (
     LineDeliveryRequest,
     LineMessageKind,
@@ -1022,6 +1023,31 @@ def _send_information_in_transaction(
             and preview_fingerprint != preview.preview_fingerprint
         ):
             raise ValueError("candidate_information_preview_stale")
+        delivery_key_str = event_key
+        if resend:
+            base_key = versioned_delivery_key(
+                "candidate-info-package",
+                target=f"{case_no}:{candidate_id}",
+                version="package",
+                content_fingerprint=preview.preview_fingerprint,
+            )
+            delivery_repo = MySqlLineDeliveryTaskRepository(connection)
+            resolved_key, existing_task = resolve_delivery_key(delivery_repo, base_key)
+            if existing_task is not None:
+                existing_task_id = existing_task.task_id.value
+                cursor.execute(
+                    "SELECT id FROM caregiver_candidate_contact_events "
+                    "WHERE candidate_id=%s AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.line_task_id')) AS UNSIGNED)=%s "
+                    "ORDER BY id DESC LIMIT 1",
+                    (candidate_id, existing_task_id),
+                )
+                event_row = cursor.fetchone()
+                return {
+                    "status": "idempotent_replay",
+                    "event_id": _positive_int(event_row["id"], "event_id") if event_row is not None else None,
+                    "line_task_id": existing_task_id,
+                }
+            delivery_key_str = resolved_key.value
         refreshed_coverage_fingerprint = (
             _coverage_fingerprint(case_no, coverage)
             if refresh_period
@@ -1075,15 +1101,15 @@ def _send_information_in_transaction(
             case_no, document.info_type, tuple((section.title, section.rows) for section in document.line_sections),
         ) for document in preview.documents)
         now = datetime.now(timezone.utc)
-        message = canonical_line_payload_json(with_table_images(card, table_documents, event_key, now, candidate=True))
+        message = canonical_line_payload_json(with_table_images(card, table_documents, delivery_key_str, now, candidate=True))
         delivery = MySqlLineDeliveryTaskRepository(connection).enqueue(
             LineDeliveryRequest(
                 LineRecipient(LineRecipientType.USER, LineUserId(recipient)),
                 LineMessageKind.FLEX,
                 message,
                 now,
-                IdempotencyKey(event_key),
-                CorrelationId(f"candidate-contact:{event_key}"),
+                IdempotencyKey(delivery_key_str),
+                CorrelationId(f"candidate-contact:{delivery_key_str}"),
                 "candidate_matching_willingness_card",
                 event_key,
             )

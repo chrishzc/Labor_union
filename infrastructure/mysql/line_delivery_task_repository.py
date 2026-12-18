@@ -100,6 +100,17 @@ class MySqlLineDeliveryTaskRepository:
             row = optional_row(cursor.fetchone())
         return None if row is None else _snapshot(row)
 
+    def get_by_idempotency_key(
+        self, key: IdempotencyKey, *, lock: bool = False
+    ) -> LineDeliveryTaskSnapshot | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                _SELECT_BY_KEY_SQL + (" FOR UPDATE" if lock else ""),
+                (key.value,),
+            )
+            row = optional_row(cursor.fetchone())
+        return None if row is None else _snapshot(row)
+
     def retention_candidates(self, cutoff: datetime, limit: int) -> tuple[LineDeliveryTaskId, ...]:
         if not 1 <= limit <= 25:
             raise ValueError('delivery retention batch size must be between 1 and 25')

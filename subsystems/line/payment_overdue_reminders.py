@@ -9,6 +9,7 @@ from typing import Literal, Protocol, Sequence
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import LineDeliveryRequest, LineMessageKind, LineRecipient
+from domains.line.delivery_idempotency import daily_versioned_delivery_key, resolve_delivery_key
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.client_finance.overdue_payment_query import OverdueClientPayment
@@ -184,19 +185,32 @@ class PaymentOverdueReminderApplication:
         from subsystems.line.ports import LineAuditIntent
 
         source = CASE_SOURCE_TYPE if case_scope else SOURCE_TYPE
-        key = IdempotencyKey(('payment-case:' if case_scope else 'payment-overdue:')+key)
+        now = self._now()
+        base_key = daily_versioned_delivery_key(
+            'payment-case' if case_scope else 'payment-overdue',
+            target=expected.obligation_identity,
+            version=f'{expected.remaining_amount_ntd}:{expected.due_date}',
+            now=now,
+        )
         with self._unit() as unit:
             repository = unit.payment_overdue_reminders
             # Serialize sends for this obligation before inspecting queue state.
             current = repository.payment(expected.obligation_identity,lock=True)
-            existing = repository.existing(key)
+            lookup_repo = (
+                unit.delivery_tasks
+                if hasattr(unit.delivery_tasks, 'get_by_idempotency_key')
+                else repository
+            )
+            delivery_key, existing = resolve_delivery_key(lookup_repo, base_key)
             if existing is not None:
                 if (existing.request.source_aggregate_type != source
                         or existing.request.source_aggregate_identity != expected.obligation_identity
                         or not existing.request.correlation_id.value.startswith(payment_reference(expected)+':')):
                     raise PaymentOverdueReminderConflict('payment_overdue_idempotency_conflict')
-                return existing.task_id.value, existing.status.value
-            now = self._now()
+                existing_status = str(getattr(existing.status, 'value', existing.status))
+                if existing_status == 'sent' or current == expected:
+                    return existing.task_id.value, existing_status
+                raise PaymentOverdueReminderConflict('payment_overdue_changed')
             if current != expected or current.remaining_amount_ntd <= 0 or (not case_scope and not current.overdue_on(now.astimezone(TAIPEI_TIME_ZONE).date())):
                 raise PaymentOverdueReminderConflict('payment_overdue_changed')
             if case_scope:
@@ -209,7 +223,7 @@ class PaymentOverdueReminderApplication:
             if recipient is None:
                 raise PaymentOverdueReminderConflict('payment_overdue_recipient_unavailable')
             result = unit.delivery_tasks.enqueue(LineDeliveryRequest(recipient.recipient,LineMessageKind.FLEX,
-                canonical_line_payload_json(self._payload(unit,current)),now,key,
+                canonical_line_payload_json(self._payload(unit,current)),now,delivery_key,
                 CorrelationId(payment_reference(current)+f':{recipient.binding_version}'),source,current.obligation_identity))
             unit.audit.append(LineAuditIntent('payment_overdue_reminder_queued',actor.actor_id,source,str(result.task_id.value)))
             unit.commit()
