@@ -456,3 +456,70 @@ def test_segment_line_packet_uses_only_target_pay_with_holiday_and_floor_share()
         rendered = json.dumps(json.loads(packet), ensure_ascii=False)
         assert f"預估 NT$ {amount}" in rendered
         assert excluded not in rendered and "15,400" not in rendered
+
+
+def test_contact_event_whitelists_accept_all_schema_enum_values():
+    from datetime import timezone
+    from infrastructure.mysql.historical_baseline_matching_owner_adapter import _parse_pool
+    from subsystems.scheduling.candidate_contact_pool_workflow import CandidateContactEventState
+
+    all_event_types = (
+        "candidates_added",
+        "info_1_sent",
+        "info_2_sent",
+        "info_3_sent",
+        "willingness_changed",
+        "candidate_selected",
+        "candidate_withdrawn",
+    )
+    fingerprint = "0" * 64
+    now = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+
+    for idx, event_type in enumerate(all_event_types, 1):
+        state = CandidateContactEventState(
+            id=idx,
+            candidate_id=None if event_type == "candidates_added" else 101,
+            event_key=f"evt:{idx}",
+            event_type=event_type,
+            actor="admin:1",
+            occurred_at=now,
+            payload_fingerprint=fingerprint,
+        )
+        assert state.event_type == event_type
+
+    with pytest.raises(ValueError, match="event_type_invalid"):
+        CandidateContactEventState(
+            id=99,
+            candidate_id=101,
+            event_key="evt:99",
+            event_type="unknown_event",
+            actor="admin:1",
+            occurred_at=now,
+            payload_fingerprint=fingerprint,
+        )
+
+    pool = {"id": 31}
+    entries = [{"id": 101, "pool_id": 31, "staff_id": 501, "active_marker": 1}]
+    events = [
+        {
+            "id": idx,
+            "pool_id": 31,
+            "candidate_id": None if event_type == "candidates_added" else 101,
+            "event_key": f"evt:{idx}",
+            "event_type": event_type,
+            "payload": {"candidate_ids": [101]} if event_type == "candidates_added" else {},
+        }
+        for idx, event_type in enumerate(all_event_types, 1)
+    ]
+    error, parsed_entries, parsed_events = _parse_pool(pool, entries, events, "115000214")
+    assert error is None
+    assert len(parsed_entries) == 1
+    assert [e["event_type"] for e in parsed_events] == list(all_event_types)
+
+    err_bad, _, _ = _parse_pool(
+        pool,
+        entries,
+        [{**events[0], "candidate_id": 101, "event_type": "unknown_event", "payload": {}}],
+        "115000214",
+    )
+    assert err_bad == "matching_candidate_pool_event_malformed"
