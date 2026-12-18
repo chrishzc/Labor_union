@@ -317,6 +317,22 @@ def _staff_payment_route(row, case):
             **({'payout_status': 'anomaly', 'funding_reason': reason} if reason else {})}
 
 
+def query_verified_unsplit_advance_bank(connection, case_no: str) -> bool:
+    """Use the same-case handoff and payable route; never assume a scheme is authority."""
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    try:
+        handoff = query_subsidy_payable_handoff(connection, case_no)
+    except (LookupError, ValueError):
+        return False
+    if (handoff.scheme != "advance" or not handoff.confirmed or not handoff.service_completed
+            or handoff.full_subsidy or handoff.staff_subsidy_reason is not None):
+        return False
+    # The monthly caller limits this to positive, unsplit, in-range formal obligations.
+    route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
+    return route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+
+
 def _staff_fact(row) -> StaffPayableExportFact:
     status = _staff_status(row)
     composed_bank_code = _compose_staff_bank_code(row.get("bank_code"), row.get("branch_code"))

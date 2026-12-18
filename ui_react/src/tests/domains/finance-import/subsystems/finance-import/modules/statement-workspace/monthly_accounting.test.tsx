@@ -40,7 +40,7 @@ describe('每月帳務',()=>{
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-01T00:00:00+08:00'));
     render(<FinanceMonthlyAccounting onCase={vi.fn()} />);
-    await screen.findByRole('tab', { name: '待撥款明細（出）' });
+    await screen.findByRole('tab', { name: '應付明細（出）' });
     expect(monthlyAccountingClient.query).toHaveBeenCalledWith(
       { start_month: '2026-12', end_month: '2026-12', category: 'all' }, expect.any(AbortSignal),
     );
@@ -74,7 +74,7 @@ describe('每月帳務',()=>{
     ] });
     const open = vi.fn();
     render(<FinanceMonthlyAccounting initialRange={{ start_month: '2026-09', end_month: '2026-10', category: 'subsidy' }} onCase={open} />);
-    const table = within(await screen.findByRole('table', { name: '待撥款明細' }));
+    const table = within(await screen.findByRole('table', { name: '應付明細' }));
     expect(table.getByRole('row', { name: /CASE-A/ })).toHaveTextContent(/E019 陳月嫂.*月嫂付款・自付段.*2,000.*3,000/);
     expect(table.getByRole('row', { name: /CASE-B/ })).toHaveTextContent('月嫂付款・補助段');
     expect(screen.getByLabelText('收支總覽')).toHaveTextContent('NT$ 15,000');
@@ -83,10 +83,10 @@ describe('每月帳務',()=>{
     expect(table.queryByRole('row', { name: /CASE-A/ })).not.toBeInTheDocument();
     expect(screen.getByLabelText('收支總覽')).not.toHaveTextContent('NT$ 15,000');
     expect(screen.getByLabelText('收支總覽')).toHaveTextContent('NT$ 12,000');
-    expect(screen.getByText('顯示 1 筆・待付合計 NT$ 12,000')).toBeVisible();
+    expect(screen.getByText('顯示 1 筆・應付合計 NT$ 12,000・待付餘額 NT$ 12,000')).toBeVisible();
     const bank = within(screen.getByRole('group', { name: '撥款帳戶' }));
     fireEvent.click(bank.getByRole('button', { name: '永豐（0）' }));
-    expect(screen.getByText('目前條件下沒有待撥款項目。')).toBeVisible();
+    expect(screen.getByText('目前條件下沒有應付項目。')).toBeVisible();
     fireEvent.click(bank.getByRole('button', { name: '台新（1）' }));
     fireEvent.click(screen.getByRole('button', { name: '查看案件' }));
     expect(open).toHaveBeenCalledWith('CASE-B');
@@ -172,4 +172,73 @@ it('FLS-H01: opens a labelled scroll region, displays the preflight blocker and 
   expect(modal).not.toBeInTheDocument();
   expect(download).not.toHaveBeenCalled();
   expect(trigger).toHaveFocus();
+});
+
+it('shows reconciled payables while keeping reconciled receivables hidden, and adds unassigned filter when needed', async () => {
+    const data = report();
+    const base = data.rows[0].items[0];
+    const paidPayable = { ...base, case_no: 'PAID-OUT', identity: 'p1', direction: 'payable' as const,
+      label: '補助款退還', due_date: '2027-01-15', expected_ntd: 12000, actual_ntd: 12000, noncash_ntd: 0,
+      remaining_ntd: 0, payout_account: 'taishin' as const };
+    const sinopacPayable = { ...base, case_no: 'ADV-OUT', identity: 'p2', direction: 'payable' as const,
+      label: '薪資', due_date: '2027-01-15', expected_ntd: 18000, actual_ntd: 0, noncash_ntd: 0,
+      remaining_ntd: 18000, payout_account: 'sinopac' as const };
+    const forecastPayable = { ...base, case_no: 'FCST-OUT', identity: 'forecast-staff:FCST-OUT', direction: 'payable' as const,
+      label: '月嫂付款（預估）', due_date: '2027-01-15', expected_ntd: 24000, actual_ntd: 0, noncash_ntd: 0,
+      remaining_ntd: 24000, payout_account: null };
+    const unassignedPayable = { ...forecastPayable, case_no: 'UNASSIGNED-OUT', identity: 'p3', label: '未分配薪資', expected_ntd: 6000, remaining_ntd: 6000 };
+    const paidReceivable = { ...base, case_no: 'PAID-IN', identity: 'r1', direction: 'receivable' as const,
+      label: '第一期', due_date: '2027-01-10', expected_ntd: 10000, actual_ntd: 10000, noncash_ntd: 0, remaining_ntd: 0 };
+    vi.mocked(monthlyAccountingClient.query).mockResolvedValue({
+      ...data,
+      start_month: '2027-01',
+      end_month: '2027-01',
+      as_of: '2027-01-10',
+      rows: [{
+        ...data.rows[0],
+        month: '2027-01',
+        expected_out_ntd: 36000,
+        paid_ntd: 12000,
+        remaining_out_ntd: 24000,
+        items: [paidPayable, sinopacPayable, unassignedPayable, paidReceivable],
+        forecast_items: [forecastPayable],
+        bank_facts: [],
+      }],
+    });
+    render(<FinanceMonthlyAccounting initialRange={{ start_month: '2027-01', end_month: '2027-01', category: 'all' }} onCase={vi.fn()} />);
+    const table = within(await screen.findByRole('table', { name: '應付明細' }));
+    expect(table.getByRole('row', { name: /PAID-OUT/ })).toBeInTheDocument();
+    expect(table.getByRole('row', { name: /ADV-OUT/ })).toBeInTheDocument();
+    expect(table.getByRole('row', { name: /UNASSIGNED-OUT/ })).toBeInTheDocument();
+    const bank = within(screen.getByRole('group', { name: '撥款帳戶' }));
+    expect(bank.getByRole('button', { name: '全部（3）' })).toBeInTheDocument();
+    expect(bank.getByRole('button', { name: '永豐（1）' })).toBeInTheDocument();
+    expect(bank.getByRole('button', { name: '台新（1）' })).toBeInTheDocument();
+    expect(bank.getByRole('button', { name: '未分配（1）' })).toBeInTheDocument();
+    expect(screen.getByText('顯示 3 筆・應付合計 NT$ 36,000・待付餘額 NT$ 24,000')).toBeVisible();
+    expect(table.queryByRole('row', { name: /FCST-OUT/ })).not.toBeInTheDocument();
+    expect(within(screen.getByRole('table', { name: '月嫂付款預估' })).getByRole('row', { name: /FCST-OUT/ })).toBeInTheDocument();
+    expect(screen.getByText('預估合計 NT$ 24,000')).toBeVisible();
+    fireEvent.click(bank.getByRole('button', { name: '未分配（1）' }));
+    expect(table.queryByRole('row', { name: /PAID-OUT/ })).not.toBeInTheDocument();
+    expect(table.getByRole('row', { name: /UNASSIGNED-OUT/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: '未核銷收款（進）' }));
+    expect(screen.getByText('目前條件下沒有未核銷收款項目。')).toBeVisible();
+  });
+
+
+it('falls back to all payables when the selected month no longer has unassigned rows', async () => {
+  const data = report();
+  const base = data.rows[0].items[0];
+  const payable = { ...base, direction: 'payable' as const, expected_ntd: 100, remaining_ntd: 100 };
+  const january = { ...data.rows[0], month: '2027-01',
+    items: [{ ...payable, identity: 'SYN-JAN', case_no: 'SYN-JAN', payout_account: null }] };
+  const february = { ...data.rows[0], month: '2027-02',
+    items: [{ ...payable, identity: 'SYN-FEB', case_no: 'SYN-FEB', payout_account: 'sinopac' as const }] };
+  vi.mocked(monthlyAccountingClient.query).mockResolvedValue({ ...data, rows: [january, february] });
+  render(<FinanceMonthlyAccounting initialRange={{ start_month: '2027-01', end_month: '2027-02', category: 'all' }} onCase={vi.fn()} />);
+  fireEvent.click(await screen.findByRole('button', { name: '未分配（1）' }));
+  fireEvent.click(screen.getByRole('button', { name: '2027-02' }));
+  expect(screen.getByRole('button', { name: '全部（1）' })).toHaveAttribute('aria-pressed', 'true');
+  expect(within(screen.getByRole('table', { name: '應付明細' })).getByRole('row', { name: /SYN-FEB/ })).toBeInTheDocument();
 });

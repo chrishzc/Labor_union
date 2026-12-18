@@ -4,6 +4,7 @@ from datetime import date, datetime
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from domains.client_finance.obligation_planning import cancellation_fee_collected
 
+from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
 from infrastructure.mysql.finance_import_repository import _integer_bank_amount
@@ -148,8 +149,40 @@ class MySqlMonthlyAccountingSource:
                 "WHERE o.status<>'cancelled' AND part.amount_ntd>0 "
                 "AND (part.due_date BETWEEN %s AND %s OR part.due_date IS NULL) "
                 "UNION SELECT case_no FROM client_over_refund_recoveries WHERE status<>'cancelled' "
-                "UNION SELECT o.case_no FROM staff_overpayment_recoveries r JOIN staff_obligations o ON JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))", (start, end_date, start, end_date, start, end_date))
+                "UNION SELECT o.case_no FROM staff_overpayment_recoveries r JOIN staff_obligations o ON JSON_CONTAINS(r.source_obligation_identities,JSON_QUOTE(o.obligation_identity))",
+                (start, end_date, start, end_date, start, end_date))
             return tuple(row["case_no"] for row in cursor.fetchall())
+
+    def in_service_forecast_ends(self, start: date, end: date) -> dict[str, date]:
+        # Self-pay and advance estimates use the next month's 15th.
+        mysql_minimum = date(1000, 1, 1)
+        if end <= mysql_minimum:
+            return {}
+        start = max(start, mysql_minimum)
+        first = date(start.year - (start.month == 1), 12 if start.month == 1 else start.month - 1, 1)
+        last_year, last_month = end.year - (end.month == 1), 12 if end.month == 1 else end.month - 1
+        last = date(last_year, last_month, calendar.monthrange(last_year, last_month)[1])
+        first = max(first, mysql_minimum)
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT candidate.case_no,candidate.service_end FROM ("
+                f"SELECT o.case_no,{effective_end_date_sql()} AS service_end "
+                "FROM orders o WHERE o.status IN ('訂單成立','服務中') "
+                "AND NOT EXISTS (SELECT 1 FROM staff_obligations s "
+                "WHERE s.case_no=o.case_no AND s.status<>'cancelled')"
+                ") candidate WHERE candidate.service_end BETWEEN %s AND %s",
+                (first, last),
+            )
+            result: dict[str, date] = {}
+            for row in cursor.fetchall():
+                raw = row["service_end"]
+                if isinstance(raw, datetime):
+                    raw = raw.date()
+                elif isinstance(raw, str):
+                    raw = date.fromisoformat(raw)
+                if isinstance(raw, date):
+                    result[str(row["case_no"])] = raw
+            return result
 
     def prior_receivable_cases(self, before: date) -> tuple[str, ...]:
         with self.connection.cursor() as cursor:

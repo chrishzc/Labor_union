@@ -79,6 +79,7 @@ class MonthlyAccountingRowView:
     cash_by_flow: MonthlyCashByFlowView | None = None
     sinopac_out_ntd: ExactNtd = 0
     taishin_out_ntd: ExactNtd = 0
+    forecast_items: tuple[MonthlyAccountingItemView, ...] = ()
 
 
 @dataclass(frozen=True)

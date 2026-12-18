@@ -23,7 +23,7 @@ type MonthlyProps = {
 const categories = { all: '全部案件', subsidy: '僅市民補助案', non_citizen: '僅非市民自費案' };
 const payoutName = { sinopac: '永豐', taishin: '台新' };
 const flowTabs = [
-  { value: 'payable', label: '待撥款明細（出）' },
+  { value: 'payable', label: '應付明細（出）' },
   { value: 'receivable', label: '未核銷收款（進）' },
 ] as const;
 
@@ -61,6 +61,10 @@ function totalRemaining(items: readonly MonthlyItem[]) {
   return items.reduce((sum, item) => sum + BigInt(item.remaining_ntd), 0n);
 }
 
+function totalExpected(items: readonly MonthlyItem[]) {
+  return items.reduce((sum, item) => sum + BigInt(item.expected_ntd), 0n);
+}
+
 function FlowSummary({ direction, label, expected, remaining, count, overdue, onSelect }: {
   direction: Direction; label: string; expected: bigint; remaining: bigint;
   count: number; overdue: number; onSelect: () => void;
@@ -85,13 +89,14 @@ function FlowSummary({ direction, label, expected, remaining, count, overdue, on
   </article>;
 }
 
-function OpenFlowTable({ items, direction, asOf, onCase }: {
+function OpenFlowTable({ items, direction, asOf, onCase, forecast = false }: {
+  forecast?: boolean;
   items: readonly MonthlyItem[]; direction: Direction; asOf: string; onCase: MonthlyProps['onCase'];
 }) {
   const staffIdentity = useStaffIdentityLabels();
   const outgoing = direction === 'payable';
-  if (!items.length) return <p className="finance-state">目前條件下沒有{outgoing ? '待撥款' : '未核銷收款'}項目。</p>;
-  return <div className="finance-table-container"><table className="finance-table" aria-label={outgoing ? '待撥款明細' : '未核銷收款明細'}>
+  if (!items.length) return <p className="finance-state">目前條件下沒有{outgoing ? '應付' : '未核銷收款'}項目。</p>;
+  return <div className="finance-table-container"><table className="finance-table" aria-label={forecast ? '月嫂付款預估' : outgoing ? '應付明細' : '未核銷收款明細'}>
     <thead><tr><th>{outgoing ? '案號／對象' : '案號／客戶'}</th>{outgoing && <th>撥款帳戶</th>}
       <th>{outgoing ? '用途' : '應收項目'}</th><th>{outgoing ? '預計撥款日' : '應收到期日'}</th>{!outgoing && <th>逾期狀態</th>}
       <th>應{outgoing ? '付' : '收'}金額</th><th>已{outgoing ? '付' : '收'}金額</th><th>待{outgoing ? '付' : '收'}餘額</th><th>操作</th>
@@ -118,7 +123,7 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const [draft, setDraft] = useState(range);
   const [selectedMonth, setSelectedMonth] = useState<string>();
   const [tab, setTab] = useState<Direction>('payable');
-  const [account, setAccount] = useState<'all' | keyof typeof payoutName>('all');
+  const [account, setAccount] = useState<'all' | keyof typeof payoutName | 'unassigned'>('all');
   const [receiptFilter, setReceiptFilter] = useState<ReceiptFilter>('all');
   const [invalid, setInvalid] = useState('');
   const [manualRefresh, setManualRefresh] = useState(0);
@@ -133,10 +138,11 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const months = data?.rows.map(row => row.month) ?? [];
   const rows = data?.rows.filter(row => !selectedMonth || row.month === selectedMonth) ?? [];
   const asOf = data?.as_of ?? taipeiDate();
-  const items = rows.flatMap(row => row.items).filter(item => BigInt(item.remaining_ntd) > 0n);
-  const incoming = items.filter(item => item.direction === 'receivable').sort((a, b) =>
-    Number(isOverdue(b, asOf)) - Number(isOverdue(a, asOf)) || (a.due_date ?? '').localeCompare(b.due_date ?? ''));
-  const outgoing = items.filter(item => item.direction === 'payable');
+  const allItems = rows.flatMap(row => row.items);
+  const incoming = allItems
+    .filter(item => item.direction === 'receivable' && BigInt(item.remaining_ntd) > 0n)
+    .sort((a, b) => Number(isOverdue(b, asOf)) - Number(isOverdue(a, asOf)) || (a.due_date ?? '').localeCompare(b.due_date ?? ''));
+  const outgoing = allItems.filter(item => item.direction === 'payable');
   const overdue = incoming.filter(item => isOverdue(item, asOf)).length;
   const loadedPriorOverdue = selectedMonth
     ? (data?.rows ?? []).filter(row => row.month < selectedMonth).flatMap(row => row.items)
@@ -147,8 +153,19 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const undatedItems = data?.undated_items ?? [];
   const total = (key: 'expected_in_ntd' | 'expected_out_ntd' | 'remaining_in_ntd' | 'remaining_out_ntd') =>
     rows.reduce((sum, row) => sum + BigInt(row[key]), 0n);
+  const forecasts = rows.flatMap(row => row.forecast_items ?? []);
+  const hasUnassigned = outgoing.some(item => item.payout_account == null);
+  const accountOptions = hasUnassigned
+    ? (['all', 'sinopac', 'taishin', 'unassigned'] as const)
+    : (['all', 'sinopac', 'taishin'] as const);
+  const effectiveAccount = account === 'unassigned' && !hasUnassigned ? 'all' : account;
   const visibleItems = tab === 'payable'
-    ? outgoing.filter(item => account === 'all' || item.payout_account === account)
+    ? outgoing.filter(item =>
+        effectiveAccount === 'all'
+          ? true
+          : effectiveAccount === 'unassigned'
+            ? item.payout_account == null
+            : item.payout_account === effectiveAccount)
     : incoming.filter(item => receiptFilter === 'all' || isOverdue(item, asOf) === (receiptFilter === 'overdue'));
   const month = taipeiDate().slice(0, 7);
   const previousMonth = offsetMonth(month, -1);
@@ -321,18 +338,27 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
         <div id="monthly-open-panel" role="tabpanel" aria-labelledby={`monthly-tab-${tab}`}>
           <div className="finance-month-controls-footer">
             {tab === 'payable' ? <div className="finance-forecast-months" role="group" aria-label="撥款帳戶">
-              {(['all', 'sinopac', 'taishin'] as const).map(value => <button type="button" className="finance-btn-secondary"
-                key={value} aria-pressed={account === value} onClick={() => setAccount(value)}>
-                {value === 'all' ? '全部' : payoutName[value]}（{outgoing.filter(item => value === 'all' || item.payout_account === value).length}）
+              {accountOptions.map(value => <button type="button" className="finance-btn-secondary"
+                key={value} aria-pressed={effectiveAccount === value} onClick={() => setAccount(value)}>
+                {value === 'all' ? '全部' : value === 'unassigned' ? '未分配' : payoutName[value]}（{outgoing.filter(item =>
+                  value === 'all' ? true : value === 'unassigned' ? item.payout_account == null : item.payout_account === value
+                ).length}）
               </button>)}
             </div> : <div className="finance-forecast-months" role="group" aria-label="收款狀態">
               {([['all', '全部未收'], ['overdue', '已逾期'], ['not-overdue', '未到期／今日']] as const).map(([value, label]) =>
                 <button type="button" className="finance-btn-secondary" key={value} aria-pressed={receiptFilter === value}
                   onClick={() => setReceiptFilter(value)}>{label}</button>)}
             </div>}
-            <small>顯示 {visibleItems.length} 筆・待{tab === 'payable' ? '付' : '收'}合計 {financeMoney(totalRemaining(visibleItems))}</small>
+            {tab === 'payable'
+              ? <small>顯示 {visibleItems.length} 筆・應付合計 {financeMoney(totalExpected(visibleItems))}・待付餘額 {financeMoney(totalRemaining(visibleItems))}</small>
+              : <small>顯示 {visibleItems.length} 筆・待收合計 {financeMoney(totalRemaining(visibleItems))}</small>}
           </div>
           <OpenFlowTable items={visibleItems} direction={tab} asOf={asOf} onCase={onCase} />
+          {tab === 'payable' && forecasts.length > 0 && <section aria-label="預估付款">
+            <h3>月嫂付款預估（不計入正式應付）</h3>
+            <small>預估合計 {financeMoney(totalExpected(forecasts))}</small>
+            <OpenFlowTable items={forecasts} direction="payable" asOf={asOf} onCase={onCase} forecast />
+          </section>}
         </div>
       </section>
     </>}
