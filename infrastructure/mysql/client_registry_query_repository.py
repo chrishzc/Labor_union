@@ -24,6 +24,7 @@ from domains.case_import.order_information import (
 from domains.clients.profile import can_reclassify_client
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.case_import.beclass_correction_workflow import (
     allows_manual_beclass_source,
     beclass_birth_count_correction_mode,
@@ -948,9 +949,13 @@ def _finance_values(connection, case_no):
                 facts, _ = load_calculable_client_finance_facts(cursor, order_row, lock=False)
             received_total = _client_service_received_total(cursor, case_no)
             cursor.execute(
-                "SELECT amount_due_ntd,due_date,status FROM client_obligations "
-                "WHERE case_no=%s AND obligation_type='subsidy_return' "
-                "AND direction='payable_to_client' ORDER BY obligation_identity",
+                "SELECT co.amount_due_ntd,co.due_date,"
+                "CASE WHEN co.status='open' AND NOT ("
+                + root_obligation_is_open_sql("co.case_no", "co.obligation_identity", include_legacy=True)
+                + ") THEN 'settled' ELSE co.status END AS status "
+                "FROM client_obligations co "
+                "WHERE co.case_no=%s AND co.obligation_type='subsidy_return' "
+                "AND co.direction='payable_to_client' ORDER BY co.obligation_identity",
                 (case_no,),
             )
             subsidy_rows = tuple(cursor.fetchall() or ())
@@ -958,7 +963,8 @@ def _finance_values(connection, case_no):
                 "SELECT o.obligation_type,o.direction,o.amount_due_ntd,c.effective_ntd,e.after_amount_ntd AS nominal_ntd,"
                 "COALESCE((SELECT SUM(n.amount_ntd) FROM client_finance_noncash_events n "
                 "WHERE n.target_identity=o.obligation_identity AND n.action='reduce_service_fee'),0) "
-                "AS service_reduction_ntd "
+                "AS service_reduction_ntd,"
+                f"NOT ({root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)}) AS root_settled "
                 "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
                 "LEFT JOIN client_finance_amount_controls c "
                 "ON c.obligation_identity=o.obligation_identity "
@@ -1077,11 +1083,23 @@ def _finance_values(connection, case_no):
         if use_historical_installments:
             customer_payable += sum(historical_stage_amounts.values()) - sum(stage_amounts.values())
             stage_amounts = historical_stage_amounts
-        balance = customer_payable - received_total
-        if current_rows and not status.startswith("歷史"):
-            balance = sum(int(row["amount_due_ntd"]) * (
+        root_settled_net = sum(
+            int(row["amount_due_ntd"]) * (
                 1 if row["direction"] == "receivable_from_client" else -1
-            ) for row in current_rows)
+            )
+            for row in current_rows
+            if row.get("root_settled")
+        )
+        balance = customer_payable - received_total - root_settled_net
+        if current_rows and not status.startswith("歷史"):
+            balance = sum(
+                0
+                if row.get("root_settled")
+                else int(row["amount_due_ntd"]) * (
+                    1 if row["direction"] == "receivable_from_client" else -1
+                )
+                for row in current_rows
+            )
         subsidy = subsidy_rows[0] if subsidy_rows else None
         from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
         subsidy_amount = query_case_subsidy_amount(connection, case_no).amount_ntd

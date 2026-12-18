@@ -14,10 +14,11 @@ from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
 from infrastructure.mysql.client_reminder_collection import (
     reminder_subsidy_candidate_sql,
 )
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.orders.stage_projection_query import MAXIMUM_PAGE_SIZE
 
 
-_PAGE_SQL = """
+_PAGE_SQL = f"""
 SELECT o.case_no,
        o.status AS lifecycle_status,
        replacement.resume_step AS replacement_resume_step,
@@ -125,7 +126,7 @@ SELECT o.case_no,
               AND subsidy_recovery.status IN ('open', 'partially_recovered')
               AND subsidy_recovery.amount_due_ntd > 0
        ) AS client_has_open_recovery,
-       """ + reminder_subsidy_candidate_sql("o") + """ AS client_subsidy_candidate,
+       {reminder_subsidy_candidate_sql("o")} AS client_subsidy_candidate,
        UNIX_TIMESTAMP(client_fact.client_updated_at) AS client_updated_at,
        COALESCE(staff_fact.staff_obligation_count, 0)
            + COALESCE(staff_recovery.open_count, 0) AS staff_obligation_count,
@@ -378,13 +379,13 @@ SELECT o.case_no,
   LEFT JOIN client_payment_terms_events payment_terms_event
     ON payment_terms_event.id = payment_terms.current_event_id
   LEFT JOIN (
-       SELECT case_no,
-              SUM(status IN ('open','settled')) AS deposit_obligation_count,
-              SUM(status = 'open') AS deposit_open_count,
-              MAX(updated_at) AS deposit_updated_at
-         FROM client_obligations
-        WHERE obligation_type = 'deposit' AND direction = 'receivable_from_client'
-        GROUP BY case_no
+       SELECT co.case_no,
+              SUM(co.status IN ('open','settled')) AS deposit_obligation_count,
+              SUM(co.status = 'open' AND {root_obligation_is_open_sql('co.case_no', 'co.obligation_identity', include_legacy=True)}) AS deposit_open_count,
+              MAX(co.updated_at) AS deposit_updated_at
+         FROM client_obligations co
+        WHERE co.obligation_type = 'deposit' AND co.direction = 'receivable_from_client'
+        GROUP BY co.case_no
   ) deposit_fact ON deposit_fact.case_no = o.case_no
   LEFT JOIN confirmed_service_date_versions confirmed
     ON confirmed.case_no = o.case_no AND confirmed.is_current = 1
@@ -430,12 +431,12 @@ SELECT o.case_no,
          FROM order_auto_completion_apply_receipts GROUP BY case_no
   ) completion_fact ON completion_fact.case_no = o.case_no
   LEFT JOIN (
-       SELECT case_no,
-              SUM(status IN ('open','settled')) AS client_obligation_count,
-              SUM(status = 'open' AND obligation_type <> 'subsidy_return') AS client_open_count,
-              SUM(status = 'open' AND obligation_type = 'refund') AS client_open_refund_count,
-              MAX(updated_at) AS client_updated_at
-         FROM client_obligations GROUP BY case_no
+       SELECT co.case_no,
+              SUM(co.status IN ('open','settled')) AS client_obligation_count,
+              SUM(co.status = 'open' AND co.obligation_type <> 'subsidy_return' AND {root_obligation_is_open_sql('co.case_no', 'co.obligation_identity', include_legacy=True)}) AS client_open_count,
+              SUM(co.status = 'open' AND co.obligation_type = 'refund' AND {root_obligation_is_open_sql('co.case_no', 'co.obligation_identity', include_legacy=True)}) AS client_open_refund_count,
+              MAX(co.updated_at) AS client_updated_at
+         FROM client_obligations co GROUP BY co.case_no
   ) client_fact ON client_fact.case_no = o.case_no
   LEFT JOIN (
        SELECT case_no, COUNT(*) AS open_count
@@ -446,12 +447,18 @@ SELECT o.case_no,
   LEFT JOIN (
        SELECT obligation.case_no,
               COUNT(*) AS staff_obligation_count,
-              SUM(COALESCE(projection.status, 'payable') <> 'completed') AS staff_open_count,
+              SUM(COALESCE(projection.status, 'payable') <> 'completed'
+                  AND historical_confirmation.obligation_identity IS NULL
+                  AND {root_obligation_is_open_sql('obligation.case_no', 'obligation.obligation_identity', include_legacy=True)}) AS staff_open_count,
               MAX(account.aggregate_version) AS staff_payables_version,
               MAX(COALESCE(projection.updated_at, obligation.updated_at)) AS staff_updated_at
          FROM staff_obligations obligation
          LEFT JOIN staff_payable_projections projection
            ON projection.obligation_identity = obligation.obligation_identity
+         LEFT JOIN historical_staff_payout_projections historical_confirmation
+           ON historical_confirmation.obligation_identity = obligation.obligation_identity
+          AND historical_confirmation.amount_snapshot_ntd = obligation.amount_due_ntd
+          AND historical_confirmation.obligation_payroll_version = obligation.payroll_version
          LEFT JOIN staff_payable_accounts account
            ON account.staff_id = obligation.staff_id
         WHERE obligation.direction = 'payable_to_staff'

@@ -3,6 +3,7 @@ from datetime import date, datetime
 
 from subsystems.client_finance.deposit_payment_query import DepositPayment
 from infrastructure.mysql.order_notification_continuation_query_repository import MySqlOrderNotificationContinuationQueryRepository
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.client_finance.virtual_account_resolution import resolve_case_virtual_account
 
 
@@ -21,7 +22,9 @@ class MySqlDepositPaymentQueryRepository:
                 "CASE WHEN d.status='settled' THEN e.after_amount_ntd ELSE d.amount_due_ntd END AS amount_due_ntd "
                 "FROM client_obligations d JOIN client_obligation_events e ON e.id=d.current_event_id "
                 "WHERE d.case_no=%s AND d.obligation_type='deposit' "
-                "AND d.direction='receivable_from_client' AND d.status<>'cancelled'" + suffix, (case_no,),
+                "AND d.direction='receivable_from_client' AND d.status<>'cancelled'"
+                f" AND {root_obligation_is_open_sql('d.case_no', 'd.obligation_identity', include_legacy=True)}"
+                + suffix, (case_no,),
             )
             rows = tuple(cursor.fetchall())
             if len(rows) != 1 or int(rows[0]['amount_due_ntd']) <= 0:

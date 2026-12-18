@@ -198,6 +198,7 @@ def test_card_sql_reads_amount_before_settlement_without_inventing_history(
             CREATE TABLE staff (id, name, updated_at);
             CREATE TABLE client_obligations (case_no, obligation_identity,
                 amount_due_ntd, status, projection_version, obligation_type, direction);
+            CREATE TABLE finance_case_accounting_markers (case_no, accounting_snapshot);
             CREATE TABLE client_deposit_settlement_projection (case_no,
                 contracted_amount_ntd, settlement_state, allocated_net_amount_ntd,
                 projection_version, latest_ledger_entry_id);
@@ -223,9 +224,24 @@ def test_card_sql_reads_amount_before_settlement_without_inventing_history(
             connection.execute(
                 "INSERT INTO client_ledger_entries VALUES (1,'C-100','2026-10-15')"
             )
-        rows = connection.execute(
-            _ORDERS_CARD_PROJECTION_SQL.replace("%s", "?"), ("C-100", 33)
-        ).fetchall()
+        card_sql = _ORDERS_CARD_PROJECTION_SQL.replace("%s", "?").replace(
+            "AS BINARY)", "AS TEXT)"
+        )
+        card_sql = re.sub(
+            r"JSON_TABLE\(\s*m\.accounting_snapshot,\s*'\$\.amounts\[\*\]'\s*COLUMNS\s*\(\s*"
+            r"line_identity\s+VARCHAR\(255\)\s+PATH\s+'\$\.identity',\s*"
+            r"settled_ntd\s+BIGINT\s+PATH\s+'\$\.root_settled_ntd'\s+DEFAULT\s+'0'\s+ON\s+EMPTY\s*\)\s*\)\s*root_line",
+            "json_each(m.accounting_snapshot, '$.amounts') root_line",
+            card_sql,
+            flags=re.DOTALL,
+        )
+        card_sql = card_sql.replace(
+            "root_line.line_identity", "json_extract(root_line.value, '$.identity')"
+        ).replace(
+            "root_line.settled_ntd",
+            "COALESCE(CAST(json_extract(root_line.value, '$.root_settled_ntd') AS INTEGER), 0)",
+        )
+        rows = connection.execute(card_sql, ("C-100", 33)).fetchall()
         assert len(rows) == 1
         assert rows[0]["deposit_amount_ntd"] == expected
 

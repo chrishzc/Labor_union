@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import re
 import sqlite3
 from typing import Any
 
@@ -174,7 +175,21 @@ def _subsidy_source(
 
 def _client_fact_aggregate_sql() -> str:
     after_completion = _PAGE_SQL.split("completion_fact.case_no = o.case_no\n  LEFT JOIN (\n", 1)[1]
-    return after_completion.split("\n  ) client_fact ON client_fact.case_no = o.case_no", 1)[0]
+    sql = after_completion.split("\n  ) client_fact ON client_fact.case_no = o.case_no", 1)[0]
+    sql = sql.replace("AS BINARY)", "AS TEXT)")
+    sql = re.sub(
+        r"JSON_TABLE\(\s*m\.accounting_snapshot,\s*'\$\.amounts\[\*\]'\s*COLUMNS\s*\(\s*"
+        r"line_identity\s+VARCHAR\(255\)\s+PATH\s+'\$\.identity',\s*"
+        r"settled_ntd\s+BIGINT\s+PATH\s+'\$\.root_settled_ntd'\s+DEFAULT\s+'0'\s+ON\s+EMPTY\s*\)\s*\)\s*root_line",
+        "json_each(m.accounting_snapshot, '$.amounts') root_line",
+        sql,
+        flags=re.DOTALL,
+    )
+    sql = sql.replace("root_line.line_identity", "json_extract(root_line.value, '$.identity')")
+    return sql.replace(
+        "root_line.settled_ntd",
+        "COALESCE(CAST(json_extract(root_line.value, '$.root_settled_ntd') AS INTEGER), 0)",
+    )
 
 
 def test_client_fact_sql_excludes_only_subsidy_return_and_keeps_obligation_count() -> None:
@@ -189,11 +204,16 @@ def test_client_fact_sql_excludes_only_subsidy_return_and_keeps_obligation_count
             """
             CREATE TABLE client_obligations (
                 case_no TEXT NOT NULL,
+                obligation_identity TEXT NOT NULL DEFAULT '',
                 obligation_type TEXT NOT NULL,
                 status TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            INSERT INTO client_obligations VALUES
+            CREATE TABLE finance_case_accounting_markers (
+                case_no TEXT NOT NULL,
+                accounting_snapshot TEXT
+            );
+            INSERT INTO client_obligations (case_no, obligation_type, status, updated_at) VALUES
                 ('ADV-ONLY-SUBSIDY-RET', 'first', 'settled', '2026-11-10'),
                 ('ADV-ONLY-SUBSIDY-RET', 'second', 'settled', '2026-11-20'),
                 ('ADV-ONLY-SUBSIDY-RET', 'subsidy_return', 'open', '2026-12-01'),
