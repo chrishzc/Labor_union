@@ -214,8 +214,9 @@ def test_handover_difference_links_do_not_inflate_original_paid_transactions() -
                 ('obligation:17', 1, 3000), ('obligation:17', 2, 300), ('staff-handover:17', 1, 600);
         """)
         item, = _repository(database).query_by_staff_and_payment_month(3, 2026, 8)
-        assert item.total_payable == Decimal("3000")
+        assert item.total_payable == Decimal("3600")
         assert item.amount_paid == Decimal("2700")
+        assert item.amount_remaining == Decimal("900")
         assert [transaction.amount for transaction in item.transactions] == [Decimal("3000"), Decimal("-300")]
 
 
