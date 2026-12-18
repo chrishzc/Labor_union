@@ -124,7 +124,7 @@ def _uses_ordinary_forecast_timing(case: CaseAccounting, category: str) -> bool:
 
 
 def _project_items(
-    case: CaseAccounting, item: FundingItem, *, category: str, advance_route_verified: bool = False,
+    case: CaseAccounting, item: FundingItem, *, category: str, advance_route_verified: bool = False, historically_marked: bool = False,
 ) -> tuple[MonthlyAccountingItem, ...]:
     case_no, client_name = case.case_no, case.client_name
     account: PayoutAccount | None = None
@@ -146,6 +146,17 @@ def _project_items(
                 portion.due_date.isoformat() if portion.due_date is not None else None,
                 portion.amount_ntd, settled, other, remaining, account, item.staff_id, item.staff_union_no,
             ))
+        # The marker settles the parent noncash without mutating the original
+        # funding portions. Preserve their original cohort dates only if
+        # each unpaid balance is covered and the resulting split reconciles.
+        if (
+            historically_marked and item.root_settled_ntd > 0 and item.remaining_ntd == 0
+            and sum(row.remaining_ntd for row in projected) == item.root_settled_ntd
+        ):
+            projected = [
+                replace(row, noncash_ntd=row.noncash_ntd + row.remaining_ntd, remaining_ntd=0)
+                for row in projected
+            ]
         if (
             portions and len(projected) == len(portions)
             and len({row.identity for row in projected}) == len(portions)
@@ -231,6 +242,7 @@ class MonthlyAccountingQuery:
                 for projected in _project_items(
                     case, item, category=categories[case_no],
                     advance_route_verified=advance and advance_route_verified is True,
+                    historically_marked=is_excluded,
                 ):
                     if item.direction == "receivable" and (amount := projected_collection.get(item.identity)) is not None:
                         projected = replace(projected, expected_ntd=amount.expected_ntd, remaining_ntd=amount.remaining_ntd)

@@ -35,6 +35,7 @@ class SubsidyHandoffFacts:
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     unallocated_service_funding: bool = False
     proven_general_refund_ntd: int | None = None
+    untouched_advance_subsidy_liability: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +137,10 @@ def decide_subsidy_handoff(facts: SubsidyHandoffFacts) -> SubsidyPayableHandoff:
         )
         advance_excess_explained = (
             not full
-            and not facts.bank_candidate
+            and (not facts.bank_candidate or (
+                facts.saved_advance and facts.has_customer_subsidy_payable
+                and facts.untouched_advance_subsidy_liability
+            ))
             and facts.order_status == '訂單完成'
             and not facts.customer_evidence_ambiguous
             and facts.total_ntd is not None

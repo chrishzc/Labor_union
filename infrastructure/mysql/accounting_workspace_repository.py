@@ -550,6 +550,7 @@ def query_subsidy_payable_handoff(
     if proposed_scheme is not None and not (bank_candidate and full_subsidy_eligibility is True):
         confirmed_scheme = proposed_scheme
     proven_general_refund_ntd: int | None = None
+    untouched_advance_subsidy_liability = False
     if (not bank_candidate and confirmed_scheme == 'advance'
             and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
             and evidence is not None and not evidence.ambiguous
@@ -559,6 +560,22 @@ def query_subsidy_payable_handoff(
             and handoff_customer_amount is not None):
         correction_refund_ntd, proven_general_refund_ntd = _proven_advance_refunds(connection, case_no)
         if handoff_customer_amount - correction_refund_ntd == total:
+            handoff_customer_amount = total
+    # A receipt overage reconciles the customer's advance, not the separate subsidy
+    # liability. On the bank path independently prove that liability was not touched.
+    if (candidate_has_correction and confirmed_scheme == 'advance'
+            and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+            and total is not None and customer_paid is not None
+            and case.subsidy_ntd is not None and case.subsidy_ntd > 0
+            and proof[4] != customer_paid - total
+            and (bank_progress := case.collection_progress) is not None
+            and bank_progress.sources_complete and bank_progress.stage == 'scheme'
+            and (handoff_customer_amount == total or settled_original_stages)
+            and _has_untouched_advance_subsidy_liability(connection, case_no, case.subsidy_ntd)):
+        _, proved_refund = _proven_advance_refunds(connection, case_no)
+        if proved_refund == customer_paid - total:
+            proven_general_refund_ntd = proved_refund
+            untouched_advance_subsidy_liability = True
             handoff_customer_amount = total
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         confirmed_scheme,
@@ -574,7 +591,34 @@ def query_subsidy_payable_handoff(
         saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
         corrected_split_self_pay, case.full_subsidy_client_cash,
         unallocated_service_funding=unallocated_service_funding,
-        proven_general_refund_ntd=proven_general_refund_ntd))
+        proven_general_refund_ntd=proven_general_refund_ntd,
+        untouched_advance_subsidy_liability=untouched_advance_subsidy_liability))
+
+
+def _has_untouched_advance_subsidy_liability(connection, case_no: str, subsidy_ntd: int) -> bool:
+    """Prove the original liability and reject all settlement or revision history."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) AS verified_subsidy_returns FROM client_obligations b "
+            "JOIN client_obligation_events e ON e.id=b.current_event_id "
+            "AND e.case_no=b.case_no AND e.obligation_identity=b.obligation_identity "
+            "AND e.obligation_type=b.obligation_type AND e.direction=b.direction "
+            "WHERE b.case_no=%s AND b.obligation_type='subsidy_return' "
+            "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd=%s "
+            "AND e.event_type='established' AND e.before_amount_ntd=0 AND e.after_amount_ntd=b.amount_due_ntd "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligations other WHERE other.case_no=b.case_no "
+            "AND other.obligation_type='subsidy_return' AND other.obligation_identity<>b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligation_events history "
+            "WHERE history.obligation_identity=b.obligation_identity AND history.id<>e.id) "
+            "AND NOT EXISTS(SELECT 1 FROM client_ledger_obligation_allocations allocation "
+            "WHERE allocation.obligation_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_finance_noncash_events noncash "
+            "WHERE noncash.target_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM finance_case_accounting_markers marker WHERE marker.case_no=b.case_no)",
+            (case_no, subsidy_ntd),
+        )
+        row = cursor.fetchone()
+    return bool(row and row["verified_subsidy_returns"] == 1)
 
 
 def _has_current_shortened_service_receipt(connection, case_no):

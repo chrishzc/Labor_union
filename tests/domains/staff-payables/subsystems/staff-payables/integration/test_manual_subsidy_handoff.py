@@ -486,17 +486,24 @@ def test_split_allows_uncredited_customer_gross_amount_when_paid_within_self_pay
     assert overpaid.staff_subsidy_reason == '客戶期款或實收款金額與分別入款安排不符，請由原帳務流程核對。'
 
 
-@pytest.mark.parametrize("status,stage,complete,nominal,refund,allowed", [
-    ("訂單完成", "scheme", True, 26400, 2400, True),
-    ("訂單完成", "scheme", True, 26400, None, False),
-    ("訂單完成", "scheme", True, 26400, 2300, False),
-    ("訂單完成", "scheme", True, 26500, 2400, False),
-    ("訂單完成", "second", False, 26400, 2400, False),
-    ("訂單完成", "first", True, 26400, 2400, False),
-    ("訂單取消", "scheme", True, 26400, 2400, False),
+@pytest.mark.parametrize("status,stage,complete,nominal,refund,overage,untouched,allowed", [
+    ("訂單完成", "scheme", True, 26400, 2400, None, False, True),
+    ("訂單完成", "scheme", True, 26400, None, None, False, False),
+    ("訂單完成", "scheme", True, 26400, 2300, None, False, False),
+    ("訂單完成", "scheme", True, 26500, 2400, None, False, False),
+    ("訂單完成", "second", False, 26400, 2400, None, False, False),
+    ("訂單完成", "first", True, 26400, 2400, None, False, False),
+    ("訂單取消", "scheme", True, 26400, 2400, None, False, False),
+    ("訂單完成", "scheme", True, 26400, None, 2400, True, True),
+    ("訂單完成", "scheme", True, 24000, None, 2400, True, True),
+    ("訂單完成", "scheme", True, 26400, None, 2400, False, False),
+    ("訂單完成", "scheme", True, 26400, None, 2399, True, False),
+    ("訂單完成", "scheme", True, None, None, 2400, True, False),
+    ("訂單完成", "second", False, 24000, None, 2400, True, False),
+    ("訂單取消", "scheme", True, 26400, None, 2400, True, False),
 ])
 def test_completed_advance_bank_handoff_keeps_closed_stage_nominal_separate_from_net_billing(
-    monkeypatch, status, stage, complete, nominal, refund, allowed,
+    monkeypatch, status, stage, complete, nominal, refund, overage, untouched, allowed,
 ):
     from domains.finance_import.statement_archive import CollectionProgress
     from infrastructure.mysql import accounting_workspace_repository as workspace
@@ -523,6 +530,9 @@ def test_completed_advance_bank_handoff_keeps_closed_stage_nominal_separate_from
                         lambda *_args, **_kwargs: SimpleNamespace(query=lambda _: case))
     monkeypatch.setattr(workspace, "_load_existing_advance_correction",
                         lambda *_: (1, 12000, 12000, 0, refund))
+    monkeypatch.setattr(workspace, "_has_untouched_advance_subsidy_liability",
+                        lambda _connection, case_no, amount: untouched if (case_no, amount) == ("CASE", 12000) else False)
+    monkeypatch.setattr(workspace, "_proven_advance_refunds", lambda *_: (0, overage))
     decision = workspace.query_subsidy_payable_handoff(
         SimpleNamespace(cursor=lambda: OrderCursor(())), "CASE",
         proposed_scheme="advance", bank_candidate=True,
@@ -635,3 +645,51 @@ def test_net_customer_amount_requires_current_total_and_exact_formal_correction(
     assert state.customer_amount_ntd == (36000 if with_second_placeholder else None)
     assert state.net_customer_amount_ntd == display
     assert calls == ["SYN-NET"] * lookups
+
+
+@pytest.mark.parametrize("mutations,expected", [
+    ((), True),
+    (("UPDATE client_obligations SET amount_due_ntd=11999",), False),
+    (("UPDATE client_obligation_events SET after_amount_ntd=11999",), False),
+    (("UPDATE client_obligation_events SET case_no='SYN-B'",), False),
+    (("UPDATE client_obligation_events SET event_type='adjusted'",), False),
+    (("INSERT INTO client_obligations VALUES ('SYN-A','old-return',0,'cancelled','subsidy_return','payable_to_client',2)",), False),
+    (("INSERT INTO client_obligation_events VALUES (2,'SYN-A','S-A','subsidy_return','payable_to_client','adjusted',12000,13000)",), False),
+    (("INSERT INTO client_ledger_obligation_allocations VALUES ('S-A',100),('S-A',-100)",), False),
+    (("INSERT INTO client_finance_noncash_events VALUES ('S-A')",), False),
+    (("INSERT INTO finance_case_accounting_markers VALUES ('SYN-A')",), False),
+    (("INSERT INTO finance_case_accounting_markers VALUES ('SYN-B')",), True),
+])
+def test_bank_overage_requires_the_original_untouched_subsidy_liability(mutations, expected):
+    import sqlite3
+
+    from infrastructure.mysql.accounting_workspace_repository import _has_untouched_advance_subsidy_liability
+
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE client_obligations (case_no TEXT, obligation_identity TEXT, amount_due_ntd INTEGER,
+                status TEXT, obligation_type TEXT, direction TEXT, current_event_id INTEGER);
+            CREATE TABLE client_obligation_events (id INTEGER, case_no TEXT, obligation_identity TEXT,
+                obligation_type TEXT,direction TEXT,event_type TEXT,before_amount_ntd INTEGER,after_amount_ntd INTEGER);
+            CREATE TABLE client_ledger_obligation_allocations (obligation_identity TEXT, amount_ntd INTEGER);
+            CREATE TABLE client_finance_noncash_events (target_identity TEXT);
+            CREATE TABLE finance_case_accounting_markers (case_no TEXT);
+            INSERT INTO client_obligations VALUES ('SYN-A','S-A',12000,'open','subsidy_return','payable_to_client',1),
+                ('SYN-B','S-B',12000,'open','subsidy_return','payable_to_client',3);
+            INSERT INTO client_obligation_events VALUES
+                (1,'SYN-A','S-A','subsidy_return','payable_to_client','established',0,12000),
+                (3,'SYN-B','S-B','subsidy_return','payable_to_client','established',0,12000);
+        """)
+        for mutation in mutations:
+            db.execute(mutation)
+
+        class Cursor:
+            def execute(self, sql, params):
+                self.rows = db.execute(sql.replace("%s", "?"), params)
+
+            def fetchone(self):
+                return self.rows.fetchone()
+
+        connection = SimpleNamespace(cursor=lambda: nullcontext(Cursor()))
+        assert _has_untouched_advance_subsidy_liability(connection, "SYN-A", 12000) is expected
