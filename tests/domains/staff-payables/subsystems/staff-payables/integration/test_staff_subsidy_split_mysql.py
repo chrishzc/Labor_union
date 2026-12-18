@@ -648,3 +648,80 @@ def test_many_to_one_with_fee_and_full_bank_return_on_disposable_mysql(connectio
             (data["identity"],),
         )
         assert cursor.fetchone()["net_paid_ntd"] == 30000 - original["allocated_amount_ntd"]
+
+
+def test_owner_order_due_evidence_consistent_snapshot_on_disposable_mysql(connection):
+    """Run the unmodified production root, recovery, installment and ledger SQL."""
+    from infrastructure.mysql.staff_case_due_evidence_repository import read_staff_case_due_evidence
+
+    overdue = seed(connection, installments=True)
+    recovery = seed(connection, installments=True)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO staff_overpayment_recoveries "
+            "(recovery_identity,staff_id,original_amount_ntd,remaining_amount_ntd,"
+            "source_bank_fact_identities,source_payout_event_ids,source_obligation_identities,actor,reason) "
+            "VALUES (%s,%s,1,1,JSON_ARRAY(),JSON_ARRAY(),JSON_ARRAY(%s),'synthetic','due evidence recovery')",
+            ("synthetic-due-recovery:" + uuid4().hex, recovery["staff"], recovery["identity"]),
+        )
+        cursor.execute("SELECT DATABASE() AS db")
+        db = cursor.fetchone()["db"]
+    assert db.startswith("lu_test_staff_subsidy_")
+    connection.commit()
+
+    today = date(2026, 10, 16)
+    cases = (overdue["case"], recovery["case"])
+    read_connection = pymysql.connect(
+        host=os.environ["DB_HOST"], port=int(os.environ.get("DB_PORT", "3306")),
+        user=os.environ["DB_USER"], password=os.environ.get("DB_PASSWORD", ""),
+        database=db, charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor, autocommit=False,
+    )
+    statements = []
+
+    class ObservedCursor:
+        def __enter__(self):
+            self.base = read_connection.cursor()
+            return self
+
+        def __exit__(self, *_):
+            self.base.close()
+
+        def execute(self, sql, parameters):
+            statements.append(sql)
+            self.base.execute(sql, parameters)
+            # Interleave a real writer between root evidence and installment reads.
+            if len(statements) == 1:
+                with connection.cursor() as writer:
+                    writer.execute(
+                        "UPDATE staff_obligation_installments SET due_date=%s "
+                        "WHERE obligation_identity=%s AND funding_kind='client'",
+                        (today, overdue["identity"]),
+                    )
+                    assert writer.rowcount == 1
+                connection.commit()
+
+        def fetchall(self):
+            return self.base.fetchall()
+
+    class ObservedConnection:
+        def cursor(self):
+            return ObservedCursor()
+
+    try:
+        with read_connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        assert read_staff_case_due_evidence(ObservedConnection(), cases, today=today) == {
+            overdue["case"]: "overdue",
+            recovery["case"]: "review",
+        }
+        assert len(statements) == 3
+        read_connection.rollback()
+        # A fresh read sees the committed reschedule to today, which is not late.
+        assert read_staff_case_due_evidence(read_connection, cases, today=today) == {
+            overdue["case"]: "not_due",
+            recovery["case"]: "review",
+        }
+    finally:
+        read_connection.rollback()
+        read_connection.close()

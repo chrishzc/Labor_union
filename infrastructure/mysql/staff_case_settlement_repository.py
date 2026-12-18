@@ -45,7 +45,7 @@ _LINEAGE = (
 )
 _EXPECTED = effective_staff_obligation_amount("o")
 _ROOTS = (
-    "SELECT o.case_no,o.obligation_identity,o.assignment_id,o.staff_id,o.obligation_kind,"
+    "SELECT o.case_no,o.obligation_identity,o.assignment_id,o.staff_id,o.obligation_kind,o.due_date,"
     f"{_EXPECTED} AS expected_ntd,"
     "COALESCE((SELECT SUM(CASE WHEN p.event_type='payout' THEN l.allocated_amount_ntd ELSE -l.allocated_amount_ntd END) "
     "FROM staff_payout_obligation_links l JOIN staff_payout_events p ON p.id=l.payout_event_id AND p.staff_id=o.staff_id "

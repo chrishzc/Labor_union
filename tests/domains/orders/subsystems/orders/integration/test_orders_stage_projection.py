@@ -1182,3 +1182,70 @@ def test_in_service_without_completion_receipt_marks_completion_pending_not_miss
     completed_missing = items[1].stages[6].settlement[0]
     assert completed_missing.status == "unavailable"
     assert completed_missing.availability_reason == "service_completion_projection_missing"
+
+
+def test_desktop_only_uses_confirmed_staff_due_for_the_same_case() -> None:
+    from inspect import signature
+
+    from api.dependencies.orders_stage_projection import (
+        get_desktop_orders_stage_projection_application,
+        get_orders_stage_projection_application,
+    )
+    from api.routes.line_mobile_admin import order_statuses
+    from api.routes.orders_core_stage_projection import get_order_core_stage_timelines
+
+    assert signature(get_order_core_stage_timelines).parameters["application"].default.dependency is (
+        get_desktop_orders_stage_projection_application
+    )
+    assert signature(order_statuses).parameters["application"].default.dependency is (
+        get_orders_stage_projection_application
+    )
+    row = _row("SYNTH-DUE")
+    row.update(client_open_count=0, staff_obligation_count=1, staff_open_count=1)
+    seen = []
+    line = OrderStageProjectionQueryService(_Repository((row,)), BUSINESS_CLOCK)
+    line_status = line.query(StageProjectionQuery(50)).items[0].stages[-1]
+    assert line_status.settlement[-1].status == "blocked"
+    assert "已逾期" not in line_status.blockers[-1].message
+    for evidence, expected in (
+        ("not_due", "in_progress"), ("overdue", "blocked"), ("review", "blocked"),
+        ("not_scheduled", "blocked"), ("clear", "blocked"),
+    ):
+        def read(cases, today):
+            seen.append((cases, today))
+            return {"SYNTH-DUE": evidence}
+
+        desktop = OrderStageProjectionQueryService(_Repository((row,)), BUSINESS_CLOCK, read_staff_due=read)
+        stage = desktop.query(StageProjectionQuery(50)).items[0].stages[-1]
+        assert stage.settlement[-1].status == expected
+        assert any("已逾期" in notice.message for notice in stage.blockers) is (evidence == "overdue")
+    assert seen == [(("SYNTH-DUE",), BUSINESS_CLOCK.today())] * 5
+
+
+
+def test_desktop_owner_read_uses_request_scoped_read_only_snapshot(monkeypatch):
+    from api.dependencies import orders_stage_projection as dependency
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    calls = []
+    connection = SimpleNamespace(
+        cursor=lambda: nullcontext(SimpleNamespace(execute=calls.append)),
+        rollback=lambda: calls.append("rollback"),
+        close=lambda: calls.append("close"),
+    )
+    monkeypatch.setattr(dependency, "get_connection", lambda: connection)
+    def build(conn, *, desktop_staff_due=False):
+        assert conn is connection and desktop_staff_due
+        calls.append("build")
+        return object()
+    monkeypatch.setattr(dependency, "build_orders_stage_projection_application", build)
+    view = dependency.get_desktop_orders_stage_projection_application()
+    next(view)
+    calls.append("read page and owner")
+    view.close()
+    assert calls == [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        "build", "read page and owner", "rollback", "close",
+    ]
