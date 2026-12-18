@@ -215,6 +215,7 @@ def _subsidy_row_view_dict(row) -> dict[str, object]:
         "unit_price_ntd": row.unit_price_ntd,
         "employer_name": row.employer_name,
         "staff_name": row.staff_name,
+        "assigned_staff_names": list(row.assigned_staff_names),
         "staff_union_no": row.staff_union_no,
         "identity_card": row.identity_card,
         "address": row.address,

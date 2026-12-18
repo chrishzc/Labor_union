@@ -90,6 +90,7 @@ class WeeklyOperationsSubsidyRowView(GovernmentSubsidyReportRowView):
     reconciliation_status: str
     notes: str
     district: str | None = None
+    assigned_staff_names: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_subsidy_volume(self) -> "WeeklyOperationsSubsidyRowView":

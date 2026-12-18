@@ -157,6 +157,11 @@ def _subsidy_fact(row: dict[str, object]) -> SubsidyFact:
         unit_price_ntd=int(Decimal(row["單價"])),
         employer_name=_optional_text(row.get("雇主")),
         staff_name=_optional_text(row.get("服務人員")),
+        assigned_staff_names=tuple(
+            str(name).strip()
+            for name in (row.get("綁定月嫂列表") or ())
+            if str(name).strip()
+        ),
         staff_union_no=_optional_text(row.get("公會編號")),
         identity_card=_optional_text(row.get("身分證字號")),
         address=_optional_text(row.get("地址")),

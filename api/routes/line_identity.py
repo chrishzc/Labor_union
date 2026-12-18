@@ -179,6 +179,24 @@ def studio_preview_non_citizen_registration_page():
     return non_citizen_registration_page()
 
 
+@public_router.get("/studio-preview/staff-schedule", include_in_schema=False)
+def studio_preview_staff_schedule_page():
+    """Serve staff schedule HTML under /api/ for same-origin admin read-only preview."""
+    return staff_schedule_page()
+
+
+@public_router.get("/studio-preview/staff-orders", include_in_schema=False)
+def studio_preview_staff_orders_page():
+    """Serve staff orders HTML under /api/ for same-origin admin read-only preview."""
+    return staff_orders_page()
+
+
+@public_router.get("/studio-preview/staff-payout", include_in_schema=False)
+def studio_preview_staff_payout_page():
+    """Serve staff payout HTML under /api/ for same-origin admin read-only preview."""
+    return staff_payout_page()
+
+
 @page_router.get("/line-staff-orders")
 def staff_orders_page():
     return FileResponse(_STAFF_ORDERS_PAGE, headers=_NO_CACHE_HEADERS)

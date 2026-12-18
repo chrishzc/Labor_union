@@ -206,6 +206,17 @@ Description: 提供月嫂查班、不接案日期，以及雙方合意延期的�
       color: #973b17;
       background: #fff5f0;
     }
+    .admin-preview-banner {
+      margin-bottom: 14px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      border: 2px solid #d97706;
+      background: #fffbeb;
+      color: #92400e;
+      font-size: 14px;
+      font-weight: 800;
+      line-height: 1.5;
+    }
     .month-picker-footer {
       display: flex;
       justify-content: space-between;
@@ -626,6 +637,26 @@ let focusCaseNo = "";
 let scheduleMode = "";
 let requirePostponeGroupReply = false;
 let identityReady = false;
+const _previewParams = (typeof URLSearchParams !== "undefined" && typeof location !== "undefined")
+  ? new URLSearchParams(location.search || "")
+  : null;
+const _previewStaffRaw = _previewParams ? (_previewParams.get("staff_id") || "") : "";
+const isAdminPreview = Boolean(_previewParams && _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw));
+const adminPreviewStaffId = isAdminPreview ? Number(_previewStaffRaw) : 0;
+let adminPreviewToken = "";
+let adminPreviewInitialized = false;
+let navHandlersRegistered = false;
+
+function ensureAdminPreviewBanner() {
+  if (!isAdminPreview || document.getElementById("adminPreviewBanner")) return;
+  const banner = document.createElement("div");
+  banner.id = "adminPreviewBanner";
+  banner.className = "admin-preview-banner";
+  banner.setAttribute("role", "status");
+  banner.textContent = `管理員唯讀預覽模式（月嫂 #${adminPreviewStaffId}）— 僅供除錯檢視，已停用所有送出與修改動作`;
+  const main = document.querySelector("main") || document.body;
+  main.prepend(banner);
+}
 
 // 專屬延期模式狀態
 let postponeCase = null;
@@ -699,11 +730,13 @@ function responseErrorCode(data) {
 }
 
 function showReauthenticationFor(data) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   const reauth = document.getElementById("reauthenticate");
   if (reauth) reauth.hidden = !responseErrorCode(data).startsWith("liff_");
 }
 
 function reauthenticateLine() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   try { liff.logout(); } catch (_) {}
   const redirect = new URL("/line-identity", location.origin);
   redirect.searchParams.set("target", "staff_schedule");
@@ -947,6 +980,8 @@ function initCalendarSwipe() {
 }
 
 function registerMonthNavigatorHandlers() {
+  if (navHandlersRegistered) return;
+  navHandlersRegistered = true;
   const prevBtn = document.getElementById("prevMonthBtn");
   const nextBtn = document.getElementById("nextMonthBtn");
   const todayBtn = document.getElementById("todayMonthBtn");
@@ -1227,11 +1262,16 @@ async function loadSchedule() {
   monthInput.disabled = true;
   show("calendarStatus", "班表查詢中...");
   try {
-    const response = await fetch(`/api/v1/line/staff-self-service/schedule?year=${year}&month=${month}`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(identityPayload())
-    });
+    const response = (typeof isAdminPreview !== "undefined" && isAdminPreview)
+      ? await fetch(`/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/schedule?year=${year}&month=${month}`, {
+          method: "GET",
+          headers: {"Authorization": `Bearer ${adminPreviewToken}`},
+        })
+      : await fetch(`/api/v1/line/staff-self-service/schedule?year=${year}&month=${month}`, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(identityPayload())
+        });
     const data = await responseData(response);
     if (!response.ok || data.success === false || !data.data) {
       document.getElementById("calendar").replaceChildren();
@@ -1252,6 +1292,9 @@ async function loadSchedule() {
 }
 
 async function leaveResultPost(path, body, signal) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
+    throw Object.assign(new Error("管理員預覽模式為唯讀，已停用所有送出與修改動作。"), {code: "admin_preview_readonly", httpStatus: 403});
+  }
   const response = await fetch('/api/v1/line/staff-self-service/leave-results/' + path, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1549,6 +1592,7 @@ function renderPostponeCheck() {
 }
 
 async function retryPostponeCheck() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (postponeCheck.status === 'stale') {
     postponeCheck = {status: 'submitting', message: '正在讀取最新排班…'};
     renderPostponeCheck();
@@ -1578,6 +1622,7 @@ function markPostponeScheduleStale(code) {
 }
 
 async function checkPostponePairs() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!postponeCase || postponeEditingLocked()) return;
   postponeCheck.controller?.abort();
   if (lastSentPostponeSelection === postponeSelectionKey()) {
@@ -1663,6 +1708,7 @@ function readPendingPostponeGroup() {
 }
 
 async function queryPostponeGroup() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   const pending = postponeGroupPending;
   if (!pending || postponeCheck.status === 'submitting') return;
   postponeCheck = {status: 'submitting', message: '正在查 LINE 群組有沒有收到提案…'};
@@ -1696,6 +1742,7 @@ async function queryPostponeGroup() {
 }
 
 async function sendPostponeMessage(groupMessage, intent, idempotencyKey) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!canSendPostponeToGroup()) {
     postponeCheck = {status: 'ready', intent, idempotencyKey, submitFailed: true,
       message: '日期已先存好，還沒送到群組。請回原本的 LINE 案件群組打開延期頁。'};
@@ -1730,6 +1777,7 @@ async function sendPostponeMessage(groupMessage, intent, idempotencyKey) {
 }
 
 async function submitPostponeProposal() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (postponeCheck.status === 'awaiting-group') {
     await queryPostponeGroup();
     return;
@@ -1889,6 +1937,7 @@ const postponeAvailabilityHandlers = new Map([
 ]);
 
 async function loadPostponeCase() {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!focusCaseNo) {
     showPostponeUnavailableView("未指定案件，請回原 LINE 群組開啟延期申請。");
     return;
@@ -1942,6 +1991,16 @@ const unavailabilityAction = "create_long_leave";
 
 function setUnavailabilityControls() {
   const button = document.getElementById("submitUnavailBtn");
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
+    button.disabled = true;
+    button.hidden = true;
+    const formGrid = document.querySelector("#unavailabilitySection .form-grid");
+    if (formGrid) formGrid.hidden = true;
+    for (const id of ["unavailStartDate", "unavailEndDate", "unavailReason"]) {
+      document.getElementById(id).disabled = true;
+    }
+    return;
+  }
   button.disabled = !lineIdToken || unavailabilityBusy;
   button.textContent = pendingUnavailability?.receipt ? "查詢登記結果"
     : pendingUnavailability ? "重試原登記" : "＋ 登記不接案日期";
@@ -1951,6 +2010,9 @@ function setUnavailabilityControls() {
 }
 
 async function postUnavailability(path, payload) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
+    throw Object.assign(new Error("管理員預覽模式為唯讀，已停用所有送出與修改動作。"), {code: "admin_preview_readonly", status: 403});
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -1986,7 +2048,19 @@ async function loadUnavailabilityRecords(expectedStaffId) {
   let staffId = expectedStaffId;
   const records = [];
   do {
-    const data = await postUnavailability("query", {after_id: afterId});
+    const data = (typeof isAdminPreview !== "undefined" && isAdminPreview)
+      ? await (async () => {
+          const response = await fetch(
+            `/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/availability-blocks?after_id=${afterId}&limit=100`,
+            {method: "GET", headers: {"Authorization": `Bearer ${adminPreviewToken}`}},
+          );
+          const payload = await responseData(response);
+          if (!response.ok || payload.success !== true || !payload.data) {
+            throw Object.assign(new Error(responseMessage(payload, "目前無法讀取不接案紀錄。")), {status: response.status});
+          }
+          return payload.data;
+        })()
+      : await postUnavailability("query", {after_id: afterId});
     staffId ??= data.staff_id;
     const next = data.next_after_id;
     if (!Number.isSafeInteger(staffId) || staffId <= 0 || data.staff_id !== staffId ||
@@ -2049,7 +2123,7 @@ function requireUnavailabilityReceipt(receipt, {staffId, payload}) {
 }
 
 async function submitUnavailability() {
-  if (scheduleMode === "postpone" || !lineIdToken || unavailabilityBusy) return;
+  if ((typeof isAdminPreview !== "undefined" && isAdminPreview) || scheduleMode === "postpone" || !lineIdToken || unavailabilityBusy) return;
   unavailabilityBusy = true;
   setUnavailabilityControls();
   try {
@@ -2123,6 +2197,40 @@ async function init() {
   const [initY, initM] = month.split("-").map(Number);
   const currentMonthLabel = document.getElementById("currentMonthLabel");
   if (currentMonthLabel) currentMonthLabel.textContent = `${initY} 年 ${initM} 月`;
+  if (isAdminPreview) {
+    ensureAdminPreviewBanner();
+    scheduleMode = "";
+    document.getElementById("postponeWorkbench").hidden = true;
+    document.getElementById("calendarPanel").hidden = false;
+    document.getElementById("unavailabilitySection").hidden = false;
+    document.getElementById("reauthenticate").hidden = true;
+    document.getElementById("loadSchedule").disabled = true;
+    setUnavailabilityControls();
+    show("calendarStatus", "正在連線管理員唯讀預覽授權...");
+    window.addEventListener("message", async (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || data.type !== "union:staff-liff-preview-auth" || typeof data.token !== "string" || !data.token.trim()) return;
+      const nextToken = data.token.trim();
+      if (adminPreviewInitialized && adminPreviewToken === nextToken) return;
+      adminPreviewToken = nextToken;
+      adminPreviewInitialized = true;
+      identityReady = true;
+      document.getElementById("loadSchedule").disabled = false;
+      registerMonthNavigatorHandlers();
+      setUnavailabilityControls();
+      await loadSchedule();
+      try {
+        await loadUnavailabilityRecords(adminPreviewStaffId);
+      } catch (_) {
+        document.getElementById("unavailRecordList").textContent = "目前無法讀取不接案紀錄。";
+      }
+    });
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({type: "union:staff-liff-preview-ready", staff_id: adminPreviewStaffId}, window.location.origin);
+    }
+    return;
+  }
   const params = new URLSearchParams(location.search);
   flowId = params.get("flow_id") || "";
   focusCaseNo = params.get("case_no") || "";

@@ -54,6 +54,7 @@ import { LineDeliveryQueryError } from '../api/line_delivery/line_delivery_query
 import { LineOrderGroupWorkbench } from '../components/LineOrderGroupWorkbench';
 import type { LineOrderGroupStatus } from '../api/line_order_groups/line_order_group_query_schemas';
 import { LineIdentityWorkbench } from '../components/LineIdentityWorkbench';
+import { StaffLiffPreviewPanel } from '../components/StaffLiffPreviewPanel';
 import { LineNotificationWorkbench } from '../components/LineNotificationWorkbench';
 import type { LineNotificationTemplateClient } from '../api/line_notification_rules/line_notification_template_client';
 import { LineRichMenuPublicationActions } from '../components/LineRichMenuPublicationActions';
@@ -72,7 +73,7 @@ import { AiEventStudio } from './line_management/AiEventStudio';
 import './LineManagementPage.css';
 import './line_management/LineRichMenuWorkspace.css';
 
-type LineTab = 'richmenu' | 'liff' | 'binding' | 'push_queue' | 'guidance' | 'order_groups' | 'payment_overdue';
+type LineTab = 'richmenu' | 'liff' | 'binding' | 'staff_liff_preview' | 'push_queue' | 'guidance' | 'order_groups' | 'payment_overdue';
 /** 依責任邊界切分的頁面範圍：客服受理、通知寄送、LINE 介面設定。 */
 export type LineScope = 'service' | 'notifications' | 'interface';
 const LiffCardStudio = lazy(() => import('./line_management/LiffCardStudio').then((m) => ({ default: m.LiffCardStudio })));
@@ -138,6 +139,7 @@ function displayQueryError(error: unknown, fallback: string): string {
 const TABS: ReadonlyArray<readonly [LineTab, string, string]> = [
   ['binding', '身分與授權', 'line.tab.binding'],
   ['order_groups', '案件群組', 'line.tab.order-groups'],
+  ['staff_liff_preview', '月嫂 LIFF 預覽', 'line.tab.staff-liff-preview'],
   ['push_queue', '通知與發送', 'line.tab.push-queue'],
   ['richmenu', '圖文選單', 'line.tab.richmenu'],
   ['liff', '表單', 'line.tab.liff'],
@@ -145,7 +147,7 @@ const TABS: ReadonlyArray<readonly [LineTab, string, string]> = [
 ];
 
 const SCOPE_VIEWS: Record<LineScope, { title: string; subtitle: string; tabs: readonly LineTab[]; fallback: LineTab }> = {
-  service: { title: 'LINE 營運', subtitle: '管理身分授權與案件群組。', tabs: ['binding', 'order_groups'], fallback: 'binding' },
+  service: { title: 'LINE 營運', subtitle: '管理身分授權、案件群組與月嫂 LIFF 預覽。', tabs: ['binding', 'order_groups', 'staff_liff_preview'], fallback: 'binding' },
   notifications: { title: '通知與發送', subtitle: '維護通知文案及公版預覽。', tabs: ['push_queue'], fallback: 'push_queue' },
   interface: { title: 'LINE 介面設定', subtitle: '維護圖文選單、表單與引導動作。', tabs: ['richmenu', 'liff', 'guidance'], fallback: 'richmenu' },
 };
@@ -242,6 +244,8 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
   const [orderGroupPageNumber, setOrderGroupPageNumber] = useState(hashPage(initialHashParams, 'group_page'));
   const [orderGroupSearch, setOrderGroupSearch] = useState((initialHashParams.get('group_q') ?? '').slice(0, 50));
   const [orderGroupStatus, setOrderGroupStatus] = useState<LineOrderGroupStatus | 'all'>(hashChoice<LineOrderGroupStatus | 'all'>(initialHashParams, 'group_state', ['all', 'unbound', 'bound', 'inviting', 'active', 'attention', 'replaced', 'released'], 'all'));
+  const rawPreviewStaffId = Number.parseInt(initialHashParams.get('staff_id') ?? '', 10);
+  const previewStaffId = Number.isSafeInteger(rawPreviewStaffId) && rawPreviewStaffId > 0 ? rawPreviewStaffId : null;
 
   const [richMenuConfiguration, setRichMenuConfiguration] = useState<QueryState<LineRichMenuConfigurationModel>>(idleState);
   const [richMenuDraftSnapshot, setRichMenuDraftSnapshot] = useState<RichMenuDraft | null>(null);
@@ -918,6 +922,8 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
       })()}
 
       {activeTab === 'binding' && <LineIdentityWorkbench client={lineIdentity} />}
+
+      {activeTab === 'staff_liff_preview' && <StaffLiffPreviewPanel initialStaffId={previewStaffId} />}
 
       {activeTab === 'liff' && <Suspense fallback={<p role="status">載入表單設計…</p>}><LiffCardStudio embedded /></Suspense>}
 

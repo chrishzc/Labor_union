@@ -35,15 +35,21 @@ export function adaptWeeklyOperationsReport(source: WeeklyOperationsReportData) 
     kind: partition.citizen_kind,
     rowCount: partition.row_count,
     totalAmount: `NT$ ${partition.total_amount_ntd.toLocaleString()}`,
-    rows: partition.rows.map((row) => ({
-      ...adaptSubsidyRow(row),
-      annualIdentity: `(${row.application_roc_year ?? '—'})${PARTITION_KIND_LABELS[partition.citizen_kind]}`,
-      annualEntry: row.serial_number,
-      notes: row.notes,
-      reconciliationStatus: row.reconciliation_status || '',
-      claimPeriodLabel: row.claim_period_label,
-      district: row.district ?? null,
-    })),
+    rows: partition.rows.map((row) => {
+      const boundStaffNames = (row.assigned_staff_names ?? [])
+        .map((name) => name.trim())
+        .filter((name) => name !== '' && name !== '—');
+      return {
+        ...adaptSubsidyRow(row),
+        annualIdentity: `(${row.application_roc_year ?? '—'})${PARTITION_KIND_LABELS[partition.citizen_kind]}`,
+        annualEntry: row.serial_number,
+        notes: row.notes,
+        reconciliationStatus: row.reconciliation_status || '',
+        claimPeriodLabel: row.claim_period_label,
+        district: row.district ?? null,
+        staffName: boundStaffNames.length > 0 ? boundStaffNames.join('、') : (row.staff_name || '—'),
+      };
+    }),
   }));
   return {
     period: source.period,
