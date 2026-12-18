@@ -348,9 +348,11 @@ def _build_subsidy_sheet(ws, report: WeeklyOperationsReport) -> None:
     ws.append(["季度金額統計"])
     summary_title_row = ws.max_row
     ws.cell(row=summary_title_row, column=1).font = Font(bold=True)
-    for reconciliation_year, quarter, amount in _subsidy_quarter_totals(
+    quarter_rows = _subsidy_quarter_totals(
         general_rows + subsidized_rows + indigenous_rows, roc_year
-    ):
+    )
+    quarter_start_row = summary_title_row + 1
+    for reconciliation_year, quarter, amount in quarter_rows:
         ws.append([f"{reconciliation_year - 1911}年第{quarter}季"])
         summary_row = ws.max_row
         ws.merge_cells(f"A{summary_row}:J{summary_row}")
@@ -359,6 +361,18 @@ def _build_subsidy_sheet(ws, report: WeeklyOperationsReport) -> None:
             cell = ws.cell(row=summary_row, column=column)
             cell.border = _BORDER_THIN
             cell.alignment = Alignment(horizontal="center", vertical="center")
+    quarter_end_row = ws.max_row
+
+    ws.append(["合計"])
+    total_row = ws.max_row
+    ws.merge_cells(f"A{total_row}:J{total_row}")
+    total_value = f"=SUM(K{quarter_start_row}:K{quarter_end_row})" if quarter_rows else 0
+    ws.cell(row=total_row, column=11, value=total_value)
+    for column in range(1, 12):
+        cell = ws.cell(row=total_row, column=column)
+        cell.font = Font(bold=True)
+        cell.border = _BORDER_THIN
+        cell.alignment = Alignment(horizontal="center", vertical="center")
 
     ws.freeze_panes = "A8"
     _auto_fit_columns(ws, min_col=1, max_col=14)
@@ -379,7 +393,7 @@ def _subsidy_quarter_totals(
     report_year = report_roc_year + 1911
     totals = {(report_year, quarter): 0 for quarter in range(1, 5)}
     for row in rows:
-        if row.application_roc_year != report_roc_year or row.service_end is None:
+        if row.service_end is None:
             continue
         reconciliation_year = row.service_end.year
         quarter = (row.service_end.month - 1) // 3 + 1

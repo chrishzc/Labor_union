@@ -750,7 +750,7 @@ def test_weekly_subsidy_established_unserved_increases_count_not_amount_in_json_
     assert repeated.json()["data"]["subsidy_partitions"] == partitions
 
 
-def test_weekly_export_appends_current_application_year_quarter_amount_summary():
+def test_weekly_export_appends_all_subsidy_rows_quarter_amount_summary():
     app = _app()
     app.dependency_overrides[get_weekly_operations_report_query] = lambda: WeeklyOperationsReportQuery(
         _QuarterlySubsidyFacts(),
@@ -763,7 +763,7 @@ def test_weekly_export_appends_current_application_year_quarter_amount_summary()
     )
 
     assert response.status_code == 200
-    worksheet = load_workbook(BytesIO(response.content), data_only=True)["補助案件統計表"]
+    worksheet = load_workbook(BytesIO(response.content), data_only=False)["補助案件統計表"]
     footer_title_row = next(
         row for row in range(1, worksheet.max_row + 1)
         if worksheet.cell(row=row, column=1).value == "季度金額統計"
@@ -777,17 +777,24 @@ def test_weekly_export_appends_current_application_year_quarter_amount_summary()
     assert footer_title_row > last_detail_row
     assert worksheet.cell(row=last_detail_row, column=14).value == "2027年第一季"
     assert worksheet.cell(row=last_detail_row - 1, column=14).value == "年度季度"
+    first_quarter_row = footer_title_row + 1
+    last_quarter_row = worksheet.max_row - 1
+    total_row = worksheet.max_row
     footer_amounts = {
         worksheet.cell(row=row, column=1).value: worksheet.cell(row=row, column=11).value
-        for row in range(footer_title_row + 1, worksheet.max_row + 1)
+        for row in range(first_quarter_row, last_quarter_row + 1)
     }
     assert footer_amounts == {
         "115年第1季": 18000,
-        "115年第2季": 0,
+        "115年第2季": 10000,
         "115年第3季": 42000,
         "115年第4季": 0,
         "116年第1季": 18000,
     }
+    assert worksheet.cell(row=total_row, column=1).value == "合計"
+    assert worksheet.cell(row=total_row, column=11).value == f"=SUM(K{first_quarter_row}:K{last_quarter_row})"
+    assert sum(footer_amounts.values()) == 88000
+    assert sum(worksheet.cell(row=r, column=11).value for r in range(1, 7)) == 88000
 
 
 def test_weekly_export_rejects_retired_query_level_metrics():
