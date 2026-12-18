@@ -53,12 +53,13 @@ describe('ReportsPage query-only presentation', () => {
     const weeklySubsidyTable = screen.getByRole('table', { name: '一般市民補助案件統計明細' });
     expect(within(weeklySubsidyTable).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
       '序號', '案件編號', '年度與身分', '年度接案', '訂單號碼', '起日', '訖日', '補助時數', '補助天數', '每日服務時數',
-      '補助款金額', '單價', '結案', '年度季度', '區域',
+      '補助款金額', '單價', '結案', '年度季度', '區域', '客戶姓名', '綁定的月嫂姓名',
     ]);
     expect(within(weeklySubsidyTable).getAllByText('CASE-RPT-001')).toHaveLength(2);
     expect(within(weeklySubsidyTable).getByText('(114)一般市民')).toBeInTheDocument();
     expect(within(weeklySubsidyTable).getByText('2026年第三季')).toBeInTheDocument();
-    expect(within(weeklySubsidyTable).queryByText('王**')).not.toBeInTheDocument();
+    expect(within(weeklySubsidyTable).getByText('王**')).toBeInTheDocument();
+    expect(within(weeklySubsidyTable).getByText('陳**')).toBeInTheDocument();
     expect(within(weeklySubsidyTable).queryByText('A*********')).not.toBeInTheDocument();
     expect(screen.getAllByText('NT$ 12,000').length).toBeGreaterThan(0);
     expect(screen.getByText('2026-01-01～2026-12-31')).toBeInTheDocument();
@@ -359,6 +360,27 @@ describe('ReportsPage query-only presentation', () => {
     expect(screen.getByLabelText('年度')).toHaveValue(2025);
     expect(screen.getByLabelText('季度')).toHaveValue('2');
     expect(screen.getByRole('button',{name:'匯出 XLSX'})).toBeEnabled();
+  });
+
+  it('補助案件統計表多月嫂共同顯示且不帶工會編號', async () => {
+    const report = structuredClone(WEEKLY_OPERATIONS_REPORT);
+    report.subsidy_partitions[0].rows[0] = {
+      ...report.subsidy_partitions[0].rows[0],
+      employer_name: '林小美',
+      staff_name: '王月嫂',
+      staff_union_no: 'U-009',
+      assigned_staff_names: ['王月嫂', '陳月嫂'],
+    };
+    vi.mocked(weeklyOperationsReportQueryClient.query).mockResolvedValue(report);
+
+    render(<FinanceGovernmentSubsidyList onCase={vi.fn()} />);
+    const table = await screen.findByRole('table', { name: '一般市民補助案件統計明細' });
+    const cells = within(within(table).getByRole('row', { name: /CASE-RPT-001/ }))
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent);
+    expect(cells[15]).toBe('林小美');
+    expect(cells[16]).toBe('王月嫂、陳月嫂');
+    expect(within(table).queryByText(/U-009/)).not.toBeInTheDocument();
   });
 
 });

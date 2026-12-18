@@ -669,6 +669,9 @@ def report_source(monkeypatch):
         CREATE TABLE historical_service_day_projections (case_no TEXT, current_event_id INT,
             total_actual_service_days INT, total_actual_service_hours INT);
         CREATE TABLE historical_service_day_events (id INT, case_no TEXT, historical_floor_fee_ntd INT);
+        CREATE TABLE historical_order_adoption_receipts (id INT, case_no TEXT, outcome TEXT);
+        CREATE TABLE historical_order_pairing_evidence (id INT, receipt_id INT, caregiver_ordinal INT,
+            staff_id INT, resolution TEXT);
         INSERT INTO staff VALUES (1,'指派月嫂','E012'),(2,'已取消月嫂','E099'),(3,'缺編號月嫂',NULL),
             (4,'較舊指派','E013');
         INSERT INTO orders VALUES
@@ -803,3 +806,48 @@ def test_register_and_period_load_effective_daily_hours_for_normal_and_cancelled
     period = MySqlGovernmentSubsidyPeriodRepository(conn).query(SubsidyPeriod("month", 2026, 1))
     assert {line.case_no: line.amount_ntd for line in period.lines} == expected_cases
     assert period.total_ntd == sum(expected_cases.values())
+
+
+def test_operations_report_bound_staff_names_cover_formal_historical_and_fallback_cases(report_source):
+    conn = report_source()
+    conn.connection.executescript("""
+        INSERT INTO staff VALUES
+            (10, '歷史月嫂甲', 'H001'),
+            (11, '歷史月嫂乙', 'H002'),
+            (12, '舊版歷史月嫂', 'H003'),
+            (13, '直綁月嫂', 'H004');
+        INSERT INTO clients VALUES
+            (3, '115000003', '一般市民', '歷史客戶甲', '東區', ''),
+            (4, '115000004', '一般市民', '歷史客戶乙', '東區', ''),
+            (5, '115000005', '一般市民', '無月嫂客戶', '東區', '');
+        INSERT INTO orders VALUES
+            ('115000003', '歷史訂單－服務完成', 3, NULL, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0),
+            ('115000004', '歷史訂單－帳務完成', 4, 13, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0),
+            ('115000005', '訂單成立', 5, NULL, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0);
+        INSERT INTO case_payroll_rate_policy_snapshots VALUES
+            ('115000003', 300), ('115000004', 300), ('115000005', 300);
+        -- 115000003: 無正式排班，但最新 adopted receipt 有兩位 evidence_only 月嫂（應忽略舊 receipt 與 staff_missing）
+        INSERT INTO historical_order_adoption_receipts VALUES
+            (1, '115000003', 'adopted'),
+            (2, '115000003', 'adopted'),
+            (3, '115000003', 'rejected');
+        INSERT INTO historical_order_pairing_evidence VALUES
+            (1, 1, 1, 12, 'evidence_only'),
+            (2, 2, 2, 11, 'evidence_only'),
+            (3, 2, 1, 10, 'evidence_only'),
+            (4, 2, 3, NULL, 'staff_missing'),
+            (5, 3, 1, 12, 'evidence_only');
+    """)
+
+    rows = {
+        row["市府訂單號碼"]: row
+        for row in register.build_operations_report_annual_subsidy_rows(2026, report_source)["general_citizen_rows"]
+    }
+    # 115000001: 正式排班 2 位（排除 cancelled），依 assignment_sequence, id 排序
+    assert rows["115000001"]["綁定月嫂列表"] == ("較舊指派", "指派月嫂")
+    # 115000003: 無正式排班的歷史已完成案件，取最新 adopted receipt 的兩位月嫂且依 caregiver_ordinal 排序
+    assert rows["115000003"]["綁定月嫂列表"] == ("歷史月嫂甲", "歷史月嫂乙")
+    # 115000004: 無排班也無 pairing evidence，回退 orders.staff_id
+    assert rows["115000004"]["綁定月嫂列表"] == ("直綁月嫂",)
+    # 115000005: 尚未綁定月嫂
+    assert rows["115000005"]["綁定月嫂列表"] == ()

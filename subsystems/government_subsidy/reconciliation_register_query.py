@@ -28,6 +28,11 @@ from domains.client_finance.subsidy_coverage import (
 )
 from domains.orders.lifecycle import OrderLifecycleStatus
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+from infrastructure.mysql.order_staff_display_sql import (
+    BOUND_STAFF_ASSIGNMENTS_JSON_SQL,
+    BOUND_STAFF_HISTORICAL_JSON_SQL,
+    resolve_bound_staff_names,
+)
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
 
 QUARTERLY_HEADERS = (
@@ -140,8 +145,10 @@ _ORDER_REGISTER_STAFF_JOINS = """
                     LIMIT 1
                 ) AND s.id IS NULL
 """
-_ORDER_REGISTER_STAFF_COLUMNS = """COALESCE(s.name, assigned_staff.name, '') AS staff_name,
-                       CASE WHEN s.id IS NULL THEN assigned_staff.union_no ELSE s.union_no END AS staff_union_no"""
+_ORDER_REGISTER_STAFF_COLUMNS = f"""COALESCE(s.name, assigned_staff.name, '') AS staff_name,
+                       CASE WHEN s.id IS NULL THEN assigned_staff.union_no ELSE s.union_no END AS staff_union_no,
+                       {BOUND_STAFF_ASSIGNMENTS_JSON_SQL} AS assigned_staff_names,
+                       {BOUND_STAFF_HISTORICAL_JSON_SQL} AS historical_staff_names"""
 
 
 # Effective work days are the same scheduling facts for the register, period,
@@ -685,6 +692,14 @@ def _to_register_row(source: dict) -> dict | None:
     )
 
 
+def _assigned_staff_names(source: dict) -> tuple[str, ...]:
+    return resolve_bound_staff_names(
+        source.get("assigned_staff_names"),
+        source.get("historical_staff_names"),
+        source.get("staff_name"),
+    )
+
+
 def _register_row(
     source: dict, service_start: date, service_end: date, subsidy_hours: Decimal,
     subsidy_days: Decimal, service_days: object, unit_price: Decimal,
@@ -701,6 +716,7 @@ def _register_row(
         "單價": unit_price,
         "雇主": source.get("employer_name") or "",
         "服務人員": source.get("staff_name") or "",
+        "綁定月嫂列表": _assigned_staff_names(source),
         "公會編號": source.get("staff_union_no"),
         "身分證字號": extract_employer_identity_card(source.get("survey_details")),
         "地址": source.get("employer_address") or "",

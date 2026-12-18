@@ -664,7 +664,12 @@ def test_weekly_export_has_fixed_three_sheets_and_summary_without_pii():
     assert subsidy_sheet.cell(row=8, column=3).value == "(114)一般市民"
     assert subsidy_sheet.cell(row=8, column=5).value == "114000007"
     assert subsidy_sheet.cell(row=7, column=14).value == "年度季度"
+    assert subsidy_sheet.cell(row=7, column=15).value == "區域"
+    assert subsidy_sheet.cell(row=7, column=16).value == "客戶姓名"
+    assert subsidy_sheet.cell(row=7, column=17).value == "綁定的月嫂姓名"
     assert subsidy_sheet.cell(row=8, column=14).value == "2026年第三季"
+    assert subsidy_sheet.cell(row=8, column=16).value == "王小美"
+    assert subsidy_sheet.cell(row=8, column=17).value == "陳月嫂"
     assert subsidy_sheet.cell(row=8, column=2).number_format == "@"
     assert subsidy_sheet.cell(row=8, column=5).number_format == "@"
     assert subsidy_sheet.cell(row=1, column=6).value == "114市民總計:"
@@ -777,6 +782,9 @@ def test_weekly_export_appends_all_subsidy_rows_quarter_amount_summary():
     assert footer_title_row > last_detail_row
     assert worksheet.cell(row=last_detail_row, column=14).value == "2027年第一季"
     assert worksheet.cell(row=last_detail_row - 1, column=14).value == "年度季度"
+    assert worksheet.cell(row=last_detail_row - 1, column=15).value == "區域"
+    assert worksheet.cell(row=last_detail_row - 1, column=16).value == "客戶姓名"
+    assert worksheet.cell(row=last_detail_row - 1, column=17).value == "綁定的月嫂姓名"
     first_quarter_row = footer_title_row + 1
     last_quarter_row = worksheet.max_row - 1
     total_row = worksheet.max_row
@@ -1237,3 +1245,47 @@ def test_weekly_subsidy_reconciliation_status_follows_report_end_date_and_export
         if row[1] in status_by_case
     }
     assert exported_status == status_by_case
+
+
+def test_weekly_subsidy_multiple_bound_staff_names_without_union_no_in_json_and_xlsx():
+    from subsystems.government_subsidy.reconciliation_register_query import _assigned_staff_names
+
+    assert _assigned_staff_names({
+        "assigned_staff_names": '[[2, 20, "陳月嫂"], [1, 10, "王月嫂"], [3, 30, "王月嫂"]]',
+        "staff_name": "陳月嫂",
+    }) == ("王月嫂", "陳月嫂")
+    assert _assigned_staff_names({"assigned_staff_names": None, "staff_name": "歷史月嫂"}) == ("歷史月嫂",)
+
+    class MultiStaffFacts(_Facts):
+        def list_subsidy_facts(self, start_date, end_date):
+            facts = super().list_subsidy_facts(start_date, end_date)
+            multi = replace(
+                facts.general[0],
+                employer_name="林小美",
+                staff_name="王月嫂",
+                staff_union_no="U-009",
+                assigned_staff_names=("王月嫂", "陳月嫂", "王月嫂"),
+            )
+            return replace(facts, general=(multi,))
+
+    app = _app()
+    app.dependency_overrides[get_weekly_operations_report_query] = lambda: WeeklyOperationsReportQuery(
+        MultiStaffFacts(), lambda: datetime(2026, 8, 23, 12, tzinfo=TAIPEI_TIME_ZONE),
+    )
+    client = TestClient(app)
+    params = {"start_date": "2026-08-20", "end_date": "2026-08-26"}
+
+    res = client.get("/api/v1/operations-reports/weekly", params=params)
+    assert res.status_code == 200
+    row = res.json()["data"]["subsidy_partitions"][0]["rows"][0]
+    assert row["employer_name"] == "林小美"
+    assert row["assigned_staff_names"] == ["王月嫂", "陳月嫂"]
+
+    export = client.get("/api/v1/operations-reports/weekly/export", params=params)
+    assert export.status_code == 200
+    sheet = load_workbook(BytesIO(export.content), data_only=True)["補助案件統計表"]
+    assert sheet.cell(row=7, column=16).value == "客戶姓名"
+    assert sheet.cell(row=7, column=17).value == "綁定的月嫂姓名"
+    assert sheet.cell(row=8, column=16).value == "林小美"
+    assert sheet.cell(row=8, column=17).value == "王月嫂、陳月嫂"
+    assert "U-009" not in str(sheet.cell(row=8, column=17).value)

@@ -106,6 +106,7 @@ class SubsidyFact:
     notes: str = ""
     staff_union_no: str | None = None
     district: str | None = None
+    assigned_staff_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +228,7 @@ class WeeklySubsidyRow:
     notes: str = ""
     staff_union_no: str | None = None
     district: str | None = None
+    assigned_staff_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,6 +703,7 @@ class WeeklyOperationsReportQuery:
                     unit_price_ntd=fact.unit_price_ntd,
                     employer_name=_canonical_name(fact.employer_name),
                     staff_name=_canonical_name(fact.staff_name),
+                    assigned_staff_names=_canonical_staff_names(fact.assigned_staff_names, fact.staff_name),
                     staff_union_no=fact.staff_union_no,
                     identity_card=_canonical_identity_card(fact.identity_card),
                     address=str(fact.address or "").strip() or "—",
@@ -780,6 +783,19 @@ def _positive_or_none(value: int | None) -> int | None:
 
 def _canonical_name(value: str | None) -> str:
     return str(value or "").strip() or "—"
+
+
+def _canonical_staff_names(values: tuple[str, ...], fallback: str | None) -> tuple[str, ...]:
+    names: list[str] = []
+    for item in values:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned != "—" and cleaned not in names:
+            names.append(cleaned)
+    if not names:
+        cleaned_fallback = str(fallback or "").strip()
+        if cleaned_fallback and cleaned_fallback != "—":
+            names.append(cleaned_fallback)
+    return tuple(names)
 
 def _canonical_identity_card(value: str | None) -> str:
     return str(value or "").strip() or "—"
