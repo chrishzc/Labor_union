@@ -62,10 +62,10 @@ class _Connection:
 
     def execute(self, statement, parameters=None):
         if statement == installment_export_sql(_STAFF_PAYABLES_SQL):
-            eligible = (self.row["due_date"] == parameters[0]
-                        and self.row["payout_status"] in {"payable", "partially_paid"}
-                        and self.row["export_amount_ntd"] > 0)
-            self.rows = (dict(self.row),) if eligible else ()
+            eligible = (parameters[0] <= self.row["due_date"] <= parameters[1]
+                        and self.row["payout_status"] in {"payable", "partially_paid", "completed"}
+                        and self.row["amount_due_ntd"] > 0)
+            self.rows = ({**self.row, "export_amount_ntd": self.row["amount_due_ntd"]},) if eligible else ()
         elif statement == installment_export_sql(_STAFF_PAYABLE_CASE_AUDIT_SQL):
             self.rows = (dict(self.row),) if parameters[0] == self.row["case_no"] else ()
         elif statement == _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL:
@@ -128,8 +128,8 @@ def test_partial_staff_balance_is_consistent_in_query_case_audit_and_download():
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["row_count"] == 1
-    assert data["total_amount_ntd"] == 1500
-    assert data["rows"][0]["amount_ntd"] == 1500
+    assert data["total_amount_ntd"] == 20_000
+    assert data["rows"][0]["amount_ntd"] == 20_000
     assert data["rows"][0]["obligation_identities"] == [original["obligation_identity"]]
 
     response = client.get(URL + "/cases/CASE-P", params={"target_month": "2026-03"})
@@ -143,13 +143,13 @@ def test_partial_staff_balance_is_consistent_in_query_case_audit_and_download():
     assert response.status_code == 200
     assert archive.contents == [response.content]
     workbook = load_workbook(BytesIO(response.content))
-    assert workbook.active["F3"].value == 1500
+    assert workbook.active["F3"].value == 20_000
     assert connection.row == original
     assert connection.commits == 0
     assert connection.rollbacks == 3
 
 
-def test_requery_reads_reduced_balance_and_removes_paid_items_without_changing_month_rules():
+def test_requery_reads_reduced_balance_and_retains_settled_items_in_month_export():
     client, connection, _ = _client()
     response = client.get(URL, params={"target_month": "2026-04"})
     assert response.status_code == 200
@@ -158,12 +158,13 @@ def test_requery_reads_reduced_balance_and_removes_paid_items_without_changing_m
     connection.row["export_amount_ntd"] = 500
     response = client.get(URL, params={"target_month": "2026-03"})
     assert response.status_code == 200
-    assert response.json()["data"]["total_amount_ntd"] == 500
+    assert response.json()["data"]["total_amount_ntd"] == 20_000
 
     connection.row.update(export_amount_ntd=0, payout_status="completed")
     response = client.get(URL, params={"target_month": "2026-03"})
     assert response.status_code == 200
-    assert response.json()["data"]["rows"] == []
+    assert response.json()["data"]["total_amount_ntd"] == 20_000
+    assert response.json()["data"]["rows"][0]["amount_ntd"] == 20_000
     response = client.get(URL + "/cases/CASE-P", params={"target_month": "2026-03"})
     assert response.status_code == 200
     item = response.json()["data"]["items"][0]
@@ -208,7 +209,7 @@ def test_composed_export_download_matches_persistent_archive(tmp_path, monkeypat
     filename = response.headers["content-disposition"].split('filename="', 1)[1].rstrip('"')
     archived_file = archive_root / "2026" / filename
     assert archived_file.read_bytes() == response.content
-    assert load_workbook(BytesIO(response.content)).active["F3"].value == 1500
+    assert load_workbook(BytesIO(response.content)).active["F3"].value == 20_000
     if configured_archive:
         assert not repository_root.exists()
 
@@ -256,7 +257,7 @@ def test_missing_case_pricing_does_not_hide_other_valid_payables(caplog):
     from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
 
     conn = _Connection()
-    good = dict(conn.row)
+    good = {**conn.row, "export_amount_ntd": conn.row["amount_due_ntd"]}
 
     class TwoCases(_Connection):
         def execute(self, statement, parameters=None):
@@ -270,6 +271,6 @@ def test_missing_case_pricing_does_not_hide_other_valid_payables(caplog):
         return SubsidyPayableHandoff("direct", True, True, 0, False)
 
     rows = MySqlStaffPayableExportSource(TwoCases(), case_query=lookup).load(date(2026, 3, 15))
-    assert [(row.case_no, row.amount.amount) for row in rows if row.block_reason is None] == [("CASE-P", 1500)]
+    assert [(row.case_no, row.amount.amount) for row in rows if row.block_reason is None] == [("CASE-P", 20_000)]
     assert [row.case_no for row in rows if row.block_reason is not None] == ["CASE-BAD"]
     assert "case_no=CASE-BAD reason=case_pricing_bound_policy_missing" in caplog.text
