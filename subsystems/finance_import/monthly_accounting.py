@@ -14,6 +14,7 @@ PayoutAccount = Literal["sinopac", "taishin"]
 FundingItem = ClientAccountingItem | StaffAccountingItem
 _MYSQL_MIN_DATE = date(1000, 1, 1)
 _PAYOUT_ACCOUNT: dict[str, PayoutAccount] = {"client": "sinopac", "subsidy": "taishin"}
+_CANCELLED_EXCLUDED_STAGE_TYPES = frozenset({"deposit", "first", "second"})
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,8 @@ class MonthlyAccountingQuery:
             raise ValueError("invalid_accounting_category")
         categories = self.source.case_categories()
         excluded = frozenset(self.source.historical_markers())
+        cancelled_getter = getattr(self.source, "cancelled_cases", None)
+        cancelled_cases = frozenset(cancelled_getter()) if callable(cancelled_getter) else frozenset()
         in_category = {case for case, group in categories.items() if category == "all" or category == group}
         selected = in_category - excluded
         dated, undated, prior, forecasts = [], [], [], []
@@ -200,6 +203,13 @@ class MonthlyAccountingQuery:
             advance_route_verified = None
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
+                    continue
+                if (
+                    case_no in cancelled_cases
+                    and isinstance(item, ClientAccountingItem)
+                    and item.direction == "receivable"
+                    and item.obligation_type in _CANCELLED_EXCLUDED_STAGE_TYPES
+                ):
                     continue
                 if isinstance(item, StaffAccountingItem) and item.direction == "payable":
                     has_effective_staff = True

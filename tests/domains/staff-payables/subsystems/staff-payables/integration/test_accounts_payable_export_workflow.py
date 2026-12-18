@@ -88,7 +88,7 @@ def test_aggregate_merges_same_staff_day_and_excludes_non_payable_or_anomalous_r
 
     assert [(item.payment_type, item.amount.amount, item.obligation_identities) for item in rows] == [
         ("client_refund", 120, ("refund:1",)),
-        ("staff_payable", 2000, ("obligation:1", "obligation:2", "obligation:partial")),
+        ("staff_payable", 2099, ("obligation:1", "obligation:2", "obligation:3", "obligation:partial")),
     ]
 
 

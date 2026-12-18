@@ -1,8 +1,9 @@
 """Typed API views for administrative LINE identity management."""
 
+from collections.abc import Mapping
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
 from subsystems.line.outbox_contracts import LineRichMenuSyncStatus
@@ -40,11 +41,27 @@ class LineIdentityBindingView(_StrictViewModel):
     questionnaire_backfill_warning: str | None = None
 
 
+class LineIdentityRoleCountsView(_StrictViewModel):
+    staff: int = 0
+    customer: int = 0
+    admin: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_role_keys(cls, value):
+        if isinstance(value, Mapping):
+            return {getattr(key, "value", key): count for key, count in value.items()}
+        return value
+
+
 class LineIdentityBindingPageView(_StrictViewModel):
     items: list[LineIdentityBindingView]
     total: int
     page: int
     page_size: int
+    role_counts: LineIdentityRoleCountsView = Field(
+        default_factory=LineIdentityRoleCountsView
+    )
 
 
 class LineIdentityCurrentFactBindingView(_StrictViewModel):

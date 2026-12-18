@@ -217,7 +217,7 @@ def _parse_pool(pool, entries, events, case_no):
         candidate_id = event.get("candidate_id")
         if candidate_id is not None and (_positive(candidate_id) is None or candidate_id not in ids):
             return "matching_candidate_pool_event_cross_pool", (), ()
-        if event.get("event_type") not in {"candidates_added", "info_1_sent", "info_2_sent", "willingness_changed", "candidate_selected", "candidate_withdrawn"}:
+        if event.get("event_type") not in {"candidates_added", "info_1_sent", "info_2_sent", "info_3_sent", "willingness_changed", "candidate_selected", "candidate_withdrawn"}:
             return "matching_candidate_pool_event_malformed", (), ()
         if event.get("event_type") == "candidates_added":
             candidate_ids = event["payload"].get("candidate_ids")

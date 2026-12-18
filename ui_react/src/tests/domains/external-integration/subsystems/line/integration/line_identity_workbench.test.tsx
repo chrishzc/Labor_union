@@ -447,3 +447,105 @@ it('逾時的 pending 選單同步顯示選單同步逾時並解鎖重新同步�
     vi.useRealTimers();
   }
 });
+
+it('預設選中月嫂膠囊並僅顯示 3 顆角色膠囊，且不渲染全部角色／狀態分類／檢視切換', async () => {
+  const api = {
+    ...client([staff]),
+    listBindings: vi.fn().mockResolvedValue({
+      items: [staff],
+      total: 1,
+      page: 1,
+      page_size: 25,
+      role_counts: { staff: 4, customer: 9, admin: 2 },
+    }),
+  };
+  render(<LineIdentityWorkbench client={api} />);
+  await screen.findByText(/同帳號月嫂/);
+
+  const group = screen.getByRole('group', { name: '身分分類' });
+  const pills = within(group).getAllByRole('button');
+  expect(pills).toHaveLength(3);
+  expect(pills.map(pill => pill.textContent)).toEqual(['月嫂4', '客戶9', '內部人員2']);
+  expect(pills[0]).toHaveAttribute('aria-pressed', 'true');
+  expect(pills[1]).toHaveAttribute('aria-pressed', 'false');
+  expect(pills[2]).toHaveAttribute('aria-pressed', 'false');
+
+  expect(screen.queryByRole('combobox', { name: '篩選身分角色' })).not.toBeInTheDocument();
+  expect(screen.queryByText(/全部角色|全部身分/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/全部狀態|依角色分組|依狀態分組/)).not.toBeInTheDocument();
+
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ subject_type: 'staff', sort: 'updated_desc', page: 1 }),
+    expect.any(Object),
+  ));
+});
+
+it('排序下拉與表頭點擊雙向同步，且切換角色／排序／搜尋均重置分頁為 1', async () => {
+  const api = client([staff]);
+  api.listBindings.mockImplementation(async (query) => ({
+    items: [query?.subject_type === 'customer' ? binding : staff],
+    total: 30,
+    page: query?.page ?? 1,
+    page_size: 25,
+    role_counts: { staff: 30, customer: 12, admin: 3 },
+  }));
+
+  render(<LineIdentityWorkbench client={api} />);
+  await screen.findByText(/同帳號月嫂/);
+
+  // 翻至第 2 頁後，切換排序下拉 -> 重置為 page: 1 並同步表頭 aria-sort
+  fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+  await screen.findByText('第 2／2 頁，共 30 筆');
+
+  const sortSelect = screen.getByRole('combobox', { name: '排序方式' }) as HTMLSelectElement;
+  expect(Array.from(sortSelect.options).map(option => option.value)).toEqual([
+    'updated_desc', 'updated_asc', 'code_asc', 'code_desc',
+  ]);
+  fireEvent.change(sortSelect, { target: { value: 'code_asc' } });
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ subject_type: 'staff', sort: 'code_asc', page: 1 }),
+    expect.any(Object),
+  ));
+  expect(screen.getByRole('columnheader', { name: /對象（編號）/ })).toHaveAttribute('aria-sort', 'ascending');
+
+  // 再次翻至第 2 頁後，點擊表頭「對象（編號）」反轉為 code_desc，下拉同步且重置為 page: 1
+  fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+  await screen.findByText('第 2／2 頁，共 30 筆');
+  fireEvent.click(screen.getByRole('button', { name: /對象（編號）/ }));
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ subject_type: 'staff', sort: 'code_desc', page: 1 }),
+    expect.any(Object),
+  ));
+  expect(sortSelect.value).toBe('code_desc');
+  expect(screen.getByRole('columnheader', { name: /對象（編號）/ })).toHaveAttribute('aria-sort', 'descending');
+
+  // 點擊另一表頭「更新時間」切換回 updated_desc，再次點擊反轉為 updated_asc
+  fireEvent.click(screen.getByRole('button', { name: /更新時間/ }));
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ sort: 'updated_desc', page: 1 }),
+    expect.any(Object),
+  ));
+  expect(sortSelect.value).toBe('updated_desc');
+
+  fireEvent.click(screen.getByRole('button', { name: /更新時間/ }));
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ sort: 'updated_asc', page: 1 }),
+    expect.any(Object),
+  ));
+  expect(sortSelect.value).toBe('updated_asc');
+
+  // 翻至第 2 頁後，點擊「客戶」膠囊與輸入搜尋 -> 各別重置為 page: 1
+  fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
+  await screen.findByText('第 2／2 頁，共 30 筆');
+  fireEvent.click(screen.getByRole('button', { name: /客戶/ }));
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ subject_type: 'customer', sort: 'updated_asc', page: 1 }),
+    expect.any(Object),
+  ));
+
+  fireEvent.change(screen.getByRole('searchbox', { name: '搜尋姓名或案件編號' }), { target: { value: 'E033' } });
+  await waitFor(() => expect(api.listBindings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ subject_type: 'customer', search: 'E033', page: 1 }),
+    expect.any(Object),
+  ));
+});

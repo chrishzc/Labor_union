@@ -219,7 +219,8 @@ def test_payable_export_uses_bank_funding_balance_when_subsidy_was_paid_first(co
     subsidy_rows=[r for r in export.load(date(2026,11,15)) if r.obligation_identity==data['identity']]
     assert len(client_rows)==1 and client_rows[0].amount.amount==30000-subsidy_amount
     assert client_rows[0].status.value=='payable'
-    assert subsidy_rows==[], 'paid subsidy must not be exported a second time'
+    assert len(subsidy_rows)==1 and subsidy_rows[0].amount.amount==subsidy_amount
+    assert subsidy_rows[0].status.value=='completed'
     audit=export.load_case(data['case'],date(2026,10,15))
     assert {r.funding_kind:r.balance.amount for r in audit if r.obligation_identity==data['identity']} == {'client':30000-subsidy_amount,'subsidy':0}
 

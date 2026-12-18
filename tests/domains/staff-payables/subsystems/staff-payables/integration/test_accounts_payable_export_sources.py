@@ -16,13 +16,17 @@ from infrastructure.mysql.accounts_payable_export_sources import (
 from domains.staff_payables.reconciliation import StaffPayableStatus
 
 
-def _row(*, amount_due=6000, net_refunded=0, obligation_type="subsidy_return"):
+def _row(*, amount_due=6000, net_refunded=0, obligation_type="subsidy_return", scheduled=None,
+         status="open", marker=False):
     return {
         "obligation_identity": "subsidy:C-1",
         "case_no": "C-1",
         "obligation_type": obligation_type,
         "recipient_name": "客戶",
         "amount_due_ntd": amount_due,
+        "scheduled_amount_ntd": amount_due if scheduled is None else scheduled,
+        "obligation_status": status,
+        "has_accounting_marker": marker,
         "due_date": date(2026, 3, 15),
         "refund_bank_code": "004",
         "refund_account_no": "1234567890",
@@ -79,20 +83,36 @@ def test_sql_nets_every_canonical_client_refund_reversal_type():
     assert "obligations.obligation_type" in _CLIENT_REFUNDS_SQL
 
 
-def test_staff_payables_only_include_the_selected_payment_date():
-    assert "obligations.due_date = %s" in _STAFF_PAYABLES_SQL
-    assert "obligations.due_date <= %s" not in _STAFF_PAYABLES_SQL
+def test_staff_and_refund_exports_cover_the_whole_selected_month_regardless_of_settlement():
+    assert "obligations.due_date BETWEEN %s AND %s" in _STAFF_PAYABLES_SQL
+    assert "obligations.due_date = %s" not in _STAFF_PAYABLES_SQL
+    assert "obligations.due_date BETWEEN %s AND %s" in _CLIENT_REFUNDS_SQL
+    assert "due_date <= %s" not in _CLIENT_REFUNDS_SQL
+    assert "obligations.status IN ('open', 'settled')" in _CLIENT_REFUNDS_SQL
+    assert "obligations.status = 'open'" not in _CLIENT_REFUNDS_SQL
+    assert "event.after_amount_ntd > 0" in _CLIENT_REFUNDS_SQL
+    assert "event.after_amount_ntd AS scheduled_amount_ntd" in _CLIENT_REFUNDS_SQL
 
-    for query in (_CLIENT_REFUNDS_SQL,):
-        assert "due_date <= %s" in query
 
-    assert "obligations.status = 'open'" in _CLIENT_REFUNDS_SQL
+def test_staff_month_export_sql_has_no_settlement_or_balance_filters():
+    from infrastructure.mysql.staff_payable_correction_sql import effective_staff_obligation_balance
+
+    assert "IN ('payable', 'partially_paid')" not in _STAFF_PAYABLES_SQL
+    assert effective_staff_obligation_balance() not in _STAFF_PAYABLES_SQL
+    assert "projection.net_paid_ntd" not in _STAFF_PAYABLES_SQL
+    assert "historical_confirmation.obligation_identity IS NULL" not in _STAFF_PAYABLES_SQL
+    assert "finance_case_accounting_markers" in _STAFF_PAYABLES_SQL
+    assert "obligations.status <> 'cancelled'" in _STAFF_PAYABLES_SQL
+    assert "obligations.obligation_identity NOT LIKE 'staff-handover:%%'" in _STAFF_PAYABLES_SQL
+    assert "finance_case_accounting_markers" in _CLIENT_REFUNDS_SQL
+    assert "root_settled" not in _CLIENT_REFUNDS_SQL
 
 
-def test_historical_confirmation_excludes_only_the_exact_obligation_amount_and_version():
+def test_historical_confirmation_is_exposed_but_never_excludes_the_month_row():
     assert "historical_confirmation.amount_snapshot_ntd = obligations.amount_due_ntd" in _STAFF_PAYABLES_SQL
     assert "historical_confirmation.obligation_payroll_version = obligations.payroll_version" in _STAFF_PAYABLES_SQL
-    assert "historical_confirmation.obligation_identity IS NULL" in _STAFF_PAYABLES_SQL
+    assert "historical_confirmation.confirmation_kind AS historical_confirmation_kind" in _STAFF_PAYABLES_SQL
+    assert "historical_confirmation.obligation_identity IS NULL" not in _STAFF_PAYABLES_SQL
 
 
 def test_case_audit_keeps_exact_historical_settlement_visible_without_relisting_it():
@@ -262,12 +282,11 @@ def _partially_paid_staff_row(**overrides):
         }
 
 
-def test_partially_paid_staff_exports_only_the_remaining_balance():
+def test_partially_paid_staff_fact_keeps_the_amount_it_was_given():
     fact = _staff_fact(_partially_paid_staff_row())
 
     assert fact.status is StaffPayableStatus.PARTIALLY_PAID
     assert fact.amount.amount == 1500
-    assert "IN ('payable', 'partially_paid')" in _STAFF_PAYABLES_SQL
 
 
 def test_partially_paid_case_audit_preserves_original_amount_and_current_balance():
@@ -541,3 +560,295 @@ def test_invalid_staff_bank_branch_is_excluded_from_transfer_workbook(bank_code,
     assert rows == ()
     workbook = load_workbook(BytesIO(build_accounts_payable_workbook(rows)))
     assert workbook.active["E3"].value is None
+
+
+def test_completed_and_partially_paid_staff_payables_export_full_scheduled_amount():
+    from subsystems.staff_payables.accounts_payable_export import aggregate_accounts_payable_rows
+
+    completed = _staff_fact(
+        _partially_paid_staff_row(
+            obligation_identity="staff:completed",
+            case_no="C-COMP",
+            amount_due_ntd=20_000,
+            export_amount_ntd=20_000,
+            payout_status="completed",
+        )
+    )
+    partial = _staff_fact(
+        _partially_paid_staff_row(
+            obligation_identity="staff:partial",
+            case_no="C-PART",
+            amount_due_ntd=18_000,
+            export_amount_ntd=18_000,
+            payout_status="partially_paid",
+        )
+    )
+    assert completed.status is StaffPayableStatus.COMPLETED
+    assert partial.status is StaffPayableStatus.PARTIALLY_PAID
+    rows = aggregate_accounts_payable_rows((completed, partial), ())
+    assert len(rows) == 1
+    assert rows[0].amount.amount == 38_000
+    assert rows[0].obligation_identities == ("staff:completed", "staff:partial")
+
+
+def test_split_installment_uses_full_amount_only_for_monthly_load_and_keeps_balance_in_load_case(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from infrastructure.mysql import staff_payout_repository
+    from infrastructure.mysql.cash_requirements_repository import MySqlCashRequirementsRepository
+    from infrastructure.mysql.payroll_installments import installment_export_sql
+    from infrastructure.mysql.accounts_payable_export_sources import (
+        _STAFF_PAYABLE_CASE_AUDIT_SQL,
+        _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL,
+    )
+
+    portions = (
+        SimpleNamespace(funding_kind="client", amount_ntd=18_000, remaining_ntd=0),
+        SimpleNamespace(funding_kind="subsidy", amount_ntd=12_000, remaining_ntd=12_000),
+    )
+    monkeypatch.setattr(staff_payout_repository, "query_staff_funding_portions", lambda *a, **kw: portions)
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, params):
+            if sql == installment_export_sql(_STAFF_PAYABLES_SQL):
+                assert params == (date(2026, 12, 1), date(2026, 12, 31))
+                self.rows = (
+                    {
+                        **_partially_paid_staff_row(
+                            case_no="CASE-SPLIT",
+                            amount_due_ntd=18_000,
+                            export_amount_ntd=18_000,
+                            due_date=date(2026, 12, 15),
+                            payout_status="payable",
+                        ),
+                        "installment_funding": "client",
+                        "funding_root_total": 30_000,
+                        "funding_settled_total": 18_000,
+                        "has_accounting_marker": 0,
+                        "historical_confirmation_kind": None,
+                    },
+                )
+            elif sql == installment_export_sql(_STAFF_PAYABLE_CASE_AUDIT_SQL):
+                self.rows = (
+                    {
+                        **_partially_paid_staff_row(
+                            case_no="CASE-SPLIT",
+                            obligation_identity="staff:1",
+                            amount_due_ntd=18_000,
+                            export_amount_ntd=18_000,
+                            due_date=date(2026, 12, 15),
+                            order_due_date=date(2026, 12, 15),
+                            payout_status="payable",
+                        ),
+                        "installment_funding": "client",
+                        "funding_root_total": 30_000,
+                        "funding_settled_total": 18_000,
+                        "historical_confirmation_kind": None,
+                    },
+                    {
+                        **_partially_paid_staff_row(
+                            case_no="CASE-SPLIT",
+                            obligation_identity="staff:1",
+                            amount_due_ntd=12_000,
+                            export_amount_ntd=12_000,
+                            due_date=date(2027, 1, 15),
+                            order_due_date=date(2026, 12, 15),
+                            payout_status="payable",
+                        ),
+                        "installment_funding": "subsidy",
+                        "funding_root_total": 30_000,
+                        "funding_settled_total": 18_000,
+                        "historical_confirmation_kind": None,
+                    },
+                )
+            elif sql == _STAFF_PAYABLE_CASE_ORDER_FACTS_SQL:
+                self.rows = ()
+            elif "FROM client_obligations b" in sql:
+                self.rows = ()
+            else:
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        def fetchall(self):
+            return self.rows
+
+    handoff = SubsidyPayableHandoff("split", True, True, 12_000, False)
+    connection = Connection()
+    source = MySqlStaffPayableExportSource(connection, case_query=lambda _: handoff)
+
+    monthly_facts = source.load(date(2026, 12, 15))
+    assert len(monthly_facts) == 1
+    assert monthly_facts[0].amount.amount == 18_000
+    assert monthly_facts[0].status is StaffPayableStatus.COMPLETED
+    assert monthly_facts[0].outgoing_bank == "31"
+
+    audit_items = source.load_case("CASE-SPLIT", date(2026, 12, 15))
+    assert [(item.funding_kind, item.balance.amount, item.payment_status) for item in audit_items] == [
+        ("client", 0, "paid"),
+        ("subsidy", 12_000, "pending"),
+    ]
+
+    cash_repo = MySqlCashRequirementsRepository(connection, case_query=lambda _: handoff)
+    cash_case = cash_repo._case(
+        {
+            "case_no": "CASE-SPLIT",
+            "client_name": "王客戶",
+            "order_status": "訂單完成",
+            "has_arrangement": 1,
+            "planned_end_date": date(2026, 12, 5),
+            "identity_status": "一般市民",
+            "formal_schedule_published": 1,
+            "formal_work_hours": 160,
+            "floor_fee": 0,
+            "client_hourly_rate_ntd": 300,
+            "receivable_count": 1,
+            "open_receivable_count": 0,
+            "return_count": 0,
+        }
+    )
+    assert [(item.funding_kind, item.balance.amount) for item in cash_case.staff_items] == [
+        ("client", 0),
+        ("subsidy", 12_000),
+    ]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"has_accounting_marker": 1, "historical_confirmation_kind": None, "payout_status": "payable"},
+        {"has_accounting_marker": 0, "historical_confirmation_kind": "settled", "payout_status": "payable"},
+        {"has_accounting_marker": 0, "historical_confirmation_kind": None, "payout_status": "completed"},
+    ],
+)
+def test_settled_historical_or_marked_staff_routes_31_and_633_without_blocking_on_missing_subsidy_confirmation(flags):
+    from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+
+    unconfirmed_split = SubsidyPayableHandoff(
+        "split", True, True, 12_000, False,
+        confirmation_required=True,
+        staff_subsidy_reason="補助流向尚未確認。",
+    )
+    subsidy_row = {
+        **_partially_paid_staff_row(export_amount_ntd=12_000, **flags),
+        "installment_funding": "subsidy",
+    }
+    subsidy_fact = _staff_fact(_staff_payment_route(subsidy_row, unconfirmed_split))
+    assert subsidy_fact.outgoing_bank == "633"
+    assert subsidy_fact.status is not StaffPayableStatus.ANOMALY
+    assert subsidy_fact.block_reason is None
+
+    self_pay_row = {
+        **_partially_paid_staff_row(export_amount_ntd=18_000, **flags),
+        "installment_funding": "client",
+    }
+    self_pay_fact = _staff_fact(_staff_payment_route(self_pay_row, unconfirmed_split))
+    assert self_pay_fact.outgoing_bank == "31"
+    assert self_pay_fact.status is not StaffPayableStatus.ANOMALY
+
+    # Unmarked open row still blocks on missing subsidy confirmation.
+    open_unmarked = {
+        **_partially_paid_staff_row(export_amount_ntd=12_000, has_accounting_marker=0, historical_confirmation_kind=None, payout_status="payable"),
+        "installment_funding": "subsidy",
+    }
+    blocked_fact = _staff_fact(_staff_payment_route(open_unmarked, unconfirmed_split))
+    assert blocked_fact.status is StaffPayableStatus.ANOMALY
+    assert blocked_fact.block_reason == "補助流向尚未確認。"
+
+    # Missing primary bank account still blocks even when marked or completed.
+    missing_bank_row = {**subsidy_row, "primary_account_count": 0, "bank_code": "", "account_no": ""}
+    missing_bank_fact = _staff_fact(_staff_payment_route(missing_bank_row, unconfirmed_split))
+    assert missing_bank_fact.status is StaffPayableStatus.ANOMALY
+    assert "主帳戶" in (missing_bank_fact.block_reason or "")
+
+
+def test_settled_and_marked_refunds_export_scheduled_amount_within_month_without_false_preflight_blocks():
+    from contextlib import nullcontext
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, params):
+            assert sql == _CLIENT_REFUNDS_SQL
+            assert params == (date(2026, 12, 1), date(2026, 12, 31))
+            self.rows = (
+                {
+                    **_row(
+                        obligation_type="subsidy_return",
+                        amount_due=0,
+                        scheduled=12_000,
+                        net_refunded=12_000,
+                        status="settled",
+                        marker=0,
+                    ),
+                    "case_no": "C-SETTLED",
+                    "obligation_identity": "subsidy:C-SETTLED",
+                },
+                {
+                    **_row(
+                        obligation_type="subsidy_return",
+                        amount_due=12_000,
+                        scheduled=12_000,
+                        net_refunded=0,
+                        status="open",
+                        marker=1,
+                    ),
+                    "case_no": "C-MARKED",
+                    "obligation_identity": "subsidy:C-MARKED",
+                },
+                {
+                    **_row(
+                        obligation_type="subsidy_return",
+                        amount_due=12_000,
+                        scheduled=12_000,
+                        net_refunded=0,
+                        status="open",
+                        marker=0,
+                    ),
+                    "case_no": "C-OPEN-MISSING-CONFIRM",
+                    "obligation_identity": "subsidy:C-OPEN",
+                },
+                {
+                    **_row(
+                        obligation_type="subsidy_return",
+                        amount_due=0,
+                        scheduled=12_000,
+                        net_refunded=12_000,
+                        status="settled",
+                        marker=1,
+                    ),
+                    "case_no": "C-NO-BANK",
+                    "obligation_identity": "subsidy:C-NO-BANK",
+                    "refund_account_no": "",
+                },
+            )
+
+        def fetchall(self):
+            return self.rows
+
+    handoff = SubsidyPayableHandoff(
+        "advance", True, True, 12_000, False,
+        confirmed=True,
+        client_subsidy_reason="待確認補助流向。",
+    )
+    facts = MySqlClientRefundExportSource(Connection(), case_query=lambda _: handoff).load(date(2026, 12, 15))
+    by_case = {fact.case_no: fact for fact in facts}
+
+    assert by_case["C-SETTLED"].payable is True
+    assert by_case["C-SETTLED"].anomaly is False
+    assert by_case["C-SETTLED"].amount.amount == 12_000
+
+    assert by_case["C-MARKED"].payable is True
+    assert by_case["C-MARKED"].anomaly is False
+    assert by_case["C-MARKED"].amount.amount == 12_000
+
+    assert by_case["C-OPEN-MISSING-CONFIRM"].payable is False
+    assert by_case["C-OPEN-MISSING-CONFIRM"].anomaly is True
+    assert by_case["C-OPEN-MISSING-CONFIRM"].block_reason == "待確認補助流向。"
+
+    assert by_case["C-NO-BANK"].payable is False
+    assert by_case["C-NO-BANK"].anomaly is True
+    assert "帳戶" in (by_case["C-NO-BANK"].block_reason or "")
