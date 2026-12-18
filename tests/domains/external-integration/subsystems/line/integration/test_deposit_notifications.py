@@ -5,6 +5,7 @@ Description: 驗證訂金繳費提醒、舊求助按鈕的留言指引與停用�
 from dataclasses import replace
 from datetime import date, datetime, timezone, timedelta
 import json
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -54,6 +55,20 @@ class Cursor:
     def execute(self, sql, parameters=()):
         sql = sql.replace('CAST(c.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci', 'CAST(c.id AS TEXT)')
         sql = sql.replace(' FOR UPDATE SKIP LOCKED', '').replace(' FOR UPDATE', '').replace('%s', '?').replace('%%', '%')
+        sql = sql.replace('AS BINARY)', 'AS TEXT)')
+        sql = re.sub(
+            r"JSON_TABLE\(\s*m\.accounting_snapshot,\s*'\$\.amounts\[\*\]'\s*COLUMNS\s*\(\s*"
+            r"line_identity\s+VARCHAR\(255\)\s+PATH\s+'\$\.identity',\s*"
+            r"settled_ntd\s+BIGINT\s+PATH\s+'\$\.root_settled_ntd'\s+DEFAULT\s+'0'\s+ON\s+EMPTY\s*\)\s*\)\s*root_line",
+            "json_each(m.accounting_snapshot, '$.amounts') root_line",
+            sql,
+            flags=re.DOTALL,
+        )
+        sql = sql.replace('root_line.line_identity', "json_extract(root_line.value, '$.identity')")
+        sql = sql.replace(
+            'root_line.settled_ntd',
+            "COALESCE(CAST(json_extract(root_line.value, '$.root_settled_ntd') AS INTEGER), 0)",
+        )
         self.cursor.execute(sql, tuple(value.isoformat(' ') if isinstance(value, datetime) else value for value in parameters))
         self.lastrowid, self.rowcount = self.cursor.lastrowid, self.cursor.rowcount
 
@@ -156,6 +171,7 @@ def db():
     CREATE TABLE customer_service_ticket_events(ticket_id INTEGER,event_key TEXT);
     CREATE TABLE line_domain_audit_events(action TEXT,actor_id TEXT,aggregate_type TEXT,aggregate_identity TEXT);
     CREATE TABLE line_command_receipts(idempotency_key TEXT PRIMARY KEY,command_family TEXT,payload_fingerprint TEXT,result_reference TEXT);
+    CREATE TABLE finance_case_accounting_markers(case_no TEXT,accounting_snapshot TEXT);
     ''')
     raw.execute("INSERT INTO orders(case_no,client_id,status) VALUES (?,1,'洽談中')", (CASE,))
     complete_contract(raw)

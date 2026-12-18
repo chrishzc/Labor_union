@@ -29,6 +29,7 @@ from domains.finance_import.transaction_classifier import (
     _is_same_month, extract_name_from_row_text,
 )
 from domains.staff_payables.reconciliation import is_within_staff_payout_transfer_fee_limit
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.client_finance.virtual_account_resolution import (
     resolve_client_virtual_account,
     resolve_client_virtual_account_suffix,
@@ -1305,7 +1306,8 @@ def _enrich_bank_transactions(
                             cursor.execute(
                                 "SELECT obligation_identity, due_date, amount_due_ntd FROM client_obligations "
                                 "WHERE case_no=%s AND direction='receivable_from_client' "
-                                "AND status='open' AND amount_due_ntd>0",
+                                "AND status='open' AND amount_due_ntd>0 "
+                                f"AND {root_obligation_is_open_sql('case_no', 'obligation_identity', include_legacy=True)}",
                                 (resolved_case,),
                             )
                             fetched_rows = cursor.fetchall()
@@ -1342,7 +1344,8 @@ def _enrich_bank_transactions(
                     cursor.execute(
                         "SELECT o.case_no, o.due_date, o.obligation_identity, o.amount_due_ntd FROM client_obligations o "
                         "JOIN orders ord ON ord.case_no=o.case_no "
-                        "WHERE ord.client_id=%s AND o.direction='receivable_from_client' AND o.status='open'",
+                        "WHERE ord.client_id=%s AND o.direction='receivable_from_client' AND o.status='open' "
+                        f"AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)}",
                         (client_id,),
                     )
                     open_rows = cursor.fetchall()
@@ -1394,10 +1397,16 @@ def _enrich_bank_transactions(
                         "WHERE plan.case_no=o.case_no ORDER BY plan.version DESC LIMIT 1),'')='split' AS uses_funding_split "
                         "FROM staff_obligations o "
                         "LEFT JOIN staff_payable_projections p ON p.obligation_identity=o.obligation_identity "
+                        "LEFT JOIN historical_staff_payout_projections hc "
+                        "ON hc.obligation_identity=o.obligation_identity "
+                        "AND hc.amount_snapshot_ntd=o.amount_due_ntd "
+                        "AND hc.obligation_payroll_version=o.payroll_version "
                         "WHERE o.staff_id=%s AND o.direction='payable_to_staff' "
                         "AND o.obligation_identity NOT LIKE 'staff-handover:%%' "
                         "AND o.status<>'cancelled' AND o.amount_due_ntd>0 "
-                        "AND (p.status IS NULL OR p.status IN ('payable','partially_paid'))",
+                        "AND (p.status IS NULL OR p.status IN ('payable','partially_paid')) "
+                        "AND hc.obligation_identity IS NULL "
+                        f"AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)}",
                         (staff_id,),
                     )
                     open_rows = cursor.fetchall()
@@ -1497,7 +1506,8 @@ def _enrich_bank_transactions(
                     cursor.execute(
                         "SELECT case_no,due_date,obligation_identity,amount_due_ntd FROM client_obligations "
                         "WHERE case_no=%s AND direction='payable_to_client' AND obligation_type='subsidy_return' "
-                        "AND status='open' AND amount_due_ntd>0",
+                        "AND status='open' AND amount_due_ntd>0 "
+                        f"AND {root_obligation_is_open_sql('case_no', 'obligation_identity', include_legacy=True)}",
                         (cases[0],),
                     )
                     target_rows = cursor.fetchall()
@@ -1510,7 +1520,8 @@ def _enrich_bank_transactions(
                     cursor.execute(
                         "SELECT o.case_no, o.due_date, o.obligation_identity, o.amount_due_ntd FROM client_obligations o "
                         "JOIN orders ord ON ord.case_no=o.case_no "
-                        f"WHERE ord.client_id=%s AND o.direction='payable_to_client' AND o.status='open' {type_sql}",
+                        f"WHERE ord.client_id=%s AND o.direction='payable_to_client' AND o.status='open' {type_sql} "
+                        f"AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)}",
                         (client_id,),
                     )
                     open_rows = cursor.fetchall()
@@ -1519,7 +1530,8 @@ def _enrich_bank_transactions(
                         cursor.execute(
                             "SELECT DISTINCT o.case_no, o.due_date FROM client_obligations o "
                             "JOIN orders ord ON ord.case_no=o.case_no "
-                            "WHERE ord.client_id=%s AND o.direction='payable_to_client' AND o.status='open'",
+                            "WHERE ord.client_id=%s AND o.direction='payable_to_client' AND o.status='open' "
+                            f"AND {root_obligation_is_open_sql('o.case_no', 'o.obligation_identity', include_legacy=True)}",
                             (client_id,),
                         )
                         open_rows = cursor.fetchall()
