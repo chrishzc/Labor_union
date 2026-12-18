@@ -173,6 +173,18 @@ function TemplateItems({ reminderOnly }: { reminderOnly: boolean }) {
   </section>;
 }
 
+function parseStaffPerson(person: string): { unionNo: string | null; name: string } {
+  const trimmed = person.trim();
+  if (!trimmed || trimmed.startsWith('月嫂 #')) {
+    return { unionNo: null, name: trimmed };
+  }
+  const match = trimmed.match(/^([A-Za-z0-9-]+)\s+(.+)$/);
+  if (match && !/^\(#\d+\)$/.test(match[2].trim())) {
+    return { unionNo: match[1], name: match[2].trim() };
+  }
+  return { unionNo: null, name: trimmed };
+}
+
 function PendingApplications() {
   const [page, setPage] = useState<NotificationPage | null>(null);
   const [cursor, setCursor] = useState<number | string>(0);
@@ -199,10 +211,34 @@ function PendingApplications() {
     {!page && !error && <p role="status">正在讀取待審申請…</p>}
     {error && <div role="alert"><p>{error}</p><button type="button" className="staff-secondary-btn" onClick={() => go(cursor)}>重新讀取</button></div>}
     {page?.items.length === 0 && <p>目前沒有待審申請。</p>}
-    {!!page?.items.length && <ul className="staff-web-review-list">{page.items.map(item => item.reference_id !== null && <li key={item.id}>
-      <strong>{item.person}</strong><span>{item.title}</span>
-      <a href={`#staff?profile_request=${item.reference_id}&return=web`}>審核申請 #{item.reference_id}</a>
-    </li>)}</ul>}
+    {!!page?.items.length && <ul className="staff-web-review-list">{page.items.map(item => {
+      if (item.reference_id === null) return null;
+      const parsed = parseStaffPerson(item.person || '');
+      const displayPerson = item.person?.trim() || `申請 #${item.reference_id}`;
+      return <li key={item.id} className="staff-web-review-item">
+        <div className="staff-web-review-main">
+          <div className="staff-web-identity-row">
+            {parsed.unionNo && <span className="staff-web-union-badge">{parsed.unionNo}</span>}
+            <strong className="staff-web-staff-name">{parsed.name || displayPerson}</strong>
+            <span className="staff-web-status-badge is-pending">待審核</span>
+          </div>
+          <div className="staff-web-meta-row">
+            <span>{item.title}</span>
+            <span aria-hidden="true">·</span>
+            <span>申請 #{item.reference_id}</span>
+          </div>
+        </div>
+        <div className="staff-web-review-actions">
+          <a
+            href={`#staff?profile_request=${item.reference_id}&return=web`}
+            className="staff-primary-btn staff-web-review-action"
+            aria-label={`前往審核 ${displayPerson} 申請 #${item.reference_id}`}
+          >
+            前往審核 →
+          </a>
+        </div>
+      </li>;
+    })}</ul>}
     <div className="staff-op-actions">
       {cursor !== 0 && <button type="button" className="staff-secondary-btn" onClick={() => go(0)}>回第一頁</button>}
       {page?.next_cursor != null && <button type="button" className="staff-secondary-btn" onClick={() => go(page.next_cursor ?? 0)}>下一頁</button>}

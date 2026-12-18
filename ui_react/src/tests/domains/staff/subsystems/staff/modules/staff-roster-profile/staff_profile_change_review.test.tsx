@@ -1,10 +1,12 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { StaffProfileChangeReview } from '../../../../../../../components/StaffProfileChangeReview';
+import { StaffWebProfileManagement } from '../../../../../../../components/StaffWebProfileManagement';
 
-const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const { get, post, listNotifications } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), listNotifications: vi.fn() }));
 vi.mock('../../../../../../../api/shared/transport', () => ({ transport: { get, post } }));
 vi.mock('../../../../../../../api/line_notifications/notification_tasks_client', () => ({
+  notificationTasksClient: { list: listNotifications },
   notificationOptions: () => ({ token: 'test-session' }),
   notifyNotificationTasksChanged: vi.fn(),
 }));
@@ -71,4 +73,86 @@ it('requests the published receipt after approving a web photo and waits for con
     url.mockRestore();
     revoke.mockRestore();
   }
+});
+
+it('displays staff union_no and name in review header and falls back when absent', async () => {
+  get
+    .mockResolvedValueOnce({
+      data: {
+        id: 5,
+        staff_id: 2,
+        staff_union_no: 'E002',
+        staff_name: '林美玲',
+        version: 1,
+        status: 'pending',
+        changes: { bank: { before: { account_last4: '0001' }, after: { account_last4: '0002' } } },
+      },
+    })
+    .mockResolvedValueOnce({
+      data: {
+        id: 6,
+        staff_id: 9,
+        staff_union_no: null,
+        staff_name: null,
+        version: 1,
+        status: 'pending',
+        changes: { bank: { before: { account_last4: '0003' }, after: { account_last4: '0004' } } },
+      },
+    });
+
+  const first = render(<StaffProfileChangeReview requestId={5} returnToWeb />);
+  expect(await screen.findByText('E002')).toBeInTheDocument();
+  expect(screen.getByText('林美玲')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: '返回照片審核' })).toHaveAttribute('href', '#staff?tab=web&view=review');
+  first.unmount();
+
+  render(<StaffProfileChangeReview requestId={6} />);
+  expect(await screen.findByText('月嫂 #9')).toBeInTheDocument();
+});
+
+it('renders pending web profile applications with union badge, name and styled review link', async () => {
+  listNotifications.mockResolvedValueOnce({
+    items: [
+      {
+        id: 'staff_profile:11',
+        source: 'staff_profile',
+        group: 'review',
+        title: '月嫂資料異動待審核',
+        summary: '月嫂已提出資料異動。',
+        reason: '請核對異動前後內容。',
+        reference_id: 11,
+        person: 'E002 林美玲',
+        expected_version: 1,
+      },
+      {
+        id: 'staff_profile:12',
+        source: 'staff_profile',
+        group: 'review',
+        title: '月嫂資料異動待審核',
+        summary: '月嫂已提出資料異動。',
+        reason: '請核對異動前後內容。',
+        reference_id: 12,
+        person: '月嫂 #9',
+        expected_version: 1,
+      },
+    ],
+    next_cursor: null,
+  });
+
+  render(<StaffWebProfileManagement initialTab="review" />);
+  const list = await screen.findByRole('list');
+  const items = within(list).getAllByRole('listitem');
+  expect(items).toHaveLength(2);
+  expect(within(items[0]).getByText('E002')).toBeInTheDocument();
+  expect(within(items[0]).getByText('林美玲')).toBeInTheDocument();
+  expect(within(items[0]).getByText('申請 #11')).toBeInTheDocument();
+  expect(within(items[0]).getByRole('link', { name: '前往審核 E002 林美玲 申請 #11' })).toHaveAttribute(
+    'href',
+    '#staff?profile_request=11&return=web',
+  );
+  expect(within(items[1]).getByText('月嫂 #9')).toBeInTheDocument();
+  expect(within(items[1]).getByRole('link', { name: '前往審核 月嫂 #9 申請 #12' })).toHaveAttribute(
+    'href',
+    '#staff?profile_request=12&return=web',
+  );
 });
