@@ -637,9 +637,11 @@ let focusCaseNo = "";
 let scheduleMode = "";
 let requirePostponeGroupReply = false;
 let identityReady = false;
-const _previewParams = new URLSearchParams(location.search);
-const _previewStaffRaw = _previewParams.get("staff_id") || "";
-const isAdminPreview = _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw);
+const _previewParams = (typeof URLSearchParams !== "undefined" && typeof location !== "undefined")
+  ? new URLSearchParams(location.search || "")
+  : null;
+const _previewStaffRaw = _previewParams ? (_previewParams.get("staff_id") || "") : "";
+const isAdminPreview = Boolean(_previewParams && _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw));
 const adminPreviewStaffId = isAdminPreview ? Number(_previewStaffRaw) : 0;
 let adminPreviewToken = "";
 let adminPreviewInitialized = false;
@@ -728,13 +730,13 @@ function responseErrorCode(data) {
 }
 
 function showReauthenticationFor(data) {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   const reauth = document.getElementById("reauthenticate");
   if (reauth) reauth.hidden = !responseErrorCode(data).startsWith("liff_");
 }
 
 function reauthenticateLine() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   try { liff.logout(); } catch (_) {}
   const redirect = new URL("/line-identity", location.origin);
   redirect.searchParams.set("target", "staff_schedule");
@@ -1260,7 +1262,7 @@ async function loadSchedule() {
   monthInput.disabled = true;
   show("calendarStatus", "班表查詢中...");
   try {
-    const response = isAdminPreview
+    const response = (typeof isAdminPreview !== "undefined" && isAdminPreview)
       ? await fetch(`/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/schedule?year=${year}&month=${month}`, {
           method: "GET",
           headers: {"Authorization": `Bearer ${adminPreviewToken}`},
@@ -1290,7 +1292,7 @@ async function loadSchedule() {
 }
 
 async function leaveResultPost(path, body, signal) {
-  if (isAdminPreview) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
     throw Object.assign(new Error("管理員預覽模式為唯讀，已停用所有送出與修改動作。"), {code: "admin_preview_readonly", httpStatus: 403});
   }
   const response = await fetch('/api/v1/line/staff-self-service/leave-results/' + path, {
@@ -1590,7 +1592,7 @@ function renderPostponeCheck() {
 }
 
 async function retryPostponeCheck() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (postponeCheck.status === 'stale') {
     postponeCheck = {status: 'submitting', message: '正在讀取最新排班…'};
     renderPostponeCheck();
@@ -1620,7 +1622,7 @@ function markPostponeScheduleStale(code) {
 }
 
 async function checkPostponePairs() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!postponeCase || postponeEditingLocked()) return;
   postponeCheck.controller?.abort();
   if (lastSentPostponeSelection === postponeSelectionKey()) {
@@ -1706,7 +1708,7 @@ function readPendingPostponeGroup() {
 }
 
 async function queryPostponeGroup() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   const pending = postponeGroupPending;
   if (!pending || postponeCheck.status === 'submitting') return;
   postponeCheck = {status: 'submitting', message: '正在查 LINE 群組有沒有收到提案…'};
@@ -1740,7 +1742,7 @@ async function queryPostponeGroup() {
 }
 
 async function sendPostponeMessage(groupMessage, intent, idempotencyKey) {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!canSendPostponeToGroup()) {
     postponeCheck = {status: 'ready', intent, idempotencyKey, submitFailed: true,
       message: '日期已先存好，還沒送到群組。請回原本的 LINE 案件群組打開延期頁。'};
@@ -1775,7 +1777,7 @@ async function sendPostponeMessage(groupMessage, intent, idempotencyKey) {
 }
 
 async function submitPostponeProposal() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (postponeCheck.status === 'awaiting-group') {
     await queryPostponeGroup();
     return;
@@ -1935,7 +1937,7 @@ const postponeAvailabilityHandlers = new Map([
 ]);
 
 async function loadPostponeCase() {
-  if (isAdminPreview) return;
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) return;
   if (!focusCaseNo) {
     showPostponeUnavailableView("未指定案件，請回原 LINE 群組開啟延期申請。");
     return;
@@ -1989,7 +1991,7 @@ const unavailabilityAction = "create_long_leave";
 
 function setUnavailabilityControls() {
   const button = document.getElementById("submitUnavailBtn");
-  if (isAdminPreview) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
     button.disabled = true;
     button.hidden = true;
     const formGrid = document.querySelector("#unavailabilitySection .form-grid");
@@ -2008,7 +2010,7 @@ function setUnavailabilityControls() {
 }
 
 async function postUnavailability(path, payload) {
-  if (isAdminPreview) {
+  if (typeof isAdminPreview !== "undefined" && isAdminPreview) {
     throw Object.assign(new Error("管理員預覽模式為唯讀，已停用所有送出與修改動作。"), {code: "admin_preview_readonly", status: 403});
   }
   const controller = new AbortController();
@@ -2046,7 +2048,7 @@ async function loadUnavailabilityRecords(expectedStaffId) {
   let staffId = expectedStaffId;
   const records = [];
   do {
-    const data = isAdminPreview
+    const data = (typeof isAdminPreview !== "undefined" && isAdminPreview)
       ? await (async () => {
           const response = await fetch(
             `/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/availability-blocks?after_id=${afterId}&limit=100`,
@@ -2121,7 +2123,7 @@ function requireUnavailabilityReceipt(receipt, {staffId, payload}) {
 }
 
 async function submitUnavailability() {
-  if (isAdminPreview || scheduleMode === "postpone" || !lineIdToken || unavailabilityBusy) return;
+  if ((typeof isAdminPreview !== "undefined" && isAdminPreview) || scheduleMode === "postpone" || !lineIdToken || unavailabilityBusy) return;
   unavailabilityBusy = true;
   setUnavailabilityControls();
   try {
