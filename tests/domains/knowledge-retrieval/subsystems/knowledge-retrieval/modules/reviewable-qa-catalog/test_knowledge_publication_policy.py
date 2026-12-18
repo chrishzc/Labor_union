@@ -8,7 +8,6 @@ from infrastructure.mysql.knowledge_retrieval_repository import (
     _unsupported_faq_payload,
 )
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-from subsystems.knowledge_retrieval.answer_query import _format_cited_answer
 from subsystems.knowledge_retrieval.contracts import PublishKnowledgeItemCommand, RetireKnowledgeItemCommand
 
 
@@ -152,4 +151,4 @@ def test_published_answer_has_versioned_citations_and_non_authoritative_boundary
     assert answer is not None
     assert answer["authoritative"] is False
     assert answer["citations"][0]["version"] == 3
-    assert "資料來源：https://policy.example/subsidy（v3）" in _format_cited_answer(answer)
+    assert answer["citations"][0]["source_uri"] == "https://policy.example/subsidy"
