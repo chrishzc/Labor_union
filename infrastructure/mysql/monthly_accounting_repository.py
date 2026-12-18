@@ -12,6 +12,10 @@ from subsystems.finance_import.monthly_accounting import MonthlyAccountingUnavai
 from subsystems.finance_import.monthly_accounting import AccountingRecognition
 
 
+_CANCELLED_ORDER_STATUSES_SQL = "('訂單取消','成立後未服務','歷史訂單－已取消')"
+_STAGE_OBLIGATION_TYPES_SQL = "('deposit','first','second')"
+
+
 _CASH_FACT_COLUMNS = """b.id,b.transaction_date,b.direction,b.credit,b.debit,b.format_id,p.case_no,
  EXISTS(SELECT 1 FROM client_ledger_entries e WHERE e.finance_import_row_id=b.id AND e.entry_type='receipt') receipt_proof,
  EXISTS(SELECT 1 FROM client_ledger_entries e WHERE e.finance_import_row_id=b.id AND e.entry_type='refund') refund_proof,
@@ -135,12 +139,24 @@ class MySqlMonthlyAccountingSource:
             fees = _cancellation_fee_recognitions(cursor.fetchall(), start, end_date)
         return (*tuple(AccountingRecognition(identity,tuple(sorted(value['cases'])),value['row']['action'],int(value['row']['amount_ntd']),str(value['row']['confirmed_on'])) for identity,value in grouped.items()), *fees)
 
+    def cancelled_cases(self) -> frozenset[str]:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT case_no FROM orders WHERE status IN {_CANCELLED_ORDER_STATUSES_SQL}"
+            )
+            return frozenset(row["case_no"] for row in cursor.fetchall())
+
     def reporting_cases(self, start: date, end: date):
         end_date = date(end.year, end.month, calendar.monthrange(end.year, end.month)[1])
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT case_no FROM client_obligations WHERE status<>'cancelled' "
-                "AND (due_date BETWEEN %s AND %s OR due_date IS NULL) "
+                "SELECT c.case_no FROM client_obligations c "
+                "JOIN orders ord ON ord.case_no=c.case_no "
+                "WHERE c.status<>'cancelled' "
+                "AND (c.due_date BETWEEN %s AND %s OR c.due_date IS NULL) "
+                f"AND NOT (ord.status IN {_CANCELLED_ORDER_STATUSES_SQL} "
+                "AND c.direction='receivable_from_client' "
+                f"AND c.obligation_type IN {_STAGE_OBLIGATION_TYPES_SQL}) "
                 "UNION SELECT case_no FROM staff_obligations WHERE status<>'cancelled' "
                 "AND (due_date BETWEEN %s AND %s OR due_date IS NULL) "
                 "UNION SELECT o.case_no FROM staff_obligation_installments part "
@@ -154,8 +170,13 @@ class MySqlMonthlyAccountingSource:
     def prior_receivable_cases(self, before: date) -> tuple[str, ...]:
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT DISTINCT case_no FROM client_obligations WHERE status='open' "
-                "AND direction='receivable_from_client' AND due_date<%s ORDER BY case_no",
+                "SELECT DISTINCT c.case_no FROM client_obligations c "
+                "JOIN orders ord ON ord.case_no=c.case_no "
+                "WHERE c.status='open' "
+                "AND c.direction='receivable_from_client' AND c.due_date<%s "
+                f"AND NOT (ord.status IN {_CANCELLED_ORDER_STATUSES_SQL} "
+                f"AND c.obligation_type IN {_STAGE_OBLIGATION_TYPES_SQL}) "
+                "ORDER BY c.case_no",
                 (before,),
             )
             return tuple(row["case_no"] for row in cursor.fetchall())

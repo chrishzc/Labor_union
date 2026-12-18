@@ -612,6 +612,10 @@ class LineDeliveryTaskRepositoryPort(Protocol):
 
     def get(self, task_id: LineDeliveryTaskId, *, lock: bool = False) -> LineDeliveryTaskSnapshot | None: ...
 
+    def get_by_idempotency_key(
+        self, key: IdempotencyKey, *, lock: bool = False
+    ) -> LineDeliveryTaskSnapshot | None: ...
+
     def claim_webhook_reply(self, task_id: LineDeliveryTaskId, query: ClaimLineDeliveryTasksQuery) -> LineDeliveryTaskSnapshot: ...
 
     def reply_opportunity(

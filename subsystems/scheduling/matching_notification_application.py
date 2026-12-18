@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from domains.case_import.registration_details import INGREDIENT_PURCHASE_SURVEY_FIELD
 from domains.line.canonical_payload import canonical_line_payload_json
+from domains.line.delivery_idempotency import resolve_delivery_key, versioned_delivery_key
 from domains.line.delivery import (
     LineDeliveryRequest,
     LineMessageKind,
@@ -528,6 +529,31 @@ class MatchingNotificationApplication:
         profiles = package["profiles"]
         if not 1 <= len(profiles) <= 4:
             raise MatchingDecisionNotReadyError("customer profile count must be between 1 and 4")
+        profile_ids = tuple({int(profile["id"]): profile for profile in profiles}.keys())
+        package_fingerprint = _customer_confirmation_fingerprint(
+            package["order_information_1"],
+            package["order_information_2"],
+            package["weekly_service_rows"],
+            profile_ids,
+            command.note,
+        )
+        base_key = versioned_delivery_key(
+            "matching-customer-confirmation",
+            target=f"{command.plan.case_no}:{command.plan.plan_id}",
+            version=command.plan.version,
+            content_fingerprint=package_fingerprint,
+        )
+        _, existing_task = resolve_delivery_key(unit_of_work.delivery_tasks, base_key)
+        if existing_task is not None:
+            raw_intent = str(existing_task.request.source_aggregate_identity)
+            intent_id = int(raw_intent) if raw_intent.isdigit() else 0
+            return MatchingNotificationResult(
+                intent_id,
+                command.plan,
+                MatchingNotificationKind.CUSTOMER_PROFILES,
+                MatchingNotificationProjectionStatus.PROJECTED,
+                existing_task.task_id,
+            )
         token = self._token_factory()
         profiles = self._web_profiles(profiles, token)
         payload_json = customer_confirmation_card(
@@ -567,13 +593,30 @@ class MatchingNotificationApplication:
         import json
         key = ("card-customer-confirmation" if snapshot.get("package_type") == "customer_confirmation" else "card-customer-profiles") if kind is MatchingNotificationKind.CUSTOMER_PROFILES else "card-caregiver-information" + ("-2" if kind is MatchingNotificationKind.CAREGIVER_INFO_2 else "")
         payload_json = canonical_line_payload_json(configured_payload(unit_of_work, key, json.loads(payload_json), {"case_no": command.plan.case_no}))
+        delivery_idempotency_key: IdempotencyKey | None = None
         if snapshot.get('package_type') == 'customer_confirmation':
             from subsystems.line.table_image_contracts import information_document, weekly_document
             from subsystems.line.table_image_messages import with_table_images
             documents = (information_document('訂單資訊－1｜客戶費用', command.plan.case_no, snapshot['order_information_1'], info_type=1),
                          information_document('訂單資訊－2', command.plan.case_no, snapshot['order_information_2'], info_type=2),
                          weekly_document(command.plan.case_no, snapshot['weekly_service_rows']))
-            delivery_key = f'matching-delivery:{command.idempotency_key.value}'
+            package_fingerprint = _customer_confirmation_fingerprint(
+                snapshot['order_information_1'],
+                snapshot['order_information_2'],
+                snapshot['weekly_service_rows'],
+                snapshot['staff_web_profile_ids'],
+                snapshot.get('note'),
+            )
+            base_key = versioned_delivery_key(
+                'matching-customer-confirmation',
+                target=f'{command.plan.case_no}:{command.plan.plan_id}',
+                version=command.plan.version,
+                content_fingerprint=package_fingerprint,
+            )
+            delivery_idempotency_key, _ = resolve_delivery_key(
+                unit_of_work.delivery_tasks, base_key
+            )
+            delivery_key = delivery_idempotency_key.value
             now = self._now()
             pictured = with_table_images(
                 json.loads(payload_json), documents, delivery_key, now,
@@ -599,7 +642,10 @@ class MatchingNotificationApplication:
             expires_at=self._now() + self._interaction_lifetime,
         )
         delivery = unit_of_work.delivery_tasks.enqueue(
-            _matching_delivery(command, recipient, payload_json, intent_id, self._now())
+            _matching_delivery(
+                command, recipient, payload_json, intent_id, self._now(),
+                delivery_key=delivery_idempotency_key,
+            )
         )
         repository.project_intent(intent_id, delivery.task_id, self._now())
         return MatchingNotificationResult(
@@ -988,13 +1034,32 @@ def _append_manual_response(unit_of_work, command, state, occurred_at):
     )
 
 
-def _matching_delivery(command, recipient, payload_json, intent_id, scheduled_at):
+def _customer_confirmation_fingerprint(
+    order_information_1: Any,
+    order_information_2: Any,
+    weekly_service_rows: Any,
+    staff_web_profile_ids: Sequence[int],
+    note: str | None,
+) -> str:
+    return fingerprint_payload({
+        "order_information_1": order_information_1,
+        "order_information_2": order_information_2,
+        "weekly_service_rows": weekly_service_rows,
+        "staff_web_profile_ids": [int(item) for item in staff_web_profile_ids],
+        "note": note,
+    })
+
+
+def _matching_delivery(
+    command, recipient, payload_json, intent_id, scheduled_at,
+    *, delivery_key: IdempotencyKey | None = None,
+):
     return LineDeliveryRequest(
         LineRecipient(LineRecipientType.USER, recipient),
         LineMessageKind.FLEX,
         payload_json,
         scheduled_at,
-        IdempotencyKey(f"matching-delivery:{command.idempotency_key.value}"),
+        delivery_key or IdempotencyKey(f"matching-delivery:{command.idempotency_key.value}"),
         command.correlation_id,
         "matching_notification_intent",
         str(intent_id),
