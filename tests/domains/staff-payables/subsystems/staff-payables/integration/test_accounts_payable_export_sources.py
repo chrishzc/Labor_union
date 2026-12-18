@@ -369,7 +369,7 @@ def test_missing_or_ambiguous_customer_account_stays_pending_without_inventing_a
     assert cursor.inserts == []
 
 
-def test_preflight_reports_every_anomalous_candidate_without_exporting_it():
+def test_preflight_separates_report_only_refunds_from_anomalies():
     from contextlib import nullcontext
     from datetime import datetime, timezone
     from io import BytesIO
@@ -423,14 +423,15 @@ def test_preflight_reports_every_anomalous_candidate_without_exporting_it():
     assert "主帳戶" in reasons["STAFF-NO-ACCOUNT"]
     assert "帳戶" in reasons["REFUND-NO-ACCOUNT"]
     assert all("diagnostic-not-for-export" not in reason for reason in reasons.values())
-    assert [row.case_numbers for row in eligible] == [("HEALTHY",)]
+    assert {row.case_numbers for row in eligible} == {("HEALTHY",), ("REFUND-NO-ACCOUNT",)}
     receipt = workflow.export(target)
-    assert receipt.row_count == 1
+    assert receipt.row_count == 2
     book = load_workbook(BytesIO(receipt.workbook_bytes), read_only=True)
     try:
         cells = [value for page in book for row in page.values for value in row]
         assert "HEALTHY" in cells
-        assert not set(reasons).intersection(cells)
+        assert "REFUND-NO-ACCOUNT" in cells
+        assert not (set(reasons) - {"REFUND-NO-ACCOUNT"}).intersection(cells)
     finally:
         book.close()
 
@@ -850,5 +851,129 @@ def test_settled_and_marked_refunds_export_scheduled_amount_within_month_without
     assert by_case["C-OPEN-MISSING-CONFIRM"].block_reason == "待確認補助流向。"
 
     assert by_case["C-NO-BANK"].payable is False
+    assert not by_case["C-NO-BANK"].recipient_incomplete
     assert by_case["C-NO-BANK"].anomaly is True
     assert "帳戶" in (by_case["C-NO-BANK"].block_reason or "")
+
+
+def test_refund_accounting_download_keeps_distinct_missing_recipients_without_making_them_payable():
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openpyxl import load_workbook
+
+    from api.dependencies.accounts_payable_export import (
+        get_accounts_payable_export_application, get_cash_requirements_application,
+    )
+    from api.routes.finance_reports import require_admin, router
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from subsystems.staff_payables.accounts_payable_export import AccountsPayableExportWorkflow, ArchivedWorkbook
+    from subsystems.staff_payables.cash_requirements_query import (
+        CashRefundFact, CashRequirementCase, query_cash_requirements,
+    )
+
+    target = date(2026, 3, 15)
+
+    def source(case_no, **changes):
+        return {**_row(obligation_type="refund"), "case_no": case_no,
+                "obligation_identity": f"refund:{case_no}", **changes}
+
+    missing = {"recipient_name": None, "refund_bank_code": None, "refund_account_no": None}
+    source_rows = (
+        source("R-A", **missing, amount_due_ntd=1500, scheduled_amount_ntd=2000, net_refunded_ntd=500),
+        source("R-B", **missing, amount_due_ntd=2000, scheduled_amount_ntd=2000),
+        source("R-NAMED", refund_account_no=None),
+        source("R-VALID", refund_bank_code="0040000"),
+        source("R-BANK", refund_bank_code="INVALID", refund_account_no=None),
+        source("R-ACCOUNT", refund_account_no="INVALID"),
+        source("R-REVERSAL", net_refunded_ntd=-100, refund_account_no=None),
+        source("R-MISMATCH", refund_account_no=None, scheduled_amount_ntd=7000),
+        source("R-CLOSED", refund_account_no=None, obligation_status="settled"),
+        source("R-UNPROVEN", refund_account_no=None, obligation_type="subsidy_return"),
+        source("R-SUBSIDY", refund_account_no=None, obligation_type="subsidy_return"),
+    )
+
+    class Cursor:
+        def execute(self, sql, _params):
+            assert sql == _CLIENT_REFUNDS_SQL
+
+        def fetchall(self):
+            return source_rows
+
+    class Archive:
+        payloads = []
+
+        def save(self, _year, filename, data, digest):
+            self.payloads.append(data)
+            return ArchivedWorkbook(f"/test/{filename}", digest)
+
+    archive = Archive()
+    refund_source = MySqlClientRefundExportSource(
+        SimpleNamespace(cursor=lambda: nullcontext(Cursor())),
+        case_query=lambda case_no: (
+            SubsidyPayableHandoff("advance", True, True, 6000, False, confirmed=True) if case_no == "R-SUBSIDY"
+            else SubsidyPayableHandoff("unknown", False, False, None, True)
+        ),
+    )
+    workflow = AccountsPayableExportWorkflow(
+        SimpleNamespace(load=lambda _: ()), refund_source, archive, nullcontext,
+        lambda: datetime(2026, 3, 1, tzinfo=timezone.utc),
+    )
+    facts = {fact.case_no: fact for fact in refund_source.load(target)}
+    assert facts["R-A"].recipient_incomplete and not facts["R-A"].payable
+    assert facts["R-VALID"].payable and not facts["R-VALID"].recipient_incomplete
+    assert facts["R-BANK"].anomaly and "銀行代號格式" in facts["R-BANK"].block_reason
+    assert facts["R-ACCOUNT"].anomaly and "銀行帳號格式" in facts["R-ACCOUNT"].block_reason
+    assert facts["R-REVERSAL"].anomaly and "入帳與沖正" in facts["R-REVERSAL"].block_reason
+    refund = CashRefundFact("refund:R-NAMED", "client_refund", 6000, target, "客戶", False)
+    cash_case = CashRequirementCase(
+        "R-NAMED", "客戶", "訂單完成", False, target, "一般市民", None, None, None,
+        False, False, (), (refund,),
+    )
+    cash_repository = SimpleNamespace(query_cases=lambda *_: (cash_case,))
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_accounts_payable_export_application] = lambda: workflow
+    app.dependency_overrides[get_cash_requirements_application] = lambda: SimpleNamespace(
+        query=lambda **kwargs: query_cash_requirements(cash_repository, **kwargs),
+    )
+    with TestClient(app) as client:
+        base = "/api/v1/finance-reports/accounts-payable"
+        params = {"target_month": "2026-03"}
+        cash = client.get(f"{base}/cash-requirements")
+        assert cash.status_code == 200
+        (liability,) = cash.json()["data"]["rows"]
+        assert (liability["case_no"], liability["certainty"], liability["unpaid_amount_ntd"]) == ("R-NAMED", "confirmed", 6000)
+        assert "退款收款資料待確認" in liability["pending_reasons"]
+        preview = client.get(base, params=params)
+        assert preview.status_code == 200
+        preview_data = preview.json()["data"]
+        assert preview_data["row_count"] == 5
+        assert {"R-A", "R-B", "R-NAMED", "R-BANK"} <= {
+            item["case_no"] for item in preview_data["preflight"]["blocked_settlement_cases"]
+        }
+        downloaded = client.get(f"{base}/export", params=params)
+        assert downloaded.status_code == 200
+    assert archive.payloads == [downloaded.content]
+    book = load_workbook(BytesIO(downloaded.content))
+    try:
+        sheet = book.active
+        assert sheet.max_column == 10
+        rows = {line[8].value: line for line in sheet.iter_rows(min_row=3)}
+        assert set(rows) == {"R-A", "R-B", "R-NAMED", "R-VALID", "R-SUBSIDY"}
+        assert rows["R-SUBSIDY"][0].value == "3-633-1" and rows["R-SUBSIDY"][5].value == 6000
+        assert rows["R-VALID"][4].value == "0040000"
+        assert rows["R-NAMED"][2].value == "客戶" and rows["R-NAMED"][3].value in (None, "")
+        for case_no, amount, serial in (("R-A", 1500, "3-31-1"), ("R-B", 2000, "3-31-2")):
+            line = rows[case_no]
+            assert line[0].value == serial
+            assert all(line[index].value in (None, "") for index in (2, 3, 4))
+            assert all("不可出款" in line[index].comment.text for index in (2, 3, 4))
+            assert line[5].value == amount
+    finally:
+        book.close()
