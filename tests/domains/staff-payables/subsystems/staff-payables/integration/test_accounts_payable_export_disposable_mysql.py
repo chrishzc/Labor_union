@@ -56,7 +56,7 @@ def test_formal_staff_payable_and_exact_historical_settlement_use_one_mysql_cont
                 "'service:CASE-1:assignment:7','CASE-1',7,42000,'2026-10-15',"
                 "'payable_to_staff','open',1)"
             )
-            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-15",))
+            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-01", "2026-10-31"))
             rows = cursor.fetchall()
             assert len(rows) == 1
             assert rows[0]["export_amount_ntd"] == 42_000
@@ -67,8 +67,11 @@ def test_formal_staff_payable_and_exact_historical_settlement_use_one_mysql_cont
                 "confirmation_kind) VALUES ("
                 "'service:CASE-1:assignment:7',42000,1,'settled')"
             )
-            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-15",))
-            assert not cursor.fetchall()
+            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-01", "2026-10-31"))
+            rows = cursor.fetchall()
+            assert len(rows) == 1
+            assert rows[0]["export_amount_ntd"] == 42_000
+            assert rows[0]["historical_confirmation_kind"] == "settled"
 
         case_items = MySqlStaffPayableExportSource(connection).load_case(
             "CASE-1", date(2026, 11, 15)
@@ -84,7 +87,7 @@ def test_formal_staff_payable_and_exact_historical_settlement_use_one_mysql_cont
                 "UPDATE staff_obligations SET amount_due_ntd=43000,payroll_version=2 "
                 "WHERE obligation_identity='service:CASE-1:assignment:7'"
             )
-            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-15",))
+            cursor.execute(_STAFF_PAYABLES_SQL, ("2026-10-01", "2026-10-31"))
             rows = cursor.fetchall()
             assert len(rows) == 1
             assert rows[0]["export_amount_ntd"] == 43_000
@@ -124,26 +127,28 @@ def test_partial_staff_balance_is_included_by_mysql_without_relisting_paid_or_bl
                 )
                 cursor.execute("INSERT INTO staff_payable_projections(obligation_identity,balance_ntd,status,net_paid_ntd) VALUES (%s,%s,%s,%s)",
                                (identity, balance, payout_status, 20000 - balance))
-            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
+            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 1), date(2026, 10, 31)))
             result = cursor.fetchall()
-            assert {row["obligation_identity"] for row in result} == {"partial", "missing-account", "payable"}
+            assert {row["obligation_identity"] for row in result} == {
+                "partial", "completed", "zero-balance", "anomaly", "recovery", "missing-account", "payable",
+            }
             exported = aggregate_accounts_payable_rows(tuple(_staff_fact(row) for row in result), ())
             assert len(exported) == 1
-            assert exported[0].amount.amount == 2500
-            assert exported[0].obligation_identities == ("partial", "payable")
+            assert exported[0].amount.amount == 80_000
+            assert exported[0].obligation_identities == ("completed", "partial", "payable", "zero-balance")
 
             cursor.execute("UPDATE staff_payable_projections SET balance_ntd=500,net_paid_ntd=19500 WHERE obligation_identity='partial'")
-            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
+            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 1), date(2026, 10, 31)))
             result = cursor.fetchall()
             exported = aggregate_accounts_payable_rows(tuple(_staff_fact(row) for row in result), ())
-            assert exported[0].amount.amount == 1500
+            assert exported[0].amount.amount == 80_000
 
             cursor.execute("UPDATE staff_payable_projections SET balance_ntd=0,net_paid_ntd=20000,status='completed' WHERE obligation_identity='partial'")
-            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 15),))
+            cursor.execute(_STAFF_PAYABLES_SQL, (date(2026, 10, 1), date(2026, 10, 31)))
             result = cursor.fetchall()
             exported = aggregate_accounts_payable_rows(tuple(_staff_fact(row) for row in result), ())
-            assert exported[0].amount.amount == 1000
-            assert exported[0].obligation_identities == ("payable",)
+            assert exported[0].amount.amount == 80_000
+            assert exported[0].obligation_identities == ("completed", "partial", "payable", "zero-balance")
             cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE obligation_identity='partial'")
             obligation = cursor.fetchone()
             assert obligation is not None and obligation["amount_due_ntd"] == 20_000
@@ -184,7 +189,7 @@ def test_payable_readers_and_export_use_adjusted_amount_with_or_without_a_prior_
                     cursor.execute(
                         "INSERT INTO staff_payable_projections VALUES ('rate-adjusted',15000,'partially_paid',18000,3000)"
                     )
-            assert [row.amount.amount for row in source.load(due)] == [expected]
+            assert [row.amount.amount for row in source.load(due)] == [15600]
             audit = source.load_case("CASE-RATE", due)
             assert len(audit) == 1
             assert audit[0].amount_due == MoneyNTD(15600)
@@ -221,35 +226,36 @@ def test_monthly_refunds_include_month_end_and_overdue_remaining_with_staff_paya
         _create_client_refund_schema(connection)
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO clients VALUES ('REFUND-1','Synthetic customer')")
-            for identity, due, amount, status in (
-                ('overdue', '2026-09-30', 300, 'open'),
-                ('midmonth', '2026-10-16', 600, 'open'),
-                ('monthend', '2026-10-31', 1800, 'open'),
-                ('nextmonth', '2026-11-01', 900, 'open'),
-                ('paid', '2026-10-15', 0, 'settled'),
+            for identity, due, amount, scheduled, status in (
+                ('overdue', '2026-09-30', 300, 300, 'open'),
+                ('midmonth', '2026-10-16', 600, 600, 'open'),
+                ('monthend', '2026-10-31', 1800, 3000, 'open'),
+                ('nextmonth', '2026-11-01', 900, 900, 'open'),
+                ('paid', '2026-10-15', 0, 700, 'settled'),
             ):
-                cursor.execute("INSERT INTO client_obligations VALUES (%s,'REFUND-1','refund',%s,%s,'payable_to_client',%s)", (identity, amount, due, status))
+                _insert_client_refund_obligation(
+                    cursor, identity, 'REFUND-1', 'refund', amount, scheduled, due, status,
+                )
                 cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','synthetic-account')", (identity,))
             cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'monthend',1200)")
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'Synthetic caregiver','')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','synthetic-staff')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,branch_code,account_no) VALUES (1,7,1,'012','0345','synthetic-staff')")
             cursor.execute(
                 "INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,"
                 "due_date,direction,status,payroll_version) VALUES ('staff:1','STAFF-1',7,4200,'2026-10-15','payable_to_staff','open',1)"
             )
         refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
         staff = MySqlStaffPayableExportSource(connection).load(date(2026, 10, 15))
-        assert {item.obligation_identity for item in refunds} == {'overdue', 'midmonth', 'monthend'}
+        assert {item.obligation_identity for item in refunds} == {'midmonth', 'monthend', 'paid'}
+        assert staff[0].bank_code == '0120345'
         assert {row.payment_type for row in aggregate_accounts_payable_rows(staff, refunds)} == {'staff_payable', 'client_refund'}
-        assert sum(item.amount.amount for item in refunds) == 2700
+        assert sum(item.amount.amount for item in refunds) == 4300
         with connection.cursor() as cursor:
             cursor.execute("UPDATE client_obligations SET amount_due_ntd=0,status='settled' WHERE obligation_identity='monthend'")
-        assert {item.obligation_identity for item in MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))} == {'overdue', 'midmonth'}
-        with connection.cursor() as cursor:
-            cursor.execute("UPDATE client_obligations SET amount_due_ntd=500,status='open' WHERE obligation_identity='monthend'")
-        reopened = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
-        assert next(item.amount.amount for item in reopened if item.obligation_identity == 'monthend') == 500
+        settled_month = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
+        assert {item.obligation_identity for item in settled_month} == {'midmonth', 'monthend', 'paid'}
+        assert sum(item.amount.amount for item in settled_month) == 4300
     finally:
         connection.close()
         _drop_database()
@@ -266,7 +272,7 @@ def test_historical_accounting_marker_excludes_only_the_marked_case_from_mysql_e
         refund_amounts = {"client_refund": 1200, "client_subsidy_return": 2400}
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'Synthetic caregiver','')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','TEST-ACCOUNT')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,account_no) VALUES (1,7,1,'012','TEST-ACCOUNT')")
             cursor.execute("INSERT INTO orders(case_no) VALUES ('MARKED'),('UNMARKED')")
             cursor.execute(
                 "INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,"
@@ -281,9 +287,8 @@ def test_historical_accounting_marker_excludes_only_the_marked_case_from_mysql_e
                     ("subsidy_return", refund_amounts["client_subsidy_return"]),
                 ):
                     identity = f"{case_no}:{obligation_type}"
-                    cursor.execute(
-                        "INSERT INTO client_obligations VALUES (%s,%s,%s,%s,%s,'payable_to_client','open')",
-                        (identity, case_no, obligation_type, amount, due),
+                    _insert_client_refund_obligation(
+                        cursor, identity, case_no, obligation_type, amount, amount, due, 'open',
                     )
                     cursor.execute(
                         "INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','synthetic-account')",
@@ -308,13 +313,13 @@ def test_historical_accounting_marker_excludes_only_the_marked_case_from_mysql_e
 
         exported = aggregate_accounts_payable_rows(source.load(due), ())
         assert len(exported) == 1
-        assert exported[0].case_numbers == ("UNMARKED",)
-        assert exported[0].obligation_identities == ("staff:unmarked",)
-        assert exported[0].amount.amount == 900
+        assert exported[0].case_numbers == ("MARKED", "UNMARKED")
+        assert exported[0].obligation_identities == ("staff:marked", "staff:unmarked")
+        assert exported[0].amount.amount == 5100
         assert {
             (row.case_numbers, row.payment_type): row.amount.amount
             for row in aggregate_accounts_payable_rows((), refunds.load(due))
-        } == {(("UNMARKED",), kind): amount for kind, amount in refund_amounts.items()}
+        } == {((case_no,), kind): amount for case_no in cases for kind, amount in refund_amounts.items()}
         with connection.cursor() as cursor:
             cursor.execute("SELECT status,amount_due_ntd FROM staff_obligations WHERE obligation_identity='staff:marked'")
             assert cursor.fetchone() == {"status": "open", "amount_due_ntd": 4200}
@@ -353,7 +358,7 @@ def _create_minimum_schema(connection):
         "confirmation_kind VARCHAR(30))",
         "CREATE TABLE staff_bank_accounts("
         "id BIGINT PRIMARY KEY,staff_id BIGINT,is_primary TINYINT,"
-        "bank_code VARCHAR(10),account_no VARCHAR(50))",
+        "bank_code VARCHAR(10),branch_code VARCHAR(10) DEFAULT NULL,account_no VARCHAR(50))",
     )
     with connection.cursor() as cursor:
         marker_schema = PROJECT_ROOT / "db" / "schema_parts" / "241_finance_case_accounting_markers.sql"
@@ -365,8 +370,10 @@ def _create_minimum_schema(connection):
 def _create_client_refund_schema(connection):
     statements = (
         "CREATE TABLE clients(case_no VARCHAR(50) PRIMARY KEY,name VARCHAR(100))",
+        "CREATE TABLE client_obligation_events(id BIGINT AUTO_INCREMENT PRIMARY KEY,after_amount_ntd INT)",
         "CREATE TABLE client_obligations(obligation_identity VARCHAR(191) PRIMARY KEY,case_no VARCHAR(50),"
-        "obligation_type VARCHAR(30),amount_due_ntd INT,due_date DATE,direction VARCHAR(30),status VARCHAR(30))",
+        "obligation_type VARCHAR(30),amount_due_ntd INT,due_date DATE,direction VARCHAR(30),status VARCHAR(30),"
+        "current_event_id BIGINT)",
         "CREATE TABLE client_refund_recipient_snapshots(refund_obligation_identity VARCHAR(191),"
         "bank_code VARCHAR(10),bank_account VARCHAR(50))",
         "CREATE TABLE client_ledger_entries(id BIGINT PRIMARY KEY,entry_type VARCHAR(40))",
@@ -376,6 +383,24 @@ def _create_client_refund_schema(connection):
     with connection.cursor() as cursor:
         for statement in statements:
             cursor.execute(statement)
+
+
+def _insert_client_refund_obligation(
+    cursor,
+    identity: str,
+    case_no: str,
+    obligation_type: str,
+    amount_due: int,
+    scheduled_amount: int,
+    due_date: str | date,
+    status: str,
+) -> None:
+    cursor.execute("INSERT INTO client_obligation_events(after_amount_ntd) VALUES (%s)", (scheduled_amount,))
+    event_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO client_obligations VALUES (%s,%s,%s,%s,%s,'payable_to_client',%s,%s)",
+        (identity, case_no, obligation_type, amount_due, due_date, status, event_id),
+    )
 
 
 def _admin_connection():
@@ -431,27 +456,29 @@ def test_partial_refund_write_then_export_lists_remaining_once_and_reversal_reop
         with connection.cursor() as cursor:
             _create_client_refund_schema(connection)
             cursor.execute("INSERT INTO clients VALUES ('REFUND-W','Synthetic customer')")
-            cursor.execute("INSERT INTO client_obligations VALUES ('refund-w','REFUND-W','refund',3000,'2026-10-15','payable_to_client','open')")
+            _insert_client_refund_obligation(
+                cursor, 'refund-w', 'REFUND-W', 'refund', 3000, 3000, '2026-10-15', 'open',
+            )
             cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES ('refund-w','004','synthetic-account')")
             # Partial refund write: ledger allocation 1200, writer keeps amount_due at the 1800 remainder.
             cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'refund-w',1200)")
             cursor.execute("UPDATE client_obligations SET amount_due_ntd=1800 WHERE obligation_identity='refund-w'")
         refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
-        assert [(item.obligation_identity, item.amount.amount) for item in refunds] == [('refund-w', 1800)]
-        # Full refund write settles the obligation; it leaves the export.
+        assert [(item.obligation_identity, item.amount.amount) for item in refunds] == [('refund-w', 3000)]
+        # Full refund write settles the obligation; monthly export still keeps its scheduled amount.
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO client_ledger_entries VALUES (2,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (2,'refund-w',1800)")
             cursor.execute("UPDATE client_obligations SET amount_due_ntd=0,status='settled' WHERE obligation_identity='refund-w'")
-        assert MySqlClientRefundExportSource(connection).load(date(2026, 10, 15)) == ()
-        # Reversal reopens only the reversed 500.
+        assert [(item.obligation_identity, item.amount.amount) for item in MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))] == [('refund-w', 3000)]
+        # Reversal keeps the scheduled 3000 in the monthly export.
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO client_ledger_entries VALUES (3,'refund_reversal')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (3,'refund-w',500)")
             cursor.execute("UPDATE client_obligations SET amount_due_ntd=500,status='open' WHERE obligation_identity='refund-w'")
         refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
-        assert [(item.obligation_identity, item.amount.amount) for item in refunds] == [('refund-w', 500)]
+        assert [(item.obligation_identity, item.amount.amount) for item in refunds] == [('refund-w', 3000)]
     finally:
         connection.close()
         _drop_database()
@@ -467,7 +494,7 @@ def test_full_subsidy_direct_scheme_staff_payable_never_reaches_export_rows():
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'月嫂甲',''),(8,'月嫂乙','')")
             cursor.execute("INSERT INTO orders(case_no,staff_payment_due_date) VALUES ('CASE-FULL','2026-10-15'),('CASE-CITIZEN','2026-10-15')")
-            cursor.execute("INSERT INTO staff_bank_accounts VALUES (1,7,1,'012','synthetic-a'),(2,8,1,'012','synthetic-b')")
+            cursor.execute("INSERT INTO staff_bank_accounts(id,staff_id,is_primary,bank_code,account_no) VALUES (1,7,1,'012','synthetic-a'),(2,8,1,'012','synthetic-b')")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:full','CASE-FULL',7,12000,'2026-10-15','payable_to_staff','open',1)")
             cursor.execute("INSERT INTO staff_obligations(obligation_identity,case_no,staff_id,amount_due_ntd,due_date,direction,status,payroll_version) VALUES ('staff:citizen','CASE-CITIZEN',8,30000,'2026-10-15','payable_to_staff','open',1)")
         citizen_facts = SubsidyHandoffFacts(
@@ -604,11 +631,11 @@ def test_formal_refund_writeoff_and_return_drive_export_amounts():
         apply(ClientRefundReversalSelection(
             case_no, ClientFinanceCorrectionType.REFUND,
             bank_fact_identities=(str(partial_row),), obligation_identities=(identity,), allow_partial_refund_recovery=True), case_no + ":partial")
-        assert exported() == [(identity, 1800)]
+        assert exported() == [(identity, 3000)]
         apply(ClientRefundReversalSelection(
             case_no, ClientFinanceCorrectionType.REFUND,
             bank_fact_identities=(str(remainder_row),), obligation_identities=(identity,)), case_no + ":remainder")
-        assert exported() == []
+        assert exported() == [(identity, 3000)]
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund' ORDER BY id ASC",
@@ -620,7 +647,7 @@ def test_formal_refund_writeoff_and_return_drive_export_amounts():
             case_no, ClientFinanceCorrectionType.REFUND_RETURN,
             bank_fact_identities=(str(return_row),), reversal_target_identities=(str(refund_entry_id),)),
             case_no + ":return")
-        assert exported() == [(identity, 1200)]
+        assert exported() == [(identity, 3000)]
     finally:
         connection.close()
         _drop_database()

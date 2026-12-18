@@ -408,6 +408,7 @@ def test_original_source_reads_custom_rest_from_the_order_schema(monkeypatch):
 
     connection = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
     connection.row_factory = sqlite3.Row
+    connection.create_function('JSON_UNQUOTE', 1, lambda value: value)
     connection.executescript('''
         CREATE TABLE orders (case_no TEXT, custom_rest_dates TEXT);
         CREATE TABLE clients (case_no TEXT, service_type TEXT);
@@ -416,9 +417,10 @@ def test_original_source_reads_custom_rest_from_the_order_schema(monkeypatch):
             staff_id INTEGER,assigned_start_date DATE,assigned_end_date DATE);
         CREATE TABLE confirmed_service_date_versions (id INTEGER,case_no TEXT,version INTEGER,is_current INTEGER);
         CREATE TABLE confirmed_service_date_days (confirmed_version_id INTEGER,ordinal INTEGER,service_date DATE);
+        CREATE TABLE order_lifecycle_state_events (id INTEGER,case_no TEXT,trigger_event TEXT,facts_snapshot TEXT);
         INSERT INTO orders VALUES ('CASE-1','["2030-01-02"]');
         INSERT INTO clients VALUES ('CASE-1','連續服務');
-        INSERT INTO caregiver_matching_plans VALUES (7,'CASE-1',3,1,'proposed');
+        INSERT INTO caregiver_matching_plans VALUES (7,'CASE-1',3,1,'accepted');
         INSERT INTO caregiver_matching_plan_segments VALUES (8,7,1,9,'2030-01-01','2030-01-03');
     ''')
     class Cursor:
@@ -469,3 +471,225 @@ def test_fresh_original_data_change_stops_automatic_apply(monkeypatch):
     monkeypatch.setattr(source_module, 'read_original_first_schedule', lambda *_args, **_kwargs: changed)
     with pytest.raises(ValueError, match='automatic_first_schedule_source_changed'):
         require_automatic_first_schedule_intent(None, cursor, 'CASE-1', original.intent, lock=True)
+
+
+def _sqlite_matching_plan_connection(plan_status: str):
+    import sqlite3
+
+    connection = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+    connection.row_factory = sqlite3.Row
+    connection.create_function('JSON_UNQUOTE', 1, lambda value: value)
+    connection.executescript('''
+        CREATE TABLE orders (case_no TEXT, status TEXT, custom_rest_dates TEXT);
+        CREATE TABLE clients (case_no TEXT, service_type TEXT);
+        CREATE TABLE caregiver_matching_plans (id INTEGER,case_no TEXT,version INTEGER,is_active INTEGER,status TEXT);
+        CREATE TABLE caregiver_matching_plan_segments (id INTEGER,plan_id INTEGER,segment_order INTEGER,
+            staff_id INTEGER,assigned_start_date DATE,assigned_end_date DATE);
+        CREATE TABLE confirmed_service_date_versions (id INTEGER,case_no TEXT,version INTEGER,is_current INTEGER);
+        CREATE TABLE confirmed_service_date_days (confirmed_version_id INTEGER,ordinal INTEGER,service_date DATE);
+        CREATE TABLE order_lifecycle_state_events (id INTEGER,case_no TEXT,trigger_event TEXT,facts_snapshot TEXT);
+        CREATE TABLE order_service_data_locks (case_no TEXT);
+        CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INTEGER);
+        CREATE TABLE staff_schedule (id INTEGER PRIMARY KEY, generation_id INTEGER, is_work_day INTEGER);
+        INSERT INTO orders VALUES ('SYNTH-PLAN-01','洽談中','[]');
+        INSERT INTO clients VALUES ('SYNTH-PLAN-01','連續服務');
+        INSERT INTO caregiver_matching_plan_segments VALUES (91,73,1,9,'2030-01-01','2030-01-02');
+    ''')
+    connection.execute(
+        "INSERT INTO caregiver_matching_plans VALUES (73,'SYNTH-PLAN-01',1,1,?)",
+        (plan_status,),
+    )
+
+    class Cursor:
+        def __init__(self):
+            self.cursor = connection.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.cursor.close()
+
+        def execute(self, statement, parameters=()):
+            self.cursor.execute(statement.replace('%s', '?').removesuffix(' FOR UPDATE'), parameters)
+
+        def fetchall(self):
+            return [dict(row) for row in self.cursor.fetchall()]
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return dict(row) if row else None
+
+    return connection, SimpleNamespace(cursor=Cursor), Cursor
+
+
+def test_automatic_first_schedule_rejects_proposed_matching_plan_even_when_deposit_is_paid(monkeypatch):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    raw_conn, conn, cursor_cls = _sqlite_matching_plan_connection('proposed')
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _connection: SimpleNamespace(
+        query=lambda *_args, **_kwargs: SimpleNamespace(holidays=()),
+    ))
+    try:
+        source = MySqlAutomaticServiceArrangementSource(conn, SimpleNamespace())
+        assert source.pending('', 50) == ()
+        with pytest.raises(ValueError, match='automatic_first_schedule_staffing_source_invalid'):
+            read_original_first_schedule(
+                conn,
+                cursor_cls(),
+                {
+                    'case_no': 'SYNTH-PLAN-01',
+                    'status': '洽談中',
+                    'service_data_locked': False,
+                    'start_date': date(2030, 1, 1),
+                    'service_days': 2,
+                },
+                lock=False,
+            )
+    finally:
+        raw_conn.close()
+
+
+def test_automatic_first_schedule_triggers_after_matching_plan_is_accepted(monkeypatch):
+    import infrastructure.mysql.automatic_service_arrangement_repository as source_module
+    import infrastructure.mysql.client_payments_query_repository as payments_module
+
+    raw_conn, conn, cursor_cls = _sqlite_matching_plan_connection('proposed')
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _connection: SimpleNamespace(
+        query=lambda *_args, **_kwargs: SimpleNamespace(holidays=()),
+    ))
+    try:
+        raw_conn.execute("UPDATE caregiver_matching_plans SET status='accepted' WHERE id=73")
+        source = MySqlAutomaticServiceArrangementSource(conn, SimpleNamespace())
+        assert source.pending('', 50) == (('SYNTH-PLAN-01', 73),)
+        proposal = read_original_first_schedule(
+            conn,
+            cursor_cls(),
+            {
+                'case_no': 'SYNTH-PLAN-01',
+                'status': '洽談中',
+                'service_data_locked': False,
+                'start_date': date(2030, 1, 1),
+                'service_days': 2,
+            },
+            lock=False,
+            expected_plan_id=73,
+        )
+        assert proposal.confirmed is True
+        assert proposal.plan_id == 73
+        assert proposal.intent == AssignmentPlanIntent((
+            AssignmentPlanSegmentIntent(
+                9,
+                date(2030, 1, 1),
+                date(2030, 1, 2),
+                (date(2030, 1, 1), date(2030, 1, 2)),
+            ),
+        ), office_day_allocation=True)
+    finally:
+        raw_conn.close()
+
+
+@pytest.mark.parametrize(('changed_sql', 'error'), [
+    ("UPDATE caregiver_matching_plans SET status='proposed' WHERE id=73", 'staffing_source_invalid'),
+    ("UPDATE caregiver_matching_plans SET version=2 WHERE id=73", 'source_changed'),
+    ("""UPDATE caregiver_matching_plans SET is_active=0 WHERE id=73;
+        INSERT INTO caregiver_matching_plans VALUES (74,'SYNTH-PLAN-01',1,1,'accepted');
+        INSERT INTO caregiver_matching_plan_segments
+            VALUES (92,74,1,9,'2030-01-01','2030-01-02');""", 'source_changed'),
+    ("""INSERT INTO scheduling_aggregates VALUES ('SYNTH-PLAN-01',7);
+        INSERT INTO staff_schedule VALUES (1,7,1);""", 'already_effective'),
+])
+def test_queued_automatic_first_schedule_rechecks_accepted_plan_identity_under_lock(monkeypatch, changed_sql, error):
+    from api.dependencies.durable_job_handlers import _assignment_plan_request
+    from infrastructure.mysql import automatic_service_arrangement_repository as source_module
+    from infrastructure.mysql import client_payments_query_repository as payments_module
+    from subsystems.scheduling.automatic_service_arrangement import build_automatic_arrangement_command
+
+    raw_conn, conn, cursor_cls = _sqlite_matching_plan_connection('accepted')
+    order = {'case_no': 'SYNTH-PLAN-01', 'status': '洽談中', 'service_data_locked': False,
+             'start_date': date(2030, 1, 1), 'service_days': 2}
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_a, **_kw: True)
+    monkeypatch.setattr(source_module, 'select_order', lambda *_a, **_kw: order)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _: SimpleNamespace(
+        query=lambda *_a, **_kw: SimpleNamespace(holidays=()),
+    ))
+    try:
+        with cursor_cls() as cursor:
+            proposal = read_original_first_schedule(conn, cursor, order, lock=False)
+        command = build_automatic_arrangement_command(proposal, Preview().preview(None))
+        request = _assignment_plan_request(command.payload, automatic_first_schedule=True)
+        with cursor_cls() as cursor:
+            require_automatic_first_schedule_intent(
+                conn, cursor, request.case_no, request.intent, lock=True,
+                queued_identity=(request.idempotency_key, request.preview_fingerprint),
+            )
+        raw_conn.executescript(changed_sql)
+        with cursor_cls() as cursor:
+            with pytest.raises(ValueError, match=f'^automatic_first_schedule_{error}$'):
+                require_automatic_first_schedule_intent(
+                    conn, cursor, request.case_no, request.intent, lock=True,
+                    queued_identity=(request.idempotency_key, request.preview_fingerprint),
+                )
+    finally:
+        raw_conn.close()
+
+
+@pytest.mark.parametrize('eligible', [False, True], ids=['unpaid', 'satisfied'])
+def test_accepted_plan_does_not_replace_existing_deposit_eligibility(monkeypatch, eligible):
+    from infrastructure.mysql import automatic_service_arrangement_repository as source_module
+    from infrastructure.mysql import client_payments_query_repository as payments_module
+
+    raw_conn, conn, _ = _sqlite_matching_plan_connection('accepted')
+    order = {'case_no': 'SYNTH-PLAN-01', 'status': '洽談中', 'service_data_locked': False,
+             'start_date': date(2030, 1, 1), 'service_days': 2}
+    monkeypatch.setattr(payments_module, 'first_schedule_deposit_satisfied', lambda *_a, **_kw: eligible)
+    monkeypatch.setattr(source_module, 'select_order', lambda *_a, **_kw: order)
+    monkeypatch.setattr(source_module, 'MySqlSchedulingHolidayQuery', lambda _: SimpleNamespace(
+        query=lambda *_a, **_kw: SimpleNamespace(holidays=()),
+    ))
+    app, _, preview, jobs = ports()
+    app.source = MySqlAutomaticServiceArrangementSource(conn, SimpleNamespace(query=lambda _: SimpleNamespace(
+        assignment_plan=SimpleNamespace(effective_assignments=()),
+    )))
+    def observed_job(identity):
+        return ('existing-job', 'queued') if any(command.command_identity == identity for command in jobs.commands) else None
+    app.source.job_state = observed_job
+    try:
+        first = app.dispatch_pending()
+        second = app.dispatch_pending()
+        assert len(jobs.commands) == int(eligible)
+        assert bool(first) is eligible
+        assert bool(second) is eligible  # count reports queued status, not newly created jobs
+        if not eligible:
+            assert preview.calls == 0
+    finally:
+        raw_conn.close()
+
+
+def test_automatic_completed_replay_returns_stored_receipt_without_revalidating_plan(monkeypatch):
+    from api.dependencies.durable_job_handlers import _assignment_plan_request
+    from infrastructure.mysql import assignment_plan_repository as repo
+    from subsystems.scheduling.assignment_plan_workflow import CommandClaimState
+    from subsystems.scheduling.automatic_service_arrangement import build_automatic_arrangement_command
+
+    ticket = build_automatic_arrangement_command(Source().proposal_value, Preview().preview(None))
+    request = _assignment_plan_request(ticket.payload, automatic_first_schedule=True)
+    row = {'case_no': request.case_no}
+    observed = []
+    cursor = SimpleNamespace(execute=lambda sql, args: observed.append((sql, args)), fetchone=lambda: row)
+    instance = repo.MySqlAssignmentPlanRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)),
+                                                  automatic_first_schedule=True)
+    sent_receipt = object()
+    monkeypatch.setattr(repo, 'ensure_scheduling_aggregate', lambda *_: None)
+    monkeypatch.setattr(repo, '_locked_claim', lambda *_: object())
+    monkeypatch.setattr(repo, '_claim_state', lambda *_: CommandClaimState.MATCHED)
+    monkeypatch.setattr(repo, '_stored_receipt', lambda _: sent_receipt)
+    monkeypatch.setattr(instance, '_require_automatic_source',
+                        lambda *_a, **_kw: pytest.fail('stored receipt must not look at revised plan'))
+    monkeypatch.setattr(repo, '_claim_command', lambda *_: pytest.fail('do not recreate existing claim'))
+    result = instance.load_for_apply(request, (), request.preview_fingerprint)
+    assert result.receipt is sent_receipt
+    assert observed == [(repo._RECEIPT_SELECT_SQL, (request.idempotency_key.value,))]

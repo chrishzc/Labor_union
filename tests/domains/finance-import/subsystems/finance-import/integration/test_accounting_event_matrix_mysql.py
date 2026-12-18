@@ -466,7 +466,7 @@ def customer_refund():
     owner_apply(f'/api/v1/orders/{case}/client-finance/refund', {'finance_import_row_ids': [bid], 'obligation_identities': [root['obligation_identity']]}, case=case, key=case + ':refund', versions={'account': 'account_version'})
     entry = rows("SELECT id FROM client_ledger_entries WHERE case_no=%s AND entry_type='refund'", (case,))[0]['id']
     assert rows('SELECT status FROM client_obligations WHERE obligation_identity=%s', (root['obligation_identity'],)) == [{'status': 'settled'}]
-    assert exported_refund_amounts() == []
+    assert exported_refund_amounts() == [amount]
     bid = classified_return(case, amount, date(2026, 11, 25), 'client_refund_return')
     owner_apply(f'/api/v1/orders/{case}/client-finance/refund-return',
                 {'finance_import_row_id': bid, 'refund_ledger_entry_id': entry},
@@ -785,9 +785,22 @@ def test_root_historical_marker_preserves_refund_without_receipt_and_excludes_re
             }
     assert checked(http.get(all_url))['items'][0]['order']['case_no'] == case
     after_month, = checked(http.get(monthly_url))['rows']
-    assert not any(item['case_no'] == case for item in after_month['items'])
+    # The marker excludes historic cash, receivables and forecasts, not any
+    # obligations already established as formal monthly payables.
+    before_formal = {
+        item['identity']: (item['expected_ntd'], item['actual_ntd'])
+        for item in before_month['items'] if item['case_no'] == case and item['direction'] == 'payable'
+    }
+    month_items = [item for item in after_month['items'] if item['case_no'] == case]
+    assert refund in before_formal
+    assert len(month_items) == len(before_formal)
+    assert all(item['direction'] == 'payable' and item['remaining_ntd'] == 0 for item in month_items)
+    assert {item['identity']: (item['expected_ntd'], item['actual_ntd']) for item in month_items} == before_formal
+    assert not any(item['case_no'] == case for item in after_month['forecast_items'])
     assert not any(case in item['cases'] for item in after_month['bank_facts'])
-    assert not any(case in row['case_numbers'] for row in checked(http.get(payables_url))['rows'])
+    assert {row['payment_type'] for row in checked(http.get(payables_url))['rows'] if case in row['case_numbers']} == {
+        'staff_payable', 'client_refund',
+    }
     assert not any(row['case_no'] == case for row in checked(http.get(forecast_url))['rows'])
 
     later_bank_id, _ = stage(case, 800, 29, refund_account='7' * 12 + case[-4:])
@@ -1032,7 +1045,7 @@ def test_terminal_sinopac_receipt_after_formal_historical_unserved_correction(
                 case=case, key=case + ':late-refund-payout', versions={'account': 'account_version'})
     assert rows("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",
                 (refund["obligation_identity"],)) == [{"status":"settled","amount_due_ntd":0}]
-    assert exported_refund_amounts() == []
+    assert exported_refund_amounts() == [12000]
 
 
 def test_terminal_sinopac_receipt_reports_unverified_termination_without_installment_fallback() -> None:

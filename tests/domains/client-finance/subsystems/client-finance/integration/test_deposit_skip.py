@@ -300,3 +300,55 @@ def test_deposit_skip_application_dispatches_automatic_schedule_after_override(m
     )
     assert app.apply(request) == expected_receipt
     assert dispatched == [("115000206", 42)]
+
+
+def test_deposit_skip_best_effort_dispatch_requires_accepted_matching_plan(monkeypatch) -> None:
+    import sqlite3
+    import api.dependencies.client_deposit_skip as dep
+    import api.dependencies.service_arrangement_automation as auto_dep
+
+    raw_conn = sqlite3.connect(":memory:")
+    raw_conn.row_factory = sqlite3.Row
+    raw_conn.create_function("JSON_UNQUOTE", 1, lambda value: value)
+    raw_conn.executescript('''
+        CREATE TABLE caregiver_matching_plans (id INTEGER, case_no TEXT, is_active INTEGER, status TEXT);
+        CREATE TABLE order_lifecycle_state_events (id INTEGER, case_no TEXT, trigger_event TEXT, facts_snapshot TEXT);
+        INSERT INTO caregiver_matching_plans VALUES (73, 'SYNTH-PLAN-01', 1, 'proposed');
+    ''')
+
+    class Cursor:
+        def __init__(self):
+            self.cursor = raw_conn.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.cursor.close()
+
+        def execute(self, sql, params=()):
+            self.cursor.execute(sql.replace("%s", "?"), params)
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return dict(row) if row is not None else None
+
+    conn = SimpleNamespace(cursor=Cursor, rollback=lambda: None)
+    dispatched: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        auto_dep,
+        "build_service_arrangement_automation",
+        lambda _conn: SimpleNamespace(
+            dispatch_case=lambda case_no, plan_id: dispatched.append((case_no, plan_id)),
+        ),
+    )
+
+    try:
+        dep._dispatch_automatic_first_schedule_best_effort(conn, "SYNTH-PLAN-01")
+        assert dispatched == []
+
+        raw_conn.execute("UPDATE caregiver_matching_plans SET status='accepted' WHERE id=73")
+        dep._dispatch_automatic_first_schedule_best_effort(conn, "SYNTH-PLAN-01")
+        assert dispatched == [("SYNTH-PLAN-01", 73)]
+    finally:
+        raw_conn.close()

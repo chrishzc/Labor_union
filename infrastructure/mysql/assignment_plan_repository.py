@@ -191,11 +191,14 @@ class MySqlAssignmentPlanRepository:
         self._automatic_first_schedule = automatic_first_schedule
 
     def _require_automatic_source(self, cursor: Any, case_no: str, intent: AssignmentPlanIntent, *, lock: bool,
-                                  correlation_id: CorrelationId) -> None:
+                                  correlation_id: CorrelationId,
+                                  queued_identity: tuple[IdempotencyKey, PreviewFingerprint] | None = None) -> None:
         from infrastructure.mysql.automatic_service_arrangement_repository import require_automatic_first_schedule_intent
 
         try:
-            require_automatic_first_schedule_intent(self._connection, cursor, case_no, intent, lock=lock)
+            require_automatic_first_schedule_intent(
+                self._connection, cursor, case_no, intent, lock=lock, queued_identity=queued_identity,
+            )
         except ValueError as error:
             code = str(error)
             raise AssignmentPlanWorkflowError(TypedError(
@@ -349,7 +352,8 @@ class MySqlAssignmentPlanRepository:
             source = assemble()
             if self._automatic_first_schedule:
                 self._require_automatic_source(cursor, request.case_no, request.intent, lock=True,
-                                               correlation_id=request.correlation_id)
+                                               correlation_id=request.correlation_id,
+                                               queued_identity=(request.idempotency_key, request.preview_fingerprint))
             _require_retired_staff_assignment_preservation(cursor, source, request.intent, lock=True)
             try:
                 occupancy, waiting_lock_ids = load_occupancy_snapshot(
@@ -451,7 +455,8 @@ class MySqlAssignmentPlanRepository:
                     for assignment in candidate.assignments
                 ), office_day_allocation=True)
                 self._require_automatic_source(cursor, candidate.case_no, intent, lock=True,
-                                               correlation_id=context.correlation_id)
+                                               correlation_id=context.correlation_id,
+                                               queued_identity=(context.idempotency_key, context.preview_fingerprint))
             elif self._needs_precontract_commitment(
                 has_effective_assignments=bool(candidate.cancelled_assignment_ids)
             ):

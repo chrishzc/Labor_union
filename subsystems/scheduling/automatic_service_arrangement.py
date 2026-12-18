@@ -103,10 +103,16 @@ class AutomaticServiceArrangement:
         return AutomaticArrangementStatus(case_no, plan_id, 'ready'), command
 
 
+def automatic_arrangement_identity(proposal: AutomaticArrangementProposal, preview_fingerprint: str) -> str:
+    """Bind even legacy queued commands to the accepted plan and revision."""
+    evidence = f'{proposal.case_no}:{proposal.plan_id}:{proposal.confirmed_version}:{preview_fingerprint}'
+    return 'auto-assignment:' + sha256(evidence.encode('utf-8')).hexdigest()
+
+
 def build_automatic_arrangement_command(proposal: AutomaticArrangementProposal, preview: AssignmentPlanPreview) -> DurableJobCommand:
     if proposal.intent is None:
         raise ValueError('automatic_first_schedule_source_incomplete')
-    identity = 'auto-assignment:' + sha256(f'{proposal.case_no}:{proposal.plan_id}:{proposal.confirmed_version}:{preview.fingerprint.value}'.encode('utf-8')).hexdigest()
+    identity = automatic_arrangement_identity(proposal, preview.fingerprint.value)
     actor = 'system:automatic-service-arrangement'
     payload = {
         'case_no': proposal.case_no,

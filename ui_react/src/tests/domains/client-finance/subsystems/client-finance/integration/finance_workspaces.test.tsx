@@ -106,7 +106,7 @@ function openFinance(tab = 'monthly') {
 }
 
 async function monthDetails(direction: 'receivable' | 'payable' = 'payable') {
-  fireEvent.click(await screen.findByRole('tab', { name: direction === 'payable' ? '待撥款明細（出）' : '未核銷收款（進）' }));
+  fireEvent.click(await screen.findByRole('tab', { name: direction === 'payable' ? '應付明細（出）' : '未核銷收款（進）' }));
   return within(await screen.findByRole('tabpanel'));
 }
 
@@ -295,7 +295,9 @@ describe('current finance workspaces', () => {
     openFinance();
     const table = await monthDetails();
     expect(table.getByRole('row', { name: /UNPAID/ })).toHaveTextContent('NT$ 4,000');
-    expect(table.queryByRole('row', { name: /^PAID/ })).not.toBeInTheDocument();
+    const paidCells = within(table.getByRole('row', { name: /^PAID/ })).getAllByRole('cell');
+    expect(paidCells[5]).toHaveTextContent('NT$ 5,000');
+    expect(paidCells[6]).toHaveTextContent('NT$ 0');
     const drawer = await openCase(await monthDetails('receivable'), missing);
     expect(await drawer.findByText(/尚未(?:產生|建立)月嫂應付明細/)).toBeVisible();
     expect(drawer.queryByText('出款已結清')).not.toBeInTheDocument();
@@ -311,13 +313,18 @@ describe('current finance workspaces', () => {
     openFinance();
     await expectMonthlyAmount('待付餘額（未核銷）', 'NT$ 5,000');
     const table = await monthDetails();
-    expect(table.queryByRole('row', { name: /HISTORICAL/ })).not.toBeInTheDocument();
-    expect(table.queryByRole('row', { name: /SETTLED/ })).not.toBeInTheDocument();
+    for (const caseName of [/HISTORICAL/, /SETTLED/]) {
+      const settledCells = within(table.getByRole('row', { name: caseName })).getAllByRole('cell');
+      expect(settledCells[5]).toHaveTextContent('NT$ 24,000');
+      expect(settledCells[6]).toHaveTextContent('NT$ 0');
+    }
 
     paid = 0;
     fireEvent.click(screen.getByRole('button', { name: '查詢' }));
     await expectMonthlyAmount('待付餘額（未核銷）', 'NT$ 29,000');
-    expect((await monthDetails()).getByRole('row', { name: /HISTORICAL/ })).not.toHaveTextContent('已付清');
+    const reopenedCells = within((await monthDetails()).getByRole('row', { name: /HISTORICAL/ })).getAllByRole('cell');
+    expect(reopenedCells[5]).toHaveTextContent('NT$ 0');
+    expect(reopenedCells[6]).toHaveTextContent('NT$ 24,000');
   });
 
   it('keeps an overpaid caregiver at zero payable and shows the discrepancy in the case drawer', async () => {
@@ -337,7 +344,9 @@ describe('current finance workspaces', () => {
     });
     openFinance('monthly&case_no=HANDOVER');
     await expectMonthlyAmount('待付餘額（未核銷）', 'NT$ 0');
-    expect((await monthDetails()).queryByRole('row', { name: /HANDOVER/ })).not.toBeInTheDocument();
+    const overpaidCells = within((await monthDetails()).getByRole('row', { name: /HANDOVER/ })).getAllByRole('cell');
+    expect(overpaidCells[5]).toHaveTextContent('NT$ 17,500');
+    expect(overpaidCells[6]).toHaveTextContent('NT$ 0');
     const drawer = within(await screen.findByRole('dialog', { name: '案件帳務 · HANDOVER' }));
     expect(await drawer.findByText(/正式未解除追償 NT\$ 700/)).toBeVisible();
     expect(drawer.getByRole('button', { name: '核對追償' })).toBeVisible();

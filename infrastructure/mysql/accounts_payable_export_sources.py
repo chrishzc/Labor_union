@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import replace
@@ -21,7 +22,6 @@ from infrastructure.mysql.payroll_amount_correction_repository import (
     historical_payable_case_has_payment_history,
 )
 from infrastructure.mysql.payroll_installments import installment_export_sql
-from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from infrastructure.mysql.staff_payable_correction_sql import (
     effective_staff_obligation_amount,
     effective_staff_obligation_balance,
@@ -66,15 +66,14 @@ class MySqlStaffPayableExportSource:
         self,
         target_payment_date: date,
     ) -> tuple[StaffPayableExportFact, ...]:
+        month_start, month_end = _month_bounds(target_payment_date)
         with self._connection.cursor() as cursor:
-            cursor.execute(installment_export_sql(_STAFF_PAYABLES_SQL), (target_payment_date,))
-            rows = _staff_funding_rows(cursor, tuple(cursor.fetchall()))
+            cursor.execute(installment_export_sql(_STAFF_PAYABLES_SQL), (month_start, month_end))
+            rows = _staff_funding_rows(cursor, tuple(cursor.fetchall()), use_full_amount=True)
         cases = {}
         failed_cases = set()
         routed = []
         for row in rows:
-            if row.get('installment_funding') is not None and row['export_amount_ntd'] == 0:
-                continue
             case = None
             if self._case_query is not None:
                 case_no = row['case_no']
@@ -234,11 +233,9 @@ class MySqlClientRefundExportSource:
         self,
         target_payment_date: date,
     ) -> tuple[ClientRefundExportFact, ...]:
+        month_start, month_end = _month_bounds(target_payment_date)
         with self._connection.cursor() as cursor:
-            month_end = target_payment_date.replace(
-                day=monthrange(target_payment_date.year, target_payment_date.month)[1]
-            )
-            cursor.execute(_CLIENT_REFUNDS_SQL, (month_end,))
+            cursor.execute(_CLIENT_REFUNDS_SQL, (month_start, month_end))
             rows = tuple(cursor.fetchall())
         facts = []
         cases = {}
@@ -255,9 +252,10 @@ class MySqlClientRefundExportSource:
                 if handoff is None:
                     fact = replace(fact, payable=False, anomaly=True, block_reason='補助退款的案件帳務暫無法核對。')
                 else:
-                    reason = handoff.client_subsidy_reason or (
+                    closed = row.get('obligation_status') == 'settled' or bool(row.get('has_accounting_marker'))
+                    reason = (None if closed else handoff.client_subsidy_reason) or (
                         subsidy_refund_amount_reason(
-                            handoff.subsidy_ntd, fact.amount.amount, int(row['net_refunded_ntd'])
+                            handoff.subsidy_ntd, fact.amount.amount, 0
                         ) if handoff.confirmed else None
                     )
                     if reason is not None:
@@ -266,8 +264,20 @@ class MySqlClientRefundExportSource:
         return tuple(facts)
 
 
-def _staff_funding_rows(cursor, rows):
-    """Reuse the payout owner's bank-specific settlement/fee/reopen projection."""
+def _month_bounds(target_payment_date: date) -> tuple[date, date]:
+    return (
+        target_payment_date.replace(day=1),
+        target_payment_date.replace(day=monthrange(target_payment_date.year, target_payment_date.month)[1]),
+    )
+
+
+def _staff_funding_rows(cursor, rows, *, use_full_amount: bool = False):
+    """Reuse the payout owner's bank-specific settlement/fee/reopen projection.
+
+    The monthly accounting ledger passes ``use_full_amount=True`` to export each
+    installment's original amount; case audit and cash requirements keep the
+    unpaid balance.
+    """
     from infrastructure.mysql.staff_payout_repository import (
         query_staff_funding_portions,
     )
@@ -285,7 +295,7 @@ def _staff_funding_rows(cursor, rows):
             projected.append({**row, 'payout_status': 'anomaly', 'funding_reason': '來源分期與已核銷付款無法確認，請核對原付款來源及正式金額。'})
         else:
             balance = portion.remaining_ntd
-            projected.append({**row, 'export_amount_ntd': balance,
+            projected.append({**row, 'export_amount_ntd': portion.amount_ntd if use_full_amount else balance,
                 'payout_status': 'completed' if balance == 0 else 'partially_paid' if balance < portion.amount_ntd else 'payable'})
     return tuple(projected)
 
@@ -294,8 +304,12 @@ def _staff_payment_route(row, case):
     """Only the affected subsidy portion consumes the shared handoff decision."""
     if row.get('funding_reason'):
         return {**row, 'outgoing_bank': '31', 'payout_status': 'anomaly'}
-    if row.get('historical_confirmation_kind') is not None or row.get('export_amount_ntd', 0) <= 0:
-        return {**row, 'outgoing_bank': '31'}
+    settled_or_marked = (
+        row.get('payout_status') == 'completed'
+        or row.get('historical_confirmation_kind') is not None
+        or bool(row.get('has_accounting_marker'))
+        or row.get('export_amount_ntd', 0) <= 0
+    )
     portion = row.get('installment_funding')
     outgoing, reason = '31', None
     if (case is not None and case.service_completed and portion is None
@@ -312,13 +326,39 @@ def _staff_payment_route(row, case):
             reason = '已確認補助轉交月嫂，但缺少永豐／台新正式付款分配。'
     elif reason is None and portion == 'subsidy' and (case is None or case.scheme not in {'advance', 'direct'}):
         reason = '補助款的正式方案及出款對象尚未確認。'
+    if reason is not None and settled_or_marked:
+        # Closed history must not block the month for a missing post-hoc subsidy confirmation.
+        reason = None
+        if case is not None and case.scheme == 'split' and (case.full_subsidy or portion == 'subsidy'):
+            outgoing = '633'
     return {**row, 'outgoing_bank': outgoing,
             **({'payout_status': 'anomaly', 'funding_reason': reason} if reason else {})}
 
 
+def query_verified_unsplit_advance_bank(connection, case_no: str) -> bool:
+    """Use the same-case handoff and payable route; never assume a scheme is authority."""
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+
+    try:
+        handoff = query_subsidy_payable_handoff(connection, case_no)
+    except (LookupError, ValueError):
+        return False
+    if (handoff.scheme != "advance" or not handoff.confirmed or not handoff.service_completed
+            or handoff.full_subsidy or handoff.staff_subsidy_reason is not None):
+        return False
+    # The monthly caller limits this to positive, unsplit, in-range formal obligations.
+    route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
+    return route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+
+
 def _staff_fact(row) -> StaffPayableExportFact:
     status = _staff_status(row)
-    bank_code = _canonical_bank_value(row.get("bank_code"), status)
+    composed_bank_code = _compose_staff_bank_code(row.get("bank_code"), row.get("branch_code"))
+    # Non-exportable historical statuses still retain their original bank facts.
+    bank_code = _canonical_bank_value(
+        composed_bank_code or (row.get("bank_code") if status is not StaffPayableStatus.ANOMALY else ""),
+        status,
+    )
     bank_account = _canonical_bank_value(row.get("account_no"), status)
     return StaffPayableExportFact(
         obligation_identity=str(row["obligation_identity"]),
@@ -406,7 +446,9 @@ def _missing_case_audit_item(row) -> CaseStaffPayableAuditItem:
 
 def _staff_status(row) -> StaffPayableStatus:
     projected_status = StaffPayableStatus(str(row["payout_status"]))
-    if projected_status not in {StaffPayableStatus.PAYABLE, StaffPayableStatus.PARTIALLY_PAID}:
+    if projected_status not in {
+        StaffPayableStatus.PAYABLE, StaffPayableStatus.PARTIALLY_PAID, StaffPayableStatus.COMPLETED,
+    }:
         return projected_status
     return projected_status if _staff_recipient_is_ready(row) else StaffPayableStatus.ANOMALY
 
@@ -424,14 +466,17 @@ def _staff_export_block_reason(row, status: StaffPayableStatus) -> str | None:
 
 
 def _staff_recipient_is_ready(row) -> bool:
-    return _integer(row["primary_account_count"], "primary account count") == 1 and all(
-        _clean_text(row.get(key)) for key in ("recipient_name", "bank_code", "account_no")
+    return (
+        _integer(row["primary_account_count"], "primary account count") == 1
+        and bool(_clean_text(row.get("recipient_name")))
+        and bool(_clean_text(row.get("account_no")))
+        and bool(_compose_staff_bank_code(row.get("bank_code"), row.get("branch_code")))
     )
 
 
 # One row is materialized cohesively so payable/anomaly cannot use different facts.
 def _refund_fact(row) -> ClientRefundExportFact:
-    amount_due = _integer(row["amount_due_ntd"], "client refund")
+    amount_due = _integer(row.get("scheduled_amount_ntd", row["amount_due_ntd"]), "client refund")
     net_refunded = _integer(row["net_refunded_ntd"], "net refunded")
     bank_code = _clean_text(row.get("refund_bank_code"))
     bank_account = _clean_text(row.get("refund_account_no"))
@@ -462,6 +507,22 @@ def _export_refund_type(obligation_type: object) -> str:
     if obligation_type == "refund":
         return "customer_refund"
     raise ValueError("client payable obligation type is not exportable")
+
+
+def _compose_staff_bank_code(bank_code_raw, branch_code_raw) -> str:
+    bank_code = _clean_text(bank_code_raw)
+    branch_code = _clean_text(branch_code_raw)
+    if not re.fullmatch(r"[0-9]{3}(?:[0-9]{4})?", bank_code):
+        return ""
+    if not branch_code:
+        return bank_code
+    if re.fullmatch(r"[0-9]{4}", branch_code):
+        complete_code = bank_code[:3] + branch_code
+    elif re.fullmatch(r"[0-9]{7}", branch_code) and branch_code.startswith(bank_code[:3]):
+        complete_code = branch_code
+    else:
+        return ""
+    return complete_code if len(bank_code) == 3 or complete_code == bank_code else ""
 
 
 def _canonical_bank_value(value, status: StaffPayableStatus) -> str:
@@ -501,11 +562,15 @@ SELECT obligations.obligation_identity,
        staff.union_no,
        staff.identity_card,
        {effective_staff_obligation_amount()} AS amount_due_ntd,
-       {effective_staff_obligation_balance()} AS export_amount_ntd,
+       {effective_staff_obligation_amount()} AS export_amount_ntd,
        obligations.due_date,
        COALESCE(projection.status, 'payable') AS payout_status,
+       historical_confirmation.confirmation_kind AS historical_confirmation_kind,
+       EXISTS (SELECT 1 FROM finance_case_accounting_markers marker
+               WHERE marker.case_no = obligations.case_no) AS has_accounting_marker,
        COUNT(bank_accounts.id) AS primary_account_count,
        MAX(bank_accounts.bank_code) AS bank_code,
+       MAX(bank_accounts.branch_code) AS branch_code,
        MAX(bank_accounts.account_no) AS account_no
 FROM staff_obligations obligations
 JOIN staff ON staff.id = obligations.staff_id
@@ -518,16 +583,13 @@ LEFT JOIN historical_staff_payout_projections historical_confirmation
 LEFT JOIN staff_bank_accounts bank_accounts
   ON bank_accounts.staff_id = obligations.staff_id
  AND bank_accounts.is_primary = 1
-WHERE obligations.due_date = %s
+WHERE obligations.due_date BETWEEN %s AND %s
   AND {staff_obligation_funding_not_held()}
   AND obligations.direction = 'payable_to_staff'
   AND obligations.obligation_identity NOT LIKE 'staff-handover:%%'
   AND obligations.status <> 'cancelled'
   AND obligations.amount_due_ntd > 0
-  AND COALESCE(projection.status, 'payable') IN ('payable', 'partially_paid')
-  AND {effective_staff_obligation_balance()} > 0
-  AND historical_confirmation.obligation_identity IS NULL
-  AND {root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}
+  AND {effective_staff_obligation_amount()} > 0
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.staff_id,
@@ -536,8 +598,8 @@ GROUP BY obligations.obligation_identity,
          staff.identity_card,
          obligations.amount_due_ntd,
          obligations.due_date,
-         projection.net_paid_ntd,
-         projection.status
+         projection.status,
+         historical_confirmation.confirmation_kind
 ORDER BY obligations.staff_id, obligations.obligation_identity
 """
 
@@ -558,6 +620,7 @@ SELECT obligations.obligation_identity,
        historical_confirmation.confirmation_kind AS historical_confirmation_kind,
        COUNT(bank_accounts.id) AS primary_account_count,
        MAX(bank_accounts.bank_code) AS bank_code,
+       MAX(bank_accounts.branch_code) AS branch_code,
        MAX(bank_accounts.account_no) AS account_no
 FROM staff_obligations obligations
 JOIN orders ON orders.case_no = obligations.case_no
@@ -608,6 +671,10 @@ SELECT obligations.obligation_identity,
        obligations.obligation_type,
        clients.name AS recipient_name,
        obligations.amount_due_ntd,
+       event.after_amount_ntd AS scheduled_amount_ntd,
+       obligations.status AS obligation_status,
+       EXISTS (SELECT 1 FROM finance_case_accounting_markers marker
+               WHERE marker.case_no = obligations.case_no) AS has_accounting_marker,
        obligations.due_date,
        snapshot.bank_code AS refund_bank_code,
        snapshot.bank_account AS refund_account_no,
@@ -627,6 +694,7 @@ SELECT obligations.obligation_identity,
            0
        ) AS net_refunded_ntd
 FROM client_obligations obligations
+JOIN client_obligation_events event ON event.id = obligations.current_event_id
 JOIN clients ON clients.case_no = obligations.case_no
 LEFT JOIN client_refund_recipient_snapshots snapshot
   ON snapshot.refund_obligation_identity = obligations.obligation_identity
@@ -634,17 +702,18 @@ LEFT JOIN client_ledger_obligation_allocations allocations
   ON allocations.obligation_identity = obligations.obligation_identity
 LEFT JOIN client_ledger_entries ledger
   ON ledger.id = allocations.ledger_entry_id
-WHERE obligations.due_date <= %s
+WHERE obligations.due_date BETWEEN %s AND %s
   AND obligations.direction = 'payable_to_client'
   AND obligations.obligation_type IN ('refund', 'subsidy_return')
-  AND obligations.status = 'open'
-  AND obligations.amount_due_ntd > 0
-  AND {root_obligation_is_open_sql("obligations.case_no", "obligations.obligation_identity", include_legacy=True)}
+  AND obligations.status IN ('open', 'settled')
+  AND event.after_amount_ntd > 0
 GROUP BY obligations.obligation_identity,
          obligations.case_no,
          obligations.obligation_type,
          clients.name,
          obligations.amount_due_ntd,
+         event.after_amount_ntd,
+         obligations.status,
          obligations.due_date,
          snapshot.bank_code,
          snapshot.bank_account

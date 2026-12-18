@@ -192,12 +192,12 @@ class ClientObligationWriter:
             parameters,
         )
 
-    def establish_overage_refund(self, parameters: tuple[Any, ...]) -> None:
+    def establish_overage_refund(self, parameters: tuple[Any, ...], *, due_date: date | None = None) -> None:
         self.cursor.execute(
             'INSERT INTO client_obligations '
             '(obligation_identity,case_no,obligation_type,direction,source_obligation_identity,amount_due_ntd,due_date,status,current_event_id,projection_version) '
-            "VALUES (%s,%s,'refund','payable_to_client',%s,%s,NULL,'open',%s,%s)",
-            parameters,
+            "VALUES (%s,%s,'refund','payable_to_client',%s,%s,%s,'open',%s,%s)",
+            (*parameters[:4], due_date, *parameters[4:]),
         )
 
     def apply_refund_payment(self, parameters: tuple[Any, ...]) -> None:

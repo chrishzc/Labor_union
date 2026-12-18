@@ -79,6 +79,7 @@ class MonthlyAccountingRowView:
     cash_by_flow: MonthlyCashByFlowView | None = None
     sinopac_out_ntd: ExactNtd = 0
     taishin_out_ntd: ExactNtd = 0
+    forecast_items: tuple[MonthlyAccountingItemView, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -442,6 +443,7 @@ class CaseAccountingView(_StrictModel):
     client_net_payable_ntd: ExactNtd | None = None
     staff_receivable_ntd: int | None = None
     customer_amount_ntd: int | None = None
+    net_customer_amount_ntd: int | None = None
     customer_fully_received: bool | None = None
     subsidy_ntd: int | None = None
     scheme: Literal["unknown", "waiting", "split", "advance", "direct"] = "unknown"
