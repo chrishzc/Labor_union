@@ -111,8 +111,19 @@ def test_union_update_execute_raises_schema_gate_failed_on_hook_failure(monkeypa
     monkeypatch.setitem(g, "download", lambda *_a, **_kw: None)
     monkeypatch.setitem(g, "extract_archive", lambda *_a, **_kw: None)
     monkeypatch.setitem(g, "validate_payload", lambda *_a, **_kw: None)
-    monkeypatch.setitem(g, "run_hook", lambda cmd, *_a, **_kw: not str(cmd).endswith("schema_gate"))
+    hook_calls: list[tuple[str, int]] = []
+
+    def fake_run_hook(cmd, _old, _new, timeout):
+        hook_calls.append((str(cmd), timeout))
+        return not str(cmd).endswith("schema_gate")
+
+    monkeypatch.setitem(g, "run_hook", fake_run_hook)
     monkeypatch.setattr(scope["registration_redis"], "require_candidate_acl", lambda *_a, **_kw: None)
+
+    assert scope["SCHEMA_GATE_TIMEOUT"] == 120
+    hook_script = (LINUX_DIR / "hooks" / "schema-gate").read_text(encoding="utf-8")
+    assert "--property=RuntimeMaxSec=120s" in hook_script
+    assert "RuntimeMaxSec=55s" not in hook_script
 
     args = SimpleNamespace(
         action="update",
@@ -129,6 +140,7 @@ def test_union_update_execute_raises_schema_gate_failed_on_hook_failure(monkeypa
     with patch.dict(sys.modules, {"native_ops": fake_ops}):
         with pytest.raises(scope["SchemaGateFailed"], match="schema gate failed"):
             execute(args, config)
+    assert ("/bin/schema_gate", 120) in hook_calls
 
 
 def test_ops_worker_maps_returncode_6_to_schema_gate_failed(monkeypatch, tmp_path):

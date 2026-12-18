@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UbuntuOpsPage, updateResult } from '../pages/UbuntuOpsPage';
-import { ubuntuOpsClient as api, type Updater } from '../api/ubuntu_ops_client';
+import { UbuntuOpsPage, backupPollResult, updateResult } from '../pages/UbuntuOpsPage';
+import { ubuntuOpsClient as api, type Backup, type Updater } from '../api/ubuntu_ops_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
 import { UnsavedChangesProvider } from '../components/UnsavedChanges';
@@ -136,5 +136,96 @@ describe('Ubuntu 維運', () => {
     });
     await open();
     expect(screen.getByText('最近更新：1.1.0，已回滾（新版本啟動健康檢查未通過，已自動回滾）。')).toBeInTheDocument();
+  });
+
+  it('backupPollResult 依 last_run.finished_at 與狀態判斷等待、成功與失敗', () => {
+    const base: Backup = { enabled: true, time: '03:00', version: 1, retention: 5, last_run: null, recent_backups: [] };
+    expect(backupPollResult(base, null)).toBe('waiting');
+    expect(backupPollResult({ ...base, last_run: { status: 'passed', finished_at: '2026-12-17T01:00:00Z' } }, '2026-12-17T01:00:00Z')).toBe('waiting');
+    expect(backupPollResult({ ...base, last_run: { status: 'passed', finished_at: '2026-12-17T02:00:00Z' } }, '2026-12-17T01:00:00Z')).toBe('succeeded');
+    expect(backupPollResult({ ...base, last_run: { status: 'failed', finished_at: '2026-12-17T02:00:00Z' } }, '2026-12-17T01:00:00Z')).toBe('failed');
+  });
+
+  it('備份進行中顯示提示、停用觸發按鈕並耐受 502 與舊時間戳，新完成結果回來後自動結束輪詢', async () => {
+    vi.useFakeTimers();
+    const initial: Backup = {
+      enabled: true,
+      time: '03:00',
+      version: 1,
+      retention: 5,
+      last_run: { status: 'passed', finished_at: '2026-12-16T03:00:00Z' },
+      recent_backups: [],
+    };
+    const finished: Backup = {
+      ...initial,
+      last_run: { status: 'passed', finished_at: '2026-12-17T03:00:00Z' },
+      recent_backups: [{ archive: 'union-20261217T030000Z.backup', bytes: 1024, created_at: '2026-12-17T03:00:00Z', uploaded: true }],
+    };
+    vi.mocked(api.backup)
+      .mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(new ApiHttpError(502, 'bad_gateway', 'synthetic'))
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(finished);
+    vi.mocked(api.run).mockResolvedValue({ accepted: true });
+    await open();
+
+    fireEvent.click(screen.getByRole('button', { name: '立即執行備份' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認開始備份' })); });
+
+    expect(screen.getByRole('status')).toHaveTextContent('正在執行備份並短暫暫停服務（約 1～2 分鐘），完成後將自動更新狀態，請勿關閉分頁。');
+    expect(screen.getByRole('button', { name: '立即執行備份' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '儲存每日自動備份排程' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '重新整理備份狀態' })).toBeEnabled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+    expect(screen.getByRole('status')).toHaveTextContent('正在執行備份');
+    expect(screen.queryByText(/備份完成/)).not.toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(screen.getByRole('status')).toHaveTextContent('備份完成（已上傳雲端硬碟）。');
+    expect(screen.getByRole('button', { name: '立即執行備份' })).toBeEnabled();
+  });
+
+  it('api.run 遇到 502 時不顯示錯誤而自動進入輪詢，並在失敗結果回來後顯示失敗警示', async () => {
+    vi.useFakeTimers();
+    const initial: Backup = {
+      enabled: true,
+      time: '03:00',
+      version: 1,
+      retention: 5,
+      last_run: { status: 'passed', finished_at: '2026-12-16T03:00:00Z' },
+      recent_backups: [],
+    };
+    const failed: Backup = {
+      ...initial,
+      last_run: { status: 'failed', finished_at: '2026-12-17T03:05:00Z' },
+    };
+    vi.mocked(api.backup).mockResolvedValueOnce(initial).mockResolvedValueOnce(failed);
+    vi.mocked(api.run).mockRejectedValue(new ApiHttpError(502, 'bad_gateway', 'synthetic'));
+    await open();
+
+    fireEvent.click(screen.getByRole('button', { name: '立即執行備份' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認開始備份' })); });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('已送出備份要求；服務可能已短暫暫停進行備份，系統將自動輪詢結果。');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('備份失敗，請檢查主機備份日誌。');
+  });
+
+  it('api.run 遇到 409 時顯示衝突錯誤且不進入輪詢', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.run).mockRejectedValue(new ApiHttpError(409, 'conflict', 'synthetic'));
+    await open();
+
+    fireEvent.click(screen.getByRole('button', { name: '立即執行備份' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認開始備份' })); });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('狀態已變更，或另一項維運工作正在執行。請重新載入狀態。');
+    expect(screen.queryByText(/正在執行備份|系統將自動輪詢結果/)).not.toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+    expect(api.backup).toHaveBeenCalledTimes(1);
   });
 });

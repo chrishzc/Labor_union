@@ -30,6 +30,7 @@ ARCHIVE_LIMIT = 2 * 1024**3
 EXTRACT_LIMIT = 4 * 1024**3
 READINESS_TIMEOUT = 120
 ROLLBACK_READINESS_TIMEOUT = 90
+SCHEMA_GATE_TIMEOUT = 120
 VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 
@@ -469,7 +470,7 @@ def execute(args, config):
                         "snapshot failed; no release switched")
                 # An explicit, read-only schema gate is required; updates never
                 # infer or execute a database migration from the archive.
-                if not run_hook(commands["schema_gate"], root / current, payload, 60):
+                if not run_hook(commands["schema_gate"], root / current, payload, SCHEMA_GATE_TIMEOUT):
                     raise SchemaGateFailed("schema gate failed; no release switched")
                 os.rename(payload, root / candidate)
             # Keep an immutable rejected version for operator inspection;
@@ -480,7 +481,7 @@ def execute(args, config):
             validate_payload(root / candidate, candidate.name)
             require(run_hook(commands["snapshot"], root / current, root / candidate, 600),
                     "snapshot failed; no release switched")
-            if not run_hook(commands["schema_gate"], root / current, root / candidate, 60):
+            if not run_hook(commands["schema_gate"], root / current, root / candidate, SCHEMA_GATE_TIMEOUT):
                 raise SchemaGateFailed("schema gate failed; no release switched")
             switch_and_check(root, current, previous, candidate, commands, **timeouts)
         print(f"release active and healthy: {candidate.name}")

@@ -170,6 +170,23 @@ def staging_entries(root, check=checked_path):
     return entries
 
 
+TEMPLATE_CATALOG_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+
+def _is_ignored_storage_lock(relative):
+    parts = relative.parts
+    return (
+        len(parts) >= 3
+        and parts[-1] == ".catalog.lock"
+        and parts[-3] == "template-catalog"
+        and TEMPLATE_CATALOG_KEY.fullmatch(parts[-2]) is not None
+        and all(
+            not part.startswith(".") and part.casefold() not in PRIVATE_STORAGE_NAMES | {"_staging"}
+            for part in parts[:-1]
+        )
+    )
+
+
 def storage_files(root):
     entries = staging_entries(root)
     for parent, dirs, files in os.walk(root, followlinks=False):
@@ -183,6 +200,8 @@ def storage_files(root):
                 continue
             require(item.is_file(), "受控檔案快照含非普通檔")
             relative = item.relative_to(root)
+            if _is_ignored_storage_lock(relative):
+                continue
             require(archive_name_is_safe("storage/" + relative.as_posix()),
                     "受控檔案快照含隱藏或安全設定目錄；請提供純業務快照")
             entries["storage/" + relative.as_posix()] = item

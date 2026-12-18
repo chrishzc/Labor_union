@@ -93,24 +93,99 @@ function StatusResult({ value }: { value?: { status: string; time?: string | nul
   return <p>{value ? <>{resultLabel(value.status)}，{localTime(value.time)}{value.message ? `。 ${value.message}` : ''}</> : '尚無執行紀錄'}</p>;
 }
 
+type BackupTracking = { previousFinishedAt: string | null; startedAt: number; until: number; interruptedStart: boolean };
+export type BackupPollOutcome = 'waiting' | 'succeeded' | 'failed';
+export const backupPollResult = (status: Backup, previousFinishedAt: string | null): BackupPollOutcome => {
+  if (!status.last_run || status.last_run.finished_at === previousFinishedAt) return 'waiting';
+  return ['passed', 'succeeded', 'success'].includes(status.last_run.status) ? 'succeeded' : 'failed';
+};
+
 function BackupCard() {
   const { status, setStatus, error } = useStatus<Backup>(api.backup);
   const [confirm, setConfirm] = useState(false);
+  const [tracking, setTracking] = useState<BackupTracking | null>(null);
+  const [pollOutcome, setPollOutcome] = useState<'succeeded' | 'failed' | 'timeout' | null>(null);
   const m = useMutation();
-  const reload = async () => setStatus(await api.backup());
+  const reload = async () => {
+    const next = await api.backup();
+    setStatus(next);
+    if (tracking) {
+      const outcome = backupPollResult(next, tracking.previousFinishedAt);
+      if (outcome !== 'waiting') {
+        setTracking(null);
+        setPollOutcome(outcome);
+      }
+    }
+  };
+  useEffect(() => {
+    if (!tracking) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = setTimeout(() => {
+      active = false;
+      clearTimeout(timer);
+      setTracking(null);
+      setPollOutcome('timeout');
+    }, Math.max(0, tracking.until - Date.now()));
+    const run = async () => {
+      try {
+        const next = await api.backup();
+        if (!active) return;
+        setStatus(next);
+        const outcome = backupPollResult(next, tracking.previousFinishedAt);
+        if (outcome !== 'waiting') {
+          setTracking(null);
+          setPollOutcome(outcome);
+          return;
+        }
+      } catch (cause) {
+        if (!active) return;
+        if (cause instanceof ApiHttpError && (cause.status === 401 || cause.status === 403)) {
+          setTracking(null);
+          setPollOutcome('timeout');
+          return;
+        }
+      }
+      if (active) timer = setTimeout(() => void run(), 4000);
+    };
+    timer = setTimeout(() => void run(), 4000);
+    return () => { active = false; clearTimeout(timer); clearTimeout(deadline); };
+  }, [setStatus, tracking]);
+
+  const busyOrTracking = m.busy || Boolean(tracking);
+  const latestArchive = status?.recent_backups[0] ?? null;
   return <Card title="每日自動備份" error={error}>
     {status && <>
       <p>{status.enabled ? `每日 ${status.time}（台北）` : '每日排程未啟用'}，本機保留 {status.retention} 份</p>
       <p>最近一次備份</p><StatusResult value={status.last_run && { status: status.last_run.status, time: status.last_run.finished_at }} />
       <ul>{status.recent_backups.map(file => <li key={file.archive}>{file.archive}，{file.bytes.toLocaleString()} bytes，{localTime(file.created_at)}，{file.uploaded ? '已上傳' : '尚未上傳'}</li>)}</ul>
-      <ScheduleForm area="backup" status={status} reload={reload} />
+      <ScheduleForm area="backup" status={status} reload={reload} disabled={Boolean(tracking)} />
       <p>備份會短暫暫停服務以確保資料一致。</p>
       <div className="backup-time-row">
-        <button type="button" disabled={m.busy} onClick={() => setConfirm(true)}>立即執行備份</button>
-        {confirm && <><button type="button" disabled={m.busy} onClick={() => { setConfirm(false); void m.perform(async () => { await api.run(); }, '已提交備份。可重新整理狀態確認結果。'); }}>確認開始備份</button>
+        <button type="button" disabled={busyOrTracking} onClick={() => setConfirm(true)}>立即執行備份</button>
+        {confirm && <><button type="button" disabled={busyOrTracking} onClick={() => {
+          const previousFinishedAt = status.last_run?.finished_at ?? null;
+          setConfirm(false);
+          setPollOutcome(null);
+          void m.perform(async () => {
+            try {
+              await api.run();
+              const startedAt = Date.now();
+              setTracking({ previousFinishedAt, startedAt, until: startedAt + 300000, interruptedStart: false });
+            } catch (cause) {
+              if (cause instanceof ApiHttpError && [403, 409, 422].includes(cause.status)) throw cause;
+              const startedAt = Date.now();
+              setTracking({ previousFinishedAt, startedAt, until: startedAt + 300000, interruptedStart: true });
+            }
+          });
+        }}>確認開始備份</button>
         <button type="button" onClick={() => setConfirm(false)}>取消</button></>}
         <button type="button" disabled={m.busy} onClick={() => void m.perform(reload)}>重新整理備份狀態</button>
       </div>
+      {tracking && <p role="status">{tracking.interruptedStart ? '已送出備份要求；服務可能已短暫暫停進行備份，系統將自動輪詢結果。' : '正在執行備份並短暫暫停服務（約 1～2 分鐘），完成後將自動更新狀態，請勿關閉分頁。'}</p>}
+      {!tracking && pollOutcome === 'succeeded' && <p role="status">備份完成{latestArchive ? `（${latestArchive.uploaded ? '已上傳雲端硬碟' : '尚未上傳雲端硬碟'}）` : ''}。</p>}
+      {!tracking && pollOutcome === 'failed' && <p role="alert">備份失敗，請檢查主機備份日誌。</p>}
+      {!tracking && pollOutcome === 'timeout' && <p role="alert">尚未確認備份結果，請稍後按「重新整理備份狀態」確認。</p>}
       {m.notice && <p role="status">{m.notice}</p>}{m.error && <p role="alert">{m.error}</p>}
     </>}
   </Card>;

@@ -186,3 +186,54 @@ def test_services_expose_same_capture_and_keep_timer_disabled():
     assert 'delegate backup-snapshot run "$@"' in ctl
     assert '"var/lib/union/backup-staging", 0o700' in install
     assert '"union-backup.timer"' not in install
+
+
+def test_storage_files_ignores_contract_template_catalog_lock_only(tmp_path: Path):
+    import os
+    import runpy
+    import pytest
+
+    scope = runpy.run_path("deploy/linux/bin/union-backup")
+    storage_files = scope["storage_files"]
+    blocked = scope["Blocked"]
+
+    storage = tmp_path / "storage"
+    catalog = storage / "01_案件合約 (orders)" / "template-catalog" / "contract_client_copy"
+    catalog.mkdir(parents=True)
+    catalog_json = catalog / "catalog.json"
+    catalog_json.write_text('{"version":1}', encoding="utf-8")
+    (catalog / ".catalog.lock").write_bytes(b"0")
+
+    entries = storage_files(storage)
+    assert entries == {
+        "storage/01_案件合約 (orders)/template-catalog/contract_client_copy/catalog.json": catalog_json,
+    }
+
+    for idx, invalid_rel in enumerate((
+        Path(".env"),
+        Path(".secret"),
+        Path("01_案件合約 (orders)/.foo.lock"),
+        Path("01_案件合約 (orders)/template-catalog/.catalog.lock"),
+        Path("01_案件合約 (orders)/template-catalog/contract_client_copy/.other.lock"),
+        Path("secrets/template-catalog/contract_client_copy/.catalog.lock"),
+    )):
+        bad_storage = tmp_path / f"bad_{idx}"
+        bad_file = bad_storage / invalid_rel
+        bad_file.parent.mkdir(parents=True, exist_ok=True)
+        bad_file.write_text("x", encoding="utf-8")
+        with pytest.raises(blocked, match="隱藏或安全設定目錄"):
+            storage_files(bad_storage)
+
+    sym_storage = tmp_path / "sym_storage"
+    sym_dir = sym_storage / "01_案件合約 (orders)" / "template-catalog" / "contract_client_copy"
+    sym_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("x", encoding="utf-8")
+    try:
+        (sym_dir / ".catalog.lock").symlink_to(target)
+    except OSError:
+        if os.name != "nt":
+            raise
+    else:
+        with pytest.raises(blocked, match="符號連結"):
+            storage_files(sym_storage)
