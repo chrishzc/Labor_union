@@ -165,7 +165,10 @@ def _project_items(
             and sum(row.noncash_ntd for row in projected) == item.noncash_ntd
             and sum(row.remaining_ntd for row in projected) == item.remaining_ntd
         ):
-            return tuple(projected)
+            return tuple(
+                row for row in projected
+                if row.expected_ntd or row.actual_ntd or row.noncash_ntd or row.remaining_ntd
+            )
         # A positive-subsidy advance plan is not itself proof of a bank route.
         # Preserve the existing self-pay fallback, but never use it for a partial split.
         legacy_self_pay = not case.full_subsidy and not case.scheme_conflict and (
@@ -186,8 +189,9 @@ def _project_items(
 
 
 class MonthlyAccountingQuery:
-    def __init__(self, source: MonthlyAccountingSource, case_query, *, advance_route=None):
+    def __init__(self, source: MonthlyAccountingSource, case_query, *, monthly_case_query=None, advance_route=None):
         self.source, self.case_query = source, case_query
+        self.monthly_case_query = monthly_case_query
         self.advance_route = advance_route
 
     def _items(self, start: date, end: date, category: str, *, prior_before: date | None = None, include_forecasts: bool = False):
@@ -205,9 +209,13 @@ class MonthlyAccountingQuery:
         prior_cases = selected & set(self.source.prior_receivable_cases(prior_before)) if prior_before else set()
         forecast_loader = getattr(self.source, "in_service_forecast_ends", None) if include_forecasts else None
         forecast_ends: dict[str, date] = forecast_loader(start, end) if callable(forecast_loader) else {}
+        estimate_payroll = getattr(self.source, "in_service_payroll_estimate", None) if forecast_ends else None
         end_date = date(end.year, end.month, calendar.monthrange(end.year, end.month)[1])
+        case_query = self.case_query
+        if include_forecasts and self.monthly_case_query is not None:
+            case_query = self.monthly_case_query
         for case_no in sorted(current_cases | prior_cases | (selected & forecast_ends.keys())):
-            case: CaseAccounting = self.case_query(case_no)
+            case: CaseAccounting = case_query(case_no)
             is_excluded = case_no in excluded
             projected_collection = {row.identity: row for row in getattr(case, "customer_collection", ())}
             has_effective_staff = False
@@ -246,6 +254,13 @@ class MonthlyAccountingQuery:
                 ):
                     if item.direction == "receivable" and (amount := projected_collection.get(item.identity)) is not None:
                         projected = replace(projected, expected_ntd=amount.expected_ntd, remaining_ntd=amount.remaining_ntd)
+                    if include_forecasts and (
+                        projected.expected_ntd == 0
+                        and projected.actual_ntd == 0
+                        and projected.noncash_ntd == 0
+                        and projected.remaining_ntd == 0
+                    ):
+                        continue
                     due = projected.due_date
                     if not is_excluded and prior_before and due is not None and projected.direction == "receivable" and projected.remaining_ntd > 0:
                         if date.fromisoformat(due) < prior_before:
@@ -258,11 +273,16 @@ class MonthlyAccountingQuery:
                 and case.scheme not in {"direct", "split"}
                 and _uses_ordinary_forecast_timing(case, categories[case_no])
                 and (service_end := forecast_ends.get(case_no)) is not None
-                and case.staff_receivable_ntd is not None
-                and case.staff_receivable_ntd > 0
             ):
                 forecast_due = funding_due_date(service_end, directly_subsidized=False)
                 if start <= forecast_due <= end_date:
+                    # A customer charge is not payroll evidence. A confirmed zero
+                    # staff-side amount is not missing and must not be substituted.
+                    forecast_amount = case.staff_receivable_ntd
+                    if forecast_amount is None and callable(estimate_payroll):
+                        forecast_amount = estimate_payroll(case_no, service_end)
+                    if forecast_amount is None or forecast_amount <= 0:
+                        continue
                     # An estimate is not an obligation or an executable bank route.
                     forecasts.append(MonthlyAccountingItem(
                         case_no=case_no,
@@ -272,10 +292,10 @@ class MonthlyAccountingQuery:
                         label="月嫂付款（預估）",
                         party="月嫂（預估）",
                         due_date=forecast_due.isoformat(),
-                        expected_ntd=case.staff_receivable_ntd,
+                        expected_ntd=forecast_amount,
                         actual_ntd=0,
                         noncash_ntd=0,
-                        remaining_ntd=case.staff_receivable_ntd,
+                        remaining_ntd=forecast_amount,
                     ))
         return selected, excluded, dated, undated, prior, forecasts
 

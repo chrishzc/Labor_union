@@ -525,3 +525,54 @@ def test_historical_cancel_preserves_settlement_owner_projection() -> None:
 
     assert result.stages[-1].status == "unavailable"
     assert result.stages[-1].settlement == settlement
+
+
+@pytest.mark.parametrize("condition,expected_code,expected_message", [
+    ("client_open", "client_settlement_not_complete", "本案有客戶款項尚未結清"),
+    ("staff_open", "staff_payout_not_complete", "本案有月嫂款項尚未結清，請核對應付明細"),
+    ("service_missing", "service_completion_not_complete", "服務完成尚有資料待完成。"),
+])
+def test_historical_settlement_blockers_use_chinese_copy_without_internal_subsystem_names(
+    condition, expected_code, expected_message,
+) -> None:
+    status = OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
+    orders = HistoricalOrdersCompletionReadback(
+        "114000054", 3, status,
+        None if condition == "service_missing" else "lifecycle:3",
+        date(2025, 11, 1), None, (), 10, False,
+        historical_service_day_count_identity="days:1",
+        historical_assignment_day_counts=(("assignment:1", 1, 10),),
+    )
+    client = HistoricalSettlementReadback(
+        "114000054", CompletionOwner.CLIENT_FINANCE, 2, "client-payment:1", 1,
+        int(condition == "client_open"), "client-link:1",
+    )
+    staff = HistoricalSettlementReadback(
+        "114000054", CompletionOwner.STAFF_PAYABLES, None, "staff-payment:1", 1,
+        int(condition == "staff_open"), "staff-link:1",
+        tuple(sorted(HistoricalSettlementSourceVersion(kind, f"{kind.value}:1", 1) for kind in (
+            SettlementSourceKind.PAYROLL_CASE_ACCOUNT, SettlementSourceKind.STAFF_OBLIGATION,
+            SettlementSourceKind.STAFF_OBLIGATION_EVENT, SettlementSourceKind.STAFF_PAYABLE_ACCOUNT,
+            SettlementSourceKind.HISTORICAL_STAFF_PAYOUT_PROJECTION,
+            SettlementSourceKind.HISTORICAL_STAFF_PAYOUT_EVENT, SettlementSourceKind.HISTORICAL_STAFF_PAYOUT_LINK,
+        ))),
+    )
+    ports = [Mock(), Mock(), Mock()]
+    for port, readback in zip(ports, (orders, client, staff)):
+        port.load_completion_readback.return_value = readback
+    original = replace(
+        _timeline(lifecycle_status=status, current_step_ordinal=11, current_stage_code="settlement_payout"),
+        case_no="114000054",
+    )
+    service = HistoricalStageBaselineOverlayService(
+        _Base(original), _Facts(HistoricalStageBaselineFacts("114000054", 1, status, date(2025, 11, 1))),
+        HistoricalCompletionQueryWorkflow(*ports),
+    )
+    page = service.query(StageProjectionQuery(10))
+    settlement = page.items[0].stages[-1]
+    assert len(settlement.blockers) == 1
+    notice = settlement.blockers[0]
+    assert notice.code == expected_code
+    assert notice.message == expected_message
+    for forbidden in ("Client Finance", "Staff Payables", "Orders", "子投影"):
+        assert forbidden not in notice.message

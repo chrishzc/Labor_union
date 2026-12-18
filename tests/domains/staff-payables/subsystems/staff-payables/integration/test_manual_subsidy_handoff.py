@@ -693,3 +693,196 @@ def test_bank_overage_requires_the_original_untouched_subsidy_liability(mutation
 
         connection = SimpleNamespace(cursor=lambda: nullcontext(Cursor()))
         assert _has_untouched_advance_subsidy_liability(connection, "SYN-A", 12000) is expected
+
+
+@pytest.mark.parametrize("source_kind,expected_allowed", [
+    ("amount_control_change", True),
+    ("auto_completion_receipt", True),
+    ("contract_completion_receipt", True),
+    ("subsidy_plan_event", True),
+    ("terms_receipt", True),
+    ("unproven_manual_refund", False),
+    ("missing_client_amount_event", False),
+    ("cross_case_source_stage", False),
+    ("client_receipt", True),
+    ("client_receipt_without_formal_proof", False),
+    ("late_service_end", True),
+    ("late_service_end_wrong_bank_row", False),
+    ("late_service_end_missing_cancellation_status", False),
+    ("terms_wrong_establishment_hash", False),
+    ("terms_with_unrelated_receipt_reversal", True),
+    ("terms_with_valid_refund_reversal", True),
+])
+def test_115000071_isomorphic_formal_correction_and_overage_handoff(
+    monkeypatch, source_kind, expected_allowed,
+):
+    from hashlib import sha256
+    import json
+    import sqlite3
+
+    from domains.finance_import.statement_archive import CollectionProgress
+    from infrastructure.mysql import accounting_workspace_repository as workspace
+
+    case_no = "SYN-115000071"
+    source_stage_id = f"client-obligation:{case_no}:first"
+    op_key = "client-amount-correction-2026-12-16"
+    if source_kind.startswith("client_receipt"):
+        op_key = sha256(b"settlement-1").hexdigest()
+    elif source_kind.startswith("late_service_end"):
+        op_key = "late-service-end:1"
+    if source_kind == "amount_control_change":
+        corr_id = "client-correction:" + sha256(f"{source_stage_id}:{op_key}".encode()).hexdigest()
+        event_key = "client-amount:" + sha256(f"{op_key}:{corr_id}".encode()).hexdigest()
+    elif source_kind == "subsidy_plan_event":
+        corr_id = "client-correction:" + sha256(f"{case_no}:subsidy-plan:{op_key}:merged-refund".encode()).hexdigest()
+        event_key = "client-amount:" + sha256(f"subsidy-plan:{op_key}:{corr_id}".encode()).hexdigest()
+    elif source_kind.startswith(("client_receipt", "late_service_end", "terms_")) or source_kind in {
+        "auto_completion_receipt", "contract_completion_receipt",
+    }:
+        corr_id = "client-correction:" + sha256(f"{case_no}:{op_key}:merged-refund".encode()).hexdigest()
+        event_key = "client-amount:" + sha256(f"{op_key}:{corr_id}".encode()).hexdigest()
+    elif source_kind == "unproven_manual_refund":
+        corr_id = "client-correction:" + sha256(b"arbitrary-unproven-manual-refund").hexdigest()
+        event_key = "client-amount:" + sha256(b"arbitrary-event").hexdigest()
+    elif source_kind == "missing_client_amount_event":
+        corr_id = "client-correction:" + sha256(f"{source_stage_id}:{op_key}".encode()).hexdigest()
+        event_key = "manual-other:12345"
+    else:
+        corr_id = "client-correction:" + sha256(f"client-obligation:OTHER-CASE:first:{op_key}".encode()).hexdigest()
+        event_key = "client-amount:" + sha256(f"{op_key}:{corr_id}".encode()).hexdigest()
+
+    if source_kind == "terms_wrong_establishment_hash":
+        event_key = "client-amount:" + sha256(b"unrelated parent and child").hexdigest()
+
+    overage_id = "refund:overage:syn-115000071"
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE orders (case_no TEXT, status TEXT);
+            CREATE TABLE client_obligations (case_no TEXT, obligation_identity TEXT, amount_due_ntd INTEGER,
+                status TEXT, obligation_type TEXT, direction TEXT, source_obligation_identity TEXT);
+            CREATE TABLE client_obligation_events (id INTEGER, case_no TEXT, obligation_identity TEXT,
+                obligation_type TEXT, direction TEXT, event_type TEXT, source_obligation_identity TEXT,
+                before_amount_ntd INTEGER, after_amount_ntd INTEGER, idempotency_key TEXT);
+            CREATE TABLE client_ledger_entries (id INTEGER, case_no TEXT, entry_type TEXT,
+                reversal_of_entry_id INTEGER, reconciliation_reference TEXT, finance_import_row_id INTEGER);
+            CREATE TABLE client_finance_apply_receipts (case_no TEXT, result_snapshot TEXT);
+            CREATE TABLE client_ledger_obligation_allocations (obligation_identity TEXT,
+                ledger_entry_id INTEGER, amount_ntd INTEGER);
+            CREATE TABLE client_receipt_overage_dispositions (case_no TEXT, refund_obligation_identity TEXT,
+                overage_amount_ntd INTEGER, receipt_ledger_entry_id INTEGER, receivable_obligation_identity TEXT);
+            CREATE TABLE order_terms_apply_receipts (case_no TEXT, idempotency_key TEXT);
+            CREATE TABLE order_auto_completion_apply_receipts (case_no TEXT, idempotency_key TEXT);
+            CREATE TABLE order_contract_completion_apply_receipts (case_no TEXT, idempotency_key TEXT);
+            CREATE TABLE finance_case_subsidy_plan_events (case_no TEXT, operation_key TEXT);
+            CREATE TABLE client_finance_amount_controls (obligation_identity TEXT, case_no TEXT);
+            CREATE TABLE client_finance_amount_changes (obligation_identity TEXT, operation_key TEXT);
+        """)
+        db.execute("INSERT INTO orders VALUES (?, '訂單完成')", (case_no,))
+        db.execute(
+            "INSERT INTO client_obligations VALUES (?, ?, 0, 'settled', 'first', 'receivable_from_client', NULL)",
+            (case_no, source_stage_id),
+        )
+        db.execute(
+            "INSERT INTO client_obligations VALUES ('OTHER-CASE', 'client-obligation:OTHER-CASE:first', 0, 'settled', 'first', 'receivable_from_client', NULL)"
+        )
+        db.execute(
+            "INSERT INTO client_ledger_entries VALUES (1, ?, 'receipt', NULL, ?, 7)",
+            (case_no, op_key if source_kind.startswith("client_receipt") else "receipt:1"),
+        )
+        db.execute(
+            "INSERT INTO client_obligations VALUES (?, ?, 12000, 'open', 'refund', 'payable_to_client', ?)",
+            (case_no, overage_id, source_stage_id),
+        )
+        db.execute(
+            "INSERT INTO client_receipt_overage_dispositions VALUES (?, ?, 12000, 1, ?)",
+            (case_no, overage_id, source_stage_id),
+        )
+        target_source = "client-obligation:OTHER-CASE:first" if source_kind == "cross_case_source_stage" else source_stage_id
+        db.execute(
+            "INSERT INTO client_obligations VALUES (?, ?, 16800, 'open', 'refund', 'payable_to_client', ?)",
+            (case_no, corr_id, target_source),
+        )
+        db.execute(
+            "INSERT INTO client_obligation_events VALUES (10, ?, ?, 'refund', 'payable_to_client', 'established', ?, 0, 16800, ?)",
+            (case_no, corr_id, target_source, event_key),
+        )
+        if source_kind in {"amount_control_change", "missing_client_amount_event"}:
+            db.execute("INSERT INTO client_finance_amount_controls VALUES (?, ?)", (source_stage_id, case_no))
+            db.execute("INSERT INTO client_finance_amount_changes VALUES (?, ?)", (source_stage_id, op_key))
+        elif source_kind == "cross_case_source_stage":
+            db.execute("INSERT INTO client_finance_amount_controls VALUES (?, 'OTHER-CASE')", (target_source,))
+            db.execute("INSERT INTO client_finance_amount_changes VALUES (?, ?)", (target_source, op_key))
+        elif source_kind == "auto_completion_receipt":
+            db.execute("INSERT INTO order_auto_completion_apply_receipts VALUES (?, ?)", (case_no, op_key))
+        elif source_kind == "contract_completion_receipt":
+            db.execute("INSERT INTO order_contract_completion_apply_receipts VALUES (?, ?)", (case_no, op_key))
+        elif source_kind == "subsidy_plan_event":
+            db.execute("INSERT INTO finance_case_subsidy_plan_events VALUES (?, ?)", (case_no, op_key))
+        elif source_kind.startswith("terms_"):
+            db.execute("INSERT INTO order_terms_apply_receipts VALUES (?, ?)", (case_no, op_key))
+        elif source_kind == "client_receipt":
+            db.execute("INSERT INTO client_finance_apply_receipts VALUES (?, ?)", (case_no, json.dumps({
+                "case_no": case_no, "status": "overage", "settlement_identity": op_key,
+            })))
+        elif source_kind.startswith("late_service_end"):
+            bank_row_id = 88 if source_kind == "late_service_end_wrong_bank_row" else 7
+            db.execute("INSERT INTO client_finance_apply_receipts VALUES (?, ?)", (case_no, json.dumps({
+                "late_service_end_receipt": {
+                    "bank_row_id": bank_row_id, "ledger_entry_id": 1,
+                    **({} if source_kind.endswith("missing_cancellation_status") else {"cancellation_event_id": None}),
+                },
+            })))
+
+        if source_kind == "terms_with_unrelated_receipt_reversal":
+            db.execute("INSERT INTO client_ledger_entries VALUES (2, ?, 'reversal', 1, 'ref:1', 8)", (case_no,))
+            db.execute("INSERT INTO client_ledger_obligation_allocations VALUES (?, 2, 1000)", (corr_id,))
+        elif source_kind == "terms_with_valid_refund_reversal":
+            db.execute("INSERT INTO client_ledger_entries VALUES (2, ?, 'refund', NULL, 'refund:1', 8)", (case_no,))
+            db.execute("INSERT INTO client_ledger_entries VALUES (3, ?, 'refund_reversal', 2, 'reverse:1', 9)", (case_no,))
+            db.execute("INSERT INTO client_ledger_obligation_allocations VALUES (?, 2, 1000)", (corr_id,))
+            db.execute("INSERT INTO client_ledger_obligation_allocations VALUES (?, 3, 1000)", (corr_id,))
+
+        class SqliteCursor:
+            def execute(self, sql, params=()):
+                self.rows = db.execute(sql.replace("%s", "?").replace("%%", "%"), params)
+
+            def fetchone(self):
+                return self.rows.fetchone()
+
+            def fetchall(self):
+                return self.rows.fetchall()
+
+        connection = SimpleNamespace(cursor=lambda: nullcontext(SqliteCursor()))
+        case = SimpleNamespace(
+            scheme="advance",
+            historical_stages=False,
+            scheme_conflict=False,
+            funding=SimpleNamespace(total_ntd=19200),
+            scheme_case_total_ntd=19200,
+            staff_receivable_ntd=19200,
+            subsidy_ntd=12000,
+            customer_amount_ntd=36000,
+            reconciled_subsidy_evidence=ReconciledSubsidyEvidence(
+                receipts=(("finance-import-row:1", 48000),),
+            ),
+            full_subsidy=False,
+            full_subsidy_eligibility=False,
+            arrangement=None,
+            subsidy_plan=SimpleNamespace(confirmation_source="manual", selected_scheme="advance"),
+            cash_by_flow=None,
+            staff_items=(),
+            full_subsidy_client_cash=None,
+            collection_progress=CollectionProgress("scheme", True),
+        )
+        monkeypatch.setattr(
+            workspace,
+            "build_accounting_workspace",
+            lambda *_args, **_kwargs: SimpleNamespace(query=lambda _: case),
+        )
+
+        assert workspace._proven_correction_refund_ntd(connection, case_no) == (
+            16800 if expected_allowed else None
+        )
+        decision = workspace.query_subsidy_payable_handoff(connection, case_no)
+        assert (decision.client_subsidy_reason is None) is expected_allowed

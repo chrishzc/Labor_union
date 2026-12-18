@@ -541,7 +541,7 @@ class AccountingWorkspace:
         client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
         return not any(item.remaining_ntd for item in (*client_items, *staff_items))
 
-    def query(self, case_no, *, for_update=False, include_sources=True):
+    def query(self, case_no, *, for_update=False, include_sources=True, include_collection_scheme=False):
         client_name = self.state.case_client(case_no)
         client_items, client_transactions = self.client(case_no, for_update=for_update)
         staff_items, staff_transactions = self.staff(case_no, for_update=for_update)
@@ -565,24 +565,25 @@ class AccountingWorkspace:
         incoming = [item for item in items if item.direction == "receivable" and getattr(item, "summary_included", True)]
         outgoing = [item for item in items if item.direction == "payable" and getattr(item, "summary_included", True)]
         unallocated = sum(item.unallocated_surplus_ntd for item in staff_items)
+        load_collection = include_sources or include_collection_scheme
         banks = self.bank(case_no) if include_sources and self.bank is not None else ()
-        terms = self.payment_terms(case_no) if include_sources and self.payment_terms is not None else ClientCasePaymentTerms()
+        terms = self.payment_terms(case_no) if load_collection and self.payment_terms is not None else ClientCasePaymentTerms()
         stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
         recorded_stages = {item.payment_stage for item in stages}
         staff_due = [item for item in staff_items if item.direction == "payable" and item.summary_included]
         subsidy_detail = None
-        if include_sources and self.subsidy_detail is not None:
+        if load_collection and self.subsidy_detail is not None:
             subsidy_detail = self.subsidy_detail(case_no, lock=True) if for_update else self.subsidy_detail(case_no)
         subsidy = (subsidy_detail.amount_ntd if subsidy_detail is not None else
-                   self.subsidy(case_no) if include_sources and self.subsidy is not None else None)
+                   self.subsidy(case_no) if load_collection and self.subsidy is not None else None)
         gross_total = None
-        if include_sources and self.case_total is not None and (not terms.historical_stages or self.subsidy_evidence is not None):
+        if load_collection and self.case_total is not None and (not terms.historical_stages or self.subsidy_evidence is not None):
             gross_total = self.case_total(case_no, for_update=True) if for_update else self.case_total(case_no)
-        arrangement = self.state.arrangement(case_no) if include_sources and self.bank is not None else None
-        plan = self.plan(case_no) if include_sources and self.plan is not None else None
+        arrangement = self.state.arrangement(case_no) if load_collection and self.bank is not None else None
+        plan = self.plan(case_no) if load_collection and self.plan is not None else None
         evidence = (self.subsidy_evidence(case_no, for_update=for_update)
-                    if include_sources and self.subsidy_evidence is not None else ReconciledSubsidyEvidence())
-        staff_settlement = self.staff_settlement(case_no) if include_sources and self.staff_settlement else None
+                    if load_collection and self.subsidy_evidence is not None else ReconciledSubsidyEvidence())
+        staff_settlement = self.staff_settlement(case_no) if load_collection and self.staff_settlement else None
         staff_availability = (self.staff_availability(case_no)
                               if include_sources and self.staff_availability is not None else ())
         collection = resolve_case_collection(

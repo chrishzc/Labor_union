@@ -335,7 +335,9 @@ def get_monthly_accounting_query(application=Depends(get_accounting_workspace)):
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
     connection = application.state.connection
     return MonthlyAccountingQuery(
-        MySqlMonthlyAccountingSource(connection), partial(application.query, include_sources=False),
+        MySqlMonthlyAccountingSource(connection),
+        partial(application.query, include_sources=False),
+        monthly_case_query=partial(application.query, include_sources=False, include_collection_scheme=True),
         advance_route=partial(query_verified_unsplit_advance_bank, connection),
     )
 
