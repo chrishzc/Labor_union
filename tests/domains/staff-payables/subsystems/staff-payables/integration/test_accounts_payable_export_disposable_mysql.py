@@ -783,3 +783,37 @@ def test_saved_direct_scheme_from_database_drives_formal_staff_export():
     finally:
         connection.close()
         _drop_database()
+
+
+def test_closed_refund_missing_recipient_at_mysql_source_keeps_nominal_only():
+    from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+
+    _create_database()
+    connection = _connection()
+    try:
+        _create_minimum_schema(connection)
+        _create_client_refund_schema(connection)
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO clients VALUES ('HIST-MY-01','Synthetic only')")
+            cursor.execute(
+                "INSERT INTO finance_case_accounting_markers"
+                "(case_no,reason,actor,source_versions,accounting_snapshot,operation_key) "
+                "VALUES ('HIST-MY-01','Synthetic only','fixture','{}','{}','synthetic-hist-my-01')"
+            )
+            _insert_client_refund_obligation(
+                cursor, 'hist:my:ordinary', 'HIST-MY-01', 'refund', 3200, 3200, '2026-10-15', 'open',
+            )
+            _insert_client_refund_obligation(
+                cursor, 'hist:my:subsidy', 'HIST-MY-01', 'subsidy_return', 0, 3200, '2026-10-15', 'settled',
+            )
+            cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'subsidy_return')")
+            cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'hist:my:subsidy',3200)")
+        source = MySqlClientRefundExportSource(
+            connection, case_query=lambda _: SubsidyPayableHandoff("advance", True, True, 3200, False, confirmed=True),
+        )
+        facts = source.load(date(2026, 10, 15))
+        assert {f.obligation_identity for f in facts} == {"hist:my:ordinary", "hist:my:subsidy"}
+        assert all(f.recipient_incomplete and not f.payable and not f.anomaly and f.amount.amount == 3200 for f in facts)
+    finally:
+        connection.close()
+        _drop_database()

@@ -851,8 +851,8 @@ def test_settled_and_marked_refunds_export_scheduled_amount_within_month_without
     assert by_case["C-OPEN-MISSING-CONFIRM"].block_reason == "待確認補助流向。"
 
     assert by_case["C-NO-BANK"].payable is False
-    assert not by_case["C-NO-BANK"].recipient_incomplete
-    assert by_case["C-NO-BANK"].anomaly is True
+    assert by_case["C-NO-BANK"].recipient_incomplete
+    assert by_case["C-NO-BANK"].anomaly is False
     assert "帳戶" in (by_case["C-NO-BANK"].block_reason or "")
 
 
@@ -953,7 +953,7 @@ def test_refund_accounting_download_keeps_distinct_missing_recipients_without_ma
         preview = client.get(base, params=params)
         assert preview.status_code == 200
         preview_data = preview.json()["data"]
-        assert preview_data["row_count"] == 5
+        assert preview_data["row_count"] == 6
         assert {"R-A", "R-B", "R-NAMED", "R-BANK"} <= {
             item["case_no"] for item in preview_data["preflight"]["blocked_settlement_cases"]
         }
@@ -965,7 +965,7 @@ def test_refund_accounting_download_keeps_distinct_missing_recipients_without_ma
         sheet = book.active
         assert sheet.max_column == 10
         rows = {line[8].value: line for line in sheet.iter_rows(min_row=3)}
-        assert set(rows) == {"R-A", "R-B", "R-NAMED", "R-VALID", "R-SUBSIDY"}
+        assert set(rows) == {"R-A", "R-B", "R-CLOSED", "R-NAMED", "R-VALID", "R-SUBSIDY"}
         assert rows["R-SUBSIDY"][0].value == "3-633-1" and rows["R-SUBSIDY"][5].value == 6000
         assert rows["R-VALID"][4].value == "0040000"
         assert rows["R-NAMED"][2].value == "客戶" and rows["R-NAMED"][3].value in (None, "")
@@ -977,3 +977,110 @@ def test_refund_accounting_download_keeps_distinct_missing_recipients_without_ma
             assert line[5].value == amount
     finally:
         book.close()
+
+
+@pytest.mark.parametrize("kind", ["refund", "subsidy_return"])
+@pytest.mark.parametrize("status,marker,unpaid,net", [("settled", False, 0, 3200), ("open", True, 2000, 1200)])
+def test_closed_missing_refund_renders_nominal_report_only(kind, status, marker, unpaid, net):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from openpyxl import load_workbook
+
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+    from subsystems.staff_payables.accounts_payable_export import AccountsPayableExportWorkflow, ArchivedWorkbook
+
+    target = date(2026, 3, 15)
+    row = {
+        **_row(obligation_type=kind, amount_due=unpaid, scheduled=3200, net_refunded=net, status=status, marker=marker),
+        "case_no": "HIST-SYN-01", "obligation_identity": "hist:synthetic:one",
+        "recipient_name": None, "refund_bank_code": None, "refund_account_no": None,
+    }
+    complete = {**row, "case_no": "HIST-SYN-02", "obligation_identity": "hist:synthetic:two",
+                "recipient_name": "測試受款人", "refund_bank_code": "004", "refund_account_no": "0007"}
+    state = [complete]
+    cursor = SimpleNamespace(
+        execute=lambda sql, params: (sql == _CLIENT_REFUNDS_SQL and params == (date(2026, 3, 1), date(2026, 3, 31))) or pytest.fail("month changed"),
+        fetchall=lambda: tuple(state),
+    )
+    handoff = SubsidyPayableHandoff("unknown", False, False, 3200, True, confirmed=False)
+    source = MySqlClientRefundExportSource(SimpleNamespace(cursor=lambda: nullcontext(cursor)), case_query=lambda _: handoff)
+    archive = SimpleNamespace(save=lambda _, filename, data, digest: ArchivedWorkbook(f"/test/{filename}", digest))
+    workflow = AccountsPayableExportWorkflow(SimpleNamespace(load=lambda _: ()), source, archive, nullcontext,
+                                             lambda: datetime(2026, 3, 1, tzinfo=timezone.utc))
+
+    def workbook():
+        return load_workbook(BytesIO(workflow.export(target).workbook_bytes))
+
+    with_complete = workbook()
+    try:
+        sheet = with_complete.active
+        baseline = tuple(cell.value for cell in sheet[3])
+        headers = tuple(cell.value for cell in sheet[2])
+        assert baseline[2:6] == ("測試受款人", "0007", "004", 3200)
+    finally:
+        with_complete.close()
+
+    state.append(row)
+    fact = next(f for f in source.load(target) if f.case_no == row["case_no"])
+    assert fact.recipient_incomplete and not fact.payable and not fact.anomaly
+    assert fact.amount.amount == 3200
+    _, preview = workflow.preview(target)
+    assert [(x.case_no, x.reason) for x in preview.blocked_settlement_cases] == [
+        ("HIST-SYN-01", "客戶退款缺少有效受款資料或帳戶。"),
+    ]
+    actual = workbook()
+    try:
+        sheet = actual.active
+        assert sheet.max_column == 10 and tuple(cell.value for cell in sheet[2]) == headers
+        by_case = {line[8].value: line for line in sheet.iter_rows(min_row=3)}
+        assert set(by_case) == {"HIST-SYN-01", "HIST-SYN-02"}
+        assert tuple(cell.value for cell in by_case["HIST-SYN-02"])[1:] == baseline[1:]
+        report = by_case["HIST-SYN-01"]
+        assert report[5].value == 3200
+        for idx in (2, 3, 4):
+            assert report[idx].value is None
+            assert report[idx].fill.fgColor.rgb.endswith("FFF2CC")
+            assert report[idx].comment.text == "受款資料待確認：僅供應付核對，不可出款。"
+    finally:
+        actual.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"refund_account_no": "invalid", "refund_bank_code": None},
+    {"refund_bank_code": "invalid"},
+    {"net_refunded_ntd": -1},
+    {"net_refunded_ntd": 100},
+    {"amount_due_ntd": -1, "net_refunded_ntd": 3201},
+    {"amount_due_ntd": 3300, "net_refunded_ntd": 0},
+    {"obligation_status": "cancelled"},
+])
+def test_historical_recipient_report_still_rejects_anomalies(change):
+    row = {**_row(obligation_type="refund", amount_due=0, scheduled=3200, net_refunded=3200,
+                  status="settled", marker=True), "refund_account_no": None}
+    fact = _refund_fact({**row, **change})
+    assert not fact.payable and not fact.recipient_incomplete and fact.anomaly
+
+
+@pytest.mark.parametrize("cap,allowed", [(3200, True), (3199, False), (None, False)])
+def test_historical_subsidy_missing_recipient_retains_existing_amount_and_handoff_validation(cap, allowed):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from infrastructure.mysql.accounts_payable_export_sources import MySqlClientRefundExportSource
+
+    row = {**_row(amount_due=0, scheduled=3200, net_refunded=3200, status="settled"),
+           "refund_account_no": None}
+    cursor = SimpleNamespace(execute=lambda *_: None, fetchall=lambda: (row,))
+    handoff = SubsidyPayableHandoff("advance", True, True, cap, False, confirmed=True) if cap is not None else None
+    source = MySqlClientRefundExportSource(SimpleNamespace(cursor=lambda: nullcontext(cursor)), case_query=lambda _: handoff)
+    fact, = source.load(date(2026, 3, 15))
+    assert not fact.payable
+    assert fact.recipient_incomplete is allowed
+    assert fact.anomaly is not allowed
+    if cap == 3199:
+        assert "超出本案補助" in fact.block_reason
+    if cap is None:
+        assert "案件帳務暫無法核對" in fact.block_reason
