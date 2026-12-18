@@ -814,7 +814,7 @@ def test_mysql_aggregate_decimals_and_blocked_settlement_keep_typed_owner() -> N
     assert item.stages[-1].status == "blocked"
     assert [(notice.code, notice.message) for notice in item.stages[-1].blockers] == [
         ("client_settlement_not_complete", "本案有客戶款項尚未結清"),
-        ("staff_payout_not_complete", "Staff Payables 子投影尚未完成。"),
+        ("staff_payout_not_complete", "本案有月嫂款項尚未結清，請核對應付明細"),
     ]
 
 

@@ -489,6 +489,12 @@ _COMPLETED_COMPLETION_STATUSES = frozenset(
 )
 
 
+_SETTLEMENT_BLOCKER_MESSAGES: Mapping[str, str] = {
+    "client_settlement": "本案有客戶款項尚未結清",
+    "staff_payout": "本案有月嫂款項尚未結清，請核對應付明細",
+}
+
+
 def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjection:
     lifecycle_status = _lifecycle_status(row)
     established_unserved = lifecycle_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED
@@ -524,11 +530,7 @@ def _settlement_stage(row: Mapping[str, object], case_no: str) -> StageProjectio
     blockers = tuple(
         _notice(
             f"{part.code}_not_complete",
-            (
-                "本案有客戶款項尚未結清"
-                if part.code == "client_settlement"
-                else f"{part.source.owner} 子投影尚未完成。"
-            ),
+            _SETTLEMENT_BLOCKER_MESSAGES.get(part.code, f"{part.source.owner} 子投影尚未完成。"),
         )
         for part in parts
         if part.status == "blocked"
