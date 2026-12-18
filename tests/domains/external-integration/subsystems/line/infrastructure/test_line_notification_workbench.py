@@ -1359,3 +1359,50 @@ def test_empty_sources_never_report_has_more(monkeypatch, isolated_shared_dismis
     assert dismissed_group_page.total == 0
     assert dismissed_group_page.next_cursor is None
     assert dismissed_group_page.has_more is False
+
+
+def test_staff_profile_notifications_format_union_no_and_name_in_batch(monkeypatch):
+    pending_rows = [
+        {"id": 10, "staff_id": 2, "version": 1},
+        {"id": 11, "staff_id": 5, "version": 2},
+        {"id": 12, "staff_id": 9, "version": 1},
+    ]
+    executed = []
+    closed = []
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return [
+                {"id": 2, "union_no": "E002", "name": "林美玲"},
+                {"id": 5, "union_no": " ", "name": "王小美"},
+            ]
+
+    monkeypatch.setattr(
+        query,
+        "staff_profile_change_staging",
+        lambda: SimpleNamespace(pending=lambda *_a: (pending_rows, None)),
+    )
+    monkeypatch.setattr(
+        query,
+        "get_connection",
+        lambda: SimpleNamespace(cursor=lambda: _Cursor(), close=lambda: closed.append(True)),
+    )
+
+    page = query._read_source(NotificationSource.STAFF_PROFILE, 0, PRINCIPAL)
+    assert [item.person for item in page.items] == ["E002 林美玲", "王小美 (#5)", "月嫂 #9"]
+    assert len(executed) == 1
+    assert executed[0][1] == (2, 5, 9)
+    assert closed == [True]
+
+    monkeypatch.setattr(query, "get_connection", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
+    fallback_page = query._read_source(NotificationSource.STAFF_PROFILE, 0, PRINCIPAL)
+    assert [item.person for item in fallback_page.items] == ["月嫂 #2", "月嫂 #5", "月嫂 #9"]

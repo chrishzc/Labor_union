@@ -55,6 +55,8 @@ const fieldChange = z.object({ before: values.nullable(), after: values.nullable
 const reviewSchema = z.object({
   id,
   staff_id: id,
+  staff_union_no: z.string().nullable().optional(),
+  staff_name: z.string().nullable().optional(),
   version: id,
   status: z.enum(['pending', 'approving', 'approved', 'rejected', 'conflict']),
   changes: z.object({

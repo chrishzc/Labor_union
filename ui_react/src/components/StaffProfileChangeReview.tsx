@@ -6,6 +6,7 @@ import {
 } from '../api/staff/staff_web_profile_client';
 import { StaffWebPhotoReview } from './StaffWebPhotoReview';
 import { StaffWebProfilePreview } from './StaffWebProfilePreview';
+import './StaffWebProfile.css';
 
 type Review = StaffProfileReview;
 const labels: Record<string, string> = {
@@ -127,12 +128,28 @@ export function StaffProfileChangeReview({ requestId, returnToWeb = false }: { r
   }
 
   const status = hasPublications ? '整張申請已核准，照片已發布' : review && statusLabels[review.status];
+  const hasStaffIdentity = Boolean(review?.staff_union_no || review?.staff_name);
+  const statusBadgeClass = review?.status === 'approved'
+    ? 'is-approved'
+    : review?.status === 'rejected' || review?.status === 'conflict'
+      ? 'is-rejected'
+      : 'is-pending';
   return <section className="staff-holiday-op-card" aria-labelledby="staff-change-review">
     <h2 id="staff-change-review">月嫂資料異動申請 #{requestId}</h2>
-    <p>{returnToWeb ? <a href="#staff?tab=web&view=review">返回照片審核</a> : <a href="#notifications">返回通知事項</a>}</p>
+    <p className="staff-web-review-nav">{returnToWeb
+      ? <a className="staff-web-back-btn" href="#staff?tab=web&view=review"><span aria-hidden="true">←</span>返回照片審核</a>
+      : <a className="staff-web-back-btn" href="#notifications"><span aria-hidden="true">←</span>返回通知事項</a>}</p>
     {!review && !error && <p role="status">正在讀取申請…</p>}
     {review && <>
-      <p role="status">月嫂 #{review.staff_id} · {status}</p>
+      <div className="staff-web-review-header" role="status">
+        <div className="staff-web-identity-row">
+          {hasStaffIdentity ? <>
+            {review.staff_union_no && <span className="staff-web-union-badge">{review.staff_union_no}</span>}
+            <strong className="staff-web-staff-name">{review.staff_name ?? `月嫂 #${review.staff_id}`}</strong>
+          </> : <strong className="staff-web-staff-name">月嫂 #{review.staff_id}</strong>}
+        </div>
+        <span className={`staff-web-status-badge ${statusBadgeClass}`}>{status}</span>
+      </div>
       {fieldSections.map(({ key: section, title }) => {
         const change = review.changes?.[section];
         if (!change) return null;

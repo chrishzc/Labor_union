@@ -19,6 +19,7 @@ from domains.staff.web_profile import WebProfileConflict
 from infrastructure.file.storage_layout import StorageLayoutError
 from infrastructure.runtime.file_transfer_settings import FileSettingsError
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
+from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.redis.registration_connection import RegistrationRedisConfigurationError
 from infrastructure.redis.staff_profile_change_staging import StaffProfileStagingConflict, StaffProfileStagingUnavailable
 from shared_kernel.identities import ActorContext
@@ -215,8 +216,35 @@ def _status(item):
     return {key: item[key] for key in ("id", "status", "version")}
 
 
+def _staff_identity(staff_id: int) -> tuple[str | None, str | None]:
+    try:
+        connection = get_connection()
+    except Exception:
+        return (None, None)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT union_no, name FROM staff WHERE id=%s LIMIT 1", (staff_id,))
+            row = cursor.fetchone()
+        if not row:
+            return (None, None)
+        union_no = str(row.get("union_no") or "").strip() or None
+        name = str(row.get("name") or "").strip() or None
+        return (union_no, name)
+    except Exception:
+        return (None, None)
+    finally:
+        connection.close()
+
+
 def _review(item):
-    return {**_status(item), "staff_id": item["staff_id"], "changes": item.get("review")}
+    union_no, name = _staff_identity(int(item["staff_id"]))
+    return {
+        **_status(item),
+        "staff_id": item["staff_id"],
+        "staff_union_no": union_no,
+        "staff_name": name,
+        "changes": item.get("review"),
+    }
 
 
 def _approved_review(item):
