@@ -911,4 +911,3 @@ def test_case_information_hides_bank_account_and_masks_deposit_due_date_before_s
     assert '"text": "2026-12-18"' in compat_dual_json
     assert "案件專屬匯款帳號" in compat_dual_json
     assert "99781699115214" in compat_dual_json
-
