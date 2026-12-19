@@ -116,8 +116,7 @@
 - test_root: `ui_react/src/tests/order_workbench_v2_candidate_contact_status.test.tsx` — 既有意願確認／回讀元件測試。
 - higher_boundary:
   - tests/integration/ (shared legacy higher-boundary root)
-- layout_gap:
-  - `tests/test_matching_coordination_repository.py` — still uses a repo-relative schema path and remains at its observed path until that path dependency is reconciled.
+- repository_test: `tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/test_matching_coordination_repository.py` — active matching-coordination repository coverage.
 - routing: `.arch-map/tests/domains/scheduling/subsystems/scheduling/index.md`.
 
 ## Provenance

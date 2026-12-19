@@ -27,7 +27,7 @@
 - `ui_react/src/pages/PaymentReminderSettingsPage.tsx`、`ui_react/src/pages/PaymentReminderSettingsPage.css` — 帳務通知排程入口，舊範本深連結轉至 LINE。
 - `ui_react/src/components/PaymentReminderSchedulePanel.tsx`、`ui_react/src/components/PaymentReminderSchedulePanel.css` — live schedule settings and public display-only sample.
 - `ui_react/src/components/FinanceWarningWorkspace.tsx` — 待處理警示及排程；舊 `view=reminder-content` 轉至 LINE 範本。
-- `api/routes/line_payment_overdue_reminders.py` — 掛載 `settings_router`（`/schedule`）與 `receipt_router`（`/receipts*`）；原手動逾期列表、單案／批次查詢與發送端點均固定回 `410 Gone`。
+- `api/routes/line_payment_reminder_settings.py`（`/schedule`）與 `api/routes/line_payment_receipt_notifications.py`（`/receipts*`）由 `api/main.py` 掛載；自動提醒設定與入帳人工確認仍有效。舊手動入口不建立寄送工作。
 - `api/main.py`
 - `infrastructure/mysql/line_unit_of_work.py`
 - `subsystems/line/ports.py`

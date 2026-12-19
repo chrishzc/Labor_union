@@ -23,7 +23,7 @@
 - `registration-presentation` — LIFF 客戶需求調查表單的呈現與本地輸入驗證；path: `modules/registration-presentation.md`
 - `notification-rules-presentation` — LINE通知規則維護的business-facing presentation；path: `modules/notification-rules-presentation.md`
 - `notification-failure-current-fact` — LINE-006 typed zero-write group readback、manual replay lineage與bounded recheck；path: `modules/notification-failure-current-fact.md`
-- `notification-baseline-bootstrap` — Task96 M1–M4 versioned notification catalog與development-only source fixture producer；path: `modules/notification-baseline-bootstrap.md`
+- `notification-baseline-bootstrap` — Task96 M1–M4 歷史來源與驗收紀錄（合成事件產生器已退役）；現行通知目錄與投遞仍由既有 LINE owner 維護；path: `modules/notification-baseline-bootstrap.md`
 - `order-pre-start-notification-source` — 開工當天純文字群組問候與客戶付款 Reply；完工問卷及第二期款群組來源的殘留投遞守門；path: `modules/order-pre-start-notification-source.md`
 - `test-fixture-bootstrap` — development-only LINE 身分、訂單情境與 Rich Menu 測試前置資料；path: `modules/test-fixture-bootstrap.md`
 - `feedback` — M2 immutable LINE feedback root／receipt／aggregate與Customer Service ticket linkage；path: `modules/feedback.md`
