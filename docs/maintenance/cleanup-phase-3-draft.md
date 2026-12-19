@@ -11,4 +11,3 @@ Coding Agent PR 規格書 — PR 3：清除混合路由檔內 410 墓碑端點�
 預期輸出為空（0 筆）。確認後端與前端測試及建置全數通過：pytest
 cd ui_react && npm run typecheck && npm test -- --run && npm run build
 確認 .arch-map/ 內不存在指向已刪除 .py / .tsx / .md 檔案的斷裂路徑引用，且 OpenAPI schema 無殘留退役端點：python3 -c "import api.main; schema = api.main.app.openapi(); print('OPENAPI_PATHS:', len(schema['paths']))"
-
