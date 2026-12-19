@@ -10,6 +10,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -92,22 +93,26 @@ def test_preview_then_apply_use_separate_typed_endpoints_and_cleanup():
     assert all(path.exists() is False for path in service.upload_paths)
 
 
-def test_historical_whole_row_overwrite_routes_are_retired():
-    service = _Service()
-    client = _client(service)
-    files = {"workbook": ("hcm.xlsx", b"test", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
+@pytest.mark.parametrize("action", ["preview", "apply"])
+def test_removed_historical_workbook_routes_return_404(action, monkeypatch):
+    from api.main import app
 
-    preview = client.post("/api/v1/case-import/hcm/historical-workbooks/preview", files=files)
-    applied = client.post(
-        "/api/v1/case-import/hcm/historical-workbooks/apply",
-        headers={**_headers(), "X-Preview-Fingerprint": "1" * 64}, files=files,
-    )
+    def unexpected_service():
+        pytest.fail("A removed route must not compose the workbook import service")
 
-    assert preview.status_code == 410
-    assert preview.json()["detail"]["code"] == "hcm_historical_whole_row_overwrite_retired"
-    assert applied.status_code == 410
-    assert applied.json()["detail"]["code"] == "hcm_historical_whole_row_overwrite_retired"
+    monkeypatch.setitem(app.dependency_overrides, get_hcm_workbook_import_service, unexpected_service)
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: object())
+    client = TestClient(app)  # No lifespan or database.
+    path = f"/api/v1/case-import/hcm/historical-workbooks/{action}"
+    files = {"workbook": ("hcm.xlsx", b"synthetic", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
+    headers = {**_headers(), "X-Preview-Fingerprint": "1" * 64}
+    assert client.post(path, headers=headers, files=files).status_code == 404
 
+    def unexpected_authentication():
+        pytest.fail("A removed route must not resolve an admin session")
+
+    monkeypatch.setitem(app.dependency_overrides, require_admin, unexpected_authentication)
+    assert client.post(path).status_code == 404
 
 def test_same_key_conflict_is_typed_and_removes_temporary_workbook():
     service = _Service(conflict=True)

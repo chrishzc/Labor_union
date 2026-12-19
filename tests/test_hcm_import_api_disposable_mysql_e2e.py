@@ -102,9 +102,7 @@ def test_retired_historical_hcm_api_cannot_overwrite_existing_case(tmp_path, mon
     )
 
     assert initial_applied.status_code == 200
-    assert preview.status_code == applied.status_code == 410
-    for response in (preview, applied):
-        assert response.json()["detail"]["code"] == "hcm_historical_whole_row_overwrite_retired"
+    assert preview.status_code == applied.status_code == 404
     from infrastructure.mysql.mysql_adapter import get_connection
 
     connection = get_connection()
