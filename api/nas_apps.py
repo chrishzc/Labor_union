@@ -57,7 +57,7 @@ def line_app():
     from api.line_webhook_boundary import canonical_line_webhook
     from api.routes import (
         line_candidate_contact, line_deposit_payment, line_feedback, line_identity,
-        line_mobile_admin, line_mobile_staff_leave_coordination, line_order_change,
+        line_mobile_admin, line_mobile_staff_leave_coordination,
         line_service_help, line_staff_self_service, line_system_config,
         line_table_images, matches, notification_task_actions, private_operations,
         staff_applications, staff_leave_intake,
@@ -86,7 +86,6 @@ def line_app():
         methods=["POST"], include_in_schema=False,
     )
     for router in (
-        line_order_change.router,
         staff_applications.public_router,
         line_staff_self_service.router,
         line_deposit_payment.router,

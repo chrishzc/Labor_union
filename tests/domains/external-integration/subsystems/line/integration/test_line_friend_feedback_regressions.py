@@ -203,7 +203,7 @@ def _consumer(inbox, state):
     )
 
 
-def _canonical_follow_handler(now=NOW):
+def _canonical_follow_handler(now=NOW, *, registered=False):
     """Exercise the production composition; isolate unrelated worker components."""
     from contextlib import ExitStack
     from unittest.mock import patch
@@ -213,8 +213,7 @@ def _canonical_follow_handler(now=NOW):
 
     def capture_handler(*args, **kwargs):
         captured.append(LineWebhookIdentityHandlers(*args, **kwargs))
-        # Follow handling is exercised below, not the unrelated dispatch registry.
-        return SimpleNamespace(registry=lambda: {"postback": Mock(), "message": Mock()})
+        return captured[-1]
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(runtime, "LineWebhookIdentityHandlers", side_effect=capture_handler))
@@ -223,10 +222,13 @@ def _canonical_follow_handler(now=NOW):
             "LineOrderGroupApplication", "LineCandidateContactPostbackApplication",
             "LineMatchingPostbackApplication", "MatchingNotificationApplication",
             "MySqlSegmentedAvailabilityFactsRepository", "LineServiceHelpApplication",
-            "LineFeedbackApplication", "LineWebhookEventConsumer", "LineEventDispatcher",
+            "LineFeedbackApplication", "LineWebhookEventConsumer",
         ):
             stack.enter_context(patch.object(runtime, name))
+        dispatcher = stack.enter_context(patch.object(runtime, "LineEventDispatcher"))
         runtime._event_consumer("worker:refollow-regression", lambda: now)
+        if registered:
+            return dispatcher.call_args.args[0]["follow"]
     return captured[0]
 
 
@@ -274,7 +276,7 @@ class CanonicalWelcomeRegressionTests(unittest.TestCase):
     def test_first_follow_creates_only_friend_state_despite_old_enabled_schedule(self):
         unit, state = _friend_unit(LineFriendStatus.UNKNOWN)
         unit.configurations = _welcome_configuration("enabled")
-        _canonical_follow_handler().handle_follow(_inbox("follow"), unit)
+        _canonical_follow_handler(registered=True)(_inbox("follow"), unit)
         self.assertIs(state[0].friend_status, LineFriendStatus.ACTIVE)
         self.assert_no_follow_delivery(unit)
 

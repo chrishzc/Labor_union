@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StaffLiffPreviewPanel } from '../components/StaffLiffPreviewPanel';
 import type { StaffLiffPreviewClient } from '../api/line_staff_liff_preview/staff_liff_preview_client';
 import type { StaffLiffPreviewContext } from '../api/line_staff_liff_preview/staff_liff_preview_schemas';
-import type { StaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
+import { sessionClient } from '../api/auth/session_client';
+import { transport } from '../api/shared/transport';
+import { createStaffDirectoryClient, type StaffDirectoryClient } from '../api/staff_directory/staff_directory_client';
 
 const STAFF_LIST = [
   { id: 42, union_no: 'E038', name: '林敏真', phone: '0911111111', education: '大學' },
@@ -90,7 +92,7 @@ describe('StaffLiffPreviewPanel', () => {
     );
 
     // 搜尋並切換至未綁定月嫂 E099
-    fireEvent.change(screen.getByLabelText('搜尋月嫂（公會編號或姓名）'), {
+    fireEvent.change(screen.getByLabelText('快速篩選（公會編號或姓名，選填）'), {
       target: { value: 'E099' },
     });
     fireEvent.change(screen.getByLabelText(/選擇月嫂/), {
@@ -158,6 +160,42 @@ describe('StaffLiffPreviewPanel', () => {
     expect(postMessageSpy).toHaveBeenCalledWith(
       { type: 'union:staff-liff-preview-auth', token: 'tok-123' },
       window.location.origin,
+    );
+  });
+
+  it('使用真實 DefaultStaffDirectoryClient 實例時不會發生 paginationBySignal 未綁定錯誤，且可直接下拉選擇月嫂', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('admin-token');
+    vi.spyOn(transport, 'get').mockResolvedValue({
+      success: true,
+      message: 'ok',
+      data: {
+        items: STAFF_LIST,
+        next_cursor: null,
+      },
+    });
+    const previewClient: StaffLiffPreviewClient = {
+      getContext: vi.fn(async (staffId: number) => CONTEXTS[staffId]),
+    };
+
+    render(
+      <StaffLiffPreviewPanel
+        staffDirectory={createStaffDirectoryClient()}
+        previewClient={previewClient}
+        getToken={() => 'admin-token'}
+      />,
+    );
+
+    const select = (await screen.findByLabelText('選擇月嫂（2 / 2）')) as HTMLSelectElement;
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(select.value).toBe('42');
+
+    // 不輸入搜尋字，直接從下拉選單切換至 E099 陳淑芬
+    fireEvent.change(select, { target: { value: '55' } });
+    await waitFor(() => {
+      expect(screen.getByTestId('staff-liff-binding-badge')).toHaveTextContent('LINE 未綁定');
+    });
+    expect((screen.getByTitle('月嫂排班月曆唯讀預覽') as HTMLIFrameElement).getAttribute('src')).toBe(
+      '/api/v1/line/identity/studio-preview/staff-schedule?admin_preview=1&staff_id=55',
     );
   });
 });

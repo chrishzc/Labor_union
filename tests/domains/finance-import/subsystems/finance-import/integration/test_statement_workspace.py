@@ -3260,3 +3260,228 @@ def test_zero_subsidy_plan_preview_and_save_cannot_add_an_event(monkeypatch, sch
     assert not state.events
     assert state.rollbacks == 1
     repo.cursor.assert_not_called()
+
+
+@pytest.mark.parametrize("proof", ("verified", "blocked", "missing"))
+def test_monthly_advance_staff_root_requires_matching_payout_proof(monkeypatch, proof):
+    from dataclasses import replace
+    from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+    from infrastructure.mysql import accounting_workspace_repository
+    from infrastructure.mysql.accounts_payable_export_sources import query_verified_unsplit_advance_bank
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    staff = StaffAccountingItem("payroll:adv", "payable", "薪資", "staff", 7000, 0, False, "1", "2027-01-15")
+    other_staff = replace(staff, identity="payroll:adv:second")
+    calls = []
+
+    def case_query(case_no):
+        case = original_query(case_no)
+        if case_no == "S2":
+            return replace(case, client_items=(), staff_items=(staff, other_staff), subsidy_ntd=1200, scheme="advance",
+                           subsidy_pending_reason="synthetic unresolved" if proof == "blocked" else None)
+        return case
+
+    def handoff(_connection, case_no):
+        calls.append(case_no)
+        if proof == "missing":
+            raise LookupError("synthetic case handoff missing")
+        return SubsidyPayableHandoff(
+            "advance", True, True, 1200, False, confirmed=True,
+            staff_subsidy_reason="synthetic unresolved" if proof == "blocked" else None,
+        )
+
+    monkeypatch.setattr(accounting_workspace_repository, "query_subsidy_payable_handoff", handoff)
+    query.case_query = case_query
+    query.advance_route = lambda key: query_verified_unsplit_advance_bank(None, key)
+    query.receivables(None, "subsidy")
+    assert calls == []
+    report = query.query("2027-01", "2027-01", "subsidy", today=today)
+    row = report.rows[0]
+    payable = [item for item in row.items if item.direction == "payable"]
+    assert [item.identity for item in payable] == ["payroll:adv", "payroll:adv:second"]
+    assert all(item.payout_account == ("sinopac" if proof == "verified" else None) for item in payable)
+    assert row.expected_out_ntd == row.remaining_out_ntd == 14000
+    assert row.sinopac_out_ntd == (14000 if proof == "verified" else 0)
+    assert row.taishin_out_ntd == 0
+    assert calls == ["S2"]  # One authoritative query per eligible case, not per payroll row.
+
+
+def test_monthly_keeps_historical_marker_payables_while_excluding_receivables_and_prior():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.client_finance.case_accounting_query import ClientAccountingItem
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffFundingPortion
+
+    query, today = _monthly_query()
+    original_query = query.case_query
+    hist_receivable = ClientAccountingItem("h-recv", "receivable", "舊應收", "client", 5000, 0, False, "1", "2026-09-15")
+    hist_subsidy_return = ClientAccountingItem(
+        "h-sub-ret", "payable", "補助款退還", "client", 12000, 0, False, "1", "2027-01-15", obligation_type="subsidy_return"
+    )
+    hist_staff = StaffAccountingItem(
+        "h-staff", "payable", "薪資", "staff", 42000, 42000, True, "1", "2027-01-15",
+        funding_portions=(StaffFundingPortion("subsidy", 42000, date(2027, 1, 15), 42000, 0),),
+    )
+
+    def case_query(case_no):
+        case = original_query(case_no)
+        if case_no == "H1":
+            return replace(case, client_items=(hist_receivable, hist_subsidy_return), staff_items=(hist_staff,))
+        return case
+
+    visited = []
+    query.case_query = lambda key: (visited.append(key), case_query(key))[1]
+    assert all(item.case_no != "H1" for item in query.receivables(None, "subsidy").items)
+    assert "H1" not in visited  # Exclude before loading the full historical workspace.
+    report = query.query("2027-01", "2027-01", "subsidy", today=date(2027, 1, 20))
+    row = report.rows[0]
+    payables = {item.identity: item for item in row.items if item.direction == "payable"}
+    receivables = [item for item in row.items if item.direction == "receivable"]
+    assert set(payables) == {"h-sub-ret", "h-staff:portion:subsidy"}
+    assert payables["h-sub-ret"].payout_account == "taishin"
+    assert payables["h-staff:portion:subsidy"].payout_account == "taishin"
+    assert payables["h-staff:portion:subsidy"].remaining_ntd == 0
+    assert receivables == []
+    assert report.prior_overdue_receivable_count == 0
+
+
+def test_monthly_forecasts_in_service_staff_payable_only_when_no_formal_staff_obligations():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, _ = _monthly_query()
+    original_query = query.case_query
+    original_source = query.source
+
+    class ForecastSource:
+        forecast_calls = 0
+        def __getattr__(self, name):
+            return getattr(original_source, name)
+
+        def case_categories(self):
+            return {**original_source.case_categories(), "FUTURE-ONLY": "subsidy", "DIRECT-ONLY": "subsidy", "UNKNOWN-ONLY": "subsidy"}
+
+        def in_service_forecast_ends(self, start, end):
+            self.forecast_calls += 1
+            return {case_no: date(2026, 12, 31) for case_no in ("FUTURE-ONLY", "DIRECT-ONLY", "UNKNOWN-ONLY", "S2")}
+
+    query.source = ForecastSource()
+    formal_staff = StaffAccountingItem("payroll:formal", "payable", "薪資", "staff", 30000, 0, False, "1", "2027-01-15")
+    forecast_seen = set()
+
+    def case_query(case_no):
+        if case_no.endswith("-ONLY"):
+            forecast_seen.add(case_no)
+            return replace(original_query("S1"), case_no=case_no, client_items=(), staff_items=(), staff_receivable_ntd=24000,
+                           subsidy_ntd=12000, scheme={"FUTURE-ONLY": "advance", "DIRECT-ONLY": "direct", "UNKNOWN-ONLY": "unknown"}[case_no])
+        case = original_query(case_no)
+        if case_no == "S2":
+            return replace(case, client_items=(), staff_items=(formal_staff,), staff_receivable_ntd=30000, subsidy_ntd=0)
+        return replace(case, client_items=(), staff_items=())
+
+    query.case_query = case_query
+    query.receivables(None, "subsidy")
+    assert query.source.forecast_calls == 0 and forecast_seen == set()
+    row = query.query("2027-01", "2027-01", "subsidy", today=date(2026, 12, 18)).rows[0]
+    assert query.source.forecast_calls == 1
+    assert [item.identity for item in row.items if item.direction == "payable"] == ["payroll:formal"]
+    assert (row.expected_out_ntd, row.remaining_out_ntd, row.sinopac_out_ntd, row.taishin_out_ntd) == (30000, 30000, 30000, 0)
+    assert len(row.forecast_items) == 1
+    forecast = row.forecast_items[0]
+    assert (forecast.identity, forecast.label, forecast.due_date, forecast.expected_ntd, forecast.payout_account) == (
+        "forecast-staff:FUTURE-ONLY", "月嫂付款（預估）", "2027-01-15", 24000, None,
+    )
+
+
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: object()
+    app.dependency_overrides[get_monthly_accounting_query] = lambda: query
+    with TestClient(app) as client:
+        params = {"start_month": "2027-01", "end_month": "2027-01", "category": "subsidy"}
+        response = client.get("/accounting/monthly", params=params)
+        assert response.status_code == 200
+        assert response.json()["data"]["rows"][0]["forecast_items"][0]["identity"] == forecast.identity
+        export = client.get("/accounting/monthly/export", params=params)
+        assert export.status_code == 200
+        book = load_workbook(BytesIO(export.content), data_only=True)
+        assert book.active["F2"].value == 30000
+        assert book.active["I2"].value == 30000
+        assert any("保留正式應付" in str(cell) for row in book["統計口徑"].values for cell in row)
+
+
+def test_monthly_forecast_source_only_bounds_prior_service_months():
+    import sqlite3
+    from datetime import date
+    from types import SimpleNamespace
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date TEXT, end_date TEXT);
+            CREATE TABLE staff_obligations (case_no TEXT, status TEXT);
+            CREATE TABLE staff_schedule (case_no TEXT, work_date TEXT, effective_marker INTEGER, is_work_day INTEGER);
+            INSERT INTO orders VALUES
+              ('SYN-EXTENDED', '服務中', NULL, '2026-12-31'),
+              ('SYN-ACTUAL', '服務中', '2026-12-31', '2027-01-04'),
+              ('SYN-EXPIRED-SCHEDULE', '服務中', NULL, '2026-12-30'),
+              ('SYN-OBLIGATION', '服務中', NULL, '2026-12-31'),
+              ('SYN-FINISHED', '訂單完成', NULL, '2026-12-31');
+            INSERT INTO staff_schedule VALUES
+              ('SYN-EXTENDED', '2027-01-02', 1, 1),
+              ('SYN-ACTUAL', '2027-01-04', 1, 1),
+              ('SYN-EXPIRED-SCHEDULE', '2027-01-06', 0, 1),
+              ('SYN-EXPIRED-SCHEDULE', '2027-01-05', 1, 0);
+            INSERT INTO staff_obligations VALUES ('SYN-OBLIGATION', 'open');
+        """)
+        queries = []
+        class Cursor:
+            def __enter__(self): return self
+            def __exit__(self, *_): return None
+            def execute(self, sql, params):
+                queries.append((sql, params))
+                self.result = db.execute(sql.replace("%s", "?"), tuple(value.isoformat() for value in params))
+            def fetchall(self): return self.result.fetchall()
+
+        source = MySqlMonthlyAccountingSource(SimpleNamespace(cursor=Cursor))
+        assert source.in_service_forecast_ends(date(2027, 1, 1), date(2027, 1, 1)) == {
+            "SYN-ACTUAL": date(2026, 12, 31), "SYN-EXPIRED-SCHEDULE": date(2026, 12, 30),
+        }
+        assert source.in_service_forecast_ends(date(2027, 2, 1), date(2027, 2, 1)) == {
+            "SYN-EXTENDED": date(2027, 1, 2),
+        }
+        assert queries[0][1] == (date(2026, 12, 1), date(2026, 12, 31))
+        assert queries[1][1] == (date(2027, 1, 1), date(2027, 1, 31))
+        assert all("LIMIT" not in sql for sql, _ in queries)
+
+
+def test_monthly_payables_include_qualified_cases_beyond_one_page_without_double_counting():
+    from dataclasses import replace
+    from datetime import date
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+
+    query, _ = _monthly_query()
+    base = query.case_query("S1")
+    cases = tuple(f"SYN-MONTH-{i:03d}" for i in range(125))
+    query.source.case_categories = lambda: {key: "non_citizen" for key in cases}
+    query.source.reporting_cases = lambda *_: (*cases, cases[-1])
+    query.source.historical_markers = lambda: ()
+    query.source.bank_facts = lambda *_: ()
+    query.source.recognitions = lambda *_: ()
+    loaded = []
+    def case_query(case_no):
+        loaded.append(case_no)
+        return replace(base, case_no=case_no, client_items=(), subsidy_ntd=0, staff_items=(
+            StaffAccountingItem(f"synthetic:{case_no}", "payable", "薪資", "staff", 1200, 400, False, "1", "2027-01-15"),
+        ))
+    query.case_query = case_query
+    row = query.query("2027-01", "2027-01", "all", today=date(2027, 1, 31)).rows[0]
+    assert tuple(loaded) == cases
+    assert {item.case_no for item in row.items} == set(cases)
+    assert len(row.items) == 125
+    assert (row.expected_out_ntd, row.paid_ntd, row.remaining_out_ntd, row.sinopac_out_ntd) == (150000, 50000, 100000, 100000)

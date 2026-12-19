@@ -1811,15 +1811,24 @@ def _funding_settlements(cursor, identity):
     return project_staff_funding_settlements(_funding_settlement_rows(cursor, identity))
 
 
+_FUNDING_BANK_FORMAT = "COALESCE(b.format_id,original_bank.format_id)"
+_FUNDING_SETTLEMENT_COLUMNS = (
+    f"{_FUNDING_BANK_FORMAT} AS format_id,COUNT(*) AS link_count,"
+    "SUM(CASE WHEN e.event_type='payout' THEN l.allocated_amount_ntd ELSE -l.allocated_amount_ntd END) AS settled_ntd "
+)
+_FUNDING_SETTLEMENT_SOURCE = (
+    'FROM staff_payout_obligation_links l JOIN staff_payout_events e ON e.id=l.payout_event_id '
+    'LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
+    'LEFT JOIN staff_payout_events original ON original.id=e.reversal_of_event_id '
+    'LEFT JOIN finance_import_rows original_bank ON original_bank.id=original.finance_import_row_id '
+)
+
+
 def _funding_settlement_rows(cursor, identity):
     cursor.execute(
-        'SELECT COALESCE(b.format_id,original_bank.format_id) AS format_id,COUNT(*) AS link_count,'
-        "SUM(CASE WHEN e.event_type='payout' THEN l.allocated_amount_ntd ELSE -l.allocated_amount_ntd END) AS settled_ntd "
-        'FROM staff_payout_obligation_links l JOIN staff_payout_events e ON e.id=l.payout_event_id '
-        'LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id '
-        'LEFT JOIN staff_payout_events original ON original.id=e.reversal_of_event_id '
-        'LEFT JOIN finance_import_rows original_bank ON original_bank.id=original.finance_import_row_id '
-        'WHERE l.obligation_identity=%s GROUP BY COALESCE(b.format_id,original_bank.format_id)', (identity,))
+        'SELECT ' + _FUNDING_SETTLEMENT_COLUMNS + _FUNDING_SETTLEMENT_SOURCE
+        + f'WHERE l.obligation_identity=%s GROUP BY {_FUNDING_BANK_FORMAT}', (identity,),
+    )
     return cursor.fetchall()
 
 

@@ -64,7 +64,8 @@ def build_accounting_workspace(connection, *, include_staff_availability: bool =
         order_status_allows_accounting_close=state.order_status_allows_accounting_close,
         staff_settlement=partial(query_staff_case_settlement, connection),
         staff_availability=(partial(query_case_staff_accounting_availability, connection)
-                            if include_staff_availability else None))
+                            if include_staff_availability else None),
+        proven_correction_refund=partial(_proven_correction_refund_ntd, connection))
 
 
 def query_reconciled_subsidy_evidence(
@@ -548,6 +549,34 @@ def query_subsidy_payable_handoff(
             customer_paid = split_cash
     if proposed_scheme is not None and not (bank_candidate and full_subsidy_eligibility is True):
         confirmed_scheme = proposed_scheme
+    proven_general_refund_ntd: int | None = None
+    untouched_advance_subsidy_liability = False
+    if (not bank_candidate and confirmed_scheme == 'advance'
+            and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+            and evidence is not None and not evidence.ambiguous
+            and total is not None and customer_paid is not None and customer_paid > total
+            and (advance_progress := case.collection_progress) is not None
+            and advance_progress.sources_complete and advance_progress.stage == 'scheme'
+            and handoff_customer_amount is not None):
+        correction_refund_ntd, proven_general_refund_ntd = _proven_advance_refunds(connection, case_no)
+        if handoff_customer_amount - correction_refund_ntd == total:
+            handoff_customer_amount = total
+    # A receipt overage reconciles the customer's advance, not the separate subsidy
+    # liability. On the bank path independently prove that liability was not touched.
+    if (candidate_has_correction and confirmed_scheme == 'advance'
+            and status == '訂單完成' and not case.historical_stages and not case.full_subsidy
+            and total is not None and customer_paid is not None
+            and case.subsidy_ntd is not None and case.subsidy_ntd > 0
+            and proof[4] != customer_paid - total
+            and (bank_progress := case.collection_progress) is not None
+            and bank_progress.sources_complete and bank_progress.stage == 'scheme'
+            and (handoff_customer_amount == total or settled_original_stages)
+            and _has_untouched_advance_subsidy_liability(connection, case_no, case.subsidy_ntd)):
+        _, proved_refund = _proven_advance_refunds(connection, case_no)
+        if proved_refund == customer_paid - total:
+            proven_general_refund_ntd = proved_refund
+            untouched_advance_subsidy_liability = True
+            handoff_customer_amount = total
     return decide_subsidy_handoff(SubsidyHandoffFacts(
         confirmed_scheme,
         case.scheme, case.scheme_conflict, status, total,
@@ -561,7 +590,35 @@ def query_subsidy_payable_handoff(
         bank_candidate, bool(case.arrangement and case.arrangement.direct_confirmed),
         saved_advance, *proof, bool(evidence is not None and evidence.ambiguous),
         corrected_split_self_pay, case.full_subsidy_client_cash,
-        unallocated_service_funding=unallocated_service_funding))
+        unallocated_service_funding=unallocated_service_funding,
+        proven_general_refund_ntd=proven_general_refund_ntd,
+        untouched_advance_subsidy_liability=untouched_advance_subsidy_liability))
+
+
+def _has_untouched_advance_subsidy_liability(connection, case_no: str, subsidy_ntd: int) -> bool:
+    """Prove the original liability and reject all settlement or revision history."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) AS verified_subsidy_returns FROM client_obligations b "
+            "JOIN client_obligation_events e ON e.id=b.current_event_id "
+            "AND e.case_no=b.case_no AND e.obligation_identity=b.obligation_identity "
+            "AND e.obligation_type=b.obligation_type AND e.direction=b.direction "
+            "WHERE b.case_no=%s AND b.obligation_type='subsidy_return' "
+            "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd=%s "
+            "AND e.event_type='established' AND e.before_amount_ntd=0 AND e.after_amount_ntd=b.amount_due_ntd "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligations other WHERE other.case_no=b.case_no "
+            "AND other.obligation_type='subsidy_return' AND other.obligation_identity<>b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_obligation_events history "
+            "WHERE history.obligation_identity=b.obligation_identity AND history.id<>e.id) "
+            "AND NOT EXISTS(SELECT 1 FROM client_ledger_obligation_allocations allocation "
+            "WHERE allocation.obligation_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM client_finance_noncash_events noncash "
+            "WHERE noncash.target_identity=b.obligation_identity) "
+            "AND NOT EXISTS(SELECT 1 FROM finance_case_accounting_markers marker WHERE marker.case_no=b.case_no)",
+            (case_no, subsidy_ntd),
+        )
+        row = cursor.fetchone()
+    return bool(row and row["verified_subsidy_returns"] == 1)
 
 
 def _has_current_shortened_service_receipt(connection, case_no):
@@ -633,44 +690,189 @@ def proven_split_customer_self_pay_ntd(connection, case) -> int | None:
     return evidence.customer_received - pending_or_paid
 
 
-def _proven_correction_refund_ntd(connection, case_no):
-    """Total of general refunds proven to come from a saved Terms correction.
+def _proven_overage_refund_ntd(connection, case_no: str) -> int:
+    """Use same-case immutable dispositions, with remaining + net-paid conservation."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.obligation_identity,o.amount_due_ntd,o.status,d.overage_amount_ntd,"
+            "(SELECT COALESCE(SUM(CASE WHEN l.entry_type='refund' THEN a.amount_ntd "
+            "WHEN l.entry_type IN ('reversal','refund_reversal') AND prior.entry_type='refund' "
+            "AND prior.case_no=l.case_no THEN -a.amount_ntd ELSE 0 END),0) "
+            "FROM client_ledger_obligation_allocations a "
+            "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+            "LEFT JOIN client_ledger_entries prior ON prior.id=l.reversal_of_entry_id "
+            "WHERE l.case_no=o.case_no AND a.obligation_identity=o.obligation_identity) AS net_paid_ntd "
+            "FROM client_receipt_overage_dispositions d "
+            "JOIN client_obligations o ON o.obligation_identity=d.refund_obligation_identity "
+            "JOIN client_ledger_entries received ON received.id=d.receipt_ledger_entry_id "
+            "AND received.case_no=d.case_no AND received.entry_type='receipt' "
+            "WHERE d.case_no=%s AND o.case_no=d.case_no AND o.obligation_type='refund' "
+            "AND o.source_obligation_identity=d.receivable_obligation_identity "
+            "AND o.direction='payable_to_client' AND o.status IN ('open','settled')",
+            (case_no,),
+        )
+        rows = tuple(cursor.fetchall())
+    total = 0
+    for item in rows:
+        remaining = int(item['amount_due_ntd'])
+        net_paid = int(item['net_paid_ntd'])
+        original = int(item['overage_amount_ntd'])
+        if (original <= 0 or min(remaining, net_paid) < 0
+                or (item['status'] == 'settled') != (remaining == 0)
+                or remaining + net_paid != original):
+            return 0  # A contradictory proved row may not establish the case total.
+        total += original
+    return total
 
-    A refund counts only when its identity is the merged-refund child of a
-    same-case saved Terms Apply receipt, it sources a same-case stage, and
-    it is not a receipt-overage disposition. Amount coincidence alone, or
-    any other refund, proves nothing. Terms receipts also cover corrections
-    applied to historical completed statuses; refunds created only by the
-    service-completion owners are not linked here, so those cases stay
-    blocked.
+
+def _proven_advance_refunds(connection, case_no: str) -> tuple[int, int | None]:
+    """Return correction and total only for a proven receipt-overage case."""
+    overage = _proven_overage_refund_ntd(connection, case_no)
+    if overage <= 0:
+        return 0, None
+    correction = _proven_correction_refund_ntd(connection, case_no) or 0
+    return correction, correction + overage
+
+
+def query_proven_general_refund_ntd(connection, case_no: str) -> int | None:
+    return _proven_advance_refunds(connection, case_no)[1]
+
+
+def _proven_correction_refund_ntd(connection, case_no):
+    """Total of general refunds proven to come from a formal system correction.
+
+    A refund counts only when:
+    - it is a same-case ``client-correction:<sha256>`` general refund sourcing
+      a same-case ``('deposit', 'first', 'second')`` stage,
+    - it is not a receipt-overage disposition,
+    - its establishment event in ``client_obligation_events`` records
+      ``event_type='established'`` with the exact canonical parent-and-child event hash,
+    - and its identity cryptographically matches a formal same-case correction
+      source (``order_terms_apply_receipts``, ``order_auto_completion_apply_receipts``,
+      ``order_contract_completion_apply_receipts``, ``finance_case_subsidy_plan_events``,
+      ``client_finance_amount_changes`` + ``client_finance_amount_controls``, or
+      same-case receipt reconciliation / late-service-end ledger receipts).
+    Amount coincidence alone, cross-case sources, or arbitrary manual refunds
+    are never counted.
     """
-    from hashlib import sha256
+    def merged_identity(key: str) -> str:
+        return 'client-correction:' + sha256(f'{case_no}:{key}:merged-refund'.encode()).hexdigest()
+
+    def single_identity(source_identity: str, key: str) -> str:
+        return 'client-correction:' + sha256(f'{source_identity}:{key}'.encode()).hexdigest()
+
+    def event_identity(key: str, child: str) -> str:
+        return 'client-amount:' + sha256(f'{key}:{child}'.encode()).hexdigest()
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT idempotency_key FROM order_terms_apply_receipts WHERE case_no=%s", (case_no,))
-        proven = {'client-correction:' + sha256(
-            (case_no + ':' + str(item['idempotency_key']) + ':merged-refund').encode()).hexdigest()
-            for item in cursor.fetchall()}
-        if not proven:
-            return None
-        cursor.execute(
-            "SELECT o.obligation_identity,o.amount_due_ntd,o.status FROM client_obligations o "
+            "SELECT o.obligation_identity,o.amount_due_ntd,o.status,o.source_obligation_identity,"
+            "e.idempotency_key AS establishment_key FROM client_obligations o "
             "JOIN client_obligations source ON source.obligation_identity=o.source_obligation_identity "
-            "WHERE o.case_no=%s AND o.obligation_type='refund' AND o.direction='payable_to_client' "
+            "JOIN client_obligation_events e ON e.case_no=o.case_no AND e.obligation_identity=o.obligation_identity "
+            "AND e.obligation_type='refund' AND e.direction='payable_to_client' "
+            "AND e.source_obligation_identity=o.source_obligation_identity "
+            "AND e.event_type='established' AND e.before_amount_ntd=0 AND e.after_amount_ntd>0 "
+            "AND e.idempotency_key LIKE 'client-amount:%%' "
+            "WHERE o.case_no=%s AND o.obligation_identity LIKE 'client-correction:%%' "
+            "AND o.obligation_type='refund' AND o.direction='payable_to_client' "
             "AND source.case_no=%s AND source.obligation_type IN ('deposit','first','second') "
             "AND NOT EXISTS(SELECT 1 FROM client_receipt_overage_dispositions d "
-            "WHERE d.refund_obligation_identity=o.obligation_identity)", (case_no, case_no))
-        rows = [item for item in cursor.fetchall() if item['obligation_identity'] in proven]
+            "WHERE d.refund_obligation_identity=o.obligation_identity)",
+            (case_no, case_no),
+        )
+        candidates = cursor.fetchall()
+        if not candidates:
+            return None
+        merged_keys: set[str] = set()
+        single_keys: set[tuple[str, str]] = set()
+        for table in (
+            "order_terms_apply_receipts",
+            "order_auto_completion_apply_receipts",
+            "order_contract_completion_apply_receipts",
+        ):
+            cursor.execute(f"SELECT idempotency_key FROM {table} WHERE case_no=%s", (case_no,))
+            merged_keys.update(str(item['idempotency_key']) for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT operation_key FROM finance_case_subsidy_plan_events WHERE case_no=%s", (case_no,))
+        merged_keys.update('subsidy-plan:' + str(item['operation_key']) for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT a.obligation_identity,a.operation_key FROM client_finance_amount_changes a "
+            "JOIN client_finance_amount_controls c ON c.obligation_identity=a.obligation_identity "
+            "AND c.case_no=%s "
+            "JOIN client_obligations s ON s.obligation_identity=a.obligation_identity "
+            "AND s.case_no=%s AND s.obligation_type IN ('deposit','first','second')",
+            (case_no, case_no),
+        )
+        single_keys.update((str(item['obligation_identity']), str(item['operation_key']))
+                           for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT id,reconciliation_reference,finance_import_row_id FROM client_ledger_entries "
+            "WHERE case_no=%s AND entry_type='receipt'", (case_no,),
+        )
+        ledger = {int(item['id']): item for item in cursor.fetchall()}
+        if ledger:
+            references = {item['reconciliation_reference'] for item in ledger.values()}
+            cursor.execute(
+                "SELECT result_snapshot FROM client_finance_apply_receipts WHERE case_no=%s", (case_no,),
+            )
+            for item in cursor.fetchall():
+                snapshot = item['result_snapshot']
+                if isinstance(snapshot, str):
+                    try:
+                        snapshot = json.loads(snapshot)
+                    except ValueError:
+                        continue
+                if not isinstance(snapshot, dict):
+                    continue
+                if (
+                    snapshot.get('case_no') == case_no
+                    and snapshot.get('status') in ('exact', 'partial', 'overage')
+                    and isinstance(identity := snapshot.get('settlement_identity'), str)
+                    and identity in references
+                ):
+                    merged_keys.add(identity)
+                late = snapshot.get('late_service_end_receipt')
+                if isinstance(late, dict) and type(entry_id := late.get('ledger_entry_id')) is int:
+                    entry = ledger.get(entry_id)
+                    bank_row_id = late.get('bank_row_id')
+                    if (
+                        entry is not None and type(bank_row_id) is int
+                        and bank_row_id == entry['finance_import_row_id']
+                        and 'cancellation_event_id' in late and late['cancellation_event_id'] is None
+                    ):
+                        merged_keys.add(f'late-service-end:{entry_id}')
+        merged_proofs = set()
+        for key in merged_keys:
+            child = merged_identity(key)
+            merged_proofs.add((child, event_identity(key, child)))
+        single_proofs = set()
+        for source, key in single_keys:
+            child = single_identity(source, key)
+            single_proofs.add((child, event_identity(key, child), source))
+        # Dedupe immutable evidence; historical adjustments can have several events.
+        rows = {
+            item['obligation_identity']: item
+            for item in candidates
+            if (item['obligation_identity'], item['establishment_key']) in merged_proofs
+            or (item['obligation_identity'], item['establishment_key'],
+                item['source_obligation_identity']) in single_proofs
+        }
         if not rows:
             return None
-        total = sum(int(item['amount_due_ntd']) for item in rows if item['status'] == 'open')
+        total = sum(int(item['amount_due_ntd']) for item in rows.values() if item['status'] == 'open')
         placeholders = ','.join(['%s'] * len(rows))
         cursor.execute(
             "SELECT COALESCE(SUM(CASE WHEN l.entry_type='refund' THEN a.amount_ntd "
-            "WHEN l.entry_type='reversal' THEN -a.amount_ntd ELSE 0 END),0) amount "
+            "WHEN l.entry_type IN ('reversal','refund_reversal') "
+            "AND original.case_no=l.case_no AND original.entry_type='refund' "
+            "AND EXISTS(SELECT 1 FROM client_ledger_obligation_allocations original_allocation "
+            "WHERE original_allocation.ledger_entry_id=original.id "
+            "AND original_allocation.obligation_identity=a.obligation_identity) "
+            "THEN -a.amount_ntd ELSE 0 END),0) amount "
             "FROM client_ledger_obligation_allocations a "
             "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+            "LEFT JOIN client_ledger_entries original ON original.id=l.reversal_of_entry_id "
             f"WHERE l.case_no=%s AND a.obligation_identity IN ({placeholders})",
-            (case_no, *(item['obligation_identity'] for item in rows)))
+            (case_no, *rows))
         return total + int(cursor.fetchone()['amount'])

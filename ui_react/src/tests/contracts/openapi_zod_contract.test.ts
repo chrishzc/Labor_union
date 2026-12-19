@@ -221,6 +221,15 @@ for (const binding of bindings) {
   });
 }
 
+it('does not publish the retired assignment-rest-date writer routes', () => {
+  const paths = record(document.paths, 'OpenAPI paths');
+  const root = '/api/v1/assignment-schedules/{assignment_id}/rest-dates';
+  for (const suffix of ['', '/leave-resolution/preview', '/leave-resolution/apply',
+    '/leave-resolution/batch-preview', '/leave-resolution/batch-apply']) {
+    expect(paths[root + suffix]).toBeUndefined();
+  }
+});
+
 it('rejects an injected unknown field in the actual-start production decoder', () => {
   const binding = orderContractBindings.find(item => item.path.endsWith('/actual-start/preview'));
   if (!binding) throw new Error('Actual-start preview binding is required');

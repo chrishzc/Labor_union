@@ -419,6 +419,14 @@ jobs:
           python -m pytest -q
           tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
           -k holiday
+      - name: Verify staff payout due evidence in a consistent disposable MySQL snapshot
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+          STAFF_SUBSIDY_SPLIT_MYSQL: "1"
+        run: >-
+          python -m pytest -vv
+          tests/domains/staff-payables/subsystems/staff-payables/integration/test_staff_subsidy_split_mysql.py::test_owner_order_due_evidence_consistent_snapshot_on_disposable_mysql
       - name: Summarize weekly report acceptance evidence (pilot)
         if: ${{ !cancelled() }}
         continue-on-error: true

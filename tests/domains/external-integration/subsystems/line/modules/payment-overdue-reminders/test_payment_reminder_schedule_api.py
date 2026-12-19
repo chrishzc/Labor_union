@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import require_admin
 from api.routes import line_payment_reminder_settings as route
-from api.routes.line_payment_overdue_reminders import router as overdue_router
 from domains.line.configuration import LineConfigurationKind,LineConfigurationSnapshot,LineConfigurationRevisionConflict
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.identities import LineConfigurationRevision
@@ -32,7 +31,7 @@ def http(monkeypatch):
         return SimpleNamespace(snapshot=snapshot)
     monkeypatch.setattr(route,'get_line_configuration_application',lambda:SimpleNamespace(get=get,apply=apply,get_applied=lambda kind,key,actor:state.receipts.get(key.value)))
     principal=AdminPrincipal(1,'synthetic','測試人員','system_admin')
-    app=FastAPI();app.include_router(overdue_router)
+    app=FastAPI();app.include_router(route.router, prefix="/api/v1/line/payment-overdue-reminders")
     app.dependency_overrides[require_admin]=lambda:principal
     with TestClient(app) as client:
         yield client,state,app

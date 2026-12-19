@@ -232,7 +232,7 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
                     ("案件類別", {"subsidy":"補助案件","non_citizen":"非市民案件","all":"全部案件"}[report.category]),
                     ("資料截至", report.as_of),
                     ("統計方式", "依正式到期月份統計客戶應收、薪資及客戶退款；政府整期待收由整期帳務另查。" if basis == "due" else "依已正式核銷的銀行收付月份，單筆銀行來源只計一次；代墊回收不重複列收入。"),
-                    ("歷史人工核銷", f"{len(report.excluded_cases)} 案，整案排除金額統計"),
+                    ("歷史人工核銷", f"{len(report.excluded_cases)} 案；不計歷史應收及銀行收付，保留正式應付"),
                     ("未定撥款日待付項目", f"{report.undated_item_count} 筆，未分入月份")):
             scope.append(row)
         scope.column_dimensions['A'].width = 24

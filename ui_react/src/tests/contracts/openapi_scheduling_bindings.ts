@@ -63,11 +63,6 @@ import {
 
 const HolidayQueryDataSchema = z.union([HolidayCalendarSchema, z.array(HolidayRowSchema)]);
 const HolidayAccountingReceiptListSchema = z.array(HolidayAccountingReceiptSchema);
-const RetiredAssignmentRestDatesSchema = z.strictObject({
-  code: z.literal('legacy_leave_schedule_writer_retired'),
-  message: z.string(),
-  replacement: z.string(),
-});
 
 function response(
   method: 'get' | 'post' | 'put',
@@ -346,35 +341,5 @@ export const schedulingContractBindings = [
     '/api/v1/orders/schedule-confirmation/recipients/{recipient_id}',
     'MatchingScheduleStateSchema',
     MatchingScheduleStateSchema,
-  ),
-  response(
-    'post',
-    '/api/v1/assignment-schedules/{assignment_id}/rest-dates/leave-resolution/batch-preview',
-    'RetiredAssignmentRestDatesSchema',
-    RetiredAssignmentRestDatesSchema,
-  ),
-  response(
-    'post',
-    '/api/v1/assignment-schedules/{assignment_id}/rest-dates/leave-resolution/batch-apply',
-    'RetiredAssignmentRestDatesSchema',
-    RetiredAssignmentRestDatesSchema,
-  ),
-  response(
-    'put',
-    '/api/v1/assignment-schedules/{assignment_id}/rest-dates',
-    'RetiredAssignmentRestDatesSchema',
-    RetiredAssignmentRestDatesSchema,
-  ),
-  response(
-    'post',
-    '/api/v1/assignment-schedules/{assignment_id}/rest-dates/leave-resolution/preview',
-    'RetiredAssignmentRestDatesSchema',
-    RetiredAssignmentRestDatesSchema,
-  ),
-  response(
-    'post',
-    '/api/v1/assignment-schedules/{assignment_id}/rest-dates/leave-resolution/apply',
-    'RetiredAssignmentRestDatesSchema',
-    RetiredAssignmentRestDatesSchema,
   ),
 ] as const;

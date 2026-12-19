@@ -43,7 +43,6 @@ from api.schemas.form_management import (
 )
 from api.schemas.order_information import OrderInformationView
 from api.schemas.orders import (
-    OrderFullUpdateRequest,
     ClientNameApplyRequest,
     ClientNamePreviewRequest,
     ClientNamePreviewView,
@@ -83,19 +82,6 @@ from subsystems.orders.lifecycle_control_read_projection import (
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Orders 訂單管理"])
 _SUMMARY_CASE_NOS = TypeAdapter(list[str])
-
-
-@router.get("")
-def get_all_orders() -> None:
-    """Retire the unbounded list endpoint in favour of the summary projection."""
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "legacy_order_full_list_endpoint_retired",
-            "replacement": "/api/v1/orders/summaries",
-            "message": "Use the bounded cursor-based order summary endpoint.",
-        },
-    )
 
 
 # Kept cohesive so one endpoint visibly maps every typed query failure to HTTP.
@@ -553,10 +539,6 @@ def apply_client_name_change(req: ClientNameApplyRequest, case_no: str = Path(..
     finally:
         connection.close()
 
-
-@router.put("/{case_no}/full-details", deprecated=True)
-def update_order_full_details(case_no: str = Path(..., description="案件編號")):
-    raise HTTPException(status_code=410, detail={"code": "legacy_order_full_details_endpoint_retired", "preview_path": f"/api/v1/orders/{case_no}/client-name/preview", "apply_path": f"/api/v1/orders/{case_no}/client-name/apply"})
 
 @router.put("/{case_no}/status", response_model=BaseResponse[bool])
 def update_order_status(

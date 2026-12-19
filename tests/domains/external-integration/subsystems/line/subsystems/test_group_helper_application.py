@@ -1673,6 +1673,7 @@ def test_group_helper_case_information_displays_effective_virtual_account(
     case_no: str, imported_accounts: tuple[str, ...], other_cases: tuple[str, ...], expected_account: str,
 ) -> None:
     uow = _FakeGroupHelperUoW(case_no=case_no, order_information_sections=())
+    uow.deposit_notifications = SimpleNamespace(contract_completed=lambda _: True)
     connection = sqlite3.connect(":memory:")
     try:
         connection.execute("CREATE TABLE orders (case_no TEXT PRIMARY KEY)")

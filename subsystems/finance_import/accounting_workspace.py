@@ -263,6 +263,7 @@ class CaseAccounting:
     customer_collection_and_plan_complete: bool = False
     subsidy_pending_reason: str | None = None
     staff_accounting_availability: tuple[StaffAccountingAvailability, ...] = ()
+    net_customer_amount_ntd: int | None = None
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     client_net_payable_ntd: int | None = None
     customer_collection: tuple[CustomerCollectionAmount, ...] = ()
@@ -331,7 +332,8 @@ class AccountingWorkspace:
                  subsidy_evidence: Callable[..., ReconciledSubsidyEvidence] | None = None,
                  subsidy_coverage_pending_reason: Callable[[str], str | None] | None = None,
                  order_status_allows_accounting_close: Callable[..., bool] | None = None,
-                 staff_settlement=None):
+                 staff_settlement=None,
+                 proven_correction_refund: Callable[[str], int | None] | None = None):
         self.state, self.client, self.staff = state, client, staff
         self.bank = bank
         self.subsidy = subsidy
@@ -348,6 +350,7 @@ class AccountingWorkspace:
         self.staff_availability = staff_availability
         self.staff_settlement = staff_settlement
         self.order_status_allows_accounting_close = order_status_allows_accounting_close
+        self.proven_correction_refund = proven_correction_refund
 
     def _accounting_close_eligible(self, case_no: str, terms: ClientCasePaymentTerms, *, for_update=False) -> bool:
         return terms.historical_stages or (
@@ -538,7 +541,7 @@ class AccountingWorkspace:
         client_items, staff_items = self._root_settled_lines(marker, client_items, staff_items)
         return not any(item.remaining_ntd for item in (*client_items, *staff_items))
 
-    def query(self, case_no, *, for_update=False, include_sources=True):
+    def query(self, case_no, *, for_update=False, include_sources=True, include_collection_scheme=False):
         client_name = self.state.case_client(case_no)
         client_items, client_transactions = self.client(case_no, for_update=for_update)
         staff_items, staff_transactions = self.staff(case_no, for_update=for_update)
@@ -562,24 +565,25 @@ class AccountingWorkspace:
         incoming = [item for item in items if item.direction == "receivable" and getattr(item, "summary_included", True)]
         outgoing = [item for item in items if item.direction == "payable" and getattr(item, "summary_included", True)]
         unallocated = sum(item.unallocated_surplus_ntd for item in staff_items)
+        load_collection = include_sources or include_collection_scheme
         banks = self.bank(case_no) if include_sources and self.bank is not None else ()
-        terms = self.payment_terms(case_no) if include_sources and self.payment_terms is not None else ClientCasePaymentTerms()
+        terms = self.payment_terms(case_no) if load_collection and self.payment_terms is not None else ClientCasePaymentTerms()
         stages = [item for item in client_items if item.payment_stage in {"deposit", "first", "second"}]
         recorded_stages = {item.payment_stage for item in stages}
         staff_due = [item for item in staff_items if item.direction == "payable" and item.summary_included]
         subsidy_detail = None
-        if include_sources and self.subsidy_detail is not None:
+        if load_collection and self.subsidy_detail is not None:
             subsidy_detail = self.subsidy_detail(case_no, lock=True) if for_update else self.subsidy_detail(case_no)
         subsidy = (subsidy_detail.amount_ntd if subsidy_detail is not None else
-                   self.subsidy(case_no) if include_sources and self.subsidy is not None else None)
+                   self.subsidy(case_no) if load_collection and self.subsidy is not None else None)
         gross_total = None
-        if include_sources and self.case_total is not None and (not terms.historical_stages or self.subsidy_evidence is not None):
+        if load_collection and self.case_total is not None and (not terms.historical_stages or self.subsidy_evidence is not None):
             gross_total = self.case_total(case_no, for_update=True) if for_update else self.case_total(case_no)
-        arrangement = self.state.arrangement(case_no) if include_sources and self.bank is not None else None
-        plan = self.plan(case_no) if include_sources and self.plan is not None else None
+        arrangement = self.state.arrangement(case_no) if load_collection and self.bank is not None else None
+        plan = self.plan(case_no) if load_collection and self.plan is not None else None
         evidence = (self.subsidy_evidence(case_no, for_update=for_update)
-                    if include_sources and self.subsidy_evidence is not None else ReconciledSubsidyEvidence())
-        staff_settlement = self.staff_settlement(case_no) if include_sources and self.staff_settlement else None
+                    if load_collection and self.subsidy_evidence is not None else ReconciledSubsidyEvidence())
+        staff_settlement = self.staff_settlement(case_no) if load_collection and self.staff_settlement else None
         staff_availability = (self.staff_availability(case_no)
                               if include_sources and self.staff_availability is not None else ())
         collection = resolve_case_collection(
@@ -626,6 +630,13 @@ class AccountingWorkspace:
             if include_sources and subsidy and subsidy > 0 and terms.service_end_date else None
         )
         projected_collection = {row.identity: row for row in collection.customer_collection}
+        net_customer_amount: int | None = None
+        if (include_sources and self.proven_correction_refund is not None
+                and collection.customer_amount is not None and gross_total is not None
+                and 0 <= gross_total < collection.customer_amount):
+            difference = collection.customer_amount - gross_total
+            if self.proven_correction_refund(case_no) == difference:
+                net_customer_amount = gross_total
         return CaseAccounting(
             case_no, client_name,
             sum(item.expected_ntd for item in incoming) if incoming else None,
@@ -667,6 +678,7 @@ class AccountingWorkspace:
             historical_stages=terms.historical_stages,
             accounting_close_eligible=include_sources and self._accounting_close_eligible(case_no, terms),
             full_subsidy_eligibility=collection.eligibility,
+            net_customer_amount_ntd=net_customer_amount,
             accounting_pending_reasons=tuple(dict.fromkeys(pending_reasons)),
             subsidy_pending_reason=subsidy_detail.unavailable_reason if subsidy_detail is not None else None,
             staff_accounting_availability=staff_availability,

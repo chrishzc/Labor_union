@@ -40,6 +40,7 @@ from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.identity_management_application import LineIdentityManagementApplication
 from subsystems.line.identity_management_contracts import (
     LineIdentityBindingListQuery,
+    LineIdentityBindingSort,
     LineIdentityCandidateQuery,
     PairProvisionalRegistrationCommand,
     RequestLineIdentityRevocationCommand,
@@ -66,11 +67,14 @@ def list_bindings(
     status: LineIdentityBindingStatus | None = None,
     subject_type: LineBindingSubjectType | None = None,
     search: str = "",
+    sort: LineIdentityBindingSort = LineIdentityBindingSort.UPDATED_DESC,
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=100),
     _: AdminPrincipal = Depends(require_line_identity_binding_reader),
 ):
-    query = LineIdentityBindingListQuery(status, subject_type, search, page, page_size)
+    query = LineIdentityBindingListQuery(
+        status, subject_type, search, page, page_size, sort=sort
+    )
     result = LineIdentityBindingPageView.model_validate(_application().list(query))
     names = binding_display_names(tuple(item.line_user_id for item in result.items))
     return BaseResponse(data=result.model_copy(update={

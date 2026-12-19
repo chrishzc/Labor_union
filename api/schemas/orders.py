@@ -16,12 +16,6 @@ from pydantic import (
 from datetime import date, datetime
 from decimal import Decimal
 
-class OrderFullUpdateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    client_name: Optional[str] = Field(None, description="客戶姓名")
-
-
 class ClientNamePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 

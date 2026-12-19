@@ -3,12 +3,50 @@ File: notification_tasks.py
 Description: 定義桌面與 LIFF 待辦工作台之唯讀投影與入帳待辦結構描述。
 """
 from enum import StrEnum
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, BeforeValidator, PrivateAttr
-from api.routes.line_payment_overdue_reminders import PaymentSnapshot
 from api.schemas.import_field_issues import ImportFieldIssueView
 from api.schemas.line_tasks import NotificationHandlingView
+
+
+class PaymentSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_no: str = Field(min_length=1, max_length=50)
+    payment_stage: Literal["deposit", "first", "second"]
+    obligation_identity: str = Field(min_length=1, max_length=191)
+    projection_version: int = Field(ge=0)
+    obligation_event_id: int = Field(gt=0)
+    due_date: date
+    remaining_amount_ntd: int = Field(gt=0)
+
+
+class LastReminderView(BaseModel):
+    requested_at: datetime
+    status: str
+    task_id: int | None = Field(default=None, gt=0)
+
+
+class ReminderItemView(BaseModel):
+    payment: PaymentSnapshot
+    overdue_days: int
+    recipient_label: str
+    can_send: bool
+    unavailable_reason: str | None
+    last_reminder: LastReminderView | None
+
+
+class ReminderPageView(BaseModel):
+    items: list[ReminderItemView]
+    total: int
+    page: int
+    page_size: int
+
+
+class ReminderReceiptView(BaseModel):
+    task_id: int
+    status: str
 
 
 class LogReminderContext(BaseModel):

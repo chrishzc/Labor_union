@@ -136,6 +136,11 @@ class DefaultStaffDirectoryClient implements StaffDirectoryClient {
   private pagination = newPagination();
   private paginationBySignal = new WeakMap<AbortSignal, ReturnType<typeof newPagination>>();
 
+  constructor() {
+    this.queryPage = this.queryPage.bind(this);
+    this.resetPagination = this.resetPagination.bind(this);
+  }
+
   public resetPagination(): void {
     this.pagination = newPagination();
     this.paginationBySignal = new WeakMap();

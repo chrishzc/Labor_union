@@ -49,6 +49,21 @@ const NullableDateTimeSchema = z
   .datetime({ offset: true, local: true })
   .nullable();
 
+export const LineIdentityBindingSortSchema = z.enum([
+  'updated_desc',
+  'updated_asc',
+  'code_asc',
+  'code_desc',
+]);
+
+export const LineIdentityRoleCountsSchema = z
+  .object({
+    staff: z.number().int(),
+    customer: z.number().int(),
+    admin: z.number().int(),
+  })
+  .strict();
+
 export const LineIdentityBindingViewSchema = z
   .object({
     line_user_id: z.string(),
@@ -76,6 +91,7 @@ export const LineIdentityBindingPageViewSchema = z
     total: z.number().int(),
     page: z.number().int(),
     page_size: z.number().int(),
+    role_counts: LineIdentityRoleCountsSchema.optional(),
   })
   .strict();
 
@@ -156,6 +172,7 @@ export const LineIdentityBindingListQuerySchema = z
     status: LineIdentityBindingStatusSchema.optional(),
     subject_type: LineBindingSubjectTypeSchema.optional(),
     search: z.string().optional(),
+    sort: LineIdentityBindingSortSchema.optional(),
     page: z.number().int().min(1).optional(),
     page_size: z.number().int().min(1).max(100).optional(),
   })
@@ -300,6 +317,12 @@ export type LineIdentityRevocationRequestView = z.infer<
 >;
 export type LineIdentityBindingListQuery = z.infer<
   typeof LineIdentityBindingListQuerySchema
+>;
+export type LineIdentityBindingSort = z.infer<
+  typeof LineIdentityBindingSortSchema
+>;
+export type LineIdentityRoleCounts = z.infer<
+  typeof LineIdentityRoleCountsSchema
 >;
 export type LineIdentityReviewType = z.infer<
   typeof LineIdentityReviewTypeSchema

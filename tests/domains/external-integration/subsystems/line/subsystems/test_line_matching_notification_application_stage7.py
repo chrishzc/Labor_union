@@ -436,3 +436,85 @@ def test_background_customer_acceptance_checks_the_sent_ingredient_purchase_row(
     else:
         assert accept().customer_decision is CustomerMatchingDecision.ACCEPTED
     assert unit_of_work.delivery_tasks.requests == []
+
+
+def _registered_postback(monkeypatch):
+    from unittest.mock import Mock
+    from api.dependencies import line_worker_operation as runtime
+
+    for name in (
+        "get_service_help_faq_readers", "StaffLeaveCustomerCoordinationApplication",
+        "LineOrderGroupApplication", "LineGroupHelperApplication",
+        "LineCandidateContactPostbackApplication", "LineServiceHelpApplication",
+        "LineFeedbackApplication", "MySqlSegmentedAvailabilityFactsRepository",
+    ):
+        monkeypatch.setattr(runtime, name, Mock())
+    for name in ("StaffLeaveCustomerCoordinationApplication", "LineGroupHelperApplication", "LineCandidateContactPostbackApplication", "LineServiceHelpApplication"):
+        getattr(runtime, name).return_value.handle_postback.return_value = False
+        getattr(runtime, name).return_value.handle.return_value = False
+    handlers, _ = runtime._event_handlers(lambda: NOW)
+    return handlers["postback"]
+
+
+def _matching_inbox(data):
+    from domains.line.identities import LineSourceType
+
+    return SimpleNamespace(event=SimpleNamespace(
+        event_id=SimpleNamespace(value="followup-event-1"),
+        event_type="postback",
+        occurred_at=NOW,
+        payload_json=json.dumps({"postback": {"data": data}}),
+        source=SimpleNamespace(
+            source_type=LineSourceType.USER, user_id=LineUserId("U-caregiver"),
+        ),
+    ))
+
+
+def test_registered_matching_postback_uses_exact_token_bound_owner_identity(monkeypatch):
+    from hashlib import sha256
+    from unittest.mock import Mock, call
+
+    token = "synthetic-matching-token-20"
+    token_hash = sha256(token.encode()).hexdigest()
+    state = _state()
+    repo = Mock()
+    repo.interaction.side_effect = lambda key, **_: {
+        "case_no": "CASE-1", "plan_id": 10, "segment_id": 20,
+        "recipient_line_user_id": "U-caregiver", "interaction_status": "active",
+        "action_scope": "caregiver_willingness",
+        "expires_at_utc": datetime(2026, 8, 10, tzinfo=timezone.utc),
+    } if key == token_hash else None
+    repo.get_contact_state.return_value = state
+    repo.append_response.side_effect = lambda **args: MatchingResponseResult(
+        51, args["plan"], args["source"],
+        caregiver_willingness=CaregiverWillingness(args["response_value"]),
+        segment_id=args["segment_id"], idempotency_key=args["idempotency_key"],
+    )
+    unit = SimpleNamespace(matching_notifications=repo, delivery_tasks=Mock())
+
+    _registered_postback(monkeypatch)(_matching_inbox(f"matching:{token}:willing"), unit)
+
+    assert repo.interaction.call_args_list == [call(token_hash, lock=False), call(token_hash)]
+    repo.get_contact_state.assert_called_once_with("CASE-1", 10, lock=True)
+    repo.append_response.assert_called_once()
+    args = repo.append_response.call_args.kwargs
+    assert (args["plan"].case_no, args["plan"].plan_id, args["segment_id"]) == ("CASE-1", 10, 20)
+    assert args["response_type"] == "caregiver_willingness"
+    assert args["response_value"] == "willing"
+    assert args["actor_id"] == "line:U-caregiver"
+    assert args["idempotency_key"].value == "matching-postback:followup-event-1"
+    unit.delivery_tasks.enqueue.assert_called_once()
+
+
+def test_registered_matching_postback_rejects_legacy_fields_without_segment(monkeypatch):
+    from unittest.mock import Mock
+
+    repo = Mock()
+    unit = SimpleNamespace(matching_notifications=repo, delivery_tasks=Mock())
+
+    _registered_postback(monkeypatch)(
+        _matching_inbox("action=willing&case_no=CASE-1&plan_id=10"), unit,
+    )
+
+    assert repo.mock_calls == []
+    assert unit.delivery_tasks.mock_calls == []

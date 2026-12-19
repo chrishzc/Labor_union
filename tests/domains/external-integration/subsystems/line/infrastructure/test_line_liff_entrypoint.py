@@ -894,9 +894,8 @@ def test_customer_order_change_application_routes_are_retired() -> None:
 
     from api.main import app
     from api.nas_apps import line_app
-    from api.routes.line_order_change import retired_order_change_ticket_apply
-
     removed_routes = (
+        ("POST", "/api/v1/line/order-change/apply"),
         ("GET", "/line-order-update"),
         ("POST", "/api/v1/line/order-change/query"),
         ("POST", "/api/v1/line/order-change/preview"),
@@ -912,15 +911,6 @@ def test_customer_order_change_application_routes_are_retired() -> None:
             for method in route.methods or ()
         }
         assert set(removed_routes).isdisjoint(endpoints)
-        assert endpoints[("POST", "/api/v1/line/order-change/apply")] is retired_order_change_ticket_apply
-
-    with pytest.raises(HTTPException) as retired:
-        retired_order_change_ticket_apply()
-
-    assert retired.value.status_code == 410
-    error = retired.value.detail["error"]
-    assert error["code"] == "order_change_ticket_apply_retired"
-    assert "官方帳號聊天室" in error["message"]
 
 
 def test_new_staff_page_routes_serve_split_assets() -> None:

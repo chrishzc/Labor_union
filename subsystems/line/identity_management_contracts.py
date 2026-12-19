@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
@@ -52,6 +52,13 @@ class LineIdentityRoleContextStatus(StrEnum):
     SELECTION_REQUIRED = "selection_required"
     SELECTED = "selected"
     STALE_SELECTION = "stale_selection"
+
+
+class LineIdentityBindingSort(StrEnum):
+    UPDATED_DESC = "updated_desc"
+    UPDATED_ASC = "updated_asc"
+    CODE_ASC = "code_asc"
+    CODE_DESC = "code_desc"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +144,7 @@ class LineIdentityBindingListQuery:
     search: str = ""
     page: int = 1
     page_size: int = 25
+    sort: LineIdentityBindingSort = LineIdentityBindingSort.UPDATED_DESC
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +217,13 @@ class LineIdentityBindingPage:
     total: int
     page: int
     page_size: int
+    role_counts: dict[LineBindingSubjectType, int] = field(
+        default_factory=lambda: {
+            LineBindingSubjectType.STAFF: 0,
+            LineBindingSubjectType.CUSTOMER: 0,
+            LineBindingSubjectType.ADMIN: 0,
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)

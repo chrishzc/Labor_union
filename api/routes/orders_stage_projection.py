@@ -12,7 +12,7 @@ from api.dependencies.admin_auth import require_system_admin
 from api.dependencies.order_government_subsidy_projection import (
     get_order_government_subsidy_projection_repository,
 )
-from api.dependencies.orders_stage_projection import OrdersStageProjectionApplication, get_orders_stage_projection_application
+from api.dependencies.orders_stage_projection import OrdersStageProjectionApplication, get_desktop_orders_stage_projection_application
 from api.error_contracts import internal_query_error, typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.errors import GlobalTypedErrorResponseView
@@ -62,7 +62,7 @@ def get_order_operational_timelines(
     lifecycle_scope: OrderLifecycleScope = Query(OrderLifecycleScope.ALL),
     if_none_match: str | None = Header(None, alias="If-None-Match"),
     principal: AdminPrincipal = Depends(require_system_admin),
-    application: OrdersStageProjectionApplication = Depends(get_orders_stage_projection_application),
+    application: OrdersStageProjectionApplication = Depends(get_desktop_orders_stage_projection_application),
 ):
     del principal
     try:
@@ -105,7 +105,7 @@ def get_order_government_subsidy_projections(
     substatus_code: GovernmentSubsidySubstatusCode | None = Query(None),
     if_none_match: str | None = Header(None, alias="If-None-Match"),
     principal: AdminPrincipal = Depends(require_system_admin),
-    application: OrdersStageProjectionApplication = Depends(get_orders_stage_projection_application),
+    application: OrdersStageProjectionApplication = Depends(get_desktop_orders_stage_projection_application),
     repository=Depends(get_order_government_subsidy_projection_repository),
 ):
     del principal
@@ -183,7 +183,7 @@ def get_order_terminal_aggregates(
     after_case_no: str | None = Query(None, min_length=1, max_length=50),
     case_no_search: str | None = Query(None, min_length=1, max_length=50),
     principal: AdminPrincipal = Depends(require_system_admin),
-    application: OrdersStageProjectionApplication = Depends(get_orders_stage_projection_application),
+    application: OrdersStageProjectionApplication = Depends(get_desktop_orders_stage_projection_application),
     repository=Depends(get_order_government_subsidy_projection_repository),
 ):
     del principal
