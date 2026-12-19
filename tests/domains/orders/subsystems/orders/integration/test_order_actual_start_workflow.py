@@ -1323,15 +1323,17 @@ def test_actual_start_auto_cancels_or_recomputes_unoccurred_future_defer(monkeyp
 
 
 def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_protection(monkeypatch) -> None:
+    from infrastructure.mysql import accounting_due_date, accounting_freeze
     from infrastructure.mysql import order_actual_start_repository as repo_mod
     from infrastructure.mysql import automatic_client_accounting, holiday_repricing, order_terms_read_model, payroll_rebuild_repository
     from subsystems.payroll import rebuild_workflow
 
     calls = []
+    statements = []
 
     class FakeCursor:
-        def __init__(self, has_payroll: bool):
-            self._has_payroll = has_payroll
+        def __init__(self, has_active_staff_obligation: bool):
+            self._has_active_staff_obligation = has_active_staff_obligation
 
         def __enter__(self):
             return self
@@ -1341,21 +1343,22 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
 
         def execute(self, sql, params=()):
             self._last = sql
+            statements.append((sql, params))
 
         def fetchone(self):
-            if "payroll_case_accounts" in self._last:
-                return {"1": 1} if self._has_payroll else None
+            if "FROM staff_obligations" in self._last and "direction='payable_to_staff'" in self._last:
+                return {"1": 1} if self._has_active_staff_obligation else None
             return None
 
         def fetchall(self):
             return ()
 
     class FakeConnection:
-        def __init__(self, has_payroll: bool):
-            self._has_payroll = has_payroll
+        def __init__(self, has_active_staff_obligation: bool):
+            self._has_active_staff_obligation = has_active_staff_obligation
 
         def cursor(self):
-            return FakeCursor(self._has_payroll)
+            return FakeCursor(self._has_active_staff_obligation)
 
     monkeypatch.setattr(order_terms_read_model, "select_order", lambda *a, **kw: {"case_no": "CASE-1"})
     monkeypatch.setattr(order_terms_read_model, "_enabled_holiday_dates", lambda *a, **kw: (date(2026, 9, 28),))
@@ -1368,6 +1371,10 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
         lambda self, case_no, **kw: calls.append(("payroll", case_no)),
     )
     monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", lambda conn: object())
+    monkeypatch.setattr(
+        accounting_due_date, "sync_unpaid_case_due_dates",
+        lambda cursor, case_no, **kw: calls.append(("due_dates", case_no)),
+    )
 
     preview = SimpleNamespace(
         scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 20), date(2026, 9, 21))),))
@@ -1380,14 +1387,21 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
         correlation_id=CorrelationId("actual-start-1"),
     )
 
+    # First-time sync with no existing payroll_case_accounts or staff_obligations auto-initializes payroll account.
     monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: None)
-    repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_case_total", lambda *a, **kw: None)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(False)).synchronize_accounting_after_actual_start(
         request, preview, receipt, 99,
     )
-    assert calls == [("client", "actual_start", "99"), ("payroll", "CASE-1")]
+    assert calls == [("client", "actual_start", "99"), ("payroll", "CASE-1"), ("due_dates", "CASE-1")]
+    assert any(
+        "INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)" in sql and params == ("CASE-1",)
+        for sql, params in statements
+    )
 
-    # With 22A formal cash history and an enabled holiday in the rescheduled dates, preserve protected amounts.
+    # With 22A formal cash history and existing staff obligations, preserve protected amounts and only sync due dates.
     calls.clear()
+    statements.clear()
     holiday_preview = SimpleNamespace(
         scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 28),)),))
     )
@@ -1395,18 +1409,175 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
     repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
         request, holiday_preview, receipt, 100,
     )
-    assert calls == []
+    assert calls == [("due_dates", "CASE-1")]
 
-    # Shared intervention freeze also protects non-holiday intervened cases (manual overrides/splits/cash).
+    # Shared intervention freeze also protects non-holiday intervened cases that already have active staff obligations.
     calls.clear()
+    statements.clear()
     monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: None)
     monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_case_total", lambda *a, **kw: None)
-    from infrastructure.mysql import accounting_freeze
     monkeypatch.setattr(accounting_freeze, "is_case_accounting_intervened", lambda *a, **kw: True)
     repo_mod.MySqlOrderActualStartRepository(FakeConnection(True)).synchronize_accounting_after_actual_start(
         request, preview, receipt, 101,
     )
-    assert calls == []
+    assert calls == [("due_dates", "CASE-1")]
+
+    # Staff payout/manual override freeze blocks payroll recalculation even when no active staff obligation exists.
+    calls.clear()
+    statements.clear()
+    monkeypatch.setattr(accounting_freeze, "is_case_accounting_intervened", lambda *a, **kw: True)
+    monkeypatch.setattr(accounting_freeze, "is_staff_payroll_accounting_frozen", lambda *a, **kw: True)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(False)).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 102,
+    )
+    assert calls == [("due_dates", "CASE-1")]
+
+
+def test_actual_start_bootstraps_staff_obligation_when_client_deposit_reconciled_and_enters_ap_preview(monkeypatch) -> None:
+    from contextlib import nullcontext
+    from datetime import datetime
+    from domains.payroll.tiered_rates import funding_due_date
+    from domains.staff_payables.reconciliation import StaffPayableStatus
+    from infrastructure.mysql import accounting_due_date, automatic_client_accounting, holiday_repricing
+    from infrastructure.mysql import order_actual_start_repository as repo_mod
+    from infrastructure.mysql import payroll_rebuild_repository
+    from shared_kernel.money import MoneyNTD
+    from subsystems.payroll import rebuild_workflow
+    from subsystems.staff_payables.accounts_payable_export import (
+        AccountsPayableExportWorkflow,
+        StaffPayableExportFact,
+    )
+
+    state: dict[str, object] = {
+        "payroll_case_accounts": set(),
+        "staff_obligations": [],
+        "client_sync_called": False,
+        "payroll_sync_called": False,
+    }
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._last = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            self._last = sql
+            if "INSERT IGNORE INTO payroll_case_accounts" in sql:
+                state["payroll_case_accounts"].add(params[0])
+
+        def fetchone(self):
+            if "FROM staff_obligations" in self._last and "direction='payable_to_staff'" in self._last:
+                return {"1": 1} if state["staff_obligations"] else None
+            return None
+
+        def fetchall(self):
+            return ()
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+    # Client has already paid & reconciled a deposit -> load_frozen_holiday_amounts is non-None,
+    # so is_case_accounting_intervened() evaluates to True, while staff side has no payouts/overrides.
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_amounts", lambda *a, **kw: (30000, 0))
+    monkeypatch.setattr(holiday_repricing, "load_frozen_holiday_case_total", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        automatic_client_accounting,
+        "synchronize_client_charges",
+        lambda *a, **kw: state.__setitem__("client_sync_called", True),
+    )
+
+    def _fake_payroll_sync(self, case_no, **kw):
+        assert case_no in state["payroll_case_accounts"], "payroll_case_accounts must be initialized before rebuild"
+        state["payroll_sync_called"] = True
+        state["staff_obligations"].append(
+            {
+                "obligation_identity": f"staff-formal:{case_no}:1",
+                "case_no": case_no,
+                "staff_id": 77,
+                "recipient_name": "林月嫂",
+                "bank_code": "8070019",
+                "bank_account": "12345678901234",
+                "amount_ntd": 28000,
+                "due_date": None,
+            }
+        )
+
+    def _fake_sync_due_dates(cursor, case_no, **kw):
+        computed_due = funding_due_date(date(2026, 9, 25), directly_subsidized=False)
+        for item in state["staff_obligations"]:
+            if item["case_no"] == case_no:
+                item["due_date"] = computed_due
+
+    monkeypatch.setattr(rebuild_workflow.PayrollRebuildWorkflow, "synchronize_in_unit_of_work", _fake_payroll_sync)
+    monkeypatch.setattr(payroll_rebuild_repository, "MySqlPayrollRebuildRepository", lambda conn: object())
+    monkeypatch.setattr(accounting_due_date, "sync_unpaid_case_due_dates", _fake_sync_due_dates)
+
+    preview = SimpleNamespace(
+        scheduling=SimpleNamespace(assignments=(SimpleNamespace(service_dates=(date(2026, 9, 10), date(2026, 9, 25))),))
+    )
+    receipt = SimpleNamespace(lifecycle_status=OrderLifecycleStatus.IN_SERVICE)
+    request = SimpleNamespace(
+        case_no="115000201",
+        idempotency_key=IdempotencyKey("actual-start-deposit-paid"),
+        actor=ActorContext("admin"),
+        correlation_id=CorrelationId("actual-start-deposit-paid"),
+    )
+
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection()).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 201,
+    )
+
+    assert state["client_sync_called"] is False
+    assert state["payroll_sync_called"] is True
+    assert "115000201" in state["payroll_case_accounts"]
+    assert len(state["staff_obligations"]) == 1
+    created = state["staff_obligations"][0]
+    expected_due = date(2026, 10, 15)
+    assert created["due_date"] == expected_due
+
+    class _CreatedStaffSource:
+        def load(self, target_payment_date: date):
+            return tuple(
+                StaffPayableExportFact(
+                    obligation_identity=item["obligation_identity"],
+                    case_no=item["case_no"],
+                    staff_id=item["staff_id"],
+                    recipient_name=item["recipient_name"],
+                    bank_code=item["bank_code"],
+                    bank_account=item["bank_account"],
+                    amount=MoneyNTD(item["amount_ntd"]),
+                    payment_date=item["due_date"],
+                    status=StaffPayableStatus.PAYABLE,
+                )
+                for item in state["staff_obligations"]
+                if item["due_date"] is not None
+                and (item["due_date"].year, item["due_date"].month)
+                == (target_payment_date.year, target_payment_date.month)
+            )
+
+    class _EmptyRefundSource:
+        def load(self, target_payment_date: date):
+            return ()
+
+    export_workflow = AccountsPayableExportWorkflow(
+        staff_source=_CreatedStaffSource(),
+        refund_source=_EmptyRefundSource(),
+        archive=SimpleNamespace(),
+        read_snapshot_factory=nullcontext,
+        clock=lambda: datetime(2026, 10, 1, 9, 0, 0),
+    )
+    rows, preflight = export_workflow.preview(expected_due)
+    assert len(rows) == 1
+    assert rows[0].case_numbers == ("115000201",)
+    assert rows[0].payment_date == expected_due
+    assert rows[0].amount == MoneyNTD(28000)
+    assert preflight.blocked_settlement_cases == ()
 
 
 def test_actual_start_workflow_propagates_accounting_freeze_reminder_and_receipt_roundtrip() -> None:
