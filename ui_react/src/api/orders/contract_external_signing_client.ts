@@ -737,69 +737,6 @@ export const contractExternalSigningClient = {
     return value;
   },
 
-  async downloadUnsignedPdf(caseNo: string, expectedDocumentVersionId: number, signal?: AbortSignal): Promise<PdfDownloadArtifact> {
-    if (!Number.isInteger(expectedDocumentVersionId) || expectedDocumentVersionId <= 0) throw new Error('未簽文件版本無效。');
-    const token = authToken();
-    const correlationId = `contract-external-download-${uuidHex()}`;
-    const response = await applicationFetch(`${basePath(caseNo)}/unsigned-pdf`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'X-Expected-Document-Version': String(expectedDocumentVersionId),
-        'X-Correlation-ID': correlationId,
-      },
-      signal,
-    });
-    if (!response.ok) {
-      if (response.status === 401) {
-        window.dispatchEvent(new CustomEvent(ADMIN_SESSION_UNAUTHORIZED_EVENT, { detail: { rejectedToken: token } }));
-      }
-      throw await downloadError(response);
-    }
-    if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/pdf') {
-      throw new ApiHttpError(422, 'UNSIGNED_PDF_MEDIA_TYPE_INVALID', '未簽契約下載不是 PDF。');
-    }
-    if (!response.headers.get('cache-control')?.toLowerCase().split(',').map((value) => value.trim()).includes('no-store')) {
-      throw new ApiHttpError(422, 'UNSIGNED_PDF_CACHE_POLICY_INVALID', '未簽契約下載缺少 no-store。');
-    }
-    if (response.headers.get('x-contract-document-version') !== String(expectedDocumentVersionId)) {
-      throw new ApiHttpError(409, 'UNSIGNED_PDF_VERSION_STALE', '未簽契約文件版本已變更。');
-    }
-    if (response.headers.get('x-correlation-id') !== correlationId) {
-      throw new ApiHttpError(409, 'UNSIGNED_PDF_CORRELATION_MISMATCH', '未簽契約下載回應識別不一致。');
-    }
-    const filename = filenameFromDisposition(response.headers.get('content-disposition'));
-    if (!filename || !filename.toLowerCase().endsWith('.pdf')) {
-      throw new ApiHttpError(422, 'UNSIGNED_PDF_FILENAME_INVALID', '未簽契約下載檔名無效。');
-    }
-    const blob = await response.blob();
-    await assertPdfBytes(blob);
-    return { blob, filename, mimeType: 'application/pdf' };
-  },
-
-  async prepareClientUnsignedPdf(caseNo: string, identity: ExternalSigningCommandIdentity): Promise<PreparedUnsignedDocument> {
-    return decodePayload(envelope(PreparedUnsignedDocumentSchema), await transport.post(
-      `${basePath(caseNo)}/client/unsigned-pdf`, {}, stagingCommandOptions(identity),
-    )).data;
-  },
-
-  async prepareStaffUnsignedPdf(
-    caseNo: string,
-    segmentId: number,
-    identity: ExternalSigningCommandIdentity,
-    signal?: AbortSignal,
-  ): Promise<PreparedUnsignedDocument> {
-    if (!Number.isInteger(segmentId) || segmentId <= 0) throw new Error('月嫂分段識別無效。');
-    return decodePayload(
-      envelope(PreparedUnsignedDocumentSchema),
-      await transport.post(
-        `${basePath(caseNo)}/staff-segments/${segmentId}/unsigned-pdf`,
-        {},
-        stagingCommandOptions(identity, signal),
-      ),
-    ).data;
-  },
-
   async recordStaffCompletionReport(
     caseNo: string,
     segmentId: number,

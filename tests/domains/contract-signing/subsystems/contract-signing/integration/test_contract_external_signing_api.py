@@ -18,7 +18,6 @@ from api.dependencies.contract_external_signing import _preview_token_secret
 from api.dependencies.contract_external_signing import ContractExternalSigningApplication
 from api.dependencies import contract_external_signing as dependencies
 from api.dependencies.contract_signing import get_client_contract_signing_application
-from api.exception_handlers.typed_errors import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.routes import contract_external_signing as route
 from domains.contract_signing.external_signing import (
     ExternalSigningSessionFacts,
@@ -431,24 +430,17 @@ def test_full_contract_preview_has_exact_targets_and_typed_values_without_locato
     pytest.param("POST", "/staff-segments/71/unsigned-pdf", id="staff-prepare"),
     pytest.param("GET", "/unsigned-pdf", id="download"),
 ])
-def test_retired_unsigned_pdf_returns_typed_410_without_signing_composition(method, suffix):
-    application = FakeApplication()
-    application.prepare_client_unsigned = lambda *args: {
-        "document_version_id": 92, "filename": "client.pdf",
-        "mime_type": "application/pdf", "size_bytes": 100, "replayed": False,
-    }
-    client = _client(application)
-    install_typed_error_handlers(client.app)
-    client.app.add_middleware(CorrelationBoundaryMiddleware)
-    composed = []
-    def compose_signing():
-        composed.append("signing")
-        return application
-    def compose_client_documents():
-        composed.append("client_documents")
-        return object()
-    client.app.dependency_overrides[route._application] = compose_signing
-    client.app.dependency_overrides[get_client_contract_signing_application] = compose_client_documents
+def test_removed_unsigned_pdf_returns_404_without_signing_composition(method, suffix, monkeypatch):
+    from api.main import app
+
+    def unexpected_composition():
+        pytest.fail("A removed route must not compose a signing application")
+
+    monkeypatch.setitem(app.dependency_overrides, route._application, unexpected_composition)
+    monkeypatch.setitem(app.dependency_overrides, get_client_contract_signing_application, unexpected_composition)
+    monkeypatch.setitem(app.dependency_overrides, require_persisted_admin, lambda: object())
+    # No lifespan or live storage; use the actual application's router and middleware.
+    client = TestClient(app)
     path = f"/api/v1/orders/{CASE_NO}/contract-external-signing{suffix}"
     headers = {
         "Idempotency-Key": KEY,
@@ -456,26 +448,16 @@ def test_retired_unsigned_pdf_returns_typed_410_without_signing_composition(meth
         "X-Correlation-ID": "unsigned-retired:1",
     }
     response = client.request(method, path, headers=headers)
-    assert response.status_code == 410
+    assert response.status_code == 404
     assert response.headers["content-type"].startswith("application/json")
-    assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-correlation-id"] == "unsigned-retired:1"
     assert "content-disposition" not in response.headers
-    assert response.json()["detail"]["error"] == {
-        "category": "not_found",
-        "code": "resource_retired",
-        "message": "未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。",
-        "correlation_id": "unsigned-retired:1",
-        "field_errors": [], "domain_blockers": [], "retryable": False,
-        "current_version": None,
-    }
-    assert client.request(method, path).status_code == 410
-    def require_login():
-        raise route.HTTPException(status_code=401, detail="login required")
-    client.app.dependency_overrides[require_persisted_admin] = require_login
-    assert client.request(method, path, headers=headers).status_code == 401
-    assert composed == []
 
+    def unexpected_authentication():
+        pytest.fail("A removed route must not resolve an admin session")
+
+    monkeypatch.setitem(app.dependency_overrides, require_persisted_admin, unexpected_authentication)
+    assert client.request(method, path).status_code == 404
 
 def test_full_contract_preview_preserves_not_found_target_and_blocker_mapping() -> None:
     application = FakeApplication()

@@ -24,13 +24,10 @@ vi.mock('../../../../../../../api/orders/contract_external_signing_client', asyn
       updateSigningDate: vi.fn(),
       uploadSignedArchiveVersion: vi.fn(),
       downloadSignedArchivePdf: vi.fn(),
-      prepareStaffUnsignedPdf: vi.fn(),
-      prepareClientUnsignedPdf: vi.fn(),
       recordHandoff: vi.fn(),
       queryLegacyRecovery: vi.fn(),
       previewLegacyRecovery: vi.fn(),
       applyLegacyRecovery: vi.fn(),
-      downloadUnsignedPdf: vi.fn(),
       recordStaffCompletionReport: vi.fn(),
       recordClientCompletionReport: vi.fn(),
       stageFinalDocument: vi.fn(),
@@ -258,8 +255,6 @@ describe('ContractExternalSigningActions', () => {
     fireEvent.click(await screen.findByRole('button', { name: new RegExp(`瀏覽器列印 · ${title}`) }));
     await waitFor(() => expect(openContractPrintView).toHaveBeenCalledWith('CASE-001', scope, scope === 'client' ? null : 41, expect.any(AbortSignal)));
     expect(await screen.findByText(/已開啟完整契約列印視窗/)).toBeInTheDocument();
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
     expect(contractExternalSigningClient.recordHandoff).not.toHaveBeenCalled();
   });
 
@@ -272,9 +267,6 @@ describe('ContractExternalSigningActions', () => {
     expect(within(dialog).queryByRole('button', { name: /下載 PDF/ })).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: '瀏覽器列印' }));
     await waitFor(() => expect(openContractPrintView).toHaveBeenCalledWith('CASE-001', scope, scope === 'client' ? null : 41, expect.any(AbortSignal)));
-    expect(contractExternalSigningClient.downloadUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
   });
 
   it('blocks handoff on an occupancy conflict before submission', async () => {
@@ -392,18 +384,6 @@ describe('ContractExternalSigningActions', () => {
       resulting_status_version: 1,
       replayed: false,
     });
-    vi.mocked(contractExternalSigningClient.downloadUnsignedPdf).mockResolvedValue({
-      blob: new Blob(['%PDF-1.7\n%%EOF'], { type: 'application/pdf' }),
-      filename: 'target-unsigned.pdf',
-      mimeType: 'application/pdf',
-    });
-    vi.mocked(contractExternalSigningClient.prepareStaffUnsignedPdf).mockResolvedValue({
-      document_version_id: 31,
-      filename: 'CASE-001-unsigned.pdf',
-      mime_type: 'application/pdf',
-      size_bytes: 20,
-      replayed: false,
-    });
     vi.mocked(contractExternalSigningClient.stageFinalDocument).mockImplementation(async (_caseNo, _file, _identity, target) => ({ ...staged, ...target, staging_id: target.scope === 'client' ? staged.staging_id : 'cfs_abcdefabcdefabcdefabcdefabcdefab' }));
     vi.mocked(contractExternalSigningClient.previewFinalDocument).mockResolvedValue(preview);
     vi.mocked(contractExternalSigningClient.applyFinalDocument).mockImplementation(async (_caseNo, _input, identity) => ({
@@ -443,9 +423,6 @@ describe('ContractExternalSigningActions', () => {
     }
     expect(openContractPrintView).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole('button', { name: /下載 PDF/ })).not.toBeInTheDocument();
-    expect(contractExternalSigningClient.downloadUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
   });
 
 
@@ -455,7 +432,6 @@ describe('ContractExternalSigningActions', () => {
     render(<ContractExternalSigningActions caseNo="CASE-001" />);
     fireEvent.click(await screen.findByRole('button', { name: /瀏覽器列印 · 月嫂委任契約/ }));
     await waitFor(() => expect(openContractPrintView).toHaveBeenCalledWith('CASE-001', 'staff', 41, expect.any(AbortSignal)));
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
   });
 
 
@@ -467,7 +443,6 @@ describe('ContractExternalSigningActions', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeEnabled();
     expect(screen.queryByRole('button', { name: /下載 PDF/ })).not.toBeInTheDocument();
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
   });
 
 
@@ -487,8 +462,6 @@ describe('ContractExternalSigningActions', () => {
     expect(screen.queryByRole('button', { name: /重新產生|下載 PDF/ })).not.toBeInTheDocument();
     fireEvent.click(print);
     await waitFor(() => expect(openContractPrintView).toHaveBeenCalledWith('CASE-001', 'client', null, expect.any(AbortSignal)));
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.downloadUnsignedPdf).not.toHaveBeenCalled();
   });
 
   it('allows repeated browser printing for a client contract already reported signed', async () => {
@@ -499,8 +472,6 @@ describe('ContractExternalSigningActions', () => {
       fireEvent.click(button);
       await waitFor(() => expect(openContractPrintView).toHaveBeenCalledTimes(count));
     }
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.downloadUnsignedPdf).not.toHaveBeenCalled();
   });
 
   it('records another handoff for a completed contract without changing its version', async () => {
@@ -539,7 +510,6 @@ describe('ContractExternalSigningActions', () => {
     expect(screen.queryByRole('button', { name: '瀏覽器列印 · 月嫂委任契約 · 未設定 月嫂41' })).not.toBeInTheDocument();
     expect(await screen.findByLabelText(/月嫂42 委任契約 PDF/)).toBeEnabled();
     expect(screen.queryByLabelText(/月嫂41 委任契約 PDF/)).not.toBeInTheDocument();
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
   });
 
   it('explains the missing current plan without requiring customer acceptance', async () => {
@@ -626,8 +596,6 @@ describe('ContractExternalSigningActions', () => {
     expect(contractExternalSigningClient.archiveSignedFiles).toHaveBeenCalledWith('CASE-001', expect.any(File),
       [{ segmentId: 41, file: expect.any(File) }], expect.any(Object));
     expect(contractExternalSigningClient.recordHandoff).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareClientUnsignedPdf).not.toHaveBeenCalled();
-    expect(contractExternalSigningClient.prepareStaffUnsignedPdf).not.toHaveBeenCalled();
     expect(contractExternalSigningClient.previewFinalDocument).not.toHaveBeenCalled();
   });
 

@@ -311,75 +311,47 @@ describe('contractExternalSigningClient', () => {
     await expect(contractExternalSigningClient.stageFinalDocument('CASE-001', file, identity, signedTarget, { session_id: finalInput.session_id, expected_status_version: 3 })).rejects.toThrow();
   });
 
-  it('forwards typed retirement from all three legacy unsigned-PDF helpers', async () => {
-    const identity = createExternalSigningCommandIdentity('unsigned-retired');
-    const message = '未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。';
-    const fetchStub = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
-      const correlationId = new Headers(init.headers).get('X-Correlation-ID');
-      return Promise.resolve(Response.json({ detail: { error: {
-        category: 'not_found', code: 'resource_retired', message, correlation_id: correlationId,
-        retryable: false, field_errors: [], domain_blockers: [], current_version: null,
-      } } }, { status: 410 }));
-    });
-    vi.stubGlobal('fetch', fetchStub);
-    const assertRetired = { status: 410, code: 'resource_retired', message, retryable: false };
-    await expect(contractExternalSigningClient.prepareClientUnsignedPdf('CASE-001', identity)).rejects.toMatchObject(assertRetired);
-    await expect(contractExternalSigningClient.prepareStaffUnsignedPdf('CASE-001', 41, identity)).rejects.toMatchObject(assertRetired);
-    await expect(contractExternalSigningClient.downloadUnsignedPdf('CASE-001', 31)).rejects.toMatchObject(assertRetired);
-    expect(fetchStub.mock.calls.map(([url, init]) => [url, init.method])).toEqual([
-      ['/api/v1/orders/CASE-001/contract-external-signing/client/unsigned-pdf', 'POST'],
-      ['/api/v1/orders/CASE-001/contract-external-signing/staff-segments/41/unsigned-pdf', 'POST'],
-      ['/api/v1/orders/CASE-001/contract-external-signing/unsigned-pdf', 'GET'],
-    ]);
+  it('no longer exposes the three retired unsigned PDF transports', () => {
+    expect(contractExternalSigningClient).not.toHaveProperty('prepareClientUnsignedPdf');
+    expect(contractExternalSigningClient).not.toHaveProperty('prepareStaffUnsignedPdf');
+    expect(contractExternalSigningClient).not.toHaveProperty('downloadUnsignedPdf');
   });
 
-  it('downloads only a current no-store PDF attachment with PDF magic and EOF', async () => {
+  it('downloads a signed archive PDF attachment with no-store', async () => {
+    const fileId = 'cf_0123456789abcdef0123456789abcdef';
     const pdf = new Blob(['%PDF-1.7\ncontract\n%%EOF'], { type: 'application/pdf' });
-    const fetchStub = vi.fn().mockImplementation((_: string, init: RequestInit) => {
-      const requestHeaders = new Headers(init.headers);
-      return Promise.resolve(new Response(pdf, {
-        status: 200,
-        headers: {
-          'content-type': 'application/pdf',
-          'content-disposition': 'attachment; filename="CASE-001-unsigned.pdf"',
-          'cache-control': 'no-store',
-          'x-contract-document-version': '31',
-          'x-correlation-id': requestHeaders.get('X-Correlation-ID') ?? '',
-        },
-      }));
-    });
+    const fetchStub = vi.fn().mockResolvedValue(new Response(pdf, {
+      headers: {
+        'content-type': 'application/pdf',
+        'content-disposition': 'attachment; filename="CASE-001-signed.pdf"',
+        'cache-control': 'no-store',
+      },
+    }));
     vi.stubGlobal('fetch', fetchStub);
 
-    await expect(contractExternalSigningClient.downloadUnsignedPdf('CASE-001', 31)).resolves.toMatchObject({
-      filename: 'CASE-001-unsigned.pdf',
+    await expect(contractExternalSigningClient.downloadSignedArchivePdf('CASE-001', fileId)).resolves.toMatchObject({
+      filename: 'CASE-001-signed.pdf',
       mimeType: 'application/pdf',
     });
     expect(fetchStub).toHaveBeenCalledWith(
-      '/api/v1/orders/CASE-001/contract-external-signing/unsigned-pdf',
-      expect.objectContaining({
-        method: 'GET',
-        headers: expect.objectContaining({
-          Authorization: 'Bearer session-token',
-          'X-Expected-Document-Version': '31',
-          'X-Correlation-ID': expect.stringMatching(/^contract-external-download-[0-9a-f]{32}$/),
-        }),
-      }),
+      `/api/v1/orders/CASE-001/contract-external-signing/signed-archive/download/${fileId}`,
+      expect.objectContaining({ headers: { Authorization: 'Bearer session-token' } }),
     );
   });
 
-  it('rejects a PDF response with a missing or mismatched correlation identity', async () => {
-    const pdf = new Blob(['%PDF-1.7\ncontract\n%%EOF'], { type: 'application/pdf' });
-    for (const responseCorrelation of [null, 'contract-external-download-wrong']) {
-      const headers = new Headers({
+  it('rejects a signed PDF response that is cacheable or is not a valid PDF', async () => {
+    const fileId = 'cf_0123456789abcdef0123456789abcdef';
+    for (const [cacheControl, content, code] of [
+      ['public', '%PDF-1.7\ncontract\n%%EOF', 'SIGNED_PDF_MEDIA_INVALID'],
+      ['no-store', 'not a valid PDF', 'UNSIGNED_PDF_CONTENT_INVALID'],
+    ]) {
+      const headers = {
         'content-type': 'application/pdf',
-        'content-disposition': 'attachment; filename="CASE-001-unsigned.pdf"',
-        'cache-control': 'no-store',
-        'x-contract-document-version': '31',
-      });
-      if (responseCorrelation) headers.set('x-correlation-id', responseCorrelation);
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(pdf, { status: 200, headers })));
-
-      await expect(contractExternalSigningClient.downloadUnsignedPdf('CASE-001', 31)).rejects.toThrow();
+        'content-disposition': 'attachment; filename="CASE-001-signed.pdf"',
+        'cache-control': cacheControl,
+      };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(content, { headers })));
+      await expect(contractExternalSigningClient.downloadSignedArchivePdf('CASE-001', fileId)).rejects.toMatchObject({ code });
     }
   });
 

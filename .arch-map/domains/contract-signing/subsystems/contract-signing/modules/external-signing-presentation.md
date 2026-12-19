@@ -8,7 +8,7 @@
 簽約文件缺少 Client Finance／Payroll 初始資料時，只顯示實際缺漏原因及帶同案識別的客戶名冊連結；由既有名冊頁補齊，不在簽約頁嵌入帳務與排班操作面板，也不由契約 Query 自動建立其他 owner roots。
 呈現外部平台交接、最終 PDF 納管，以及客戶／服務人員 exact-target 完整契約自動套值。管理端不顯示或背景查詢歷史簽回人工修復；歷史 API／receipt 保留。Preview 只回傳 typed values；React 不擁有簽約、文件或帳務根事實。
 
-外部簽約案件 Query 在簽約 facts 尚未備齊時回傳零寫入 `preparing` 文件投影；預覽與未簽 PDF 準備不依賴已接受方案、簽約 session 或正式排班。交接／最終簽回命令沿用原 Domain 條件。
+外部簽約案件 Query 在簽約 facts 尚未備齊時回傳零寫入 `preparing` 文件投影；預覽與瀏覽器列印不依賴已接受方案、簽約 session 或正式排班。交接／最終簽回命令沿用原 Domain 條件。
 完整契約投影另提供候選資訊限定的 current-order-payment 查詢：未執行指派時使用 Orders current confirmed／預計日期投影 Finance，不要求舊方案仍有效或借用舊 commitment 服務量；一般完整契約查詢保留原方案／commitment 驗證。
 
 外部平台交接不以 LINE 綁定或完整 current 未簽 PDF 備妥為門禁，只保存交接，不建立提醒。已有 current session（含已完成）可再次記錄，只 append receipt，不改簽署狀態或 status version；初次交接在 current session facts 可用時啟用；只有 PDF 尚未生成時，通過既有已接受方案、檔期及日期檢查後保存真實方案的案件層級 receipt（null session、版本 0），不虛構文件或簽約 facts。preparing Query 提前投影相同 blockers 與 `handoff_logged`。簽署提醒由人員在 LINE 官方帳號聊天後台手動選用範本。工會系統移除提醒寫入與案件畫面狀態，歷史提醒回執仍可唯讀查閱，舊提醒與舊契約下載通知由 LINE worker 在呼叫 provider 前取消，投遞歷史保留。
@@ -16,7 +16,7 @@
 
 管理端提供瀏覽器列印、選用送交紀錄與獨立已簽 PDF 歸檔。歸檔查詢只依現行案件與可列出的月嫂分段取得欄位及已歸檔檔名。已確認的 PDF 由 Controlled Files 保存，與 Orders 完約事實及歸檔回執同交易提交；無未簽版本、送交、session、排班或帳務前置。舊 final-document API 保留歷史相容。
 
-未簽契約由瀏覽器列印或另存 PDF。工作台不提供重產或直接下載按鈕，完約區塊顯示已簽檔名。已授權歷史讀取及版本保存契約沿用原入口。最後簽約遭拒顯示具體原因，已選文件保留。
+未簽契約由瀏覽器列印或另存 PDF。工作台不提供重產或直接下載按鈕，舊未簽 PDF 產生與下載 API 不再掛載。完約區塊顯示已簽檔名。已授權歷史讀取及版本保存契約沿用原入口。最後簽約遭拒顯示具體原因，已選文件保留。
 舊交接文件集合 hash 可由同案／方案的保存客戶版本證明，並維持 current staff set 相同；回讀新版客戶 PDF 不改舊 session hash，月嫂文件變更仍拒絕。
 
 本機測試可透過後端 `testing_skip_allowed` 能力與 `final-document/testing-skip` 產生各 current target 的 TEST ONLY 占位文件，經原 Preview 與明確測試確認完成後續流程；production／未知環境、遠端 DB 及 deployment profile 拒絕此能力。Apply 區分真實簽署確認與測試確認，fresh-lock 後拒絕文件模式不符，原 receipt 重播綁定確認模式。測試 reason／檔名與完成回讀保留「未驗證真實簽署」識別，不呼叫外部簽署／LINE provider。
@@ -28,7 +28,7 @@
 - primary: `ui_react/src/components/ContractExternalSigningActions.tsx`
 - client: `ui_react/src/api/orders/contract_external_signing_client.ts`
 - signed archive recovery: `ui_react/src/adapters/orders/signed_archive_recovery.ts`
-- recovery state: `ui_react/src/adapters/orders/order_mutation_flow_store.ts` (per-case handoff and unsigned-PDF preparation identities survive unknown outcomes/remount; receipts preserve the original result)
+- recovery state: `ui_react/src/adapters/orders/order_mutation_flow_store.ts` (per-case handoff identities survive unknown outcomes/remount; receipts preserve the original result)
 - `ui_react/src/api/orders/contract_full_preview_client.ts`
 - `ui_react/src/components/OrderContractPreview.tsx`
 - page: `ui_react/src/pages/OrderWorkbenchV2Page.tsx`
