@@ -127,7 +127,6 @@ RETIRED_410_HANDLERS = {
     "send_info_2",
     "reply_matching_inquiry",
     "send_resume_to_client",
-    "send_resume_for_case",
 }
 EXPECTED_CAPABILITIES = {
     "require_line_matching_reader": "line.matching.read",

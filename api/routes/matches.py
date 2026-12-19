@@ -775,23 +775,6 @@ def send_resume_to_client(
     _raise_legacy_matching_gone(match_id)
 
 
-@router.post("/orders/{case_no}/send-resume", response_model=BaseResponse[None])
-def send_resume_for_case(
-    case_no: str = Path(..., description="案件編號"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; anomaly recovery must navigate to the matching plan."""
-    del principal
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "legacy_case_resume_writer_retired",
-            "case_no": case_no,
-            "replacement": "Matching Plan resumes endpoint",
-        },
-    )
-
-
 def _contact_state_data(state) -> dict[str, Any]:
     return {
         "plan": {

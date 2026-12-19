@@ -103,8 +103,7 @@
         "send_info_1",
         "send_info_2",
         "reply_matching_inquiry",
-        "send_resume_to_client",
-        "send_resume_for_case"
+        "send_resume_to_client"
       ]
     }
   ],
