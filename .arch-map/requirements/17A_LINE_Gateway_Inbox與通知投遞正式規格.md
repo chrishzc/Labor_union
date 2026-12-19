@@ -29,7 +29,7 @@
   - `GET /api/v1/line/configurations/{kind}/safe`（僅回傳 `kind`、`revision` 與 `state=empty | configured`，禁洩漏定義、URI 或任何 secret）。
   - Delivery public masked query（限 allowlist 篩選與真實總數分頁，禁止以 `user_id`／payload／raw error 過濾或回傳）。既有付款首次提醒 `client_payment_initial_reminder` 與自動追蹤 `client_payment_automatic_followup` 均投影為既有公開來源類別 `finance`，款項類別篩選與每頁回應使用相同來源資格。未知來源維持 typed `line_delivery_query_invalid_result`、`retryable=false`，不以略過該列或猜測類別交付不完整清單。
   - `GET /api/v1/line/identity/reviews/numbered`（真實 DB `COUNT + LIMIT/OFFSET` 分頁；待審隊列無自動逾期或時間升級，僅限具認證人員依 [身分管理規格](23_LINE身分管理與解除正式規格.md) 手動審核；legacy internal-key-only 不構成現行審查授權）。
-  - 身分審核的舊直接決策入口已自路由移除：桌面 `POST /api/v1/line/identity/reviews/{request_id}/{decision}` 與行動端 `POST /api/v1/line/mobile-admin/identity-reviews/{request_id}/decision`。兩端各自保留原認證與權限要求的 `/preview`、`/apply`，不得跳過預覽。
+  - 桌面與行動端的身分審核一律走原認證與權限要求的 `/preview`、`/apply`，不得跳過預覽。
 
 ### 2.1 公開工作清單分頁驗收
 

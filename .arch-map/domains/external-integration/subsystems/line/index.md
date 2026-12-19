@@ -10,10 +10,10 @@
 - `delivery-retention` — 六個月內容與嘗試明細整理、精簡防重送憑證；path: `modules/delivery-retention.md`
 - `table-image-delivery` — 初步候選與正式推薦的唯讀快照圖片、opaque URL 及私人媒體轉送；path: `modules/table-image-delivery.md`
 - `liff-configuration` — database-owned LIFF page/theme read/write/history/rollback; path: `modules/liff-configuration.md`
-- `payment-overdue-reminders` — 各期獨立的繳款逾期待辦、人工提醒及寄送前複核；path: `modules/payment-overdue-reminders.md`
+- `payment-overdue-reminders` — 各期自動逾期提醒、寄送前複核、入帳待辦及人工標記已通知；path: `modules/payment-overdue-reminders.md`
 - `deposit-notifications` — 訂金繳費提醒、正式核銷成功通知及本人繳費 LIFF；path: `modules/deposit-notifications.md`
 - `runtime-alert-target` — 告警對象既有 Query／Preview／Apply、固定分類與管理介面；path: `modules/runtime-alert-target.md`
-- `customer-service-reminders` — 歷史客服工單授權唯讀、版本化切換結案；path: `modules/customer-service-reminders.md`
+- `customer-service-reminders` — 舊工單查詢退役，保留版本化切換結案與解除暫停；path: `modules/customer-service-reminders.md`
 - `worker-runtime-monitoring` — canonical worker cycle orchestration、success／failure heartbeat 與 runtime health classification；path: `modules/worker-runtime-monitoring.md`
 - `delivery-provider-transport` — committed delivery task 共用的 provider outcome contract 與 LINE Messaging API transport adapter；path: `modules/delivery-provider-transport.md`
 - `delivery-task-presentation` — LINE delivery task查詢工作台的business-facing presentation；path: `modules/delivery-task-presentation.md`
@@ -34,7 +34,7 @@
 - `safe-review-link` — 短效一次性review-link transport、runtime owner 版本重驗、masked readback、receipt與committed local intent；不執行provider send；path: `modules/safe-review-link.md`
 - `staff-order-view` — 已驗證月嫂查看自己有效指派的訂單摘要與可選篩選；path: `modules/staff-order-view.md`
 - `staff-service-day-media` — [RETIRED] 月嫂在 LINE 案件群組相簿分享寶寶日誌與餐食照片。舊 LIFF 上傳頁面與照片 API 已移除，原照片 API 回應 HTTP 404。path: `modules/staff-service-day-media.md`
-- `service-day-reminder` — [RETIRED] 服務日誌缺漏提醒已隨日誌回歸群組相簿而退役，API 回傳 410 GONE；path: `modules/service-day-reminder.md`
+- `service-day-reminder` — [RETIRED] 服務日誌回歸群組相簿；保留舊缺漏提醒 410 相容及既有工作寄送前取消；path: `modules/service-day-reminder.md`
 - `staff-payout-view` — 已驗證月嫂依本人綁定與目標付款月份查詢逐案薪資明細；path: `modules/staff-payout-view.md`
 - `rich-menu-management` — Rich Menu typed draft editing, publication preparation and role-scoped management presentation; path: `modules/rich-menu-management.md`
 
@@ -68,7 +68,7 @@
 
 ### 加好友歡迎訊息退役（2026-11-11 人工核准）
 
-加入好友（`follow`）歡迎訊息已移除，改由 LINE Official Account Manager 官方後台設定。`webhook_identity_handlers.py::handle_follow` 僅透過 `platform_users.apply_friend_event` 維護好友狀態（含時間保序），不建立 `identity_flows`、不掛入 `follow_scheduler`，亦不入列歡迎推播或回覆；`/api/v1/line/onboarding` 端點已退役並回傳 `410 Gone`。聊天室主動輸入客戶綁定指令仍開啟 `CUSTOMER_BINDING` 流程並以 `line_webhook_reply` 回覆入口連結。付款、服務日與通知不受影響。
+加入好友（`follow`）歡迎訊息已移除，改由 LINE Official Account Manager 官方後台設定。`webhook_identity_handlers.py::handle_follow` 僅透過 `platform_users.apply_friend_event` 維護好友狀態（含時間保序），不建立 `identity_flows`、不掛入 `follow_scheduler`，亦不入列歡迎推播或回覆；舊歡迎詞管理端點不再掛載。聊天室主動輸入客戶綁定指令仍開啟 `CUSTOMER_BINDING` 流程並以 `line_webhook_reply` 回覆入口連結。付款、服務日與通知不受影響。
 
 ### 告警對象
 
