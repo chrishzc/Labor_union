@@ -900,12 +900,13 @@ def _assert_monthly_batch_matches_single_on_mysql(advance_case, policy_id):
             batch = get_monthly_accounting_query(build_accounting_workspace(connection))
             assert batch.monthly_cases_batch is not None
             assert batch.advance_route_batch is not None
-            assert batch.advance_route is not None
+            advance_route = batch.advance_route
+            assert advance_route is not None
             single = MonthlyAccountingQuery(
                 batch.source,
                 batch.case_query,
                 monthly_case_query=batch.monthly_case_query,
-                advance_route=batch.advance_route,
+                advance_route=advance_route,
             )
             today = date(2026, 12, 31)
             expected = single.query('2026-10', '2026-12', 'all', today=today)
@@ -913,7 +914,7 @@ def _assert_monthly_batch_matches_single_on_mysql(advance_case, policy_id):
             assert actual == expected
 
             expected_routes = {advance_case: True, ordinary_case: False}
-            assert {case: single.advance_route(case) for case in cases} == expected_routes
+            assert {case: advance_route(case) for case in cases} == expected_routes
             assert set(batch.monthly_cases_batch(cases)) == set(cases)
             assert batch.advance_route_batch(cases) == expected_routes
             november_staff_payables = {
@@ -922,13 +923,21 @@ def _assert_monthly_batch_matches_single_on_mysql(advance_case, policy_id):
                     for item in month.items
                     if item.case_no == case and item.direction == 'payable'
                     and item.staff_id is not None and item.remaining_ntd > 0
-                    and ':portion:' not in item.identity
                 ]
                 for case in cases
             }
-            assert all(november_staff_payables.values()), november_staff_payables
-            assert any(item.payout_account == 'sinopac'
-                       for item in november_staff_payables[advance_case])
+            # Advance is an unsplit root; the normal self-pay case has a
+            # formal client funding portion, not a second payable root.
+            advance, = november_staff_payables[advance_case]
+            ordinary, = november_staff_payables[ordinary_case]
+            assert ':portion:' not in advance.identity
+            assert ordinary.identity.endswith(':portion:client')
+            assert (advance.due_date, advance.remaining_ntd, advance.payout_account) == (
+                '2026-11-15', 14400, 'sinopac',
+            )
+            assert (ordinary.due_date, ordinary.remaining_ntd, ordinary.payout_account) == (
+                '2026-11-15', 15360, 'sinopac',
+            )
         finally:
             connection.rollback()
     assert {case: snapshot(case) for case in cases} == before
