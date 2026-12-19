@@ -44,7 +44,6 @@
   - `ui_react/src/api/line_notification_rules/line_notification_template_client.ts`
   - `api/routes/line_notification_rules.py`
   - `api/schemas/line_notification_rules.py`
-  - `api/routes/line_onboarding.py` — [RETIRED] 加入好友歡迎訊息 API，回傳 410 Gone。
   - `subsystems/line/message_configuration.py` — notification_description 消費同一版本化文字設定；genesis 沿用既有設定檔。
   - `subsystems/line/staff_leave_customer_coordination.py` — 新請假確認卡片只替換說明文字，不變更日期、對象或 postback。
 
