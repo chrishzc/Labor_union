@@ -355,3 +355,32 @@ def test_retired_customer_service_cannot_be_restored_or_bootstrapped(context):
     from subsystems.line.configuration_store import config_path
     with pytest.raises(ValueError, match='Unsupported'):
         config_path('customer_service')
+
+
+@pytest.mark.parametrize("split_line", [False, True], ids=["main", "line"])
+def test_retired_generic_rich_menu_publish_is_not_registered(split_line):
+    from fastapi.routing import iter_route_contexts
+
+    from api.main import app
+    from api.nas_apps import line_app
+
+    application = line_app() if split_line else app
+    legacy = "/api/config/line-menus/{menu_id}/publish"
+    registered = {
+        (method, route.path)
+        for route in iter_route_contexts(application.routes)
+        for method in route.methods or ()
+    }
+    result = TestClient(application).post(legacy.replace("{menu_id}", "synthetic"))
+    assert result.status_code == 404
+    assert ("POST", legacy) not in registered
+    assert legacy not in application.openapi()["paths"]
+    if not split_line:
+        for method, path in (
+            ("GET", "/api/config/customer-service"),
+            ("PUT", "/api/config/customer-service"),
+            ("POST", "/api/config/line-menus/{menu_id}/preview"),
+            ("POST", "/api/v1/line/rich-menus/{menu_id}/publish-preview"),
+            ("POST", "/api/v1/line/rich-menus/{menu_id}/publish"),
+        ):
+            assert (method, path) in registered

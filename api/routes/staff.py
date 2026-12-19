@@ -304,12 +304,3 @@ def get_staff_case_preference_summary(
         data=StaffCasePreferenceSummaryView.from_summary(summary),
         message="成功取得服務人員案件偏好摘要",
     )
-
-
-@router.get("", include_in_schema=False)
-def get_all_staff() -> None:
-    """Reject the retired unbounded staff directory endpoint."""
-    raise HTTPException(
-        status_code=410,
-        detail="全量服務人員名冊已退役，請使用 /summaries cursor 分頁查詢。",
-    )

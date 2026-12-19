@@ -6,7 +6,7 @@
 """
 
 from datetime import date, datetime
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
@@ -15,12 +15,6 @@ from api.schemas.candidate_contact_pool import CandidateInformationSectionView
 
 class _ClosedModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-class MatchReplyRequest(BaseModel):
-    accepted: Optional[bool] = Field(None, description="月嫂接案意願: True=願意(1), False=拒絕(0), None=待回覆(NULL)")
-
-class MatchAssignRequest(BaseModel):
-    staff_id: int = Field(..., description="擬定案指派之月嫂 staff_id")
 
 
 class MatchLineTestBindingRequest(BaseModel):

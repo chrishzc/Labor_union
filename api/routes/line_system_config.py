@@ -500,14 +500,6 @@ def preview_line_menu(menu_id: str):
     return {"status": "valid", "menu": get_line_menu(menu_id)}
 
 
-@router.post("/line-menus/{menu_id}/publish", status_code=202, dependencies=[Depends(require_line_manager)])
-def publish_line_menu(menu_id: str, request: Request):
-    raise HTTPException(
-        status_code=410,
-        detail="請改用 /api/v1/line/rich-menus/{menu_id}/publish-preview 與 publish；發布前必須預覽並確認",
-    )
-
-
 # ---------------------------------------------------------------------------
 # LIFF settings and dynamic fields
 # ---------------------------------------------------------------------------

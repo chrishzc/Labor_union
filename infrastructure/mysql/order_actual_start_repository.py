@@ -834,40 +834,53 @@ class MySqlOrderActualStartRepository:
             OrderLifecycleStatus.ESTABLISHED_UNSERVED.value,
         ):
             return
-        from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
+        from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+        from infrastructure.mysql.accounting_freeze import (
+            has_root_accounting_marker,
+            is_case_accounting_intervened,
+            is_staff_payroll_accounting_frozen,
+        )
         from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
         from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
         with self._connection.cursor() as cursor:
-            if is_case_accounting_intervened(cursor, request.case_no, lock=True):
-                from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
-
-                sync_unpaid_case_due_dates(cursor, request.case_no, actor=request.actor.actor_id)
+            if has_root_accounting_marker(cursor, request.case_no, lock=True):
                 return
-            synchronize_client_charges(
-                cursor,
-                request.case_no,
-                actor=request.actor,
-                key=IdempotencyKey(f"actual-start-finance:{request.idempotency_key.value}"),
-                correlation_id=request.correlation_id,
-                source_family="actual_start",
-                source_id=str(event_id),
-            )
+            case_intervened = is_case_accounting_intervened(cursor, request.case_no, lock=True)
+            if not case_intervened:
+                synchronize_client_charges(
+                    cursor,
+                    request.case_no,
+                    actor=request.actor,
+                    key=IdempotencyKey(f"actual-start-finance:{request.idempotency_key.value}"),
+                    correlation_id=request.correlation_id,
+                    source_family="actual_start",
+                    source_id=str(event_id),
+                )
+            staff_frozen = is_staff_payroll_accounting_frozen(cursor, request.case_no, lock=True)
             cursor.execute(
-                "SELECT 1 FROM payroll_case_accounts WHERE case_no=%s FOR UPDATE",
+                "SELECT 1 FROM staff_obligations "
+                "WHERE case_no=%s AND status<>'cancelled' AND direction='payable_to_staff' "
+                "LIMIT 1 FOR UPDATE",
                 (request.case_no,),
             )
-            has_payroll_account = cursor.fetchone() is not None
-        if has_payroll_account:
+            has_active_staff_obligation = cursor.fetchone() is not None
+            should_sync_payroll = (not staff_frozen) and (
+                not case_intervened or not has_active_staff_obligation
+            )
+            if should_sync_payroll:
+                cursor.execute(
+                    "INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)",
+                    (request.case_no,),
+                )
+        if should_sync_payroll:
             PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(self._connection), None).synchronize_in_unit_of_work(
                 request.case_no,
                 actor=request.actor,
                 key=IdempotencyKey(f"actual-start-payroll:{request.idempotency_key.value}"),
                 correlation_id=request.correlation_id,
             )
-        from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
-
         with self._connection.cursor() as cursor:
             sync_unpaid_case_due_dates(cursor, request.case_no, actor=request.actor.actor_id)
 

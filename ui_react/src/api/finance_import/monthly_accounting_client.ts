@@ -1,3 +1,7 @@
+/*
+ * File: monthly_accounting_client.ts
+ * Description: 每月帳務與應收帳款前端 API 客戶端，含 60 秒跨月查詢逾時設定。
+ */
 import { z } from 'zod';
 import { exactNtd } from '../shared/exact_ntd';
 import { transport } from '../shared/transport';
@@ -52,9 +56,9 @@ export const monthlyAccountingClient = {
       '/api/v1/finance/accounting/refresh-open', undefined, { ...options(signal), timeoutMs: 60000 },
     )).data;
   },
-  async receivables(dueMonth:string|null,category:AccountingRange['category'],undatedOnly=false,signal?:AbortSignal){return decodePayload(envelope(receivables),await transport.get('/api/v1/finance-import/accounting/receivables',{...options(signal),params:{category,undated_only:String(undatedOnly),...(dueMonth?{due_month:dueMonth}:{})}})).data;},
+  async receivables(dueMonth:string|null,category:AccountingRange['category'],undatedOnly=false,signal?:AbortSignal){return decodePayload(envelope(receivables),await transport.get('/api/v1/finance-import/accounting/receivables',{...options(signal),params:{category,undated_only:String(undatedOnly),...(dueMonth?{due_month:dueMonth}:{})},timeoutMs:60000})).data;},
   async query(range: AccountingRange, signal?: AbortSignal) {
-    return decodePayload(envelope(MonthlyAccountingReportSchema), await transport.get('/api/v1/finance-import/accounting/monthly', { ...options(signal), params: range })).data;
+    return decodePayload(envelope(MonthlyAccountingReportSchema), await transport.get('/api/v1/finance-import/accounting/monthly', { ...options(signal), params: range, timeoutMs: 60000 })).data;
   },
   async download(range: AccountingRange, basis: 'due' | 'cash', signal?: AbortSignal) {
     return transport.get<Blob>('/api/v1/finance-import/accounting/monthly/export', { ...options(signal), params: { ...range, basis }, responseType: 'blob', timeoutMs: 60000 });

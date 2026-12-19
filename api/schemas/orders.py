@@ -16,12 +16,6 @@ from pydantic import (
 from datetime import date, datetime
 from decimal import Decimal
 
-class OrderFullUpdateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    client_name: Optional[str] = Field(None, description="客戶姓名")
-
-
 class ClientNamePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -50,13 +44,6 @@ class ClientNameReceiptView(BaseModel):
     case_no: str
     client_name: str
     changed: bool
-
-class OrderStatusUpdateRequest(BaseModel):
-    """Retired request kept only for the legacy HTTP 410 response."""
-
-    status: str = Field(..., description="訂單狀態，包含正常與歷史訂單生命週期分支")
-    cancel_reason: Optional[str] = Field(None, description="當狀態為訂單取消時的取消原因")
-
 
 class OrderLockCancellationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

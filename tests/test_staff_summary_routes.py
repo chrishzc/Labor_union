@@ -182,7 +182,10 @@ def test_authorized_query_returns_bounded_cursor_page():
     assert connection.closed is True
 
 
-def test_retired_unbounded_endpoint_remains_gone():
-    response = TestClient(_app(authenticated=False)).get("/api/v1/staff")
+def test_removed_unbounded_staff_endpoint_returns_404():
+    from api.main import app
 
-    assert response.status_code == 410
+    # Exercise all mounted routers without starting services or lifespan.
+    response = TestClient(app).get("/api/v1/staff")
+
+    assert response.status_code == 404

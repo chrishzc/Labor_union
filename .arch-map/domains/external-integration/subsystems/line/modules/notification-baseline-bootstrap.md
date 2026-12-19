@@ -4,13 +4,10 @@
 - subsystem: `external-integration/line`
 
 ## Responsibility
-Owns the Task96 M1–M4 notification baseline identities, development-only
-`lu_test_*` source-event fixture producer, and typed projection into the
-existing LINE notification repository. It does not own business decisions,
-assignments, profiles, payroll obligations, or provider calls.
+歷史紀錄：Task96 M1–M4 baseline 曾在 development-only `lu_test_*` 產生合成來源事件，並投影到既有 LINE 通知 repository。該產生器已退役，不是現行執行入口。現行通知目錄、規則與正式通知投影仍由下列 LINE owner 元件維護；本歷史紀錄不擁有業務決策、指派、個人資料、應付或 provider 呼叫。
 
 ## Implementation
-- `subsystems/line/notification_baseline.py`
+- 原 Task96 synthetic fixture producer 已移除；不恢復舊來源或發送。下列現行通知規則與版型仍由各自 owner 維護。
 - `subsystems/line/notification_policy.py` — 純規則評估與已退役管理員通知事件白名單；不執行 provider effect。
 - `domains/line/notification_rules.py`
 - `infrastructure/mysql/line_notification_repository.py`
@@ -24,9 +21,8 @@ assignments, profiles, payroll obligations, or provider calls.
 - existing LINE notification Query / Preview / Apply routes and typed views
 
 ## Verification
-- canonical test root: `tests/domains/external-integration/subsystems/line/modules/notification-baseline-bootstrap/`
-- acceptance: current catalog excludes retired/anomalous templates; historical fixture target/actor gate, source digest,
-  idempotent source identity, and no provider invocation
+- 歷史驗收證據（非現行測試入口）：原 Task96 合成來源涵蓋 target／actor 限制、來源摘要、冪等來源識別及不呼叫 provider。
+- 現行驗收：有效通知目錄仍排除已退役或異常範本；沿既有 LINE 通知目錄與投遞規則驗證，不重啟舊產生器。
 
 2026-10-22：零候選固定通知從有效 rules／templates 與 fixture 移除，new candidate validation 拒絕恢復；historical grammar readback 仍可解析舊定義，專用刪除 writer 可取消其 intent／task，歷史不重寫。
 

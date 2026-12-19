@@ -1151,22 +1151,6 @@ def _scheduling_review_preview_payload(preview) -> dict:
     }
 
 
-@router.post("/identity-reviews/{request_id}/decision", include_in_schema=False)
-def retired_mobile_identity_review_decision(
-    request_id: int,
-    payload: _ReviewDecisionPreviewRequest,
-):
-    del request_id, payload
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "line_review_preview_required",
-            "message": "此審核入口已退役，請先預覽再套用。",
-            "retryable": False,
-        },
-    )
-
-
 def _scheduling_mobile_actor(
     line_id_token: str,
 ) -> ActorContext:
