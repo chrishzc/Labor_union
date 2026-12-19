@@ -394,3 +394,246 @@ def test_monthly_accounting_filters_all_zero_funding_portion_while_keeping_settl
     assert payables[0].actual_ntd == 12000
     assert payables[0].remaining_ntd == 0
     assert payables[0].payout_account == "sinopac"
+
+
+def test_monthly_accounting_query_uses_single_request_batch_loaders_for_advance_and_forecasts() -> None:
+    """Ensure MonthlyAccountingQuery batches cases, advance routes, and payroll estimates once per request."""
+    advance_cases = ("115000100", "115000129", "115000163")
+    forecast_cases = ("115000201", "115000202")
+    split_case = "115000301"
+
+    def make_advance_case(case_no: str) -> CaseAccounting:
+        staff = StaffAccountingItem(
+            f"staff:{case_no}:1", "payable", "月嫂付款", "王月嫂", 36000, 0, True, "v1", "2027-01-15",
+        )
+        return CaseAccounting(
+            case_no, f"客戶-{case_no}", None, None, 36000, 0, 0, (), (staff,), (), (),
+            subsidy_ntd=12000, scheme="advance", full_subsidy=False, scheme_conflict=False,
+        )
+
+    split_staff = StaffAccountingItem(
+        f"staff:{split_case}:1", "payable", "月嫂付款", "林月嫂", 36000, 0, True, "v1", "2027-01-15",
+        funding_portions=(
+            StaffFundingPortion("client", 24000, date(2027, 1, 15), 0, 24000),
+            StaffFundingPortion("subsidy", 12000, date(2027, 2, 15), 0, 12000),
+        ),
+    )
+    split_accounting = CaseAccounting(
+        split_case, "客戶-split", None, None, 36000, 0, 0, (), (split_staff,), (), (),
+        subsidy_ntd=12000, scheme="split", full_subsidy=False, scheme_conflict=False,
+    )
+
+    def make_forecast_case(case_no: str) -> CaseAccounting:
+        return CaseAccounting(
+            case_no, f"客戶-{case_no}", None, None, None, None, 0, (), (), (), (),
+            subsidy_ntd=0, scheme="advance", full_subsidy=False, scheme_conflict=False,
+            staff_receivable_ntd=None,
+        )
+
+    all_cases = {
+        **{c: make_advance_case(c) for c in advance_cases},
+        split_case: split_accounting,
+        **{c: make_forecast_case(c) for c in forecast_cases},
+    }
+
+    batch_case_calls: list[tuple[str, ...]] = []
+    batch_advance_calls: list[tuple[str, ...]] = []
+    batch_payroll_calls: list[dict[str, date]] = []
+
+    def fail_single_case(_case_no: str):
+        raise AssertionError("single-case query must not be called when monthly_cases_batch is wired")
+
+    def fail_single_advance(_case_no: str):
+        raise AssertionError("single-case advance_route must not be called when advance_route_batch is wired")
+
+    class _Source:
+        def case_categories(self):
+            return {case_no: "subsidy" for case_no in all_cases}
+
+        def historical_markers(self):
+            return ()
+
+        def reporting_cases(self, _start, _end):
+            return (*advance_cases, split_case)
+
+        def prior_receivable_cases(self, _before):
+            return ()
+
+        def bank_facts(self, _start, _end):
+            return ()
+
+        def recognitions(self, _start, _end):
+            return ()
+
+        def in_service_forecast_ends(self, _start, _end):
+            return {c: date(2026, 12, 31) for c in forecast_cases}
+
+    def monthly_cases_batch(case_nos: tuple[str, ...]):
+        batch_case_calls.append(case_nos)
+        return {c: all_cases[c] for c in case_nos}
+
+    def advance_route_batch(case_nos: tuple[str, ...]):
+        batch_advance_calls.append(case_nos)
+        return {c: c in advance_cases for c in case_nos}
+
+    def payroll_estimates_batch(forecast_ends: dict[str, date]):
+        batch_payroll_calls.append(dict(forecast_ends))
+        return {c: 42000 for c in forecast_ends}
+
+    query = MonthlyAccountingQuery(
+        _Source(),
+        fail_single_case,
+        monthly_case_query=fail_single_case,
+        advance_route=fail_single_advance,
+        monthly_cases_batch=monthly_cases_batch,
+        advance_route_batch=advance_route_batch,
+        payroll_estimates_batch=payroll_estimates_batch,
+    )
+    report = query.query("2027-01", "2027-02", "all", today=date(2026, 12, 19))
+
+    assert len(batch_case_calls) == 1
+    assert set(batch_case_calls[0]) == set(all_cases.keys())
+    assert batch_advance_calls == [advance_cases]
+    assert batch_payroll_calls == [{c: date(2026, 12, 31) for c in forecast_cases}]
+
+    jan, feb = report.rows
+    jan_payables = {item.case_no: item.payout_account for item in jan.items if item.direction == "payable"}
+    assert jan_payables == {
+        "115000100": "sinopac",
+        "115000129": "sinopac",
+        "115000163": "sinopac",
+        split_case: "sinopac",
+    }
+    feb_payables = {item.case_no: item.payout_account for item in feb.items if item.direction == "payable"}
+    assert feb_payables == {split_case: "taishin"}
+    assert [item.case_no for item in jan.forecast_items] == list(forecast_cases)
+    assert all(item.expected_ntd == 42000 for item in jan.forecast_items)
+
+
+def test_query_verified_unsplit_advance_bank_batch_reuses_preloaded_cases_without_rebuilding_workspace(
+    monkeypatch,
+) -> None:
+    """Verify advance batch verification skips per-case AccountingWorkspace.query and preserves routing."""
+    from contextlib import nullcontext
+    from infrastructure.mysql.accounts_payable_export_sources import query_verified_unsplit_advance_bank_batch
+
+    executed_sql: list[str] = []
+
+    class _Cursor:
+        def execute(self, sql, params=()):
+            executed_sql.append(sql)
+            if "FROM orders o WHERE o.case_no IN" in sql:
+                self._rows = tuple(
+                    {"case_no": case_no, "status": "訂單完成", "has_customer_subsidy_payable": 1}
+                    for case_no in params
+                )
+            elif "FROM finance_import_rows b" in sql:
+                self._rows = ()
+            else:
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        def fetchall(self):
+            return self._rows
+
+    conn = SimpleNamespace(cursor=lambda: nullcontext(_Cursor()))
+    handoff_calls: list[tuple[str, bool]] = []
+
+    def fake_build_workspace(*_args, **_kwargs):
+        raise AssertionError("build_accounting_workspace must not be called when preloaded_cases are provided")
+
+    def fake_handoff(_conn, case_no, *, preloaded_case=None, preloaded_order_row=None, **_kwargs):
+        handoff_calls.append((case_no, preloaded_case is not None and preloaded_order_row is not None))
+        return SimpleNamespace(
+            scheme="advance",
+            confirmed=(case_no != "UNCONFIRMED-1"),
+            service_completed=True,
+            full_subsidy=False,
+            staff_subsidy_reason=None,
+            confirmation_required=False,
+            subsidy_ntd=12000,
+        )
+
+    monkeypatch.setattr("infrastructure.mysql.accounting_workspace_repository.build_accounting_workspace", fake_build_workspace)
+    monkeypatch.setattr("infrastructure.mysql.accounting_workspace_repository.query_subsidy_payable_handoff", fake_handoff)
+
+    case_nos = ("115000100", "115000129", "115000163", "UNCONFIRMED-1")
+    preloaded_cases = {
+        c: CaseAccounting(c, "測試客戶", None, None, 36000, 0, 0, (), (), (), (), subsidy_ntd=12000, scheme="advance")
+        for c in case_nos
+    }
+    preloaded_evidences = {c: ReconciledSubsidyEvidence() for c in case_nos}
+
+    result = query_verified_unsplit_advance_bank_batch(
+        conn, case_nos, preloaded_cases=preloaded_cases, preloaded_evidences=preloaded_evidences,
+    )
+
+    assert result == {
+        "115000100": True,
+        "115000129": True,
+        "115000163": True,
+        "UNCONFIRMED-1": False,
+    }
+    assert handoff_calls == [(c, True) for c in case_nos]
+    assert len(executed_sql) == 2
+
+
+def test_in_service_payroll_estimates_batch_reuses_preloaded_pricing_with_single_status_query(
+    monkeypatch,
+) -> None:
+    """Verify multi-case payroll estimates reuse preloaded pricing and issue only one batch SQL."""
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from domains.client_finance.obligation_planning import ClientChargeDay
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+
+    end = date(2026, 12, 31)
+    executed_sql: list[str] = []
+
+    class _Cursor:
+        def execute(self, sql, params=()):
+            executed_sql.append(sql)
+            assert "staff_obligations" in sql and "payroll_adjustment_events" in sql
+            self._rows = ({"case_no": "FC-BLOCKED"},)
+
+        def fetchall(self):
+            return self._rows
+
+    terms = CasePricingTerms(
+        "non-citizen", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 300), HourlyRates(0, 210),
+    )
+
+    def make_pricing_facts(case_no: str):
+        return SimpleNamespace(
+            order={
+                "case_no": case_no,
+                "status": "服務中",
+                "effective_end_date": end,
+                "service_days": 25,
+                "service_hours_per_day": Decimal("8.0"),
+                "floor_fee": Decimal("0.00"),
+            },
+            service=object(),
+            pricing=lambda: terms,
+        )
+
+    monkeypatch.setattr(
+        "infrastructure.mysql.order_terms_read_model.client_pricing_charge_days_from_batch",
+        lambda _order, _service, *, allow_planned: tuple(
+            ClientChargeDay(end - timedelta(days=day), False) for day in range(24, -1, -1)
+        ),
+    )
+
+    source = MySqlMonthlyAccountingSource(SimpleNamespace(cursor=lambda: nullcontext(_Cursor())))
+    estimates = source.in_service_payroll_estimates_batch(
+        {"FC-1": end, "FC-2": end, "FC-BLOCKED": end},
+        preloaded_pricing={
+            "FC-1": make_pricing_facts("FC-1"),
+            "FC-2": make_pricing_facts("FC-2"),
+            "FC-BLOCKED": make_pricing_facts("FC-BLOCKED"),
+        },
+    )
+
+    assert estimates == {"FC-1": 42000, "FC-2": 42000, "FC-BLOCKED": None}
+    assert len(executed_sql) == 1

@@ -252,6 +252,107 @@ class MySqlMonthlyAccountingSource:
         except (InvalidOperation, ValueError):
             return None
 
+    def in_service_payroll_estimates_batch(
+        self,
+        forecast_ends: dict[str, date],
+        *,
+        preloaded_pricing: dict[str, object] | None = None,
+    ) -> dict[str, int | None]:
+        """Batch-compute confirmed regular service estimates without per-case N+1 SQL."""
+        from decimal import Decimal, InvalidOperation
+
+        from domains.payroll.estimate import estimate_service_pay
+        from infrastructure.mysql.order_terms_read_model import client_pricing_charge_days_from_batch
+        from infrastructure.mysql.pricing_configuration_repository import (
+            load_case_list_pricing_facts,
+            payroll_tiers,
+        )
+        from shared_kernel.money import MoneyNTD
+
+        if not forecast_ends:
+            return {}
+        if preloaded_pricing is None and len(forecast_ends) == 1:
+            case_no, service_end = next(iter(forecast_ends.items()))
+            return {case_no: self.in_service_payroll_estimate(case_no, service_end)}
+
+        case_nos = tuple(forecast_ends.keys())
+        pricing_sources: dict[str, object] = {}
+        missing: list[str] = []
+        for case_no in case_nos:
+            if preloaded_pricing is not None and case_no in preloaded_pricing:
+                pricing_sources[case_no] = preloaded_pricing[case_no]
+            else:
+                missing.append(case_no)
+        if missing:
+            for offset in range(0, len(missing), 200):
+                chunk = tuple(missing[offset:offset + 200])
+                pricing_sources.update(load_case_list_pricing_facts(self.connection, chunk))
+
+        blocked_cases: set[str] = set()
+        with self.connection.cursor() as cursor:
+            for offset in range(0, len(case_nos), 200):
+                chunk = case_nos[offset:offset + 200]
+                marks = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    f"SELECT case_no FROM staff_obligations WHERE case_no IN ({marks}) AND status<>'cancelled' "
+                    f"UNION SELECT case_no FROM payroll_adjustment_events WHERE case_no IN ({marks})",
+                    chunk + chunk,
+                )
+                blocked_cases.update(str(row["case_no"]) for row in cursor.fetchall())
+
+        results: dict[str, int | None] = {}
+        for case_no, service_end in forecast_ends.items():
+            if case_no in blocked_cases:
+                results[case_no] = None
+                continue
+            source_facts = pricing_sources.get(case_no)
+            if source_facts is None or getattr(source_facts, "service", None) is None:
+                results[case_no] = None
+                continue
+            try:
+                order = source_facts.order
+                if (
+                    order["status"] not in ("訂單成立", "服務中")
+                    or order["effective_end_date"] != service_end
+                    or type(days := order["service_days"]) is not int or days <= 0
+                    or order["floor_fee"] is None or order["service_hours_per_day"] is None
+                ):
+                    results[case_no] = None
+                    continue
+                daily_hours = Decimal(str(order["service_hours_per_day"]))
+                floor = Decimal(str(order["floor_fee"]))
+                if (
+                    not daily_hours.is_finite() or not 0 < daily_hours <= 24
+                    or not floor.is_finite() or floor < 0 or floor != floor.to_integral_value()
+                ):
+                    results[case_no] = None
+                    continue
+                pricing = source_facts.pricing()
+                if pricing is None or (rate := payroll_tiers(pricing)).directly_subsidized:
+                    results[case_no] = None
+                    continue
+                schedule = client_pricing_charge_days_from_batch(order, source_facts.service, allow_planned=False)
+                if (
+                    len(schedule) != days
+                    or len({day.service_date for day in schedule}) != days
+                    or max(day.service_date for day in schedule) != service_end
+                    or any(
+                        day.hours(daily_hours) != daily_hours
+                        or day.is_double_pay
+                        or day.holiday_hours
+                        or day.holiday_hour_segments
+                        for day in schedule
+                    )
+                ):
+                    results[case_no] = None
+                    continue
+                results[case_no] = estimate_service_pay(
+                    rate, days, daily_hours, MoneyNTD(int(floor)), service_end
+                ).total.amount
+            except (InvalidOperation, ValueError, LookupError):
+                results[case_no] = None
+        return results
+
     def prior_receivable_cases(self, before: date) -> tuple[str, ...]:
         with self.connection.cursor() as cursor:
             cursor.execute(
@@ -284,6 +385,28 @@ class MySqlMonthlyAccountingSource:
                 "ORDER BY b.id,p.case_no", (case_no,))
             return self._facts(cursor.fetchall())
 
+    def case_bank_facts_batch(self, case_nos: tuple[str, ...]) -> dict[str, tuple[AccountingBankFact, ...]]:
+        unique_cases = tuple(dict.fromkeys(case_nos))
+        if not unique_cases:
+            return {}
+        grouped: dict[str, list[AccountingBankFact]] = {case_no: [] for case_no in unique_cases}
+        with self.connection.cursor() as cursor:
+            for offset in range(0, len(unique_cases), 200):
+                chunk = unique_cases[offset:offset + 200]
+                chunk_set = set(chunk)
+                marks = ",".join("%s" for _ in chunk)
+                cursor.execute(
+                    "SELECT " + _CASH_FACT_COLUMNS + " FROM finance_import_rows b JOIN (" + BANK_CASE_PROOFS_SQL + ") p ON p.row_id=b.id "
+                    "WHERE b.id IN (SELECT q.row_id FROM (" + BANK_CASE_PROOFS_SQL + f") q WHERE q.case_no IN ({marks})) "
+                    "ORDER BY b.id,p.case_no",
+                    chunk,
+                )
+                for fact in self._facts(cursor.fetchall()):
+                    for case_no in fact.cases:
+                        if case_no in chunk_set:
+                            grouped[case_no].append(fact)
+        return {case_no: tuple(facts) for case_no, facts in grouped.items()}
+
     @staticmethod
     def _facts(rows, *, allow_reversals=False):
         grouped = {}
@@ -294,3 +417,167 @@ class MySqlMonthlyAccountingSource:
         return tuple(AccountingBankFact(f"bank:{identity}", str(entry["row"]["transaction_date"]),
             "in" if entry["row"]["direction"] == "incoming" else "out", _integer_bank_amount(entry["row"]["credit"], entry["row"]["debit"]),
             tuple(sorted(entry["cases"])), *_cash_flow(entry["row"], allow_reversals=allow_reversals)) for identity, entry in grouped.items())
+
+
+def _unwrap_batch_value(value):
+    if isinstance(value, (LookupError, ValueError)):
+        raise value
+    return value
+
+
+def build_monthly_batch_loaders(connection, application, source: MySqlMonthlyAccountingSource):
+    """Build request-scoped batch loaders to eliminate per-case N+1 SQL in monthly accounting."""
+    from infrastructure.mysql.accounting_workspace_repository import query_reconciled_subsidy_evidence_batch
+    from infrastructure.mysql.accounts_payable_export_sources import query_verified_unsplit_advance_bank_batch
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms_batch
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount_batch
+    from infrastructure.mysql.pricing_configuration_repository import (
+        load_case_list_pricing_facts,
+        query_case_pricing_total_batch,
+    )
+    from infrastructure.mysql.staff_case_settlement_repository import query_staff_case_settlement_batch
+    from subsystems.finance_import.accounting_workspace import AccountingWorkspace
+
+    pricing_facts_cache: dict[str, object] = {}
+    loaded_cases_cache: dict[str, object] = {}
+    evidences_cache: dict[str, object] = {}
+
+    def monthly_cases_batch(case_nos: tuple[str, ...]) -> dict[str, object]:
+        unique_cases = tuple(dict.fromkeys(case_nos))
+        missing = tuple(case_no for case_no in unique_cases if case_no not in loaded_cases_cache)
+        if not missing:
+            return {case_no: loaded_cases_cache[case_no] for case_no in unique_cases}
+
+        clients_map: dict[str, str] = {}
+        markers_map: dict[str, object] = {}
+        plan_arrangements_map: dict[str, object] = {}
+        subsidies_map: dict[str, object] = {}
+        staff_settlements_map: dict[str, object] = {}
+        pricing_totals_map: dict[str, object] = {}
+        payment_terms_map: dict[str, object] = {}
+        evidences_map: dict[str, object] = {}
+
+        for offset in range(0, len(missing), 200):
+            chunk = missing[offset:offset + 200]
+            marks = ",".join("%s" for _ in chunk)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT o.case_no, c.name FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no IN ({marks})",
+                    chunk,
+                )
+                for row in cursor.fetchall():
+                    clients_map[str(row["case_no"])] = str(row["name"])
+            markers_map.update(application.state.case_list_markers_batch(chunk))
+            plan_arrangements_map.update(application.state.case_list_plan_arrangement_batch(chunk))
+            subsidies_map.update(query_case_subsidy_amount_batch(connection, chunk))
+            staff_settlements_map.update(query_staff_case_settlement_batch(connection, chunk))
+            chunk_pricing = load_case_list_pricing_facts(connection, chunk)
+            pricing_facts_cache.update(chunk_pricing)
+            pricing_totals_map.update(query_case_pricing_total_batch(connection, chunk, preloaded=chunk_pricing))
+            payment_terms_map.update(query_case_payment_terms_batch(connection, chunk, preloaded=chunk_pricing))
+            chunk_evidences = query_reconciled_subsidy_evidence_batch(connection, chunk)
+            evidences_map.update(chunk_evidences)
+            evidences_cache.update(chunk_evidences)
+
+        class _CachedWorkspaceState:
+            def __init__(self, base_state):
+                self._base = base_state
+                self.connection = base_state.connection
+
+            def case_client(self, case_no: str) -> str:
+                if case_no in clients_map:
+                    return clients_map[case_no]
+                raise LookupError("accounting_case_not_found")
+
+            def marker(self, case_no: str):
+                if case_no in markers_map:
+                    return _unwrap_batch_value(markers_map[case_no])
+                return None
+
+            def dismissed(self, _case_no: str, **_kwargs):
+                # Monthly accounting never reads warning dismissals.
+                return {}
+
+            def arrangement(self, case_no: str):
+                if case_no in plan_arrangements_map:
+                    return _unwrap_batch_value(plan_arrangements_map[case_no])[1]
+                return self._base.arrangement(case_no)
+
+            def subsidy_plan(self, case_no: str):
+                if case_no in plan_arrangements_map:
+                    return _unwrap_batch_value(plan_arrangements_map[case_no])[0]
+                return self._base.subsidy_plan(case_no)
+
+        cached_state = _CachedWorkspaceState(application.state)
+
+        def cached_payment_terms(case_no: str):
+            if case_no in payment_terms_map:
+                return _unwrap_batch_value(payment_terms_map[case_no])
+            return application.payment_terms(case_no)
+
+        def cached_subsidy_detail(case_no: str, **_kwargs):
+            if case_no in subsidies_map:
+                return _unwrap_batch_value(subsidies_map[case_no])
+            return application.subsidy_detail(case_no)
+
+        def cached_subsidy(case_no: str):
+            return cached_subsidy_detail(case_no).amount_ntd
+
+        def cached_case_total(case_no: str, **_kwargs):
+            if case_no in pricing_totals_map:
+                return _unwrap_batch_value(pricing_totals_map[case_no])[0]
+            return application.case_total(case_no)
+
+        def cached_evidence(case_no: str, **_kwargs):
+            if case_no in evidences_map:
+                return evidences_map[case_no]
+            return application.subsidy_evidence(case_no)
+
+        def cached_staff_settlement(case_no: str):
+            if case_no in staff_settlements_map:
+                return staff_settlements_map[case_no]
+            return application.staff_settlement(case_no)
+
+        batch_workspace = AccountingWorkspace(
+            cached_state,
+            application.client,
+            application.staff,
+            bank=application.bank,
+            subsidy=cached_subsidy if application.subsidy is not None else None,
+            payment_terms=cached_payment_terms if application.payment_terms is not None else None,
+            plan=cached_state.subsidy_plan if application.plan is not None else None,
+            cancellation=application.cancellation,
+            bank_memos=application.bank_memos,
+            subsidy_plan_preview=application.subsidy_plan_preview,
+            subsidy_plan_apply=application.subsidy_plan_apply,
+            case_total=cached_case_total if application.case_total is not None else None,
+            subsidy_evidence=cached_evidence if application.subsidy_evidence is not None else None,
+            subsidy_coverage_pending_reason=application.subsidy_coverage_pending_reason,
+            subsidy_detail=cached_subsidy_detail if application.subsidy_detail is not None else None,
+            order_status_allows_accounting_close=application.order_status_allows_accounting_close,
+            staff_settlement=cached_staff_settlement if application.staff_settlement is not None else None,
+            staff_availability=application.staff_availability,
+            proven_correction_refund=application.proven_correction_refund,
+        )
+
+        for case_no in missing:
+            loaded_cases_cache[case_no] = batch_workspace.query(
+                case_no, include_sources=False, include_collection_scheme=True,
+            )
+        return {case_no: loaded_cases_cache[case_no] for case_no in unique_cases}
+
+    def advance_route_batch(case_nos: tuple[str, ...]) -> dict[str, bool]:
+        return query_verified_unsplit_advance_bank_batch(
+            connection,
+            case_nos,
+            preloaded_cases=loaded_cases_cache,
+            preloaded_evidences=evidences_cache,
+        )
+
+    def payroll_estimates_batch(forecast_ends: dict[str, date]) -> dict[str, int | None]:
+        return source.in_service_payroll_estimates_batch(
+            forecast_ends,
+            preloaded_pricing=pricing_facts_cache,
+        )
+
+    return monthly_cases_batch, advance_route_batch, payroll_estimates_batch

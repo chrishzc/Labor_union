@@ -330,15 +330,31 @@ def get_finance_case_list_query():
 
 
 def get_monthly_accounting_query(application=Depends(get_accounting_workspace)):
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
     from infrastructure.mysql.accounts_payable_export_sources import query_verified_unsplit_advance_bank
-    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+    from infrastructure.mysql.monthly_accounting_repository import (
+        MySqlMonthlyAccountingSource,
+        build_monthly_batch_loaders,
+    )
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
     connection = application.state.connection
+    source = MySqlMonthlyAccountingSource(connection)
+    monthly_cases_batch = None
+    advance_route_batch = None
+    payroll_estimates_batch = None
+    if isinstance(application.state, MySqlAccountingWorkspaceState):
+        monthly_cases_batch, advance_route_batch, payroll_estimates_batch = build_monthly_batch_loaders(
+            connection, application, source,
+        )
     return MonthlyAccountingQuery(
-        MySqlMonthlyAccountingSource(connection),
+        source,
         partial(application.query, include_sources=False),
         monthly_case_query=partial(application.query, include_sources=False, include_collection_scheme=True),
         advance_route=partial(query_verified_unsplit_advance_bank, connection),
+        monthly_cases_batch=monthly_cases_batch,
+        advance_route_batch=advance_route_batch,
+        payroll_estimates_batch=payroll_estimates_batch,
     )
 
 

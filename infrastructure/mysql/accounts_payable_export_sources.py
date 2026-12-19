@@ -362,6 +362,96 @@ def query_verified_unsplit_advance_bank(connection, case_no: str) -> bool:
     return route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
 
 
+def query_verified_unsplit_advance_bank_batch(
+    connection,
+    case_nos: tuple[str, ...],
+    *,
+    preloaded_cases: Mapping[str, Any] | None = None,
+    preloaded_evidences: Mapping[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Batch-verify advance bank routes while reusing already-loaded case accounting facts."""
+    from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
+    from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+
+    unique_cases = tuple(dict.fromkeys(case_nos))
+    if not unique_cases:
+        return {}
+
+    order_rows: dict[str, Mapping[str, Any]] = {}
+    chunk_size = 200
+    with connection.cursor() as cursor:
+        for offset in range(0, len(unique_cases), chunk_size):
+            chunk = unique_cases[offset:offset + chunk_size]
+            marks = ",".join("%s" for _ in chunk)
+            cursor.execute(
+                "SELECT o.case_no,o.status,EXISTS(SELECT 1 FROM client_obligations b "
+                "WHERE b.case_no=o.case_no AND b.obligation_type='subsidy_return' "
+                "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd>0) "
+                f"AS has_customer_subsidy_payable FROM orders o WHERE o.case_no IN ({marks})",
+                chunk,
+            )
+            for row in cursor.fetchall():
+                order_rows[str(row["case_no"])] = row
+
+    bank_facts_by_case = (
+        MySqlMonthlyAccountingSource(connection).case_bank_facts_batch(unique_cases)
+        if preloaded_cases
+        else {}
+    )
+    results: dict[str, bool] = {}
+    for case_no in unique_cases:
+        order_row = order_rows.get(case_no)
+        if order_row is None:
+            results[case_no] = False
+            continue
+        preloaded_case = None
+        if preloaded_cases is not None and case_no in preloaded_cases:
+            base_case = preloaded_cases[case_no]
+            banks = bank_facts_by_case.get(case_no, ())
+            cash_flows = None
+            if all(
+                bank.cash_flow in {"C", "G", "PS", "PT", "RS", "RT"} and bank.cases == (case_no,)
+                for bank in banks
+            ):
+                cash_flows = {
+                    flow: sum(bank.amount_ntd for bank in banks if bank.cash_flow == flow)
+                    for flow in ("C", "G", "PS", "PT", "RS", "RT")
+                }
+            evidence = (
+                preloaded_evidences[case_no]
+                if preloaded_evidences is not None and case_no in preloaded_evidences
+                else base_case.reconciled_subsidy_evidence
+            )
+            preloaded_case = replace(
+                base_case,
+                bank_facts=banks,
+                cash_by_flow=cash_flows,
+                reconciled_subsidy_evidence=evidence,
+            )
+        try:
+            handoff = query_subsidy_payable_handoff(
+                connection,
+                case_no,
+                preloaded_case=preloaded_case,
+                preloaded_order_row=order_row,
+            )
+        except (LookupError, ValueError):
+            results[case_no] = False
+            continue
+        if (
+            handoff.scheme != "advance"
+            or not handoff.confirmed
+            or not handoff.service_completed
+            or handoff.full_subsidy
+            or handoff.staff_subsidy_reason is not None
+        ):
+            results[case_no] = False
+            continue
+        route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
+        results[case_no] = route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+    return results
+
+
 def _staff_fact(row) -> StaffPayableExportFact:
     status = _staff_status(row)
     composed_bank_code = _compose_staff_bank_code(row.get("bank_code"), row.get("branch_code"))
