@@ -880,6 +880,60 @@ def test_completed_service_establishes_payable_with_or_without_deposit(identity,
         )
 
 
+
+def _assert_monthly_batch_matches_single_on_mysql(advance_case, policy_id):
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    ordinary_case, _ = new_case(identity='非市民', days=6, pricing_policy_id=policy_id)
+    seed_service(ordinary_case, 6)
+    complete(ordinary_case)
+    cases = (advance_case, ordinary_case)
+    before = {case: snapshot(case) for case in cases}
+
+    with mysql_adapter.get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            cursor.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+        try:
+            batch = get_monthly_accounting_query(build_accounting_workspace(connection))
+            assert batch.monthly_cases_batch is not None
+            assert batch.advance_route_batch is not None
+            assert batch.advance_route is not None
+            single = MonthlyAccountingQuery(
+                batch.source,
+                batch.case_query,
+                monthly_case_query=batch.monthly_case_query,
+                advance_route=batch.advance_route,
+            )
+            today = date(2026, 12, 31)
+            expected = single.query('2026-10', '2026-12', 'all', today=today)
+            actual = batch.query('2026-10', '2026-12', 'all', today=today)
+            assert actual == expected
+
+            expected_routes = {advance_case: True, ordinary_case: False}
+            assert {case: single.advance_route(case) for case in cases} == expected_routes
+            assert set(batch.monthly_cases_batch(cases)) == set(cases)
+            assert batch.advance_route_batch(cases) == expected_routes
+            november_staff_payables = {
+                case: [
+                    item for month in actual.rows if month.month == '2026-11'
+                    for item in month.items
+                    if item.case_no == case and item.direction == 'payable'
+                    and item.staff_id is not None and item.remaining_ntd > 0
+                    and ':portion:' not in item.identity
+                ]
+                for case in cases
+            }
+            assert all(november_staff_payables.values()), november_staff_payables
+            assert any(item.payout_account == 'sinopac'
+                       for item in november_staff_payables[advance_case])
+        finally:
+            connection.rollback()
+    assert {case: snapshot(case) for case in cases} == before
+
+
 @pytest.mark.parametrize('receipt_first', [True, False], ids=['completion-last', 'receipt-last'])
 def test_terminal_sinopac_receipt_or_completion_materializes_confirmed_customer_subsidy(receipt_first):
     assert http is not None
@@ -910,6 +964,10 @@ def test_terminal_sinopac_receipt_or_completion_materializes_confirmed_customer_
     )))
     assert int(payment['amount_ntd']) == 12000 and payment['due_date'] == '2026-12-15'
     assert len([row for row in snapshot(case)['client'] if row['obligation_type'] == 'subsidy_return']) == 1
+
+    if receipt_first:
+        # Only one parametrization needs the second case and paired reads.
+        _assert_monthly_batch_matches_single_on_mysql(case, policy_id)
 
     from infrastructure.mysql.client_registry_query_repository import MySqlClientRegistryQueryRepository
     from subsystems.client_profile.registry_query import ClientRegistryQueryApplication
