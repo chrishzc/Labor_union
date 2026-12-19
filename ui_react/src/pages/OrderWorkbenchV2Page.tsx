@@ -399,7 +399,7 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
           <thead><tr>
             <th scope="col">案件編號</th>
             <th scope="col">客戶姓名</th>
-            <th scope="col">約定服務期間</th>
+            <th scope="col">服務期間</th>
             <th scope="col">指派月嫂</th>
             <th scope="col">目前待辦</th>
             <th scope="col">提醒</th>
@@ -408,6 +408,9 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
           <tbody>
           {displayedItems.map((item) => {
             const summary = summaryIndex.get(item.id) ?? null;
+            const actualServiceRange = summary && (summary.actualStartDate !== null || summary.actualEndDate !== null)
+              ? formatServiceRange(summary.actualStartDate, summary.actualEndDate)
+              : null;
             const stage = item.currentStage;
             const primaryNotice = item.blockers[0] ?? item.warnings[0] ?? null;
             const entryDisabled = previewOnly;
@@ -436,11 +439,13 @@ export const OrderWorkbenchV2Page: FC<{ homeNavigationRequest?: number }> = ({ h
                 <td>{summary ? summary.clientName.trim() || '客戶姓名未登錄' : <span title={summaryUnavailableMessage(summaryLoading, summaryQueryFailed)}>{summaryLoading ? '摘要載入中' : '案件摘要不可用'}</span>}</td>
                 <td className="order-v2-service-dates">
                   {summary ? <>
-                    <span>{summary.serviceRange}</span>
-                    <small>{summary.serviceDaysLabel}</small>
-                    {(summary.actualStartDate !== null || summary.actualEndDate !== null) && (
-                      <small>實際服務：<span>{formatServiceRange(summary.actualStartDate, summary.actualEndDate)}</span></small>
-                    )}
+                    {actualServiceRange !== null ? <>
+                      <span>實際服務：{actualServiceRange}</span>
+                      <small>約定服務：{summary.serviceRange} · {summary.serviceDaysLabel}</small>
+                    </> : <>
+                      <span>約定服務：{summary.serviceRange}</span>
+                      <small>{summary.serviceDaysLabel}</small>
+                    </>}
                   </> : '—'}
                 </td>
                 <td>{summary?.assignedDoulaDisplay ?? '—'}</td>

@@ -543,6 +543,31 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     expect(within(cardFor('CASE-DUE')).getByText(/2026-08-01.*2026-08-20/)).toBeVisible();
   });
 
+  it('服務期間優先顯示實際日期，未開工明示約定，實際訖日未填不混入約定訖日', async () => {
+    const cases = ['CASE-DATES-COMPLETE', 'CASE-DATES-PARTIAL', 'CASE-DATES-PLANNED'];
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage(cases.map((caseNo) =>
+      timeline(caseNo, 'formal_service', 'in_progress'),
+    ), { stageCounts: { formal_service: 3 } }));
+    clientMocks.loadSummaries.mockResolvedValue(summaryPage(cases.map((caseNo, index) => ({
+      ...orderSummary(caseNo, `客戶 ${index}`, '王月嫂', '2026-08-01', '2026-08-20'),
+      actual_start_date: index < 2 ? '2026-08-03' : null,
+      actual_end_date: index === 0 ? '2026-08-22' : null,
+    }))));
+    render(<OrderWorkbenchV2Page />);
+    await screen.findByText('客戶 2');
+    expect(screen.getByRole('columnheader', { name: '服務期間' })).toBeVisible();
+
+    const complete = within(cardFor(cases[0])).getAllByRole('cell')[2];
+    expect(complete.firstElementChild).toHaveTextContent('實際服務：2026-08-03 ~ 2026-08-22');
+    expect(complete.querySelector('small')).toHaveTextContent('約定服務：2026-08-01 ~ 2026-08-20');
+    const partial = within(cardFor(cases[1])).getAllByRole('cell')[2];
+    expect(partial.firstElementChild).toHaveTextContent('實際服務：2026-08-03 起（訖日待填寫）');
+    expect(partial.firstElementChild).not.toHaveTextContent('2026-08-20');
+    const planned = within(cardFor(cases[2])).getAllByRole('cell')[2];
+    expect(planned.firstElementChild).toHaveTextContent('約定服務：2026-08-01 ~ 2026-08-20');
+    expect(planned).not.toHaveTextContent('實際服務：');
+  });
+
   it('只查詢進行中案件，統計期間只查 Reporting、不改變待辦搜尋', async () => {
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => {
       return corePage([
