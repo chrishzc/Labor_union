@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal
 from datetime import date
 from pydantic import BaseModel, Field, field_validator, model_validator
 from api.dependencies.client_payments import (
