@@ -1,6 +1,6 @@
 # LINE FAQ 前後端與資料交接契約
 
-來源：[需求書 #29 §4.1](../../../../../requirements/29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面) · [前端設計與角色入口](faq-chat-layout.md) · [Knowledge 發布版本](../../../../knowledge-retrieval/subsystems/knowledge-retrieval/modules/reviewable-qa-catalog.md)。下列新操作是 #436 規劃契約，還不是上線 API。既有 Q&A 治理 API 路徑與權限不改。
+來源：[需求書 #29 §4.1](../../../../../requirements/29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面) · [前端設計與角色入口](faq-chat-layout.md) · [Knowledge 發布版本](../../../../knowledge-retrieval/subsystems/knowledge-retrieval/modules/reviewable-qa-catalog.md)。下列管理操作已在本版本路由掛載（`api/routes/line_faq_layout.py`、`api/main.py`）；本文件不代表正式環境部署與驗收。既有 Q&A 治理 API 路徑與權限不改。
 
 ## 查、寫、讀回
 
