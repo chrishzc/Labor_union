@@ -43,7 +43,7 @@
 
 ## Contracts
 - [LINE §6.2 繳款提醒與人工收據](../../../../../requirements/20_LINE客服與月嫂自助服務正式規格.md#62-繳款提醒與人工收據規範) — 繳款提醒排程（`LINE-PAY-05～07`）與自動補寄一次（`LINE-PAY-04`）使用 LINE 寄送工作；人工入帳通知的標記（`LINE-PAY-08`）不觸發推播。
-- [Global Entry Point Governance §3.2](../../../../../requirements/19_Global_Entry_Point_Governance.md#32-已停用移除之端點與替代邊界) — 舊桌面手動逾期提醒入口已自路由與 OpenAPI 移除。行動端手動催繳（`POST /api/v1/line/mobile-admin/payment-overdue-reminders`、`POST .../send`、`POST /api/v1/line/mobile-admin/deposit-payments/remind`）與手動取消結算通知（`GET /api/v1/line/payment-overdue-reminders/cancellation-notices/{case_no}`、`POST .../{case_no}/send`）仍回傳 `410 Gone`。
+- [Global Entry Point Governance §3.2](../../../../../requirements/19_Global_Entry_Point_Governance.md#32-已停用移除之端點與替代邊界) — 舊桌面手動逾期提醒 `POST /api/v1/line/payment-overdue-reminders/send` 及 `POST /api/v1/line/payment-overdue-reminders/cases/send` 已自路由與 OpenAPI 移除，回原生 `404 Not Found`，不建立寄送工作。行動端手動催繳（`POST /api/v1/line/mobile-admin/payment-overdue-reminders`、`POST .../send`、`POST /api/v1/line/mobile-admin/deposit-payments/remind`）與手動取消結算通知（`GET /api/v1/line/payment-overdue-reminders/cancellation-notices/{case_no}`、`POST .../{case_no}/send`）仍回傳 `410 Gone`。
 - `.arch-map/requirements/04_Client_Finance_Domain.md` — 款項期別、正式到期日及餘額。
 
 ## Verification

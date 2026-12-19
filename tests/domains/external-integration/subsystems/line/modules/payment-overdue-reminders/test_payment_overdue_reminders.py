@@ -276,3 +276,20 @@ def test_historical_without_formal_schedule_cannot_be_manually_queued_from_case(
     with pytest.raises(PaymentOverdueReminderConflict,match='payment_case_source_changed'):
         PaymentOverdueReminderApplication(lambda:unit,lambda:NOW).send_case(PAYMENT,'not-arranged',ActorContext('union'))
     unit.delivery_tasks.enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("path", [
+    "/api/v1/line/order-change/apply",
+    "/api/v1/line/payment-overdue-reminders/send",
+    "/api/v1/line/payment-overdue-reminders/cases/send",
+])
+def test_retired_customer_change_and_desktop_reminders_keep_native_404(path):
+    from fastapi.testclient import TestClient
+    from api.main import app
+    from api.nas_apps import line_app
+
+    for application in (app, line_app()):
+        # Do not enter app lifespan or attach to a database.
+        response = TestClient(application).post(path, json={})
+        assert response.status_code == 404
+        assert application.openapi()["paths"].get(path, {}).get("post") is None

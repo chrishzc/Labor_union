@@ -218,6 +218,12 @@ describe('Shared API Transport Client', () => {
     expect(res.message).toBe('登入成功');
   });
 
+  it('不提供已退役的兩個桌面手動催繳送出方法', () => {
+    expect(paymentOverdueReminderClient).not.toHaveProperty('send');
+    expect(paymentOverdueReminderClient).not.toHaveProperty('sendCase');
+    for (const method of ['list', 'case', 'cases']) expect(paymentOverdueReminderClient).toHaveProperty(method);
+  });
+
   it('通知批次 chunk 後段資料格式錯誤時，整個 chunk 只回傳逐案錯誤', async () => {
     sessionClient.setSession('transport-reminder-token', { id: 7, username: 'transport', display_name: 'Transport', role: 'admin' });
     globalThis.fetch = vi.fn().mockResolvedValue({

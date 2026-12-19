@@ -10,7 +10,6 @@ const item = z.object({payment,overdue_days:z.number().int().positive(),recipien
   unavailable_reason:z.string().nullable(),last_reminder:z.object({requested_at:z.string(),status:z.string(),
     task_id:z.number().int().positive().nullable().optional()}).strict().nullable()}).strict();
 const page = z.object({items:z.array(item),total:z.number().int().nonnegative(),page:z.number().int().positive(),page_size:z.number().int().positive()}).strict();
-const receipt = z.object({task_id:z.number().int().positive(),status:z.string()}).strict();
 const noticeHistory=z.strictObject({task_id:z.number().int().positive(),requested_at:z.string(),sent_at:z.string().nullable(),status:z.string(),content:z.string().nullable(),actor:z.string().nullable()});
 const caseNotice=z.strictObject({case_no:z.string(),payment_stage:z.enum(['deposit','first','second']),payment:payment.extend({remaining_amount_ntd:z.number().int().nonnegative()}).nullable(),recipient_label:z.string(),can_send:z.boolean(),unavailable_reason:z.string().nullable(),message:z.string().nullable(),history:z.array(noticeHistory),last_sent_at:z.string().nullable().optional()});
 const caseBatchResult=z.discriminatedUnion('status',[
@@ -25,11 +24,9 @@ export type PaymentOverduePage = z.infer<typeof page>;
 export interface CasePaymentReminderClient {
   case(caseNo:string,signal?:AbortSignal):Promise<CasePaymentReminder[]>;
   cases(caseNos:string[],signal?:AbortSignal):Promise<CasePaymentReminderBatchResult[]>;
-  sendCase(item:CasePaymentReminder,key:string):Promise<z.infer<typeof receipt>>;
 }
 export interface PaymentOverdueReminderClient {
   list(page:number,signal?:AbortSignal):Promise<PaymentOverduePage>;
-  send(item:PaymentOverdueTodo,key:string):Promise<z.infer<typeof receipt>>;
 }
 function options() {
   const token=sessionClient.getToken();
@@ -65,16 +62,10 @@ export const paymentOverdueReminderClient:PaymentOverdueReminderClient & CasePay
     }
     return results;
   },
-  async sendCase(value,key){if(!value.payment)throw new Error('本期期款來源待確認');const raw=await transport.post<{data:unknown}>('/api/v1/line/payment-overdue-reminders/cases/send',{...value.payment,idempotency_key:key},options());return receipt.parse(raw.data);},
 
   async list(number,signal) {
     const raw=await transport.get<{data:unknown}>('/api/v1/line/payment-overdue-reminders',{
       ...options(),signal,params:{page:number,page_size:25}});
     return page.parse(raw.data);
-  },
-  async send(value,key) {
-    const raw=await transport.post<{data:unknown}>('/api/v1/line/payment-overdue-reminders/send',{
-      ...value.payment,idempotency_key:key},options());
-    return receipt.parse(raw.data);
   },
 };
