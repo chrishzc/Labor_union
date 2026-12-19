@@ -368,7 +368,7 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
     render(<OrderWorkbenchV2Page />);
     const card = (await screen.findByText('CASE-REFRESH')).closest('tr')!;
     expect(within(card).getByText('尚未取得排班資料')).toBeInTheDocument();
-    expect(await within(card).findByText('2026-09-21 ~ 2026-10-30')).toBeInTheDocument();
+    expect(await within(card).findByText('約定服務：2026-09-21 ~ 2026-10-30')).toBeInTheDocument();
     expect(within(card).queryByText(/實際服務/)).not.toBeInTheDocument();
     fireEvent.click(card);
 
@@ -386,8 +386,11 @@ describe('Beta owner mutation 到清單與階段的完整 callback 接線', () =
     fireEvent.click(screen.getByRole('button', { name: '關閉整合測試 Drawer' }));
     const updatedCard = (await screen.findByText('CASE-REFRESH')).closest('tr')!;
     expect(await within(updatedCard).findByText('服務進行中')).toBeInTheDocument();
-    expect(await within(updatedCard).findByText('2026-09-14 ~ 2026-10-23')).toBeInTheDocument();
-    expect(within(updatedCard).getByText('2026-09-21 ~ 2026-10-30')).toBeInTheDocument();
+    const actual = await within(updatedCard).findByText('實際服務：2026-09-14 ~ 2026-10-23');
+    const agreed = within(updatedCard).getByText(/^約定服務：2026-09-21 ~ 2026-10-30 · /);
+    expect(actual.tagName).toBe('SPAN');
+    expect(agreed.tagName).toBe('SMALL');
+    expect(actual.nextElementSibling).toBe(agreed);
     expect(within(updatedCard).queryByText('尚未取得排班資料')).not.toBeInTheDocument();
   });
 });
