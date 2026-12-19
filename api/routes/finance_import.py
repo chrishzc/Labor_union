@@ -142,32 +142,6 @@ def reconcile_pending_finance_import(
     )
 
 
-@router.get("/jobs/{job_id}")
-def query_finance_import_job(
-    job_id: str,
-    principal: AdminPrincipal = Depends(require_admin),
-) -> None:
-    """Retired duplicate job-status query; use the bounded observation endpoint."""
-    del principal
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail={
-            "error": {
-                "category": "not_found",
-                "code": "finance_import_job_status_endpoint_retired",
-                "message": "Finance Import job 狀態查詢已收斂至通用有界 observation。",
-                "field_errors": [],
-                "domain_blockers": [
-                    "replacement_identifier:/api/v1/jobs/{job_id}/observation"
-                ],
-                "retryable": False,
-                "correlation_id": f"finance-import-job-retired:{job_id}",
-                "current_version": None,
-            }
-        },
-    )
-
-
 @router.get(
     "/jobs/{job_id}/batch-outcome",
     response_model=BaseResponse[FinanceImportBatchJobOutcomeView],
