@@ -94,33 +94,24 @@ def test_line_ai_qa_catalog_crud_operations() -> None:
         assert all(item.id != "QA-001" for item in reloaded)
 
 
-def test_fastapi_file_qa_catalog_put_remains_retired(monkeypatch) -> None:
+def test_file_qa_catalog_routes_are_absent_on_main_and_split(monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
-    from api.dependencies.admin_auth import require_admin
+    from api.dependencies.admin_auth import require_line_configuration_reader
     from api.main import app
+    from api.nas_apps import line_app
     from subsystems.access.authentication_session import AdminPrincipal
 
     def authenticated_internal_user():
         return AdminPrincipal(id=1, username="test-admin", display_name="Test Admin", role="system_admin")
 
-    monkeypatch.setitem(app.dependency_overrides, require_admin, authenticated_internal_user)
-    correlation = "retired-file-qa-catalog"
-    result = TestClient(app).put(
-        "/api/v1/line/ai-events/qa-catalog/QA-001",
-        headers={"X-Correlation-ID": correlation},
-        json={
-            "question": "測試題目？",
-            "answer": "測試答案。",
-            "category": "測試分類",
-            "tag": "測試",
-            "aliases": ["測試別名"],
-            "enabled": True,
-        },
-    )
-
-    assert result.status_code == 410
-    error = result.json()["detail"]["error"]
-    assert error["code"] == "resource_retired"
-    assert error["category"] == "not_found"
-    assert error["correlation_id"] == result.headers["X-Correlation-ID"] == correlation
+    for target in (app, line_app()):
+        monkeypatch.setitem(target.dependency_overrides, require_line_configuration_reader,
+                            authenticated_internal_user)
+        client = TestClient(target)
+        for method, suffix in (
+            ("GET", ""), ("POST", ""), ("PUT", "/QA-SYNTHETIC"),
+            ("DELETE", "/QA-SYNTHETIC"), ("PATCH", "/QA-SYNTHETIC/status"),
+        ):
+            result = client.request(method, f"/api/v1/line/ai-events/qa-catalog{suffix}")
+            assert result.status_code == 404, (method, suffix, result.text)
