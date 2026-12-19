@@ -525,7 +525,11 @@ def build_monthly_batch_loaders(connection, application, source: MySqlMonthlyAcc
 
         def cached_case_total(case_no: str, **_kwargs):
             if case_no in pricing_totals_map:
-                return _unwrap_batch_value(pricing_totals_map[case_no])[0]
+                value = pricing_totals_map[case_no]
+                if isinstance(value, ValueError):
+                    # Match query_case_pricing_total: a bad case price has no total.
+                    return None
+                return _unwrap_batch_value(value)[0]
             return application.case_total(case_no)
 
         def cached_evidence(case_no: str, **_kwargs):

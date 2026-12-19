@@ -637,3 +637,64 @@ def test_in_service_payroll_estimates_batch_reuses_preloaded_pricing_with_single
 
     assert estimates == {"FC-1": 42000, "FC-2": 42000, "FC-BLOCKED": None}
     assert len(executed_sql) == 1
+
+
+def test_monthly_batch_preserves_invalid_single_case_pricing_boundary(monkeypatch) -> None:
+    """One invalid price yields no total; missing facts still raise."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import pytest
+
+    from infrastructure.mysql import (
+        accounting_workspace_repository, client_payments_query_repository,
+        government_subsidy_period_repository, monthly_accounting_repository,
+        order_terms_read_model, pricing_configuration_repository, staff_case_settlement_repository,
+    )
+    from subsystems.finance_import import accounting_workspace
+
+    cursor = SimpleNamespace(execute=lambda *_: None, fetchall=lambda: ())
+    conn = SimpleNamespace(cursor=lambda: nullcontext(cursor))
+
+    def select_order(_cursor, case_no, **_kwargs):
+        if case_no == "missing":
+            raise LookupError("missing")
+        if case_no == "invalid":
+            raise ValueError("invalid")
+        return {"status": "歷史訂單－服務完成", "client_identity_status": "一般市民"}
+
+    monkeypatch.setattr(order_terms_read_model, "select_order", select_order)
+    monkeypatch.setattr(pricing_configuration_repository, "load_case_pricing", lambda *_a, **_k: None)
+    monkeypatch.setattr(pricing_configuration_repository, "load_legacy_case_pricing", lambda *_a, **_k: None)
+
+    empty = lambda *_a, **_k: {}
+    for module, name in (
+        (accounting_workspace_repository, "query_reconciled_subsidy_evidence_batch"),
+        (client_payments_query_repository, "query_case_payment_terms_batch"),
+        (government_subsidy_period_repository, "query_case_subsidy_amount_batch"),
+        (pricing_configuration_repository, "load_case_list_pricing_facts"),
+        (staff_case_settlement_repository, "query_staff_case_settlement_batch"),
+    ):
+        monkeypatch.setattr(module, name, empty)
+    monkeypatch.setattr(pricing_configuration_repository, "query_case_pricing_total_batch",
+                        lambda *_a, **_k: {"invalid": ValueError("invalid"), "valid": (3000, 3500),
+                                           "missing": LookupError("missing")})
+    monkeypatch.setattr(accounting_workspace, "AccountingWorkspace",
+                        lambda *_a, **kw: SimpleNamespace(query=lambda c, **_opts: kw["case_total"](c)))
+    state = SimpleNamespace(connection=conn, case_list_markers_batch=empty, case_list_plan_arrangement_batch=empty)
+    fields = dict.fromkeys((
+        "client", "staff", "bank", "subsidy", "payment_terms", "plan", "cancellation",
+        "bank_memos", "subsidy_plan_preview", "subsidy_plan_apply", "subsidy_evidence",
+        "subsidy_coverage_pending_reason", "subsidy_detail", "order_status_allows_accounting_close",
+        "staff_settlement", "staff_availability", "proven_correction_refund",
+    ))
+    single = lambda c: pricing_configuration_repository.query_case_pricing_total(conn, c)
+    batch, *_ = monthly_accounting_repository.build_monthly_batch_loaders(
+        conn, SimpleNamespace(state=state, case_total=single, **fields), None,
+    )
+    assert single("invalid") is None
+    assert batch(("invalid", "valid")) == {"invalid": None, "valid": 3000}
+    with pytest.raises(LookupError, match="missing"):
+        single("missing")
+    with pytest.raises(LookupError, match="missing"):
+        batch(("missing",))
