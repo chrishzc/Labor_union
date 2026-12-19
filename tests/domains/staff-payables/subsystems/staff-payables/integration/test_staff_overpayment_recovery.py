@@ -31,7 +31,6 @@ from subsystems.staff_payables.overpayment_recovery_matching import (
 )
 from api.routes.staff_payout import (
     _recovery_preview_payload,
-    preview_overpayment_recovery_collection,
 )
 
 
@@ -192,28 +191,6 @@ def test_adjustment_cannot_carry_matching_or_bank_row_identity():
             "staff-overpayment-recovery:1", StaffOverpaymentRecoveryAction.ADJUST,
             adjustment_amount=MoneyNTD(1), matching_version=1,
         )
-
-
-def test_unmatched_collection_endpoint_requires_immutable_matching():
-    from fastapi import HTTPException
-
-    with pytest.raises(HTTPException) as raised:
-        preview_overpayment_recovery_collection()
-
-    assert raised.value.status_code == 410
-    assert raised.value.detail["error"]["code"] == "staff_overpayment_recovery_matching_required"
-
-
-def test_unmatched_staff_collection_http_endpoint_returns_typed_410():
-    from api.main import app
-
-    response = TestClient(app).post(
-        "/api/v1/staff-payables/overpayment-recoveries/collection/preview"
-    )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["error"]["code"] == "resource_retired"
-    assert "replacement" not in response.json()["detail"]["error"]
 
 
 def test_collection_preview_payload_does_not_accept_client_money_values():

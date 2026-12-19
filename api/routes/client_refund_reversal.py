@@ -293,15 +293,6 @@ def apply_refund_overage(
     )
 
 
-@router.post(
-    "/refund-overage-recovery/preview",
-    response_model=BaseResponse[ClientOverRefundRecoveryPreviewView],
-)
-def preview_refund_overage_recovery(
-):
-    _raise_unmatched_recovery_retired()
-
-
 @router.get(
     "/refund-overage-recovery/{recovery_identity}",
     response_model=BaseResponse[ClientOverRefundRecoveryQueryView],
@@ -324,15 +315,6 @@ def query_refund_overage_recovery(
         "成功取得客戶退款超額追償現況",
         correlation,
     )
-
-
-@router.post(
-    "/refund-overage-recovery/apply",
-    response_model=BaseResponse[ClientOverRefundRecoveryReceiptView],
-)
-def apply_refund_overage_recovery(
-):
-    _raise_unmatched_recovery_retired()
 
 
 @router.post(
@@ -696,19 +678,6 @@ def _matched_recovery_selection(case_no, body):
         case_no.strip(), body.recovery_identity.strip(), str(body.finance_import_row_id),
         matching_identity=body.matching_identity.strip(), matching_version=body.matching_version,
         evidence_reference=body.evidence_reference.strip(),
-    )
-
-
-def _raise_unmatched_recovery_retired() -> None:
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail={
-            "error": {
-                "code": "client_over_refund_recovery_matching_required",
-                "message": "追償收款必須先建立不可變入款配對。",
-                "replacement": "/refund-overage-recovery/matching/preview",
-            }
-        },
     )
 
 

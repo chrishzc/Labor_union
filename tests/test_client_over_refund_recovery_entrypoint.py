@@ -1,24 +1,36 @@
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
 from api.main import app
-from api.routes.client_refund_reversal import preview_refund_overage_recovery
 
 
-def test_unmatched_client_collection_endpoint_requires_immutable_matching() -> None:
-    with pytest.raises(HTTPException) as raised:
-        preview_refund_overage_recovery()
-
-    assert raised.value.status_code == 410
-    assert raised.value.detail["error"]["code"] == "client_over_refund_recovery_matching_required"
-
-
-def test_unmatched_client_collection_http_endpoint_returns_typed_410() -> None:
-    response = TestClient(app).post(
-        "/api/v1/orders/115000001/client-finance/refund-overage-recovery/preview"
+@pytest.mark.parametrize(
+    ("retired", "replacement"),
+    [
+        (
+            "/api/v1/orders/{case_no}/client-finance/refund-overage-recovery",
+            "/api/v1/orders/{case_no}/client-finance/refund-overage-recovery/matched",
+        ),
+        (
+            "/api/v1/staff-payables/overpayment-recoveries/collection",
+            "/api/v1/staff-payables/overpayment-recoveries/matched",
+        ),
+    ],
+    ids=["client", "staff"],
+)
+@pytest.mark.parametrize("operation", ["preview", "apply"])
+def test_unmatched_collection_routes_are_unmounted(retired, replacement, operation):
+    old_path = f"{retired}/{operation}"
+    active_path = f"{replacement}/{operation}"
+    response = TestClient(app).post(old_path.format(case_no="SYNTHETIC"))
+    assert response.status_code == 405
+    assert "GET" in response.headers["allow"]
+    paths = app.openapi()["paths"]
+    assert old_path not in paths
+    assert "post" in paths[active_path]
+    get_path = (
+        "/api/v1/orders/{case_no}/client-finance/refund-overage-recovery/{recovery_identity}"
+        if "{case_no}" in retired
+        else "/api/v1/staff-payables/overpayment-recoveries/{staff_id}/{recovery_identity}"
     )
-
-    assert response.status_code == 410
-    assert response.json()["detail"]["error"]["code"] == "resource_retired"
-    assert "replacement" not in response.json()["detail"]["error"]
+    assert "get" in paths[get_path]
