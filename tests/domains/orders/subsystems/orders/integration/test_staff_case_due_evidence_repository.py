@@ -86,3 +86,59 @@ def test_completed_status_needs_matching_owner_balance(net, expected):
                recovery_open=False, has_installments=False, disposed_overpayment_ntd=0,
                due_date=date(2026, 12, 9))
     assert repository._classify([row], {}, {}, date(2026, 12, 10)) == expected
+
+
+def test_classify_detail_distinguishes_subsidy_only_client_pending_settled_and_overdue():
+    today = date(2026, 12, 19)
+    subsidy_only_row = dict(
+        obligation_identity="obl-scheme1", actual_ntd=24000, expected_ntd=36000, funding_total=36000,
+        projected_ntd=24000, staff_id=1, assignment_id=1, foreign_payout=False,
+        stale_history=False, confirmation_kind=None, amount_snapshot_ntd=0,
+        obligation_kind="service_pay", funding_not_held=True, payout_status="payable",
+        recovery_open=False, has_installments=True, disposed_overpayment_ntd=0,
+        due_date=date(2027, 1, 15),
+    )
+    installments = {
+        "obl-scheme1": [
+            {"funding_kind": "client", "amount_ntd": 24000, "due_date": date(2026, 12, 15)},
+            {"funding_kind": "subsidy", "amount_ntd": 12000, "due_date": date(2027, 1, 15)},
+        ],
+    }
+    settlements = {
+        "obl-scheme1": [
+            {"format_id": "sinopac", "settled_ntd": 24000},
+        ],
+    }
+    assert repository._classify_detail([subsidy_only_row], installments, settlements, today) == repository.StaffCaseDueSummary(
+        evidence="not_due",
+        subsidy_only_pending=True,
+        earliest_due_date=date(2027, 1, 15),
+    )
+
+    client_pending_row = dict(
+        subsidy_only_row,
+        obligation_identity="obl-client-not-due",
+        actual_ntd=0,
+        projected_ntd=0,
+        has_installments=False,
+        due_date=date(2027, 1, 15),
+    )
+    assert repository._classify_detail([client_pending_row], {}, {}, today) == repository.StaffCaseDueSummary(
+        evidence="not_due",
+        subsidy_only_pending=False,
+        earliest_due_date=date(2027, 1, 15),
+    )
+
+    settled_row = dict(subsidy_only_row, actual_ntd=36000, projected_ntd=36000, payout_status="completed")
+    assert repository._classify_detail([settled_row], installments, settlements, today) == repository.StaffCaseDueSummary(
+        evidence="clear",
+        subsidy_only_pending=False,
+        earliest_due_date=None,
+    )
+
+    overdue_row = dict(client_pending_row, due_date=date(2026, 12, 15))
+    assert repository._classify_detail([overdue_row], {}, {}, today) == repository.StaffCaseDueSummary(
+        evidence="overdue",
+        subsidy_only_pending=False,
+        earliest_due_date=None,
+    )

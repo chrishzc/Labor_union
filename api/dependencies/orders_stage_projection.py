@@ -45,11 +45,11 @@ def build_orders_stage_projection_application(connection, *, desktop_staff_due: 
     read_staff_due = None
     if desktop_staff_due:
         from pymysql.err import OperationalError, ProgrammingError
-        from infrastructure.mysql.staff_case_due_evidence_repository import read_staff_case_due_evidence
+        from infrastructure.mysql.staff_case_due_evidence_repository import read_staff_case_due_details
 
         def read_staff_due(cases, today):
             try:
-                return read_staff_case_due_evidence(connection, cases, today=today)
+                return read_staff_case_due_details(connection, cases, today=today)
             except (OperationalError, ProgrammingError) as exc:
                 logging.getLogger(__name__).warning("Staff due evidence unavailable: %s", type(exc).__name__)
                 return {}

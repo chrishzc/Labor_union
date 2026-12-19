@@ -702,6 +702,27 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     expect(screen.getByText('CASE-FRESH')).toBeInTheDocument();
   });
 
+  it('月嫂結算中帶有待補助款核銷提醒時，顯示非阻塞提醒文案且不標示為阻塞', async () => {
+    const subsidyTimeline = timeline('115000038', 'staff_payout', 'in_progress', {
+      lifecycle: '訂單完成',
+      warnings: [{ code: 'staff_payout_subsidy_pending', message: '待補助款核銷（預計 2027-01-15）' }],
+    });
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([subsidyTimeline], {
+      stageCounts: { staff_payout: 1 },
+    }));
+    clientMocks.loadSummaries.mockResolvedValue(summaryPage([
+      { ...orderSummary('115000038', '陳小姐', '王月嫂', '2026-11-01', '2026-11-30'), order_status: '訂單完成' },
+    ]));
+
+    render(<OrderWorkbenchV2Page />);
+
+    const row = await waitFor(() => cardFor('115000038'));
+    expect(row).toHaveTextContent('提醒 · 月嫂端結算');
+    expect(row).toHaveTextContent('待補助款核銷（預計 2027-01-15）');
+    expect(row.querySelector('.order-v2-notice.warning')).not.toBeNull();
+    expect(row.querySelector('.order-v2-notice.blocked')).toBeNull();
+  });
+
   it('正式API 無法使用時顯示明確錯誤，且不使用舊 projection fallback', async () => {
     clientMocks.getCoreStageTimelines.mockRejectedValue(
       new Error('503 core-stage source unavailable'),

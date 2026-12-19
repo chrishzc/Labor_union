@@ -693,6 +693,10 @@ class OrderTermsWorkflow:
         event_id = self._repository.append_terms_event(request, preview)
         if preview.historical_correction is not None:
             self._repository.persist_historical_correction(preview.historical_correction, request)
+        will_persist_payroll_impact = (
+            preview.payroll_impact is not None
+            and _payroll_impact_mutates(preview.payroll_impact)
+        )
         scheduling_receipt_id = None
         if preview.scheduling_replacement_required:
             scheduling_result = self._repository.replace_scheduling_generation(
@@ -710,10 +714,8 @@ class OrderTermsWorkflow:
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(
-                        request.allow_started_service_change
-                        and request.replacement_service_dates is not None
-                        and preview.accounting_freeze_reminder is not None
-                        and preview.payroll_impact is None
+                        bool(preview.scheduling.assignments)
+                        and not will_persist_payroll_impact
                     ),
                 )
             )

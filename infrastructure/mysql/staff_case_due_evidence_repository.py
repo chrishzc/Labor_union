@@ -1,5 +1,6 @@
 """Bounded staff-owner due evidence; never changes settlement or case access."""
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
@@ -15,6 +16,13 @@ from infrastructure.mysql.staff_payout_repository import (
 DueEvidence = Literal["clear", "overdue", "not_due", "not_scheduled", "review"]
 
 
+@dataclass(frozen=True, slots=True)
+class StaffCaseDueSummary:
+    evidence: DueEvidence
+    subsidy_only_pending: bool = False
+    earliest_due_date: date | None = None
+
+
 def read_staff_case_due_evidence(connection, case_nos: tuple[str, ...], *, today: date) -> dict[str, DueEvidence]:
     """Read one authorized page; callers supply the same Taipei business date.
 
@@ -22,6 +30,19 @@ def read_staff_case_due_evidence(connection, case_nos: tuple[str, ...], *, today
     Missing/untrusted owner evidence is not proof of overdue or timely payment.
     The caller must provide a single consistent read snapshot for the page.
     """
+    return {
+        case: summary.evidence
+        for case, summary in read_staff_case_due_details(connection, case_nos, today=today).items()
+    }
+
+
+def read_staff_case_due_details(
+    connection,
+    case_nos: tuple[str, ...],
+    *,
+    today: date,
+) -> dict[str, StaffCaseDueSummary]:
+    """Read bounded due evidence plus unpaid funding-segment summary for desktop projections."""
     if (type(today) is not date or len(case_nos) > 200 or len(set(case_nos)) != len(case_nos)
             or any(type(case) is not str or not case.strip() or len(case) > 50 for case in case_nos)):
         raise ValueError("invalid staff due evidence page")
@@ -49,7 +70,7 @@ def read_staff_case_due_evidence(connection, case_nos: tuple[str, ...], *, today
             case_nos,
         )
         settlements = _group(cursor.fetchall(), "obligation_identity")
-    return {case: _classify(roots[case], portions, settlements, today) for case in case_nos}
+    return {case: _classify_detail(roots[case], portions, settlements, today) for case in case_nos}
 
 
 def _group(rows, field):
@@ -60,10 +81,16 @@ def _group(rows, field):
 
 
 def _classify(roots, installments, settlements, today) -> DueEvidence:
+    return _classify_detail(roots, installments, settlements, today).evidence
+
+
+def _classify_detail(roots, installments, settlements, today) -> StaffCaseDueSummary:
     if not roots:
-        return "review"
+        return StaffCaseDueSummary("review")
     seen = set()
     states: set[DueEvidence] = set()
+    open_kinds: set[str] = set()
+    open_due_dates: list[date] = []
     for row in roots:
         key = row["obligation_identity"]
         line = _line(row)
@@ -71,29 +98,39 @@ def _classify(roots, installments, settlements, today) -> DueEvidence:
                 or row["payout_status"] in {"recovery_required", "anomaly"}
                 or min(line.actual_ntd, line.expected_ntd, line.recognized_ntd) < 0
                 or line.actual_ntd - line.disposed_overpayment_ntd > line.expected_ntd):
-            return "review"
+            return StaffCaseDueSummary("review")
         seen.add(key)
         settled = line.actual_ntd + line.recognized_ntd >= line.expected_ntd
         if row["payout_status"] == "completed" and not settled:
-            return "review"
+            return StaffCaseDueSummary("review")
         if settled:
             continue
         if row["confirmation_kind"] is not None:
-            return "review"
+            return StaffCaseDueSummary("review")
         if row["has_installments"]:
             splits = installments[key]
             kinds = [piece["funding_kind"] for piece in splits]
             if not kinds or len(set(kinds)) != len(kinds) or set(kinds) - {"client", "subsidy"}:
-                return "review"
+                return StaffCaseDueSummary("review")
             paid, unknown = project_staff_funding_settlements(settlements[key])
-            balances = tuple((part.remaining_ntd, part.due_date) for part in
+            balances = tuple((part.remaining_ntd, part.due_date, part.funding_kind) for part in
                              project_staff_funding_portions(splits, paid, unknown,
                                  settled_total=line.actual_ntd, amount_total=line.expected_ntd))
         else:
-            balances = ((line.expected_ntd - line.actual_ntd, row["due_date"]),)
-        for amount, due_date in balances:
+            balances = ((line.expected_ntd - line.actual_ntd, row["due_date"], "client"),)
+        for amount, due_date, funding_kind in balances:
             if amount is None or (due_date is not None and type(due_date) is not date):
-                return "review"
+                return StaffCaseDueSummary("review")
             if amount > 0:
                 states.add("not_scheduled" if due_date is None else "overdue" if due_date < today else "not_due")
-    return next((state for state in ("overdue", "not_scheduled", "not_due") if state in states), "clear")
+                open_kinds.add(funding_kind)
+                if due_date is not None:
+                    open_due_dates.append(due_date)
+    evidence: DueEvidence = next((state for state in ("overdue", "not_scheduled", "not_due") if state in states), "clear")
+    if evidence != "not_due":
+        return StaffCaseDueSummary(evidence)
+    return StaffCaseDueSummary(
+        evidence=evidence,
+        subsidy_only_pending=(open_kinds == {"subsidy"}),
+        earliest_due_date=min(open_due_dates) if open_due_dates else None,
+    )

@@ -917,3 +917,85 @@ def test_started_service_change_relocks_and_rebuilds_from_actual_start(monkeypat
     finally:
         connection.close()
         _drop_database()
+
+
+def test_terms_changed_persists_assignment_rate_snapshot_for_payroll_and_pricing_query(monkeypatch):
+    """Ensure terms_changed replacement writes assignment_payroll_rate_snapshots even without prior staff_obligations."""
+    from api.routes.accounting_pricing import router as accounting_pricing_router
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+    bootstrap(_arguments())
+    connection = _connect()
+    try:
+        ensure_nas_procedures(connection)
+        monkeypatch.setattr(mysql_adapter, "get_connection", _connect)
+        _seed(connection, service_days=15, empty_service_time=False)
+        old_assignment_id = _seed_effective_assignment(connection, service_days=15)
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute("DELETE FROM staff_obligations WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute("DELETE FROM payroll_case_accounts WHERE case_no=%s", (_CASE_NO,))
+            cursor.execute(
+                "INSERT IGNORE INTO case_payroll_rate_policy_snapshots "
+                "(case_no,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
+                "VALUES (%s,'issue121-policy-v1','citizen',300,'case-policy')",
+                (_CASE_NO,),
+            )
+        connection.commit()
+
+        endpoint = f"/api/v1/orders/{_CASE_NO}/terms"
+        with _client(connection) as client:
+            before = _data(client.get(endpoint))
+            schedule = _data(client.post("/api/v1/orders/calculate-schedule", json={
+                "case_no": _CASE_NO,
+                "actual_start_date": before["terms"]["planned_start_date"],
+                "target_service_days": 10,
+                "service_mode": "連續服務",
+            }))
+            dates = [day["date"] for day in schedule["day_by_day"] if day["is_work_day"]]
+            terms = {**before["terms"], "service_days": 10}
+            replacement = {
+                "replacement_service_dates": dates,
+                "replacement_allocations": [{"assignment_id": old_assignment_id, "service_days": 10}],
+            }
+            preview = _preview(client, terms, **replacement)
+            receipt = _data(_apply(client, before, preview, terms, "terms-rate-snapshot-121", **replacement))
+            assert receipt["cancelled_assignment_ids"] == [old_assignment_id]
+
+        with _connect() as verify_conn:
+            with verify_conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM case_staff_assignments "
+                    "WHERE case_no=%s AND status NOT IN ('cancelled','replaced') ORDER BY id DESC LIMIT 1",
+                    (_CASE_NO,),
+                )
+                new_assignment_id = int(cursor.fetchone()["id"])
+                assert new_assignment_id != old_assignment_id
+                cursor.execute(
+                    "SELECT assignment_id,policy_version,policy_kind,hourly_rate_ntd,source_identity_status "
+                    "FROM assignment_payroll_rate_snapshots WHERE assignment_id=%s",
+                    (new_assignment_id,),
+                )
+                snapshot = cursor.fetchone()
+                assert snapshot is not None
+                assert int(snapshot["hourly_rate_ntd"]) == 300
+                cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (_CASE_NO,))
+            PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(verify_conn), None).synchronize_in_unit_of_work(
+                _CASE_NO,
+                actor=ActorContext("admin"),
+                key=IdempotencyKey("rebuild-after-terms-121"),
+                correlation_id=CorrelationId("rebuild-after-terms-121"),
+            )
+            verify_conn.commit()
+
+            pricing_app = FastAPI()
+            pricing_app.include_router(accounting_pricing_router)
+            pricing_app.dependency_overrides[require_admin] = lambda: SimpleNamespace(actor_id="admin", role="root")
+            pricing_app.dependency_overrides[require_system_admin] = lambda: SimpleNamespace(actor_id="admin", role="root")
+            with TestClient(pricing_app) as pricing_client:
+                resp = pricing_client.get(f"/api/v1/accounting-pricing/{_CASE_NO}")
+                assert resp.status_code == 200, resp.text
+    finally:
+        connection.close()
+        _drop_database()

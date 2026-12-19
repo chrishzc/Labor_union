@@ -1249,3 +1249,83 @@ def test_desktop_owner_read_uses_request_scoped_read_only_snapshot(monkeypatch):
         "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
         "build", "read page and owner", "rollback", "close",
     ]
+
+
+def test_staff_payout_not_due_warnings_and_core_stage_routing():
+    from infrastructure.mysql.staff_case_due_evidence_repository import StaffCaseDueSummary
+    from subsystems.orders.core_stage_projection_query import project_core_stage_page
+
+    base_row = _row("SYNTH-SCHEME1")
+    base_row.update(lifecycle_status=OrderLifecycleStatus.COMPLETED.value, client_open_count=0, staff_obligation_count=1, staff_open_count=1)
+
+    svc = OrderStageProjectionQueryService(
+        _Repository((base_row,)),
+        BUSINESS_CLOCK,
+        read_staff_due=lambda cases, today: {
+            "SYNTH-SCHEME1": StaffCaseDueSummary("not_due", subsidy_only_pending=True, earliest_due_date=date(2027, 1, 15)),
+        },
+    )
+    core_page = project_core_stage_page(svc.query(StageProjectionQuery(50)))
+    staff_core = next(s for s in core_page.items[0].core_stages if s.code == "staff_payout")
+    assert staff_core.status == "in_progress"
+    assert staff_core.substatus_code == "staff_settlement_in_progress"
+    assert staff_core.blockers == ()
+    assert [(w.code, w.message) for w in staff_core.warnings] == [
+        ("staff_payout_subsidy_pending", "待補助款核銷（預計 2027-01-15）"),
+    ]
+
+    svc_no_date = OrderStageProjectionQueryService(
+        _Repository((base_row,)),
+        BUSINESS_CLOCK,
+        read_staff_due=lambda cases, today: {
+            "SYNTH-SCHEME1": StaffCaseDueSummary("not_due", subsidy_only_pending=True, earliest_due_date=None),
+        },
+    )
+    staff_core_no_date = next(
+        s for s in project_core_stage_page(svc_no_date.query(StageProjectionQuery(50))).items[0].core_stages
+        if s.code == "staff_payout"
+    )
+    assert [(w.code, w.message) for w in staff_core_no_date.warnings] == [
+        ("staff_payout_subsidy_pending", "待補助款核銷"),
+    ]
+
+    svc_client = OrderStageProjectionQueryService(
+        _Repository((base_row,)),
+        BUSINESS_CLOCK,
+        read_staff_due=lambda cases, today: {
+            "SYNTH-SCHEME1": StaffCaseDueSummary("not_due", subsidy_only_pending=False, earliest_due_date=date(2027, 1, 15)),
+        },
+    )
+    staff_core_client = next(
+        s for s in project_core_stage_page(svc_client.query(StageProjectionQuery(50))).items[0].core_stages
+        if s.code == "staff_payout"
+    )
+    assert staff_core_client.status == "in_progress"
+    assert staff_core_client.blockers == ()
+    assert [(w.code, w.message) for w in staff_core_client.warnings] == [
+        ("staff_payout_not_due", "月嫂款尚未到期（預計 2027-01-15）"),
+    ]
+
+    settled_row = _row("SYNTH-SCHEME2")
+    settled_row.update(lifecycle_status=OrderLifecycleStatus.COMPLETED.value, client_open_count=0, staff_obligation_count=1, staff_open_count=0)
+    svc_settled = OrderStageProjectionQueryService(_Repository((settled_row,)), BUSINESS_CLOCK)
+    staff_core_settled = next(
+        s for s in project_core_stage_page(svc_settled.query(StageProjectionQuery(50))).items[0].core_stages
+        if s.code == "staff_payout"
+    )
+    assert staff_core_settled.status == "completed"
+    assert staff_core_settled.blockers == ()
+    assert staff_core_settled.warnings == ()
+
+    svc_overdue = OrderStageProjectionQueryService(
+        _Repository((base_row,)),
+        BUSINESS_CLOCK,
+        read_staff_due=lambda cases, today: {"SYNTH-SCHEME1": StaffCaseDueSummary("overdue")},
+    )
+    staff_core_overdue = next(
+        s for s in project_core_stage_page(svc_overdue.query(StageProjectionQuery(50))).items[0].core_stages
+        if s.code == "staff_payout"
+    )
+    assert staff_core_overdue.status == "blocked"
+    assert staff_core_overdue.warnings == ()
+    assert any("已逾期" in b.message for b in staff_core_overdue.blockers)

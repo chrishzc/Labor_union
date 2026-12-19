@@ -751,6 +751,21 @@
   filter: brightness(0.94);
 }
 
+.formal-recommendation-note-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.formal-recommendation-note-field textarea {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
 .formal-recommendation-actions,
 .formal-recommendation-technical {
   display: flex;
