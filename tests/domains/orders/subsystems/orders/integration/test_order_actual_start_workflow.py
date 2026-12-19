@@ -1330,6 +1330,7 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
 
     calls = []
     statements = []
+    root_marker = False
 
     class FakeCursor:
         def __init__(self, has_active_staff_obligation: bool):
@@ -1346,6 +1347,8 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
             statements.append((sql, params))
 
         def fetchone(self):
+            if "FROM finance_case_accounting_markers" in self._last:
+                return {"1": 1} if root_marker else None
             if "FROM staff_obligations" in self._last and "direction='payable_to_staff'" in self._last:
                 return {"1": 1} if self._has_active_staff_obligation else None
             return None
@@ -1431,6 +1434,19 @@ def test_actual_start_syncs_client_and_payroll_in_same_uow_and_respects_22a_prot
         request, preview, receipt, 102,
     )
     assert calls == [("due_dates", "CASE-1")]
+
+    # A Root marker protects the case even when it has no active payroll rows.
+    calls.clear()
+    statements.clear()
+    root_marker = True
+    monkeypatch.setattr(accounting_freeze, "is_staff_payroll_accounting_frozen", lambda *a, **kw: False)
+    repo_mod.MySqlOrderActualStartRepository(FakeConnection(False)).synchronize_accounting_after_actual_start(
+        request, preview, receipt, 103,
+    )
+    assert not calls
+    assert len(statements) == 1 and "finance_case_accounting_markers" in statements[0][0]
+    assert statements[0][0].endswith("FOR UPDATE")
+
 
 
 def test_actual_start_bootstraps_staff_obligation_when_client_deposit_reconciled_and_enters_ap_preview(monkeypatch) -> None:

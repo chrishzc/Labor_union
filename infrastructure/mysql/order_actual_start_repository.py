@@ -836,6 +836,7 @@ class MySqlOrderActualStartRepository:
             return
         from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
         from infrastructure.mysql.accounting_freeze import (
+            has_root_accounting_marker,
             is_case_accounting_intervened,
             is_staff_payroll_accounting_frozen,
         )
@@ -844,6 +845,8 @@ class MySqlOrderActualStartRepository:
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
         with self._connection.cursor() as cursor:
+            if has_root_accounting_marker(cursor, request.case_no, lock=True):
+                return
             case_intervened = is_case_accounting_intervened(cursor, request.case_no, lock=True)
             if not case_intervened:
                 synchronize_client_charges(
