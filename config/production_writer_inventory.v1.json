@@ -100,7 +100,6 @@
       ],
       "relative_path": "api/routes/matches.py",
       "symbols": [
-        "assign_staff_to_order",
         "send_info_1",
         "send_info_2",
         "reply_matching_inquiry",

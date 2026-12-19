@@ -32,7 +32,6 @@ from api.schemas.base import BaseResponse
 from api.candidate_matching_errors import candidate_matching_http_error
 from api.error_contracts import internal_query_error, typed_http_error
 from api.schemas.matches import (
-    MatchAssignRequest,
     MatchReplyRequest,
     ActiveMatchingPlanStateView,
     CustomerConfirmationPreviewView,
@@ -975,22 +974,5 @@ def _raise_legacy_matching_gone(match_id):
             "code": "legacy_matching_writer_retired",
             "match_id": match_id,
             "replacement": "Matching Plan communication endpoints",
-        },
-    )
-
-@router.post("/orders/{case_no}/assign-staff", response_model=BaseResponse[bool])
-def assign_staff_to_order(
-    req: MatchAssignRequest,
-    case_no: str = Path(..., description="案件編號"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; formal staffing requires Assignment Plan Preview and Apply."""
-    del req, principal
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "legacy_single_staff_assignment_endpoint_retired",
-            "case_no": case_no,
-            "replacement": "Assignment Plan Query/Preview/Apply",
         },
     )
