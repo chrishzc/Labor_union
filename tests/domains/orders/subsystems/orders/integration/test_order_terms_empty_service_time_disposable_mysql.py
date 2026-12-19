@@ -921,6 +921,7 @@ def test_started_service_change_relocks_and_rebuilds_from_actual_start(monkeypat
 
 def test_terms_changed_persists_assignment_rate_snapshot_for_payroll_and_pricing_query(monkeypatch):
     """Ensure terms_changed replacement writes assignment_payroll_rate_snapshots even without prior staff_obligations."""
+    from api.dependencies import accounting_pricing as pricing_dependencies
     from api.routes.accounting_pricing import router as accounting_pricing_router
     from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
     from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
@@ -935,7 +936,12 @@ def test_terms_changed_persists_assignment_rate_snapshot_for_payroll_and_pricing
         with connection.cursor() as cursor:
             cursor.execute("UPDATE orders SET status='訂單成立' WHERE case_no=%s", (_CASE_NO,))
             cursor.execute("DELETE FROM staff_obligations WHERE case_no=%s", (_CASE_NO,))
-            cursor.execute("DELETE FROM payroll_case_accounts WHERE case_no=%s", (_CASE_NO,))
+            # A formal terms preview requires an initialized payroll aggregate,
+            # even when no payable has been created for the assignment.
+            cursor.execute("SELECT aggregate_version FROM payroll_case_accounts WHERE case_no=%s", (_CASE_NO,))
+            assert cursor.fetchone() is not None
+            cursor.execute("SELECT COUNT(*) AS total FROM staff_obligations WHERE case_no=%s", (_CASE_NO,))
+            assert int(cursor.fetchone()["total"]) == 0
             cursor.execute(
                 "INSERT IGNORE INTO case_payroll_rate_policy_snapshots "
                 "(case_no,policy_version,policy_kind,hourly_rate_ntd,source_identity_status) "
@@ -980,7 +986,6 @@ def test_terms_changed_persists_assignment_rate_snapshot_for_payroll_and_pricing
                 snapshot = cursor.fetchone()
                 assert snapshot is not None
                 assert int(snapshot["hourly_rate_ntd"]) == 300
-                cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (_CASE_NO,))
             PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(verify_conn), None).synchronize_in_unit_of_work(
                 _CASE_NO,
                 actor=ActorContext("admin"),
@@ -989,12 +994,13 @@ def test_terms_changed_persists_assignment_rate_snapshot_for_payroll_and_pricing
             )
             verify_conn.commit()
 
+            monkeypatch.setattr(pricing_dependencies, "get_connection", _connect)
             pricing_app = FastAPI()
             pricing_app.include_router(accounting_pricing_router)
             pricing_app.dependency_overrides[require_admin] = lambda: SimpleNamespace(actor_id="admin", role="root")
             pricing_app.dependency_overrides[require_system_admin] = lambda: SimpleNamespace(actor_id="admin", role="root")
             with TestClient(pricing_app) as pricing_client:
-                resp = pricing_client.get(f"/api/v1/accounting-pricing/{_CASE_NO}")
+                resp = pricing_client.get(f"/api/v1/accounting-pricing/cases/{_CASE_NO}")
                 assert resp.status_code == 200, resp.text
     finally:
         connection.close()
