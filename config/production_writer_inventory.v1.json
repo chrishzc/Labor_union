@@ -61,7 +61,6 @@
       ],
       "relative_path": "api/routes/client_payments.py",
       "symbols": [
-        "backfill_client_payment_due_dates",
         "create_client_transaction"
       ]
     },

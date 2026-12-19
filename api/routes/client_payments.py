@@ -302,19 +302,6 @@ def readback_historical_client_payment(
     )
 
 
-@router.post("/due-dates/backfill")
-def backfill_client_payment_due_dates(
-    case_no: Optional[str] = None,
-    _: AdminPrincipal = Depends(require_system_admin),
-):
-    """Legacy mutable projection backfill is no longer a production command."""
-    del case_no
-    raise HTTPException(
-        status_code=410,
-        detail="legacy_client_payment_backfill_removed",
-    )
-
-
 @router.post("/transaction")
 def create_client_transaction(
     req: ClientTransactionCreate,
