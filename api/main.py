@@ -33,12 +33,10 @@ from api.routes import (
     account_center,
     registration_applications,
     staff_applications,
-    anomaly_necessity_migration,
     anomaly_recovery,
     anomaly_registry,
     import_warning_tracking,
     assignment_plan,
-    assignment_schedule_rest_dates,
     beclass_import_review,
     client_beclass_import,
     import_field_issues,
@@ -66,7 +64,6 @@ from api.routes import (
     historical_order_adoption,
     historical_calendar_assignment_remediation,
     historical_service_accounting,
-    historical_baseline_projector,
     historical_completion,
     historical_operational_baseline,
     historical_order_review_remediation,
@@ -82,7 +79,6 @@ from api.routes import (
     line_configurations,
     line_notification_rules,
     line_message_preview,
-    line_onboarding,
     line_ai_events,
     line_feedback,
     line_faq_layout,
@@ -99,14 +95,13 @@ from api.routes import (
     line_mobile_staff_leave_coordination,
     line_media_assets,
     line_identity_management,
-    line_order_change,
     line_candidate_contact,
     line_deposit_payment,
     customer_service,
     line_order_groups,
-    line_payment_overdue_reminders,
+    line_payment_receipt_notifications,
+    line_payment_reminder_settings,
     line_rich_menus,
-    line_reviews,
     runtime_health,
     line_system_config,
     line_tasks,
@@ -115,12 +110,10 @@ from api.routes import (
     matches,
     candidate_contact_pool,
     multi_caregiver_case_assignments,
-    multi_caregiver_schedule,
     multi_caregiver_schedule_read,
     caregiver_segment_availability,
     commute,
     caregiver_availability_locks,
-    capability_grants,
     order_actual_start,
     order_intake_terms_bootstrap,
     order_auto_completion,
@@ -306,23 +299,29 @@ app.include_router(staff_applications.public_router)
 app.include_router(admin_audit.router)
 app.include_router(database_backup.router)
 app.include_router(ubuntu_ops.router)
-app.include_router(capability_grants.router)
 app.include_router(line_admin.router)
 app.include_router(line_configurations.router)
 app.include_router(line_notification_rules.router)
 app.include_router(line_message_preview.router)
-app.include_router(line_onboarding.router)
 app.include_router(line_ai_events.router)
 app.include_router(line_feedback.router)
 app.include_router(line_tasks.router)
 app.include_router(line_rich_menus.router)
 app.include_router(line_media_assets.router)
-app.include_router(line_reviews.router)
 app.include_router(line_identity.public_router)
 app.include_router(line_identity.review_router)
 app.include_router(line_identity.page_router)
 app.include_router(line_order_groups.router)
-app.include_router(line_payment_overdue_reminders.router)
+app.include_router(
+    line_payment_reminder_settings.router,
+    prefix="/api/v1/line/payment-overdue-reminders",
+    tags=["LINE Payment Overdue Reminders"],
+)
+app.include_router(
+    line_payment_receipt_notifications.router,
+    prefix="/api/v1/line/payment-overdue-reminders",
+    tags=["LINE Payment Overdue Reminders"],
+)
 app.include_router(knowledge_retrieval.router)
 app.include_router(line_staff_self_service.router)
 app.include_router(line_staff_liff_preview.router)
@@ -340,7 +339,6 @@ app.include_router(line_mobile_admin.page_router)
 app.include_router(customer_service.router)
 app.include_router(customer_service.escalation_router)
 app.include_router(line_identity_management.router)
-app.include_router(line_order_change.router)
 app.include_router(line_candidate_contact.page_router)
 app.include_router(line_deposit_payment.router)
 app.include_router(line_deposit_payment.page_router)
@@ -374,7 +372,6 @@ app.include_router(official_service_date_correction.router)
 app.include_router(service_before_replacement.router)
 app.include_router(matching_schedule_confirmation.router)
 app.include_router(matching_coordination.router)
-app.include_router(assignment_schedule_rest_dates.router)
 
 
 app.include_router(matches.router)
@@ -392,7 +389,6 @@ app.include_router(staff_matching_preferences.router)
 app.include_router(staff_case_preference_manual.router)
 app.include_router(multi_caregiver_case_assignments.router)
 app.include_router(multi_caregiver_case_assignments.staff_router)
-app.include_router(multi_caregiver_schedule.router)
 app.include_router(multi_caregiver_schedule_read.router)
 app.include_router(caregiver_segment_availability.router)
 app.include_router(commute.router)
@@ -436,7 +432,6 @@ app.include_router(case_virtual_account.router)
 app.include_router(historical_order_adoption.router)
 app.include_router(historical_calendar_assignment_remediation.router)
 app.include_router(historical_service_accounting.router)
-app.include_router(historical_baseline_projector.router)
 app.include_router(historical_completion.router)
 app.include_router(historical_operational_baseline.router)
 app.include_router(historical_order_review_remediation.router)
@@ -447,7 +442,6 @@ app.include_router(operations_reports.router)
 app.include_router(government_subsidy.router)
 from api.routes import government_subsidy_periods
 app.include_router(government_subsidy_periods.router)
-app.include_router(anomaly_necessity_migration.router)
 app.include_router(anomaly_registry.router)
 app.include_router(anomaly_recovery.router)
 app.include_router(import_warning_tracking.router)

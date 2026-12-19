@@ -10,6 +10,7 @@ from io import BytesIO
 from typing import Literal, Protocol
 
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill
 
 from domains.staff_payables.reconciliation import StaffPayableStatus
@@ -101,20 +102,29 @@ class ClientRefundExportFact:
     anomaly: bool
     refund_type: str = "customer_refund"
     block_reason: str | None = None
+    recipient_incomplete: bool = False
 
     def __post_init__(self) -> None:
         for value, field_name in (
             (self.obligation_identity, "obligation identity"),
             (self.case_no, "case number"),
-            (self.recipient_name, "recipient name"),
         ):
             require_canonical_text(value, field_name, _TEXT_MAXIMUM_LENGTH)
-        if not self.anomaly:
-            require_canonical_text(self.bank_code, "bank code", _TEXT_MAXIMUM_LENGTH)
-            require_canonical_text(self.bank_account, "bank account", _TEXT_MAXIMUM_LENGTH)
+        for value, field_name in (
+            (self.recipient_name, "recipient name"),
+            (self.bank_code, "bank code"),
+            (self.bank_account, "bank account"),
+        ):
+            if not (self.anomaly or self.recipient_incomplete) or value != "":
+                require_canonical_text(value, field_name, _TEXT_MAXIMUM_LENGTH)
         _require_positive_money(self.amount)
-        if not isinstance(self.payable, bool) or not isinstance(self.anomaly, bool):
+        if not all(isinstance(flag, bool) for flag in (self.payable, self.anomaly, self.recipient_incomplete)):
             raise TypeError("refund workflow flags must be bool")
+        if self.recipient_incomplete and (
+            self.payable or self.anomaly or not self.block_reason
+            or all((self.recipient_name, self.bank_code, self.bank_account))
+        ):
+            raise ValueError("report-only refund must be incomplete and not transfer-ready")
         if self.refund_type not in {"customer_refund", "subsidy_return"}:
             raise ValueError("client refund type is invalid")
 
@@ -134,6 +144,7 @@ class AccountsPayableRow:
     recipient_identity_card: str = ""
     outgoing_bank: Literal["31", "633"] = "31"
     staff_union_no: str = ""
+    recipient_incomplete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +281,10 @@ def aggregate_accounts_payable_rows(staff_facts: tuple[StaffPayableExportFact, .
             }
         )
     )
-    refund_rows = tuple(_refund_row(item) for item in refund_facts if item.payable and not item.anomaly)
+    refund_rows = tuple(
+        _refund_row(item) for item in refund_facts
+        if not item.anomaly and (item.payable or item.recipient_incomplete)
+    )
     return _sort_rows((*staff_rows, *refund_rows))
 
 
@@ -324,6 +338,7 @@ def _refund_row(item):
         obligation_identities=(item.obligation_identity,),
         case_numbers=(item.case_no,),
         outgoing_bank="633" if item.refund_type == "subsidy_return" else "31",
+        recipient_incomplete=item.recipient_incomplete,
     )
 
 
@@ -336,8 +351,14 @@ def build_accounts_payable_workbook(rows: tuple[AccountsPayableRow, ...]) -> byt
     worksheet.append((None,))
     worksheet.append(_HEADERS)
     _style_headers(worksheet)
-    for row in _transfer_rows(rows):
+    for row, recipient_incomplete in _transfer_rows(rows):
         worksheet.append(row)
+        if recipient_incomplete:
+            for column in (3, 4, 5):
+                cell = worksheet.cell(worksheet.max_row, column)
+                if not cell.value:
+                    cell.fill = PatternFill(fill_type="solid", fgColor="FFF2CC")
+                    cell.comment = Comment("受款資料待確認：僅供應付核對，不可出款。", "帳務清冊")
     worksheet.freeze_panes = "A3"
     for cells in worksheet.iter_rows(min_row=3):
         for index in (0, 2, 3, 4, 6, 8):
@@ -357,7 +378,7 @@ def _transfer_rows(rows):
     for row in sorted(rows, key=lambda item: _outgoing_bank(item) != "31"):
         outgoing_bank = _outgoing_bank(row)
         serials[outgoing_bank] += 1
-        yield (
+        yield ((
             f"{row.payment_date.month}-{outgoing_bank}-{serials[outgoing_bank]}",
             _OUTGOING_BANKS[outgoing_bank],
             f"{row.staff_union_no or '未設定'} {row.recipient_name}" if row.payment_type == "staff_payable" else row.recipient_name,
@@ -368,7 +389,7 @@ def _transfer_rows(rows):
             None,
             ",".join(row.case_numbers),
             row.payment_date,
-        )
+        ), row.recipient_incomplete)
 
 
 def _outgoing_bank(row):

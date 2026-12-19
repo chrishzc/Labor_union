@@ -31,10 +31,12 @@ DAY=date(2032,5,11)
 
 @pytest.fixture(autouse=True)
 def route(http):
-    from api.routes import line_payment_overdue_reminders
+    from api.routes import line_payment_receipt_notifications, line_payment_reminder_settings
     from api.dependencies.payment_overdue_reminders import get_payment_overdue_reminders
     if not getattr(http.app.state,'overdue_registered',False):
-        http.app.include_router(line_payment_overdue_reminders.router);http.app.state.overdue_registered=True
+        http.app.include_router(line_payment_reminder_settings.router, prefix='/api/v1/line/payment-overdue-reminders')
+        http.app.include_router(line_payment_receipt_notifications.router, prefix='/api/v1/line/payment-overdue-reminders')
+        http.app.state.overdue_registered=True
     app=PaymentOverdueReminderApplication(open_line_unit_of_work,lambda:NOW)
     http.app.dependency_overrides[get_payment_overdue_reminders]=lambda:app
     yield

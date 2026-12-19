@@ -200,6 +200,58 @@ class MySqlMonthlyAccountingSource:
                     result[str(row["case_no"])] = raw
             return result
 
+    def in_service_payroll_estimate(self, case_no: str, service_end: date) -> int | None:
+        """Read a confirmed regular service basis; never substitute the client charge."""
+        from decimal import Decimal, InvalidOperation
+
+        from domains.payroll.estimate import estimate_service_pay
+        from infrastructure.mysql.order_terms_read_model import load_client_pricing_charge_days, select_order
+        from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
+        from shared_kernel.money import MoneyNTD
+
+        try:
+            with self.connection.cursor() as cursor:
+                order = select_order(cursor, case_no, lock=False)
+                if (
+                    order["status"] not in ("訂單成立", "服務中")
+                    or order["effective_end_date"] != service_end
+                    or type(days := order["service_days"]) is not int or days <= 0
+                    or order["floor_fee"] is None or order["service_hours_per_day"] is None
+                ):
+                    return None
+                daily_hours = Decimal(str(order["service_hours_per_day"]))
+                floor = Decimal(str(order["floor_fee"]))
+                if (
+                    not daily_hours.is_finite() or not 0 < daily_hours <= 24
+                    or not floor.is_finite() or floor < 0 or floor != floor.to_integral_value()
+                ):
+                    return None
+                pricing = load_case_pricing(cursor, order)
+                if pricing is None or (rate := payroll_tiers(pricing)).directly_subsidized:
+                    return None
+                # Adjusted or already formal cases are not this simple estimate.
+                cursor.execute(
+                    "SELECT EXISTS(SELECT 1 FROM staff_obligations "
+                    "WHERE case_no=%s AND status<>'cancelled') formal "
+                    ",EXISTS(SELECT 1 FROM payroll_adjustment_events WHERE case_no=%s) adjusted",
+                    (case_no, case_no),
+                )
+                state = cursor.fetchone()
+                if state is None or state["formal"] or state["adjusted"]:
+                    return None
+                schedule = load_client_pricing_charge_days(cursor, order, lock=False, allow_planned=False)
+                if (
+                    len(schedule) != days
+                    or len({day.service_date for day in schedule}) != days
+                    or max(day.service_date for day in schedule) != service_end
+                    or any(day.hours(daily_hours) != daily_hours or day.is_double_pay or day.holiday_hours
+                           or day.holiday_hour_segments for day in schedule)
+                ):
+                    return None
+                return estimate_service_pay(rate, days, daily_hours, MoneyNTD(int(floor)), service_end).total.amount
+        except (InvalidOperation, ValueError):
+            return None
+
     def prior_receivable_cases(self, before: date) -> tuple[str, ...]:
         with self.connection.cursor() as cursor:
             cursor.execute(

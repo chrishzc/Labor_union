@@ -739,43 +739,140 @@ def query_proven_general_refund_ntd(connection, case_no: str) -> int | None:
 
 
 def _proven_correction_refund_ntd(connection, case_no):
-    """Total of general refunds proven to come from a saved Terms correction.
+    """Total of general refunds proven to come from a formal system correction.
 
-    A refund counts only when its identity is the merged-refund child of a
-    same-case saved Terms Apply receipt, it sources a same-case stage, and
-    it is not a receipt-overage disposition. Amount coincidence alone, or
-    any other refund, proves nothing. Terms receipts also cover corrections
-    applied to historical completed statuses; refunds created only by the
-    service-completion owners are not linked here, so those cases stay
-    blocked.
+    A refund counts only when:
+    - it is a same-case ``client-correction:<sha256>`` general refund sourcing
+      a same-case ``('deposit', 'first', 'second')`` stage,
+    - it is not a receipt-overage disposition,
+    - its establishment event in ``client_obligation_events`` records
+      ``event_type='established'`` with the exact canonical parent-and-child event hash,
+    - and its identity cryptographically matches a formal same-case correction
+      source (``order_terms_apply_receipts``, ``order_auto_completion_apply_receipts``,
+      ``order_contract_completion_apply_receipts``, ``finance_case_subsidy_plan_events``,
+      ``client_finance_amount_changes`` + ``client_finance_amount_controls``, or
+      same-case receipt reconciliation / late-service-end ledger receipts).
+    Amount coincidence alone, cross-case sources, or arbitrary manual refunds
+    are never counted.
     """
-    from hashlib import sha256
+    def merged_identity(key: str) -> str:
+        return 'client-correction:' + sha256(f'{case_no}:{key}:merged-refund'.encode()).hexdigest()
+
+    def single_identity(source_identity: str, key: str) -> str:
+        return 'client-correction:' + sha256(f'{source_identity}:{key}'.encode()).hexdigest()
+
+    def event_identity(key: str, child: str) -> str:
+        return 'client-amount:' + sha256(f'{key}:{child}'.encode()).hexdigest()
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT idempotency_key FROM order_terms_apply_receipts WHERE case_no=%s", (case_no,))
-        proven = {'client-correction:' + sha256(
-            (case_no + ':' + str(item['idempotency_key']) + ':merged-refund').encode()).hexdigest()
-            for item in cursor.fetchall()}
-        if not proven:
-            return None
-        cursor.execute(
-            "SELECT o.obligation_identity,o.amount_due_ntd,o.status FROM client_obligations o "
+            "SELECT o.obligation_identity,o.amount_due_ntd,o.status,o.source_obligation_identity,"
+            "e.idempotency_key AS establishment_key FROM client_obligations o "
             "JOIN client_obligations source ON source.obligation_identity=o.source_obligation_identity "
-            "WHERE o.case_no=%s AND o.obligation_type='refund' AND o.direction='payable_to_client' "
+            "JOIN client_obligation_events e ON e.case_no=o.case_no AND e.obligation_identity=o.obligation_identity "
+            "AND e.obligation_type='refund' AND e.direction='payable_to_client' "
+            "AND e.source_obligation_identity=o.source_obligation_identity "
+            "AND e.event_type='established' AND e.before_amount_ntd=0 AND e.after_amount_ntd>0 "
+            "AND e.idempotency_key LIKE 'client-amount:%%' "
+            "WHERE o.case_no=%s AND o.obligation_identity LIKE 'client-correction:%%' "
+            "AND o.obligation_type='refund' AND o.direction='payable_to_client' "
             "AND source.case_no=%s AND source.obligation_type IN ('deposit','first','second') "
             "AND NOT EXISTS(SELECT 1 FROM client_receipt_overage_dispositions d "
-            "WHERE d.refund_obligation_identity=o.obligation_identity)", (case_no, case_no))
-        rows = [item for item in cursor.fetchall() if item['obligation_identity'] in proven]
+            "WHERE d.refund_obligation_identity=o.obligation_identity)",
+            (case_no, case_no),
+        )
+        candidates = cursor.fetchall()
+        if not candidates:
+            return None
+        merged_keys: set[str] = set()
+        single_keys: set[tuple[str, str]] = set()
+        for table in (
+            "order_terms_apply_receipts",
+            "order_auto_completion_apply_receipts",
+            "order_contract_completion_apply_receipts",
+        ):
+            cursor.execute(f"SELECT idempotency_key FROM {table} WHERE case_no=%s", (case_no,))
+            merged_keys.update(str(item['idempotency_key']) for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT operation_key FROM finance_case_subsidy_plan_events WHERE case_no=%s", (case_no,))
+        merged_keys.update('subsidy-plan:' + str(item['operation_key']) for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT a.obligation_identity,a.operation_key FROM client_finance_amount_changes a "
+            "JOIN client_finance_amount_controls c ON c.obligation_identity=a.obligation_identity "
+            "AND c.case_no=%s "
+            "JOIN client_obligations s ON s.obligation_identity=a.obligation_identity "
+            "AND s.case_no=%s AND s.obligation_type IN ('deposit','first','second')",
+            (case_no, case_no),
+        )
+        single_keys.update((str(item['obligation_identity']), str(item['operation_key']))
+                           for item in cursor.fetchall())
+        cursor.execute(
+            "SELECT id,reconciliation_reference,finance_import_row_id FROM client_ledger_entries "
+            "WHERE case_no=%s AND entry_type='receipt'", (case_no,),
+        )
+        ledger = {int(item['id']): item for item in cursor.fetchall()}
+        if ledger:
+            references = {item['reconciliation_reference'] for item in ledger.values()}
+            cursor.execute(
+                "SELECT result_snapshot FROM client_finance_apply_receipts WHERE case_no=%s", (case_no,),
+            )
+            for item in cursor.fetchall():
+                snapshot = item['result_snapshot']
+                if isinstance(snapshot, str):
+                    try:
+                        snapshot = json.loads(snapshot)
+                    except ValueError:
+                        continue
+                if not isinstance(snapshot, dict):
+                    continue
+                if (
+                    snapshot.get('case_no') == case_no
+                    and snapshot.get('status') in ('exact', 'partial', 'overage')
+                    and isinstance(identity := snapshot.get('settlement_identity'), str)
+                    and identity in references
+                ):
+                    merged_keys.add(identity)
+                late = snapshot.get('late_service_end_receipt')
+                if isinstance(late, dict) and type(entry_id := late.get('ledger_entry_id')) is int:
+                    entry = ledger.get(entry_id)
+                    bank_row_id = late.get('bank_row_id')
+                    if (
+                        entry is not None and type(bank_row_id) is int
+                        and bank_row_id == entry['finance_import_row_id']
+                        and 'cancellation_event_id' in late and late['cancellation_event_id'] is None
+                    ):
+                        merged_keys.add(f'late-service-end:{entry_id}')
+        merged_proofs = set()
+        for key in merged_keys:
+            child = merged_identity(key)
+            merged_proofs.add((child, event_identity(key, child)))
+        single_proofs = set()
+        for source, key in single_keys:
+            child = single_identity(source, key)
+            single_proofs.add((child, event_identity(key, child), source))
+        # Dedupe immutable evidence; historical adjustments can have several events.
+        rows = {
+            item['obligation_identity']: item
+            for item in candidates
+            if (item['obligation_identity'], item['establishment_key']) in merged_proofs
+            or (item['obligation_identity'], item['establishment_key'],
+                item['source_obligation_identity']) in single_proofs
+        }
         if not rows:
             return None
-        total = sum(int(item['amount_due_ntd']) for item in rows if item['status'] == 'open')
+        total = sum(int(item['amount_due_ntd']) for item in rows.values() if item['status'] == 'open')
         placeholders = ','.join(['%s'] * len(rows))
         cursor.execute(
             "SELECT COALESCE(SUM(CASE WHEN l.entry_type='refund' THEN a.amount_ntd "
-            "WHEN l.entry_type='reversal' THEN -a.amount_ntd ELSE 0 END),0) amount "
+            "WHEN l.entry_type IN ('reversal','refund_reversal') "
+            "AND original.case_no=l.case_no AND original.entry_type='refund' "
+            "AND EXISTS(SELECT 1 FROM client_ledger_obligation_allocations original_allocation "
+            "WHERE original_allocation.ledger_entry_id=original.id "
+            "AND original_allocation.obligation_identity=a.obligation_identity) "
+            "THEN -a.amount_ntd ELSE 0 END),0) amount "
             "FROM client_ledger_obligation_allocations a "
             "JOIN client_ledger_entries l ON l.id=a.ledger_entry_id "
+            "LEFT JOIN client_ledger_entries original ON original.id=l.reversal_of_entry_id "
             f"WHERE l.case_no=%s AND a.obligation_identity IN ({placeholders})",
-            (case_no, *(item['obligation_identity'] for item in rows)))
+            (case_no, *rows))
         return total + int(cursor.fetchone()['amount'])

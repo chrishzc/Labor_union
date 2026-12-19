@@ -57,6 +57,13 @@ class OperationalTimelineQueryPort(Protocol):
     def query(self, request: StageProjectionQuery) -> OrderOperationalTimelinePage: ...
 
 
+_HISTORICAL_SETTLEMENT_BLOCKER_MESSAGES: Mapping[str, str] = {
+    "service_completion": "服務完成尚有資料待完成。",
+    "client_settlement": "本案有客戶款項尚未結清",
+    "staff_payout": "本案有月嫂款項尚未結清，請核對應付明細",
+}
+
+
 class HistoricalStageBaselineOverlayService:
     """Keep immutable historical predecessors and fresh owner progression together."""
 
@@ -156,7 +163,10 @@ class HistoricalStageBaselineOverlayService:
         else:
             status = "unavailable"
         blockers = tuple(
-            ProjectionNotice(f"{part.code}_not_complete", f"{part.source.owner} 尚有資料待完成。")
+            ProjectionNotice(
+                f"{part.code}_not_complete",
+                _HISTORICAL_SETTLEMENT_BLOCKER_MESSAGES.get(part.code, "結算項目尚有資料待完成。"),
+            )
             for part in parts if part.status == "blocked"
         )
         stages = tuple(

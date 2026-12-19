@@ -241,7 +241,14 @@ class MySqlClientRefundExportSource:
         cases = {}
         for row in rows:
             fact = _refund_fact(row)
-            if fact.refund_type == 'subsidy_return' and self._case_query is not None:
+            closed = _closed_refund(row)
+            if fact.refund_type == 'subsidy_return' and (
+                self._case_query is not None or (fact.recipient_incomplete and not closed)
+            ):
+                if self._case_query is None:
+                    facts.append(replace(fact, recipient_incomplete=False, anomaly=True,
+                        block_reason='補助退款的案件帳務暫無法核對。'))
+                    continue
                 if fact.case_no not in cases:
                     try:
                         cases[fact.case_no] = self._case_query(fact.case_no)
@@ -250,16 +257,20 @@ class MySqlClientRefundExportSource:
                         cases[fact.case_no] = None
                 handoff = cases[fact.case_no]
                 if handoff is None:
-                    fact = replace(fact, payable=False, anomaly=True, block_reason='補助退款的案件帳務暫無法核對。')
+                    fact = replace(fact, payable=False, anomaly=True, recipient_incomplete=False, block_reason='補助退款的案件帳務暫無法核對。')
                 else:
-                    closed = row.get('obligation_status') == 'settled' or bool(row.get('has_accounting_marker'))
                     reason = (None if closed else handoff.client_subsidy_reason) or (
                         subsidy_refund_amount_reason(
-                            handoff.subsidy_ntd, fact.amount.amount, 0
+                            handoff.subsidy_ntd, fact.amount.amount,
+                            _integer(row["net_refunded_ntd"], "net refunded") if fact.recipient_incomplete and not closed else 0,
                         ) if handoff.confirmed else None
                     )
+                    if fact.recipient_incomplete and not closed and reason is None and (
+                        not handoff.confirmed or handoff.scheme != 'advance' or not (handoff.subsidy_ntd or 0) > 0
+                    ):
+                        reason = '補助退款的案件帳務暫無法核對。'
                     if reason is not None:
-                        fact = replace(fact, payable=False, anomaly=True, block_reason=reason)
+                        fact = replace(fact, payable=False, anomaly=True, recipient_incomplete=False, block_reason=reason)
             facts.append(fact)
         return tuple(facts)
 
@@ -474,28 +485,49 @@ def _staff_recipient_is_ready(row) -> bool:
     )
 
 
+def _closed_refund(row) -> bool:
+    return row.get("obligation_status") == "settled" or bool(row.get("has_accounting_marker"))
+
+
 # One row is materialized cohesively so payable/anomaly cannot use different facts.
 def _refund_fact(row) -> ClientRefundExportFact:
-    amount_due = _integer(row.get("scheduled_amount_ntd", row["amount_due_ntd"]), "client refund")
+    unpaid = _integer(row["amount_due_ntd"], "client refund balance")
+    amount_due = _integer(row.get("scheduled_amount_ntd", unpaid), "client refund")
     net_refunded = _integer(row["net_refunded_ntd"], "net refunded")
     bank_code = _clean_text(row.get("refund_bank_code"))
     bank_account = _clean_text(row.get("refund_account_no"))
     recipient_name = _clean_text(row.get("recipient_name"))
     reason = None
-    if not recipient_name or not bank_code or not bank_account:
-        reason = "客戶退款缺少有效受款資料或帳戶。"
-    elif net_refunded < 0:
+    recipient_incomplete = False
+    if net_refunded < 0:
         reason = "客戶退款的入帳與沖正金額尚待核對。"
+    elif bank_code and not _valid_export_bank_code(bank_code):
+        reason = "客戶退款的銀行代號格式不正確。"
+    elif bank_account and not re.fullmatch(r"[0-9]{1,50}", bank_account):
+        reason = "客戶退款的銀行帳號格式不正確。"
+    elif not recipient_name or not bank_code or not bank_account:
+        reason = "客戶退款缺少有效受款資料或帳戶。"
+        closed = _closed_refund(row)
+        status = row.get("obligation_status")
+        recipient_incomplete = (
+            status in {"open", "settled"}
+            and amount_due > 0
+            and (0 <= unpaid <= amount_due if closed else 0 < unpaid <= amount_due)
+            and unpaid + net_refunded == amount_due
+        )
+        if recipient_incomplete and not closed:
+            amount_due = unpaid
     return ClientRefundExportFact(
         obligation_identity=str(row["obligation_identity"]),
         case_no=str(row["case_no"]),
-        recipient_name=recipient_name or "missing",
+        recipient_name=recipient_name,
         bank_code=bank_code,
         bank_account=bank_account,
         amount=MoneyNTD(amount_due),
         payment_date=_date_value(row["due_date"]),
         payable=reason is None,
-        anomaly=reason is not None,
+        anomaly=reason is not None and not recipient_incomplete,
+        recipient_incomplete=recipient_incomplete,
         refund_type=_export_refund_type(row["obligation_type"]),
         block_reason=reason,
     )
@@ -509,10 +541,15 @@ def _export_refund_type(obligation_type: object) -> str:
     raise ValueError("client payable obligation type is not exportable")
 
 
+def _valid_export_bank_code(bank_code: str) -> bool:
+    # Current snapshot writers store seven digits; historical exports may have three.
+    return re.fullmatch(r"[0-9]{3}(?:[0-9]{4})?", bank_code) is not None
+
+
 def _compose_staff_bank_code(bank_code_raw, branch_code_raw) -> str:
     bank_code = _clean_text(bank_code_raw)
     branch_code = _clean_text(branch_code_raw)
-    if not re.fullmatch(r"[0-9]{3}(?:[0-9]{4})?", bank_code):
+    if not _valid_export_bank_code(bank_code):
         return ""
     if not branch_code:
         return bank_code

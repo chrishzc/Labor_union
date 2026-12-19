@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 
 from api.dependencies.admin_auth import require_admin
 from api.routes import line_payment_receipt_notifications as route
-from api.routes.line_payment_overdue_reminders import router
 from domains.line.delivery import LineRecipientType
 from shared_kernel.identities import ActorContext
 from subsystems.access.authentication_session import AdminPrincipal
@@ -205,7 +204,7 @@ def test_readonly_delivery_alert_excludes_old_case_version_and_replaced_task(ser
 def test_closed_command_rejects_client_text_or_recipient_and_read_only_actor(service):
     unit, application = service
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(route.router, prefix="/api/v1/line/payment-overdue-reminders")
     app.dependency_overrides[require_admin] = lambda: AdminPrincipal(1, "synthetic", "測試", "system_admin")
     app.dependency_overrides[route.cancellation_application] = lambda: application
     path = f"/api/v1/line/payment-overdue-reminders/cancellation-notices/{SOURCE.case_no}"

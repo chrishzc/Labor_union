@@ -236,7 +236,7 @@ def test_monthly_refunds_include_month_end_and_overdue_remaining_with_staff_paya
                 _insert_client_refund_obligation(
                     cursor, identity, 'REFUND-1', 'refund', amount, scheduled, due, status,
                 )
-                cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','synthetic-account')", (identity,))
+                cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','000000000001')", (identity,))
             cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'monthend',1200)")
             cursor.execute("INSERT INTO staff(id,name,identity_card) VALUES (7,'Synthetic caregiver','')")
@@ -256,6 +256,47 @@ def test_monthly_refunds_include_month_end_and_overdue_remaining_with_staff_paya
         settled_month = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
         assert {item.obligation_identity for item in settled_month} == {'midmonth', 'monthend', 'paid'}
         assert sum(item.amount.amount for item in settled_month) == 4300
+    finally:
+        connection.close()
+        _drop_database()
+
+
+
+def test_mysql_export_separates_incomplete_refund_from_invalid_account():
+    _create_database()
+    connection = _connection()
+    try:
+        _create_minimum_schema(connection)
+        _create_client_refund_schema(connection)
+        with connection.cursor() as cursor:
+            for identity, case_no, account in (
+                ("incomplete", "MISSING-RECIPIENT", ""),
+                ("invalid", "INVALID-RECIPIENT", "synthetic-account"),
+            ):
+                cursor.execute("INSERT INTO clients VALUES (%s,'Synthetic customer')", (case_no,))
+                _insert_client_refund_obligation(
+                    cursor, identity, case_no, "refund", 1800, 3000, "2026-10-31", "open",
+                )
+                cursor.execute(
+                    "INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004',%s)",
+                    (identity, account),
+                )
+            cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations VALUES "
+                "(1,'incomplete',1200),(1,'invalid',1200)"
+            )
+        refunds = MySqlClientRefundExportSource(connection).load(date(2026, 10, 15))
+        facts = {fact.obligation_identity: fact for fact in refunds}
+        assert set(facts) == {"incomplete", "invalid"}
+        assert facts["incomplete"].recipient_incomplete and not facts["incomplete"].payable
+        assert facts["invalid"].anomaly and not facts["invalid"].recipient_incomplete
+        rows = aggregate_accounts_payable_rows((), refunds)
+        assert len(rows) == 1
+        assert rows[0].case_numbers == ("MISSING-RECIPIENT",)
+        assert rows[0].recipient_incomplete
+        assert rows[0].bank_account == ""
+        assert rows[0].amount.amount == 1800
     finally:
         connection.close()
         _drop_database()
@@ -291,7 +332,7 @@ def test_historical_accounting_marker_excludes_only_the_marked_case_from_mysql_e
                         cursor, identity, case_no, obligation_type, amount, amount, due, 'open',
                     )
                     cursor.execute(
-                        "INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','synthetic-account')",
+                        "INSERT INTO client_refund_recipient_snapshots VALUES (%s,'004','000000000001')",
                         (identity,),
                     )
         source = MySqlStaffPayableExportSource(connection)
@@ -459,7 +500,7 @@ def test_partial_refund_write_then_export_lists_remaining_once_and_reversal_reop
             _insert_client_refund_obligation(
                 cursor, 'refund-w', 'REFUND-W', 'refund', 3000, 3000, '2026-10-15', 'open',
             )
-            cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES ('refund-w','004','synthetic-account')")
+            cursor.execute("INSERT INTO client_refund_recipient_snapshots VALUES ('refund-w','004','000000000001')")
             # Partial refund write: ledger allocation 1200, writer keeps amount_due at the 1800 remainder.
             cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'refund')")
             cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'refund-w',1200)")
@@ -739,6 +780,40 @@ def test_saved_direct_scheme_from_database_drives_formal_staff_export():
         exported = aggregate_accounts_payable_rows(staff, ())
         assert [(row.obligation_identities, row.amount.amount, row.outgoing_bank) for row in exported] == [
             ((seeded["AP-CITIZEN-1"],), 28000, "31")]
+    finally:
+        connection.close()
+        _drop_database()
+
+
+def test_closed_refund_missing_recipient_at_mysql_source_keeps_nominal_only():
+    from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+
+    _create_database()
+    connection = _connection()
+    try:
+        _create_minimum_schema(connection)
+        _create_client_refund_schema(connection)
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO clients VALUES ('HIST-MY-01','Synthetic only')")
+            cursor.execute(
+                "INSERT INTO finance_case_accounting_markers"
+                "(case_no,reason,actor,source_versions,accounting_snapshot,operation_key) "
+                "VALUES ('HIST-MY-01','Synthetic only','fixture','{}','{}','synthetic-hist-my-01')"
+            )
+            _insert_client_refund_obligation(
+                cursor, 'hist:my:ordinary', 'HIST-MY-01', 'refund', 3200, 3200, '2026-10-15', 'open',
+            )
+            _insert_client_refund_obligation(
+                cursor, 'hist:my:subsidy', 'HIST-MY-01', 'subsidy_return', 0, 3200, '2026-10-15', 'settled',
+            )
+            cursor.execute("INSERT INTO client_ledger_entries VALUES (1,'subsidy_return')")
+            cursor.execute("INSERT INTO client_ledger_obligation_allocations VALUES (1,'hist:my:subsidy',3200)")
+        source = MySqlClientRefundExportSource(
+            connection, case_query=lambda _: SubsidyPayableHandoff("advance", True, True, 3200, False, confirmed=True),
+        )
+        facts = source.load(date(2026, 10, 15))
+        assert {f.obligation_identity for f in facts} == {"hist:my:ordinary", "hist:my:subsidy"}
+        assert all(f.recipient_incomplete and not f.payable and not f.anomaly and f.amount.amount == 3200 for f in facts)
     finally:
         connection.close()
         _drop_database()
