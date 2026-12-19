@@ -32,7 +32,6 @@ from api.schemas.base import BaseResponse
 from api.candidate_matching_errors import candidate_matching_http_error
 from api.error_contracts import internal_query_error, typed_http_error
 from api.schemas.matches import (
-    MatchReplyRequest,
     ActiveMatchingPlanStateView,
     CustomerConfirmationPreviewView,
     FormalPlanContactStateView,
@@ -737,44 +736,6 @@ def recommend_staff(
             "matching-recommendation-query",
         ) from error
 
-@router.post("/matches/{match_id}/send-info-1", response_model=BaseResponse[None])
-def send_info_1(
-    match_id: int = Path(..., description="配對紀錄 ID"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; reliable information delivery is matching-plan owned."""
-    del principal
-    _raise_legacy_matching_gone(match_id)
-
-@router.post("/matches/{match_id}/send-info-2", response_model=BaseResponse[None])
-def send_info_2(
-    match_id: int = Path(..., description="配對紀錄 ID"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; reliable information delivery is matching-plan owned."""
-    del principal
-    _raise_legacy_matching_gone(match_id)
-
-@router.put("/matches/{match_id}/reply", response_model=BaseResponse[bool])
-def reply_matching_inquiry(
-    req: MatchReplyRequest,
-    match_id: int = Path(..., description="配對紀錄 ID"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; willingness is matching-plan-segment owned."""
-    del req, principal
-    _raise_legacy_matching_gone(match_id)
-
-@router.post("/matches/{match_id}/send-resume", response_model=BaseResponse[bool])
-def send_resume_to_client(
-    match_id: int = Path(..., description="配對紀錄 ID"),
-    principal: AdminPrincipal = Depends(require_system_admin),
-):
-    """Retired writer; reliable resume delivery is matching-plan owned."""
-    del principal
-    _raise_legacy_matching_gone(match_id)
-
-
 def _contact_state_data(state) -> dict[str, Any]:
     return {
         "plan": {
@@ -948,14 +909,3 @@ def _response_data(result) -> dict[str, Any]:
             result.customer_decision.value if result.customer_decision else None
         ),
     }
-
-
-def _raise_legacy_matching_gone(match_id):
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "legacy_matching_writer_retired",
-            "match_id": match_id,
-            "replacement": "Matching Plan communication endpoints",
-        },
-    )

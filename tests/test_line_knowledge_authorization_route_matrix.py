@@ -122,12 +122,7 @@ MATCHING_ROUTE_CONTRACT = {
         "preview_set_target_enabled": ({"require_line_alert_manager"}, "none"),
     },
 }
-RETIRED_410_HANDLERS = {
-    "send_info_1",
-    "send_info_2",
-    "reply_matching_inquiry",
-    "send_resume_to_client",
-}
+RETIRED_410_HANDLERS: set[str] = set()
 EXPECTED_CAPABILITIES = {
     "require_line_matching_reader": "line.matching.read",
     "require_line_matching_sender": "line.matching.send",

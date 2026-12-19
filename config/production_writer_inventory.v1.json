@@ -83,28 +83,6 @@
       "symbols": [
         "create_staff_transaction"
       ]
-    },
-    {
-      "forbidden_calls": [
-        "adjust_*",
-        "apply_*",
-        "cancel_*",
-        "create_*",
-        "db_service.*",
-        "generate_*",
-        "get_connection",
-        "record_*",
-        "reconfirm_*",
-        "save_*",
-        "update_*"
-      ],
-      "relative_path": "api/routes/matches.py",
-      "symbols": [
-        "send_info_1",
-        "send_info_2",
-        "reply_matching_inquiry",
-        "send_resume_to_client"
-      ]
     }
   ],
   "no_sql_zones": [
