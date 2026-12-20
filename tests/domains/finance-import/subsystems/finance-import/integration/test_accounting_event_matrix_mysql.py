@@ -1880,7 +1880,61 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         expected = single.query('2026-10', '2026-12', 'all', today=today)
         actual = batch.query('2026-10', '2026-12', 'all', today=today)
         assert actual == expected
-        assert batch.advance_route_batch(target_cases) == {c: True for c in target_cases}
+        verified_routes = batch.advance_route_batch(target_cases)
+        if verified_routes != {c: True for c in target_cases}:
+            # Diagnostics are restricted to this synthetic settled obligation.
+            settled_handoff = query_subsidy_payable_handoff(connection, settled_case)
+            settled_ap = _staff_payment_route(
+                {'export_amount_ntd': settled_amount, 'payout_status': 'payable'}, settled_handoff,
+            )
+            from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+            from subsystems.finance_import.monthly_accounting import MonthlyAccountingReport
+
+            bank_facts = MySqlMonthlyAccountingSource(connection).case_bank_facts(settled_case)
+            settled_bank = [
+                {
+                    'bank': fact.bank,
+                    'direction': fact.direction,
+                    'cash_flow': fact.cash_flow,
+                    'amount_ntd': fact.amount_ntd,
+                }
+                for fact in bank_facts if fact.identity == f'bank:{bank_row}'
+            ]
+            bank_source = rows(
+                "SELECT b.format_id,b.direction,b.classification_type,l.allocated_amount_ntd "
+                "FROM finance_import_rows b JOIN staff_payout_events e ON e.finance_import_row_id=b.id "
+                "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                "WHERE b.id=%s AND l.obligation_identity=%s",
+                (bank_row, settled_ob),
+            )
+
+            def _settled_monthly(report: MonthlyAccountingReport):
+                return [
+                    {
+                        'month': month.month, 'kind': 'split' if ':portion:' in item.identity else 'root',
+                        'expected_ntd': item.expected_ntd, 'actual_ntd': item.actual_ntd,
+                        'remaining_ntd': item.remaining_ntd, 'payout_account': item.payout_account,
+                    }
+                    for month in report.rows for item in month.items
+                    if item.case_no == settled_case and item.staff_id == settled_staff_id
+                    and item.direction == 'payable'
+                ]
+
+            print("synthetic settled route diagnostics:", {
+                'handoff': {
+                    key: getattr(settled_handoff, key)
+                    for key in ('scheme', 'confirmed', 'full_subsidy', 'subsidy_ntd', 'service_completed',
+                                'confirmation_required', 'staff_subsidy_reason')
+                },
+                'ap_route': (settled_ap.get('outgoing_bank'), settled_ap.get('payout_status')),
+                'bank_source': bank_source,
+                'monthly_bank': settled_bank,
+                'single_verified': single_advance_route(settled_case),
+                'batch_verified': verified_routes[settled_case],
+                'single_monthly': _settled_monthly(expected),
+                'batch_monthly': _settled_monthly(actual),
+            })
+        assert verified_routes == {c: True for c in target_cases}
         assert {c: single_advance_route(c) for c in target_cases} == {c: True for c in target_cases}
 
         nov_items = {
