@@ -1856,12 +1856,14 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
 
     target_cases = (settled_case, root_case, future_case)
     with mysql_adapter.get_connection() as connection:
-        # AP Export handoff still blocks incomplete service as anomaly.
+        # The incomplete-service warning belongs to the subsidy handoff;
+        # it does not override the ordinary, unsplit staff-payable row.
         future_handoff = query_subsidy_payable_handoff(connection, future_case)
         assert future_handoff.service_completed is False
         assert future_handoff.staff_subsidy_reason == '服務尚未正式結束，補助款尚未交接應付流程。'
-        ap_route = _staff_payment_route({'export_amount_ntd': 14400}, future_handoff)
-        assert ap_route['payout_status'] == 'anomaly'
+        ordinary_ap_row = {'export_amount_ntd': 14400, 'payout_status': 'payable'}
+        ap_route = _staff_payment_route(ordinary_ap_row, future_handoff)
+        assert ap_route == {**ordinary_ap_row, 'outgoing_bank': '31'}
 
         batch = get_monthly_accounting_query(build_accounting_workspace(connection))
         assert batch.monthly_cases_batch is not None
