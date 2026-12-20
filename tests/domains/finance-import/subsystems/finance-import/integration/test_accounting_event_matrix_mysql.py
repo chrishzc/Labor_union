@@ -1771,26 +1771,31 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     _confirm_advance(settled_case, 'settled-adv')
     all_receipts(settled_case)
     complete(settled_case)
-    settled_ob = rows(
-        "SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND status<>'cancelled'",
-        (settled_case,),
-    )[0]['obligation_identity']
-    _, staged = stage(settled_case, 14400, 15, account=h['staff_account'](settled_staff_id))
-    jobs(
-        checked(
-            client.post(
-                '/api/v1/finance-import/batches/apply',
-                json={
-                    'batch_identity': staged['batch_identity'],
-                    'expected_batch_version': staged['batch_version'],
-                    'preview_fingerprint': staged['preview_fingerprint'],
-                    'reason': '',
-                },
-                headers={'Idempotency-Key': settled_case + ':settled-adv-payout'},
-            ),
-            202,
-        )
+    settled_row, = rows(
+        "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+        "WHERE case_no=%s AND staff_id=%s AND status<>'cancelled' "
+        "AND obligation_kind='service_pay' AND direction='payable_to_staff'",
+        (settled_case, settled_staff_id),
     )
+    settled_ob = settled_row['obligation_identity']
+    settled_amount = int(settled_row['amount_due_ntd'])
+    assert settled_amount > 0
+    bank_row, _ = stage(settled_case, settled_amount, 15, account=h['staff_account'](settled_staff_id))
+    # This case verifies monthly reporting after a formal payout, not whether
+    # the general bank batch happens to auto-dispatch the source row.
+    owner_apply(
+        '/api/v1/staff-payables/payout',
+        {'finance_import_row_ids': [bank_row], 'obligation_identities': [settled_ob]},
+        case=settled_case,
+        key=settled_case + ':settled-adv-payout',
+        versions={'staff_payables': 'staff_payables_version', 'bank_facts': 'bank_facts_version'},
+    )
+    assert rows(
+        "SELECT event.amount_ntd FROM staff_payout_events event "
+        "JOIN staff_payout_obligation_links link ON link.payout_event_id=event.id "
+        "WHERE event.finance_import_row_id=%s AND link.obligation_identity=%s",
+        (bank_row, settled_ob),
+    ) == [{'amount_ntd': settled_amount}]
     assert rows(
         'SELECT balance_ntd FROM staff_payable_projections WHERE obligation_identity=%s',
         (settled_ob,),
