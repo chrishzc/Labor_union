@@ -4,7 +4,7 @@
 
 - 需求：[需求書 #29 §4.1](../../../../../requirements/29_LINE服務說明、客服互動與選單角色正式規格.md#41-共用問答與聊天室版面)；管理入口：[需求書 #20 §5.1](../../../../../requirements/20_LINE客服與月嫂自助服務正式規格.md#51-管理端桌面分頁)。
 - LINE 擁有分類卡片的版面與正式選單投影；[Knowledge Retrieval](../../../../knowledge-retrieval/subsystems/knowledge-retrieval/modules/reviewable-qa-catalog.md) 擁有題目、答案、別名與正式版本。共用分類以穩定 ID 銜接；在版面中只存卡片設定及題目引用，不複製題目、答案或其他清單。分類是可由後台增加的資料，不為每個分類建表。
-- 本頁是目標設計，不表示已接線或驗收。現況入口：`ui_react/src/pages/line_management/LineFaqStudioPage.tsx`、`CommonQaCatalogPanel.tsx`、`subsystems/line/service_help_application.py`，後台正式題庫讀回經 `api/routes/line_service_help.py`。
+- 本頁保留權責與驗收邊界；管理版面已有前後端入口，不代表正式部署或全項驗收。版面編輯使用 `ui_react/src/pages/line_management/FaqChatLayoutPanel.tsx` 與 `api/routes/line_faq_layout.py`。現況入口：`ui_react/src/pages/line_management/LineFaqStudioPage.tsx`、`CommonQaCatalogPanel.tsx`、`subsystems/line/service_help_application.py`，後台正式題庫讀回經 `api/routes/line_service_help.py`。
 
 ## 四角色接手入口
 

@@ -117,6 +117,12 @@ def staff_detail_mutability(
     return StaffDetailMutability(reason, paid_ntd)
 
 
+def has_root_accounting_marker(cursor: DictCursor, case_no: str, *, lock: bool = False) -> bool:
+    return _case_has_fact(
+        cursor, case_no, "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", lock=lock,
+    )
+
+
 def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) -> StaffObligationMutability:
     """Read staff settlement decisions under the case's existing owner locks."""
     from infrastructure.mysql.staff_payout_repository import (
@@ -124,9 +130,7 @@ def classify_staff_obligation_mutability(cursor, case_no: str, *, lock: bool) ->
     )
 
     suffix = " FOR UPDATE" if lock else ""
-    root_closed = _case_has_fact(
-        cursor, case_no, "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", lock=lock,
-    )
+    root_closed = has_root_accounting_marker(cursor, case_no, lock=lock)
     cursor.execute(
         "SELECT obligation_identity,payout_history_exists FROM staff_obligations "
         "WHERE case_no=%s AND status<>'cancelled' ORDER BY obligation_identity" + suffix, (case_no,),

@@ -839,7 +839,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
         {contractNote.status === 'loading' && <p>讀取契約備註中…</p>}
         {contractNote.status === 'error' && <div role="alert"><p>目前無法讀取契約備註：{contractNote.message}</p><button className="formal-recommendation-secondary" type="button" disabled={contractNoteBusy} onClick={() => void loadContractNote(false)}>重新載入契約備註</button></div>}
         {contractNote.status === 'ready' && <>
-          <label>契約備註<textarea aria-label="契約備註" value={contractNoteDraft} maxLength={1000} disabled={protectedOperation || !contractNote.data.editable} onChange={event => setContractNoteDraftValue(event.target.value)} /></label>
+          <label className="formal-recommendation-note-field">契約備註<textarea rows={4} aria-label="契約備註" value={contractNoteDraft} maxLength={1000} disabled={protectedOperation || !contractNote.data.editable} onChange={event => setContractNoteDraftValue(event.target.value)} /></label>
           {!contractNote.data.editable && <p>{contractNote.data.reason ?? '契約備註目前不可編輯。'}</p>}
           <div className="formal-recommendation-actions">
             <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || !contractNote.data.editable || !contractNoteDirty} onClick={() => void saveContractNote()}>保存契約備註</button>

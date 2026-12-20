@@ -153,27 +153,6 @@ async def apply_hcm_workbook(
     return await _run_workbook_command(workbook, service, "apply", arguments)
 
 
-@router.post("/historical-workbooks/preview", response_model=BaseResponse[HcmWorkbookPreviewView])
-async def preview_hcm_historical_workbook(
-    workbook: UploadFile = File(...),
-    principal: AdminPrincipal = Depends(require_admin),
-):
-    del workbook, principal
-    _raise_historical_whole_row_overwrite_retired()
-
-
-@router.post("/historical-workbooks/apply", response_model=BaseResponse[HcmWorkbookReceiptView])
-async def apply_hcm_historical_workbook(
-    workbook: UploadFile = File(...),
-    idempotency_key: _IdempotencyHeader = ...,
-    correlation_id: _CorrelationHeader = ...,
-    preview_fingerprint: _PreviewFingerprintHeader = ...,
-    principal: AdminPrincipal = Depends(require_admin),
-):
-    del workbook, idempotency_key, correlation_id, preview_fingerprint, principal
-    _raise_historical_whole_row_overwrite_retired()
-
-
 @router.post("/workbooks/ingest", response_model=BaseResponse[HcmWorkbookReceiptView])
 async def ingest_hcm_workbook(
     workbook: UploadFile = File(...),
@@ -237,10 +216,3 @@ async def _persist_uploaded_workbook(workbook: UploadFile) -> Path:
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as target:
         target.write(content)
         return Path(target.name)
-
-
-def _raise_historical_whole_row_overwrite_retired() -> None:
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail={"code": "hcm_historical_whole_row_overwrite_retired"},
-    )

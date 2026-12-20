@@ -7,6 +7,7 @@ import React, { useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   accountingPricingClient,
   type CasePricing,
+  casePricingReadError,
   defaultDailySubsidyHours,
   type PricingPreview,
   type PricingTerms,
@@ -148,15 +149,21 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
       clientRegistryClient.query(caseNo, controller.signal),
     ]).then(([pricing, registry]) => {
       if (controller.signal.aborted) return;
+      let loadError = '';
       if (pricing.status === 'fulfilled') {
         setCurrent(pricing.value);
         setDraft(structuredClone(pricing.value.terms));
+      } else {
+        loadError = casePricingReadError(pricing.reason);
       }
       if (registry.status === 'fulfilled') {
         const registered = registryBirthState(registry.value.beclass);
         setBirthCount(birthDraftValue(registered));
         setBirth(registered);
+      } else if (!loadError) {
+        loadError = '目前無法讀取本案客戶資料，請重新開啟抽屜確認。';
       }
+      if (loadError) setError(loadError);
       setLoading(false);
     });
     return () => controller.abort();

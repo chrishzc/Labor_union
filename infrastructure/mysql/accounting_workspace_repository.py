@@ -181,6 +181,184 @@ def query_reconciled_subsidy_evidence(
 
 
 
+
+
+def query_reconciled_subsidy_evidence_batch(
+    connection, case_nos: tuple[str, ...], *, include_government: bool = True,
+) -> dict[str, ReconciledSubsidyEvidence]:
+    """Batch-load reconciled subsidy evidence for monthly accounting without per-case N+1 SQL."""
+    from collections import defaultdict
+    from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
+
+    unique_cases = tuple(dict.fromkeys(case_nos))
+    if not unique_cases:
+        return {}
+
+    results: dict[str, ReconciledSubsidyEvidence] = {}
+    chunk_size = 200
+    with connection.cursor() as cursor:
+        for offset in range(0, len(unique_cases), chunk_size):
+            chunk = unique_cases[offset:offset + chunk_size]
+            marks = ",".join("%s" for _ in chunk)
+            cursor.execute(
+                "SELECT e.case_no,e.id,e.amount_ntd,e.finance_import_row_id,e.entry_type,"
+                "r.id reversal_id,r.amount_ntd reversed_ntd,b.format_id,b.direction "
+                "FROM client_ledger_entries e LEFT JOIN client_ledger_entries r "
+                "ON r.reversal_of_entry_id=e.id AND r.case_no=e.case_no "
+                "AND r.entry_type IN ('reversal','refund_reversal','subsidy_return_reversal','subsidy_advance_reversal') "
+                "LEFT JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
+                f"WHERE e.case_no IN ({marks}) AND (e.entry_type='receipt' OR "
+                "(e.entry_type IN ('subsidy_return','subsidy_advance') "
+                "AND b.format_id='taishin' AND b.direction='outgoing')) "
+                "AND e.reversal_of_entry_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM client_over_refund_recovery_events adjustment "
+                "WHERE adjustment.receipt_ledger_entry_id=e.id AND adjustment.event_type='collected') "
+                "ORDER BY e.case_no,e.id,r.id",
+                chunk,
+            )
+            ledger_by_case: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in cursor.fetchall():
+                ledger_by_case[str(row["case_no"])].append(row)
+
+            cursor.execute(
+                "SELECT DISTINCT o.case_no,e.id,e.finance_import_row_id,l.id AS allocation_id,l.allocated_amount_ntd,"
+                "b.reconciliation_status, EXISTS (SELECT 1 FROM staff_obligation_installments i "
+                "WHERE i.obligation_identity=o.obligation_identity AND i.funding_kind='subsidy') AS has_subsidy_installment "
+                "FROM staff_obligations o "
+                "JOIN staff_payout_obligation_links l ON l.obligation_identity=o.obligation_identity "
+                "JOIN staff_payout_events e ON e.id=l.payout_event_id AND e.staff_id=o.staff_id "
+                "JOIN finance_import_rows b ON b.id=e.finance_import_row_id "
+                f"WHERE o.case_no IN ({marks}) AND e.event_type='payout' "
+                "AND b.format_id='taishin' AND b.direction='outgoing' "
+                "AND COALESCE(b.summary,'')<>'人工補登' "
+                "AND NOT EXISTS (SELECT 1 FROM staff_payout_events r WHERE r.reversal_of_event_id=e.id "
+                "AND r.event_type IN ('return','reversal')) ORDER BY o.case_no,e.id",
+                chunk,
+            )
+            staff_by_case: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in cursor.fetchall():
+                staff_by_case[str(row["case_no"])].append(row)
+
+            gov_cases: set[str] = set()
+            if include_government:
+                cursor.execute(
+                    "SELECT DISTINCT m.case_no FROM government_subsidy_period_members m "
+                    "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
+                    f"WHERE m.case_no IN ({marks}) AND e.reversal_of_id IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id)",
+                    chunk,
+                )
+                gov_cases.update(str(row["case_no"]) for row in cursor.fetchall())
+                remaining = tuple(c for c in chunk if c not in gov_cases)
+                if remaining:
+                    rem_marks = ",".join("%s" for _ in remaining)
+                    cursor.execute(
+                        "SELECT DISTINCT i.case_no, i.id FROM government_subsidy_transactions t "
+                        "JOIN government_subsidy_allocations a ON a.transaction_id=t.id "
+                        "JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id "
+                        f"WHERE i.case_no IN ({rem_marks}) AND t.transaction_status='succeeded' "
+                        "AND a.allocation_type IN ('receipt','reversal') "
+                        "GROUP BY i.case_no, i.id HAVING SUM(CASE WHEN a.allocation_type='receipt' "
+                        "THEN a.allocated_amount ELSE -a.allocated_amount END)>0",
+                        remaining,
+                    )
+                    gov_cases.update(str(row["case_no"]) for row in cursor.fetchall())
+
+            per_case_receipts: dict[str, list[tuple[str, int]]] = {}
+            per_case_refunds: dict[str, list[str]] = {}
+            per_case_staff_payouts: dict[str, list[str]] = {}
+            per_case_ambiguous: dict[str, bool] = {}
+            bank_owners: dict[int, set[str]] = defaultdict(set)
+            receipt_owners: dict[int, str] = {}
+
+            for case_no in chunk:
+                ledger = ledger_by_case.get(case_no, [])
+                staff = tuple(staff_by_case.get(case_no, []))
+                entries: dict[int, dict[str, Any]] = {}
+                reversed_amounts: dict[int, int] = {}
+                for row in ledger:
+                    identity = int(row["id"])
+                    entries[identity] = row
+                    reversed_amounts[identity] = reversed_amounts.get(identity, 0) + int(row["reversed_ntd"] or 0)
+                receipts: list[tuple[str, int]] = []
+                refunds: list[str] = []
+                staff_payouts = [
+                    f"bank:{item['finance_import_row_id']}"
+                    for item in staff
+                    if item.get("has_subsidy_installment", True)
+                ]
+                for item in staff:
+                    bank_owners[int(item["finance_import_row_id"])].add(case_no)
+                ambiguous = False
+                for identity, row in entries.items():
+                    net = int(row["amount_ntd"]) - reversed_amounts[identity]
+                    if net < 0:
+                        ambiguous = True
+                    if net <= 0:
+                        continue
+                    bank_id = row["finance_import_row_id"]
+                    if bank_id is not None:
+                        bank_owners[int(bank_id)].add(case_no)
+                    if row["entry_type"] == "receipt":
+                        if bank_id is not None and row["direction"] != "incoming":
+                            ambiguous = True
+                        receipts.append((f"client:{identity}", net))
+                        receipt_owners[identity] = case_no
+                    else:
+                        refunds.append(f"bank:{bank_id}")
+                per_case_receipts[case_no] = receipts
+                per_case_refunds[case_no] = refunds
+                per_case_staff_payouts[case_no] = staff_payouts
+                per_case_ambiguous[case_no] = ambiguous
+
+            if bank_owners:
+                all_bank_ids = tuple(sorted(bank_owners))
+                for b_off in range(0, len(all_bank_ids), chunk_size):
+                    b_chunk = all_bank_ids[b_off:b_off + chunk_size]
+                    b_marks = ",".join("%s" for _ in b_chunk)
+                    cursor.execute(
+                        "SELECT DISTINCT row_id, case_no FROM (" + BANK_CASE_PROOFS_SQL + ") proofs "
+                        f"WHERE row_id IN ({b_marks})",
+                        b_chunk,
+                    )
+                    for row in cursor.fetchall():
+                        proof_case = row.get("case_no")
+                        if proof_case is None:
+                            continue
+                        for owner in bank_owners[int(row["row_id"])]:
+                            if proof_case != owner:
+                                per_case_ambiguous[owner] = True
+
+            if receipt_owners:
+                all_receipt_ids = tuple(sorted(receipt_owners))
+                for r_off in range(0, len(all_receipt_ids), chunk_size):
+                    r_chunk = all_receipt_ids[r_off:r_off + chunk_size]
+                    r_marks = ",".join("%s" for _ in r_chunk)
+                    cursor.execute(
+                        "SELECT DISTINCT a.ledger_entry_id, o.case_no "
+                        "FROM client_ledger_obligation_allocations a "
+                        "JOIN client_obligations o ON o.obligation_identity=a.obligation_identity "
+                        f"WHERE a.ledger_entry_id IN ({r_marks})",
+                        r_chunk,
+                    )
+                    for row in cursor.fetchall():
+                        owner = receipt_owners[int(row["ledger_entry_id"])]
+                        if row.get("case_no") is not None and row["case_no"] != owner:
+                            per_case_ambiguous[owner] = True
+
+            for case_no in chunk:
+                staff = tuple(staff_by_case.get(case_no, []))
+                results[case_no] = ReconciledSubsidyEvidence(
+                    tuple(per_case_receipts[case_no]),
+                    tuple(dict.fromkeys(per_case_staff_payouts[case_no])),
+                    tuple(dict.fromkeys(per_case_refunds[case_no])),
+                    case_no in gov_cases,
+                    per_case_ambiguous[case_no],
+                    _staff_subsidy_paid_amount(staff),
+                )
+    return results
+
+
 def _staff_subsidy_paid_amount(rows) -> int | None:
     amounts = tuple(row.get("allocated_amount_ntd") for row in rows if row.get("reconciliation_status") != "excluded")
     return sum(amount for amount in amounts if amount is not None) if (
@@ -463,20 +641,28 @@ class MySqlAccountingWorkspaceState:
 def query_subsidy_payable_handoff(
     connection, case_no, *, proposed_scheme=None, payroll_candidate_total=None,
     complete_payroll_total: int | None = None, bank_candidate=False,
+    preloaded_case=None, preloaded_order_row=None,
 ):
     """Borrow current Orders, owner money facts and the last saved plan; query only."""
     from domains.finance_import.statement_archive import proves_historical_full_customer_advance
     from domains.staff_payables.subsidy_handoff import SubsidyHandoffFacts, decide_subsidy_handoff
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT o.status,EXISTS(SELECT 1 FROM client_obligations b "
-            "WHERE b.case_no=o.case_no AND b.obligation_type='subsidy_return' "
-            "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd>0) "
-            "AS has_customer_subsidy_payable FROM orders o WHERE o.case_no=%s", (case_no,))
-        row = cursor.fetchone()
+    if preloaded_order_row is not None:
+        row = preloaded_order_row
+    else:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.status,EXISTS(SELECT 1 FROM client_obligations b "
+                "WHERE b.case_no=o.case_no AND b.obligation_type='subsidy_return' "
+                "AND b.direction='payable_to_client' AND b.status='open' AND b.amount_due_ntd>0) "
+                "AS has_customer_subsidy_payable FROM orders o WHERE o.case_no=%s", (case_no,))
+            row = cursor.fetchone()
     if row is None:
         raise LookupError('accounting_case_not_found')
-    case = build_accounting_workspace(connection, include_staff_availability=False).query(case_no)
+    case = (
+        preloaded_case
+        if preloaded_case is not None
+        else build_accounting_workspace(connection, include_staff_availability=False).query(case_no)
+    )
     funding = case.funding
     status = str(row['status'])
     staff_total = complete_payroll_total if complete_payroll_total is not None else case.staff_receivable_ntd

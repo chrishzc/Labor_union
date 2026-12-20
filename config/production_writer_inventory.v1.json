@@ -61,7 +61,6 @@
       ],
       "relative_path": "api/routes/client_payments.py",
       "symbols": [
-        "backfill_client_payment_due_dates",
         "create_client_transaction"
       ]
     },
@@ -82,56 +81,6 @@
       "relative_path": "api/routes/staff_payments.py",
       "symbols": [
         "create_staff_transaction"
-      ]
-    },
-    {
-      "forbidden_calls": [
-        "adjust_*",
-        "apply_*",
-        "cancel_*",
-        "create_*",
-        "db_service.*",
-        "generate_*",
-        "get_connection",
-        "record_*",
-        "reconfirm_*",
-        "save_*",
-        "update_*"
-      ],
-      "relative_path": "api/routes/matches.py",
-      "symbols": [
-        "assign_staff_to_order",
-        "send_info_1",
-        "send_info_2",
-        "reply_matching_inquiry",
-        "send_resume_to_client",
-        "send_resume_for_case"
-      ]
-    },
-    {
-      "forbidden_calls": [
-        "adjust_*",
-        "apply_*",
-        "cancel_*",
-        "create_*",
-        "db_service.*",
-        "generate_*",
-        "get_connection",
-        "record_*",
-        "reconfirm_*",
-        "save_*",
-        "update_*"
-      ],
-      "relative_path": "api/routes/orders.py",
-      "symbols": [
-        "update_order_status",
-        "cancel_order_lock_for_case_no",
-        "reconfirm_order_actual_start_route",
-        "activate_order_lifecycle_hold",
-        "release_order_lifecycle_hold",
-        "correct_order_lifecycle_route",
-        "preview_order_assignment_synchronization",
-        "apply_order_assignment_synchronization"
       ]
     }
   ],

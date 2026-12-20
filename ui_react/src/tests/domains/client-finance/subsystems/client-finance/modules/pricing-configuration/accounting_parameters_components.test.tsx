@@ -604,4 +604,23 @@ describe('AccountingParametersDrawer component', () => {
       expect.any(String),
     );
   });
+
+  it('shows an explicit error message instead of silently disabling when pricing query fails', async () => {
+    mockBirthCorrection();
+    vi.mocked(accountingPricingClient.queryCase).mockRejectedValue(
+      new Error('payroll_rate_policy_not_found'),
+    );
+    render(
+      <AccountingParametersDrawer
+        caseNo="115000121"
+        isOpen
+        onClose={vi.fn()}
+        onCommitted={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('目前無法取得本案計價資料，請重新查詢。');
+    expect(screen.getByRole('button', { name: '儲存本案帳務參數並重算' })).toBeDisabled();
+  });
 });

@@ -543,6 +543,31 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     expect(within(cardFor('CASE-DUE')).getByText(/2026-08-01.*2026-08-20/)).toBeVisible();
   });
 
+  it('服務期間優先顯示實際日期，未開工明示約定，實際訖日未填不混入約定訖日', async () => {
+    const cases = ['CASE-DATES-COMPLETE', 'CASE-DATES-PARTIAL', 'CASE-DATES-PLANNED'];
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage(cases.map((caseNo) =>
+      timeline(caseNo, 'formal_service', 'in_progress'),
+    ), { stageCounts: { formal_service: 3 } }));
+    clientMocks.loadSummaries.mockResolvedValue(summaryPage(cases.map((caseNo, index) => ({
+      ...orderSummary(caseNo, `客戶 ${index}`, '王月嫂', '2026-08-01', '2026-08-20'),
+      actual_start_date: index < 2 ? '2026-08-03' : null,
+      actual_end_date: index === 0 ? '2026-08-22' : null,
+    }))));
+    render(<OrderWorkbenchV2Page />);
+    await screen.findByText('客戶 2');
+    expect(screen.getByRole('columnheader', { name: '服務期間' })).toBeVisible();
+
+    const complete = within(cardFor(cases[0])).getAllByRole('cell')[2];
+    expect(complete.firstElementChild).toHaveTextContent('實際服務：2026-08-03 ~ 2026-08-22');
+    expect(complete.querySelector('small')).toHaveTextContent('約定服務：2026-08-01 ~ 2026-08-20');
+    const partial = within(cardFor(cases[1])).getAllByRole('cell')[2];
+    expect(partial.firstElementChild).toHaveTextContent('實際服務：2026-08-03 起（訖日待填寫）');
+    expect(partial.firstElementChild).not.toHaveTextContent('2026-08-20');
+    const planned = within(cardFor(cases[2])).getAllByRole('cell')[2];
+    expect(planned.firstElementChild).toHaveTextContent('約定服務：2026-08-01 ~ 2026-08-20');
+    expect(planned).not.toHaveTextContent('實際服務：');
+  });
+
   it('只查詢進行中案件，統計期間只查 Reporting、不改變待辦搜尋', async () => {
     clientMocks.getCoreStageTimelines.mockImplementation(async (params: OrderCoreStageProjectionQueryParams) => {
       return corePage([
@@ -700,6 +725,27 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     await Promise.resolve();
     expect(screen.queryByText('CASE-STALE')).not.toBeInTheDocument();
     expect(screen.getByText('CASE-FRESH')).toBeInTheDocument();
+  });
+
+  it('月嫂結算中帶有待補助款核銷提醒時，顯示非阻塞提醒文案且不標示為阻塞', async () => {
+    const subsidyTimeline = timeline('115000038', 'staff_payout', 'in_progress', {
+      lifecycle: '訂單完成',
+      warnings: [{ code: 'staff_payout_subsidy_pending', message: '待補助款核銷（預計 2027-01-15）' }],
+    });
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([subsidyTimeline], {
+      stageCounts: { staff_payout: 1 },
+    }));
+    clientMocks.loadSummaries.mockResolvedValue(summaryPage([
+      { ...orderSummary('115000038', '陳小姐', '王月嫂', '2026-11-01', '2026-11-30'), order_status: '訂單完成' },
+    ]));
+
+    render(<OrderWorkbenchV2Page />);
+
+    const row = await waitFor(() => cardFor('115000038'));
+    expect(row).toHaveTextContent('提醒 · 月嫂端結算');
+    expect(row).toHaveTextContent('待補助款核銷（預計 2027-01-15）');
+    expect(row.querySelector('.order-v2-notice.warning')).not.toBeNull();
+    expect(row.querySelector('.order-v2-notice.blocked')).toBeNull();
   });
 
   it('正式API 無法使用時顯示明確錯誤，且不使用舊 projection fallback', async () => {

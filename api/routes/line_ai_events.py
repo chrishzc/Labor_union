@@ -135,17 +135,6 @@ def _catalog_storage_error(request: Request, operation: str, error: OSError) -> 
     return HTTPException(status_code=500)
 
 
-@router.get("/qa-catalog", include_in_schema=False)
-@router.post("/qa-catalog", include_in_schema=False)
-@router.put("/qa-catalog/{qa_id}", include_in_schema=False)
-@router.patch("/qa-catalog/{qa_id}/status", include_in_schema=False)
-@router.delete("/qa-catalog/{qa_id}", include_in_schema=False)
-def retired_file_qa_catalog(
-    _: AdminPrincipal = Depends(require_line_configuration_reader),
-):
-    raise HTTPException(status_code=410, detail="line_file_qa_catalog_retired")
-
-
 @router.get("/feedback/aggregate", response_model=BaseResponse[LineFeedbackAggregateView])
 def get_feedback_aggregate(
     _: AdminPrincipal = Depends(require_line_configuration_reader),

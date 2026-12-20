@@ -122,14 +122,7 @@ MATCHING_ROUTE_CONTRACT = {
         "preview_set_target_enabled": ({"require_line_alert_manager"}, "none"),
     },
 }
-RETIRED_410_HANDLERS = {
-    "send_info_1",
-    "send_info_2",
-    "reply_matching_inquiry",
-    "send_resume_to_client",
-    "send_resume_for_case",
-    "assign_staff_to_order",
-}
+RETIRED_410_HANDLERS: set[str] = set()
 EXPECTED_CAPABILITIES = {
     "require_line_matching_reader": "line.matching.read",
     "require_line_matching_sender": "line.matching.send",
@@ -416,7 +409,6 @@ def test_identity_public_liff_and_page_static_routes_are_explicit_exclusions() -
         "preview_staff",
         "apply_staff",
         "apply_admin",
-        "apply_provisional_registration",
         "identity_page",
         "registration_page",
         "staff_orders_page",
@@ -426,6 +418,22 @@ def test_identity_public_liff_and_page_static_routes_are_explicit_exclusions() -
     assert all(not (inventory[name] & {"require_root", "require_admin"}) for name in public_names)
     assert "require_line_identity_reader" in inventory["list_reviews"]
     assert "require_line_identity_reviewer" in inventory["decide_review"]
+
+
+
+def test_legacy_provisional_registration_helpers_remain_unmounted() -> None:
+    from fastapi.routing import iter_route_contexts
+
+    from api.main import app
+    from api.nas_apps import line_app
+    from api.routes import line_identity
+
+    legacy_helpers = {
+        line_identity.preview_provisional_registration,
+        line_identity.apply_provisional_registration,
+    }
+    for application in (app, line_app()):
+        assert all(route.endpoint not in legacy_helpers for route in iter_route_contexts(application.routes))
 
 
 def test_line_system_config_separates_admin_router_from_public_liff_router() -> None:

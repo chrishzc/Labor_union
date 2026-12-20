@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal
 from datetime import date
 from pydantic import BaseModel, Field, field_validator, model_validator
 from api.dependencies.client_payments import (
@@ -299,19 +299,6 @@ def readback_historical_client_payment(
         lambda: _historical_client_readback_view(application.readback(case_no)),
         "成功重新讀取歷史客戶付款狀態",
         CorrelationId(f"historical-client-readback:{case_no}"),
-    )
-
-
-@router.post("/due-dates/backfill")
-def backfill_client_payment_due_dates(
-    case_no: Optional[str] = None,
-    _: AdminPrincipal = Depends(require_system_admin),
-):
-    """Legacy mutable projection backfill is no longer a production command."""
-    del case_no
-    raise HTTPException(
-        status_code=410,
-        detail="legacy_client_payment_backfill_removed",
     )
 
 

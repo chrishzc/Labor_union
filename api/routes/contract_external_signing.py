@@ -14,7 +14,7 @@ import re
 from typing import Annotated, Any, Literal, Mapping
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Path as ApiPath, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Path as ApiPath, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import Headers
@@ -26,7 +26,7 @@ from api.dependencies.contract_external_signing import (
     get_full_contract_preview_application,
     testing_signing_skip_allowed,
 )
-from api.error_contracts import query_correlation_id, typed_http_error
+from api.error_contracts import typed_http_error
 from api.schemas.base import BaseResponse
 from api.schemas.full_contract_preview import FullContractPreviewView
 from domains.contract_signing.external_signing import ExternalSigningRuleError, SignedContractDocumentTarget
@@ -646,41 +646,6 @@ def apply_legacy_recovery(
         return BaseResponse(data=_public_receipt(view))
 
     return _call(action, correlation_id)
-
-
-def _retired_unsigned_pdf(request: Request) -> HTTPException:
-    error = typed_http_error(
-        410,
-        "not_found",
-        "resource_retired",
-        "未簽契約 PDF 產生及下載已停用，請使用瀏覽器列印。",
-        query_correlation_id(request),
-    )
-    error.headers = {"Cache-Control": "no-store"}
-    return error
-
-
-@router.post("/{case_no}/contract-external-signing/client/unsigned-pdf", include_in_schema=False)
-@router.get("/{case_no}/contract-external-signing/unsigned-pdf", include_in_schema=False)
-def retired_client_prepare_or_unsigned_download(
-    request: Request,
-    case_no: str = ApiPath(pattern=_CASE),
-    _: AdminPrincipal = Depends(require_persisted_admin),
-) -> None:
-    raise _retired_unsigned_pdf(request)
-
-
-@router.post(
-    "/{case_no}/contract-external-signing/staff-segments/{segment_id}/unsigned-pdf",
-    include_in_schema=False,
-)
-def retired_staff_unsigned_pdf(
-    request: Request,
-    case_no: str = ApiPath(pattern=_CASE),
-    segment_id: int = ApiPath(ge=1),
-    _: AdminPrincipal = Depends(require_persisted_admin),
-) -> None:
-    raise _retired_unsigned_pdf(request)
 
 
 @router.post("/{case_no}/contract-external-signing/staff-segments/{segment_id}/completion-reports")

@@ -174,7 +174,7 @@ jobs:
               assert all(case.find(tag) is None for case in matched for tag in ('failure', 'error', 'skipped')), name
           retired_paths = ("client-prepare", "staff-prepare", "download")
           for path in retired_paths:
-              name = f"test_retired_unsigned_pdf_returns_typed_410_without_signing_composition[{path}]"
+              name = f"test_removed_unsigned_pdf_returns_404_without_signing_composition[{path}]"
               matched = [case for case in cases if case.get("name") == name]
               assert len(matched) == 1, f'Required case did not run exactly once: {name}'
               assert all(matched[0].find(tag) is None for tag in ('failure', 'error', 'skipped')), name

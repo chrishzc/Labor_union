@@ -439,24 +439,6 @@ def query_payout_difference_source(
     return _call_endpoint(lambda: application.query_payout_difference_source(payout_difference_identity), "成功取得月嫂付款差額來源", CorrelationId(f"staff-payout-difference-source:{payout_difference_identity}"))
 
 
-@router.post(
-    "/overpayment-recoveries/collection/preview",
-    response_model=BaseResponse[StaffOverpaymentRecoveryPreviewView],
-)
-def preview_overpayment_recovery_collection(
-):
-    _raise_unmatched_recovery_retired()
-
-
-@router.post(
-    "/overpayment-recoveries/collection/apply",
-    response_model=BaseResponse[StaffOverpaymentRecoveryReceiptView],
-)
-def apply_overpayment_recovery_collection(
-):
-    _raise_unmatched_recovery_retired()
-
-
 @router.post("/overpayment-recoveries/matched/preview", response_model=BaseResponse[StaffOverpaymentRecoveryPreviewView])
 def preview_matched_overpayment_recovery_collection(
     body: StaffOverpaymentRecoveryMatchedPreviewBody,
@@ -711,19 +693,6 @@ def _apply_request(selection, body, key, correlation, principal):
 
 def _matched_recovery_selection(body) -> StaffOverpaymentRecoverySelection:
     return StaffOverpaymentRecoverySelection(body.recovery_identity.strip(), StaffOverpaymentRecoveryAction.COLLECT, str(body.finance_import_row_id), matching_identity=body.matching_identity.strip(), matching_version=body.matching_version)
-
-
-def _raise_unmatched_recovery_retired() -> None:
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail={
-            "error": {
-                "code": "staff_overpayment_recovery_matching_required",
-                "message": "追償收款必須先建立不可變入款配對。",
-                "replacement": "/overpayment-recoveries/matching/preview",
-            }
-        },
-    )
 
 
 def _recovery_adjustment_selection(body) -> StaffOverpaymentRecoverySelection:

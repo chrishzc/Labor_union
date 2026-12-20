@@ -189,10 +189,23 @@ def _project_items(
 
 
 class MonthlyAccountingQuery:
-    def __init__(self, source: MonthlyAccountingSource, case_query, *, monthly_case_query=None, advance_route=None):
+    def __init__(
+        self,
+        source: MonthlyAccountingSource,
+        case_query,
+        *,
+        monthly_case_query=None,
+        advance_route=None,
+        monthly_cases_batch=None,
+        advance_route_batch=None,
+        payroll_estimates_batch=None,
+    ):
         self.source, self.case_query = source, case_query
         self.monthly_case_query = monthly_case_query
         self.advance_route = advance_route
+        self.monthly_cases_batch = monthly_cases_batch
+        self.advance_route_batch = advance_route_batch
+        self.payroll_estimates_batch = payroll_estimates_batch
 
     def _items(self, start: date, end: date, category: str, *, prior_before: date | None = None, include_forecasts: bool = False):
         if category not in {"all", "subsidy", "non_citizen"}:
@@ -210,16 +223,60 @@ class MonthlyAccountingQuery:
         forecast_loader = getattr(self.source, "in_service_forecast_ends", None) if include_forecasts else None
         forecast_ends: dict[str, date] = forecast_loader(start, end) if callable(forecast_loader) else {}
         estimate_payroll = getattr(self.source, "in_service_payroll_estimate", None) if forecast_ends else None
+        estimate_payroll_batch = (
+            self.payroll_estimates_batch
+            if self.payroll_estimates_batch is not None
+            else getattr(self.source, "in_service_payroll_estimates_batch", None)
+        ) if forecast_ends else None
         end_date = date(end.year, end.month, calendar.monthrange(end.year, end.month)[1])
         case_query = self.case_query
         if include_forecasts and self.monthly_case_query is not None:
             case_query = self.monthly_case_query
-        for case_no in sorted(current_cases | prior_cases | (selected & forecast_ends.keys())):
-            case: CaseAccounting = case_query(case_no)
+        target_cases = tuple(sorted(current_cases | prior_cases | (selected & forecast_ends.keys())))
+        preloaded_cases: dict[str, CaseAccounting] | None = None
+        if include_forecasts and self.monthly_cases_batch is not None and target_cases:
+            preloaded_cases = self.monthly_cases_batch(target_cases)
+        cases_by_no: dict[str, CaseAccounting] = {
+            case_no: (preloaded_cases[case_no] if preloaded_cases is not None else case_query(case_no))
+            for case_no in target_cases
+        }
+
+        advance_candidates: list[str] = []
+        if include_forecasts:
+            for case_no in target_cases:
+                case = cases_by_no[case_no]
+                if case.scheme != "advance" or (case.subsidy_ntd or 0) <= 0 or case.full_subsidy or case.scheme_conflict:
+                    continue
+                for item in case.staff_items:
+                    if not getattr(item, "summary_included", True):
+                        continue
+                    if (
+                        isinstance(item, StaffAccountingItem) and item.direction == "payable"
+                        and not item.funding_portions and item.remaining_ntd > 0
+                        and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date
+                    ):
+                        advance_candidates.append(case_no)
+                        break
+
+        advance_routes: dict[str, bool] = {}
+        if advance_candidates:
+            if self.advance_route_batch is not None:
+                advance_routes = {
+                    case_no: verified is True
+                    for case_no, verified in self.advance_route_batch(tuple(advance_candidates)).items()
+                }
+            elif self.advance_route is not None:
+                advance_routes = {
+                    case_no: self.advance_route(case_no) is True
+                    for case_no in advance_candidates
+                }
+
+        pending_forecasts: list[tuple[str, CaseAccounting, date, date, int | None]] = []
+        for case_no in target_cases:
+            case = cases_by_no[case_no]
             is_excluded = case_no in excluded
             projected_collection = {row.identity: row for row in getattr(case, "customer_collection", ())}
             has_effective_staff = False
-            advance_route_verified = None
             for item in (*case.client_items, *case.staff_items):
                 if not getattr(item, "summary_included", True):
                     continue
@@ -243,13 +300,9 @@ class MonthlyAccountingQuery:
                     and not case.full_subsidy and not case.scheme_conflict
                     and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date
                 )
-                if advance and advance_route_verified is None:
-                    advance_route_verified = (
-                        self.advance_route is not None and self.advance_route(case_no) is True
-                    )
                 for projected in _project_items(
                     case, item, category=categories[case_no],
-                    advance_route_verified=advance and advance_route_verified is True,
+                    advance_route_verified=advance and advance_routes.get(case_no, False),
                     historically_marked=is_excluded,
                 ):
                     if item.direction == "receivable" and (amount := projected_collection.get(item.identity)) is not None:
@@ -278,25 +331,42 @@ class MonthlyAccountingQuery:
                 if start <= forecast_due <= end_date:
                     # A customer charge is not payroll evidence. A confirmed zero
                     # staff-side amount is not missing and must not be substituted.
-                    forecast_amount = case.staff_receivable_ntd
-                    if forecast_amount is None and callable(estimate_payroll):
-                        forecast_amount = estimate_payroll(case_no, service_end)
-                    if forecast_amount is None or forecast_amount <= 0:
-                        continue
-                    # An estimate is not an obligation or an executable bank route.
-                    forecasts.append(MonthlyAccountingItem(
-                        case_no=case_no,
-                        client_name=case.client_name,
-                        identity=f"forecast-staff:{case_no}",
-                        direction="payable",
-                        label="月嫂付款（預估）",
-                        party="月嫂（預估）",
-                        due_date=forecast_due.isoformat(),
-                        expected_ntd=forecast_amount,
-                        actual_ntd=0,
-                        noncash_ntd=0,
-                        remaining_ntd=forecast_amount,
-                    ))
+                    pending_forecasts.append((case_no, case, service_end, forecast_due, case.staff_receivable_ntd))
+
+        estimated_by_case: dict[str, int | None] = {}
+        forecast_needed = {
+            case_no: service_end
+            for case_no, _case, service_end, _due, amount in pending_forecasts
+            if amount is None
+        }
+        if forecast_needed:
+            if callable(estimate_payroll_batch):
+                estimated_by_case = estimate_payroll_batch(forecast_needed)
+            elif callable(estimate_payroll):
+                estimated_by_case = {
+                    case_no: estimate_payroll(case_no, service_end)
+                    for case_no, service_end in forecast_needed.items()
+                }
+
+        for case_no, case, _service_end, forecast_due, forecast_amount in pending_forecasts:
+            if forecast_amount is None:
+                forecast_amount = estimated_by_case.get(case_no)
+            if forecast_amount is None or forecast_amount <= 0:
+                continue
+            # An estimate is not an obligation or an executable bank route.
+            forecasts.append(MonthlyAccountingItem(
+                case_no=case_no,
+                client_name=case.client_name,
+                identity=f"forecast-staff:{case_no}",
+                direction="payable",
+                label="月嫂付款（預估）",
+                party="月嫂（預估）",
+                due_date=forecast_due.isoformat(),
+                expected_ntd=forecast_amount,
+                actual_ntd=0,
+                noncash_ntd=0,
+                remaining_ntd=forecast_amount,
+            ))
         return selected, excluded, dated, undated, prior, forecasts
 
     def receivables(self, due_month: str | None, category: str, *, undated_only: bool = False):

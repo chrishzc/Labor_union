@@ -27,7 +27,7 @@
 - `ui_react/src/pages/PaymentReminderSettingsPage.tsx`、`ui_react/src/pages/PaymentReminderSettingsPage.css` — 帳務通知排程入口，舊範本深連結轉至 LINE。
 - `ui_react/src/components/PaymentReminderSchedulePanel.tsx`、`ui_react/src/components/PaymentReminderSchedulePanel.css` — live schedule settings and public display-only sample.
 - `ui_react/src/components/FinanceWarningWorkspace.tsx` — 待處理警示及排程；舊 `view=reminder-content` 轉至 LINE 範本。
-- `api/routes/line_payment_overdue_reminders.py` — 掛載 `settings_router`（`/schedule`）與 `receipt_router`（`/receipts*`）；原手動逾期列表、單案／批次查詢與發送端點均固定回 `410 Gone`。
+- `api/routes/line_payment_reminder_settings.py`（`/schedule`）與 `api/routes/line_payment_receipt_notifications.py`（`/receipts*`）由 `api/main.py` 掛載；自動提醒設定與入帳人工確認仍有效。舊手動入口不建立寄送工作。
 - `api/main.py`
 - `infrastructure/mysql/line_unit_of_work.py`
 - `subsystems/line/ports.py`
@@ -43,11 +43,11 @@
 
 ## Contracts
 - [LINE §6.2 繳款提醒與人工收據](../../../../../requirements/20_LINE客服與月嫂自助服務正式規格.md#62-繳款提醒與人工收據規範) — 繳款提醒排程（`LINE-PAY-05～07`）與自動補寄一次（`LINE-PAY-04`）使用 LINE 寄送工作；人工入帳通知的標記（`LINE-PAY-08`）不觸發推播。
-- [Global Entry Point Governance §3.2](../../../../../requirements/19_Global_Entry_Point_Governance.md#32-已停用移除之端點與替代邊界) — 手動逾期提醒（`GET/POST /api/v1/line/payment-overdue-reminders`、`POST .../send`、`GET/POST .../cases/*`）、行動端手動催繳（`POST /api/v1/line/mobile-admin/payment-overdue-reminders*`、`POST /api/v1/line/mobile-admin/deposit-payments/remind`）及手動取消結算通知（`GET/POST /api/v1/line/payment-overdue-reminders/cancellation-notices/*`）均回傳 `410 Gone`。
+- [Global Entry Point Governance §3.2](../../../../../requirements/19_Global_Entry_Point_Governance.md#32-已停用移除之端點與替代邊界) — 舊桌面手動逾期提醒 `POST /api/v1/line/payment-overdue-reminders/send` 及 `POST /api/v1/line/payment-overdue-reminders/cases/send` 已自路由與 OpenAPI 移除，回原生 `404 Not Found`，不建立寄送工作。行動端手動催繳（`POST /api/v1/line/mobile-admin/payment-overdue-reminders`、`POST .../send`、`POST /api/v1/line/mobile-admin/deposit-payments/remind`）與手動取消結算通知（`GET /api/v1/line/payment-overdue-reminders/cancellation-notices/{case_no}`、`POST .../{case_no}/send`）仍回傳 `410 Gone`。
 - `.arch-map/requirements/04_Client_Finance_Domain.md` — 款項期別、正式到期日及餘額。
 
 ## Verification
-- **排程與入帳待辦對照**：透過 `/api/v1/line/payment-overdue-reminders/schedule` 維護排程，並以 `/api/v1/line/payment-overdue-reminders/receipts` 查詢及標記結案；所有已退役的手動帳務 Push 端點固定回 `410 Gone`（`manual_payment_notification_retired`），不建立 `line_delivery_tasks`。
+- **排程與入帳待辦對照**：透過 `/api/v1/line/payment-overdue-reminders/schedule` 維護排程，並以 `/api/v1/line/payment-overdue-reminders/receipts` 查詢及標記結案；桌面手動逾期提醒不再掛載；保留的行動手動催繳與手動取消結算通知相容入口回 typed `410 Gone`（`manual_payment_notification_retired`），不建立 `line_delivery_tasks`。
 - layout_status: `custom_current`
 - test_root: `tests/domains/external-integration/subsystems/line/modules/payment-overdue-reminders/`
 - `test_payment_overdue_reminders.py::test_case_batch_isolates_read_failures_and_never_queues_or_commits` — 合成案號的列級失敗隔離與無寄送／稽核／提交副作用。

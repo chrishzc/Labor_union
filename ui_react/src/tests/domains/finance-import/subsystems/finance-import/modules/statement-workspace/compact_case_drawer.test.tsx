@@ -36,7 +36,8 @@ import {monthlyAccountingClient} from '../../../../../../../api/finance_import/m
 vi.mock('../../../../../../../api/finance_import/finance_import_query_client',()=>({financeImportQueryClient:{listBankTransactions:vi.fn(),pairBankTransaction:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/client_receipt_reconciliation_client',()=>({clientReceiptReconciliationClient:{preview:vi.fn(),apply:vi.fn()}}));
 vi.mock('../../../../../../../api/finance_import/finance_accounting_client',()=>({financeAccountingClient:{query:vi.fn(),saveSubsidyPlan:vi.fn(),subsidyPlan:vi.fn(),previewSubsidyPlan:vi.fn(),confirmArrangement:vi.fn(),manualSupplement:vi.fn()}}));
-vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(),sendCase:vi.fn()}}));
+const { retiredSendCase } = vi.hoisted(() => ({ retiredSendCase: vi.fn() }));
+vi.mock('../../../../../../../api/line_order_groups/payment_overdue_reminder_client',()=>({paymentOverdueReminderClient:{case:vi.fn(),sendCase:retiredSendCase}}));
 vi.mock('../../../../../../../api/orders/order_query_client',()=>({ordersQueryClient:{getOrderDetail:vi.fn()}}));
 vi.mock('../../../../../../../api/client_registry/client_registry_client',()=>({clientRegistryClient:{query:vi.fn()}}));
 vi.mock('../../../../../../../api/client_finance/case_virtual_account_client',()=>({caseVirtualAccountClient:{query:vi.fn()}}));
@@ -2363,7 +2364,7 @@ describe('歷史原款項契約',()=>{
   expect(screen.queryByText('不需繳納')).not.toBeInTheDocument();
   expect(screen.getByText('尚無期款資料；免自備判定不代表原款已付或帳務結清。')).toBeVisible();
   expect(within(screen.getByLabelText('月嫂薪資匯總')).queryByText('NT$ 30,000',{exact:true})).not.toBeInTheDocument();
-  expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+  expect(retiredSendCase).not.toHaveBeenCalled();
   expect(differenceResolutionClient.syncHistoricalBaseline).not.toHaveBeenCalled();
  });
  it('未分期、同期多筆及期別未知沿正式識別分列，原日期與餘額不互代',async()=>{
@@ -2401,7 +2402,7 @@ describe('歷史原款項契約',()=>{
   expect(region).not.toHaveTextContent('unallocated-receipt-2');
   expect(screen.queryByText('全額補助／免自備，客戶應付 NT$ 0')).not.toBeInTheDocument();
   expect(screen.getByText('原收付款與免自備判定不相容，請核對原帳。')).toBeVisible();
-  expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+  expect(retiredSendCase).not.toHaveBeenCalled();
  });
  it('只有歷史付款證據不稱銀行入帳，未知資格不顯示免自備',async()=>{
   const original=facts().client_items[0];
@@ -2776,7 +2777,7 @@ it.skipIf(!historicalContractPath)('隔離 MySQL 帳務 API 原回應經 strict 
     expect(await screen.findByText('全額補助／免自備，客戶應付 NT$ 0')).toBeVisible();
     expect(table.queryByText('不需繳納')).not.toBeInTheDocument();
    }
-   expect(paymentOverdueReminderClient.sendCase).not.toHaveBeenCalled();
+   expect(retiredSendCase).not.toHaveBeenCalled();
    expect(differenceResolutionClient.syncHistoricalBaseline).not.toHaveBeenCalled();
    rendered.unmount();
   }

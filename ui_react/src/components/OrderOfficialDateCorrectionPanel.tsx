@@ -194,6 +194,11 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
   useUnsavedDraft('正式服務日期修正', { '服務日期選擇': selections, '修正原因': reason }, { enabled: !!facts, resetKey: facts, busy });
 
 
+  const originalActiveDates = activeAssignment?.service_dates ?? [];
+  const activeDatesChanged =
+    activeDates.length !== originalActiveDates.length
+    || activeDates.some((value, index) => value !== originalActiveDates[index]);
+
   return <section className="order-service-dates-panel" aria-label={`案件 ${caseNo} 排班日期更正`}>
     <div className="service-date-heading"><p className="service-date-instruction">請在原有月曆調整已完成的服務日期。更正會保留原完工紀錄，並更新有效排班與週報。</p></div>
     {datesView && (adjustmentDays.length > 0 || facts?.assignments.some(item => item.service_dates.length > 0)) &&
@@ -235,11 +240,14 @@ export const OrderOfficialDateCorrectionPanel: FC<Props> = ({ caseNo, revision, 
         setMonth(selections.find(item => item.assignment_id === assignmentId)?.service_dates[0]?.slice(0, 7)
           ?? facts.assignments.find(item => item.assignment_id === assignmentId)!.service_dates[0].slice(0, 7));
       }}>{facts.assignments.map((item, index) => ({ item, index })).sort((a, b) => staffIdentity.compare(a.item.staff_id, b.item.staff_id)).map(({ item, index }) => <option key={item.assignment_id} value={item.assignment_id}>{staffIdentity.label(item.staff_id, item.staff_name)}（第 {index + 1} 段）</option>)}</select></label>}
-      <dl className="service-date-summary-strip" aria-label="此次選定服務日期摘要" aria-live="polite">
-        <div><dt>服務開始</dt><dd>{activeDates[0] ?? '尚未選取'}</dd></div>
-        <div><dt>最後服務日</dt><dd>{activeDates.at(-1) ?? '尚未選取'}</dd></div>
-        <div><dt>服務天數</dt><dd>{activeDates.length} / {activeAssignment?.service_dates.length ?? 0} 天</dd></div>
-      </dl>
+      {(facts.assignments.length > 1 || activeDatesChanged || !(adjustment && adjustmentDays.length > 0)) && (
+        <dl className="service-date-summary-strip" aria-label="調整後服務日期預覽摘要" aria-live="polite">
+          <div><dt>調整後預覽</dt><dd>{activeDatesChanged ? '草稿尚未儲存' : '目前選定分段'}</dd></div>
+          <div><dt>服務開始</dt><dd>{activeDates[0] ?? '尚未選取'}</dd></div>
+          <div><dt>最後服務日</dt><dd>{activeDates.at(-1) ?? '尚未選取'}</dd></div>
+          <div><dt>服務天數</dt><dd>{activeDates.length} / {activeAssignment?.service_dates.length ?? 0} 天</dd></div>
+        </dl>
+      )}
       {month && <OrderServiceDateCalendar month={month} onMonthChange={setMonth} selectedDates={activeDates}
         isDateDisabled={() => busy || blocked} onToggle={changeDate}
         dayDetails={date => {

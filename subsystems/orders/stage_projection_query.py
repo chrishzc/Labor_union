@@ -177,7 +177,7 @@ class OrderOperationalTimelinePage:
 
 class OrderStageProjectionQueryService:
     def __init__(self, repository: OrderStageProjectionRepository, clock: BusinessClock | None = None, *,
-                 read_staff_due: Callable[[tuple[str, ...], date], Mapping[str, str]] | None = None) -> None:
+                 read_staff_due: Callable[[tuple[str, ...], date], Mapping[str, object]] | None = None) -> None:
         self._repository = repository
         self._clock = clock or SystemBusinessClock()
         self._read_staff_due = read_staff_due
@@ -198,7 +198,7 @@ class OrderStageProjectionQueryService:
             raise OrderStageProjectionContractError("repository page is not bounded")
         evaluated_at = self._clock.now()
         visible = rows[:request.page_size]
-        due: Mapping[str, str] = {}
+        due: Mapping[str, object] = {}
         if self._read_staff_due is not None:
             cases = tuple(
                 dict.fromkeys(
@@ -230,7 +230,7 @@ _STAGE_CODES = (
 )
 
 
-def _timeline(row: object, evaluated_at: datetime, staff_due: Mapping[str, str] | None = None) -> OrderOperationalTimeline:
+def _timeline(row: object, evaluated_at: datetime, staff_due: Mapping[str, object] | None = None) -> OrderOperationalTimeline:
     if not isinstance(row, Mapping) or set(row) != _ROW_FIELDS:
         raise OrderStageProjectionContractError("repository row fields are not canonical")
     case_no = _text(row, "case_no", 50)
@@ -275,7 +275,7 @@ def _timeline(row: object, evaluated_at: datetime, staff_due: Mapping[str, str] 
     )
 
 
-def _stages(row: Mapping[str, object], case_no: str, evaluated_at: datetime, staff_due: str | None = None) -> tuple[StageProjection, ...]:
+def _stages(row: Mapping[str, object], case_no: str, evaluated_at: datetime, staff_due: object = None) -> tuple[StageProjection, ...]:
     intake = _intake_stage(row, case_no)
     matching = _matching_stage(row, case_no)
     review = _client_review_stage(row, case_no)
@@ -510,7 +510,22 @@ _SETTLEMENT_BLOCKER_MESSAGES: Mapping[str, str] = {
 }
 
 
-def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: str | None = None) -> StageProjection:
+def _staff_due_details(staff_due: object) -> tuple[str | None, bool, date | None]:
+    if staff_due is None:
+        return None, False, None
+    if isinstance(staff_due, str):
+        return staff_due, False, None
+    evidence = getattr(staff_due, "evidence", None)
+    subsidy_only = bool(getattr(staff_due, "subsidy_only_pending", False))
+    earliest = getattr(staff_due, "earliest_due_date", None)
+    return (
+        evidence if isinstance(evidence, str) else None,
+        subsidy_only,
+        earliest if type(earliest) is date else None,
+    )
+
+
+def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: object = None) -> StageProjection:
     lifecycle_status = _lifecycle_status(row)
     established_unserved = lifecycle_status is OrderLifecycleStatus.ESTABLISHED_UNSERVED
     completion_identity = None if established_unserved else row["service_completion_identity"]
@@ -532,8 +547,17 @@ def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: str | 
     )
     client = _obligation_part("client_settlement", "Client Finance", row, "client_obligation_count", "client_open_count", "finance_version", "client_updated_at", empty_is_settled=established_unserved)
     staff = _obligation_part("staff_payout", "Staff Payables", row, "staff_obligation_count", "staff_open_count", "staff_payables_version", "staff_updated_at", empty_is_settled=established_unserved)
-    if staff.status == "blocked" and staff_due == "not_due":
+    due_evidence, subsidy_only_pending, earliest_due_date = _staff_due_details(staff_due)
+    warnings: tuple[ProjectionNotice, ...] = ()
+    if staff.status == "blocked" and due_evidence == "not_due":
         staff = replace(staff, status="in_progress")
+        due_text = earliest_due_date.isoformat() if earliest_due_date is not None else None
+        if subsidy_only_pending:
+            message = f"待補助款核銷（預計 {due_text}）" if due_text else "待補助款核銷"
+            warnings = (_notice("staff_payout_subsidy_pending", message),)
+        else:
+            message = f"月嫂款尚未到期（預計 {due_text}）" if due_text else "月嫂款尚未到期"
+            warnings = (_notice("staff_payout_not_due", message),)
     parts = (service, client, staff)
     statuses = {part.status for part in parts}
     if statuses == {"completed"}:
@@ -549,14 +573,14 @@ def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: str | 
             f"{part.code}_not_complete",
             (
                 "本案有月嫂款項已逾期尚未結清"
-                if part.code == "staff_payout" and staff_due == "overdue"
+                if part.code == "staff_payout" and due_evidence == "overdue"
                 else _SETTLEMENT_BLOCKER_MESSAGES.get(part.code, f"{part.source.owner} 子投影尚未完成。")
             ),
         )
         for part in parts
         if part.status == "blocked"
     )
-    return _stage(7, "settlement_payout", "完工結案與請款", "Orders / Client Finance / Staff Payables", status, _source("Cross-domain read coordinator", f"order-settlement:{case_no}", _nonnegative_int(row, "order_version")), _latest(row, "service_completed_at", "client_updated_at", "staff_updated_at"), blockers=blockers, settlement=parts)
+    return _stage(7, "settlement_payout", "完工結案與請款", "Orders / Client Finance / Staff Payables", status, _source("Cross-domain read coordinator", f"order-settlement:{case_no}", _nonnegative_int(row, "order_version")), _latest(row, "service_completed_at", "client_updated_at", "staff_updated_at"), blockers=blockers, warnings=warnings, settlement=parts)
 
 
 def _obligation_part(code: str, owner: str, row: Mapping[str, object], count_field: str, open_field: str, version_field: str, at_field: str, *, empty_is_settled: bool) -> SettlementProjection:

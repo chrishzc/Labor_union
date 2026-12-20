@@ -6,7 +6,7 @@
 
 ## Responsibility
 「通知與發送」統一維護一般訊息及帳務提醒、開工純文字問候、取消結算範本。編輯工作台左側用直式流程圖依分類與業務順序導覽，未對應流程的範本收於「其他通知」。流程節點與帳務範本深連結均定位中央的原文案與右側公版預覽，沿用 revision、writer 與草稿。帳務保留排程入口。各期入帳確認以官方帳號人工發送呈現，系統不提供入帳範本；完工問卷公版沿群組 Reply 節點查閱，取消結算範本列在「取消與結算」流程。
-統一 LINE-owned 通知與卡片內容維護，直接編輯各則文字並預覽。獨立規則面板依 Global §2.4 一次點擊送出、原因選填，內部沿用 zero-write Preview 與同一候選的 Save／Delete 及 closed 結果。加入好友歡迎訊息已退役（改由 LINE 官方帳號設定，`/api/v1/line/onboarding` 回傳 410），通知工作台與公版目錄不再查詢或列出歡迎詞，並於目錄補入 `identity-customer-link`。卡片說明文字由新通知組裝時讀取目前訊息設定，案件欄位／回覆操作仍由原流程決定。一般畫面不得顯示typed error code、raw backend／provider detail；不得改寫revision、fingerprint、idempotency、已提交通知或工作快照。
+統一 LINE-owned 通知與卡片內容維護，直接編輯各則文字並預覽。獨立規則面板依 Global §2.4 一次點擊送出、原因選填，內部沿用 zero-write Preview 與同一候選的 Save／Delete 及 closed 結果。加入好友歡迎訊息已退役（改由 LINE 官方帳號設定，舊歡迎詞管理端點不再掛載），通知工作台與公版目錄不再查詢或列出歡迎詞，並於目錄補入 `identity-customer-link`。卡片說明文字由新通知組裝時讀取目前訊息設定，案件欄位／回覆操作仍由原流程決定。一般畫面不得顯示typed error code、raw backend／provider detail；不得改寫revision、fingerprint、idempotency、已提交通知或工作快照。
 
 「通知與發送」整合流程導覽、inline 編輯與即時手機預覽。右側手機直接顯示公版範例，以無業務 DB 能力的 typed sample port 重用原純組裝函式。預覽不建立投遞任務、操作憑證、異動稽核或 provider effect。既有 record API 保留原 readonly 契約。
 
@@ -44,7 +44,6 @@
   - `ui_react/src/api/line_notification_rules/line_notification_template_client.ts`
   - `api/routes/line_notification_rules.py`
   - `api/schemas/line_notification_rules.py`
-  - `api/routes/line_onboarding.py` — [RETIRED] 加入好友歡迎訊息 API，回傳 410 Gone。
   - `subsystems/line/message_configuration.py` — notification_description 消費同一版本化文字設定；genesis 沿用既有設定檔。
   - `subsystems/line/staff_leave_customer_coordination.py` — 新請假確認卡片只替換說明文字，不變更日期、對象或 postback。
 
@@ -57,6 +56,7 @@
 經 current source、規格及本機 DB 引用查核的 11 個舊身分／選單模板不再列 standalone 編輯及預覽入口，清單與範圍依規格 29 §3；原設定與歷史保留，若仍有有效 rule 引用則保留 rule-backed 維護。現行受理、身分成功及審核拒絕通知維持原設定。
 
 ## Contracts
+- 共用訊息範本管理投影（`api/schemas/line_config.py`）沿用既有正式 template ID，設定內 ID 不可重複；通知 `category`／`usage` 只接受 schema 列舉值。投影與文案維護不重新命名原 owner 的身分識別。
 - `.arch-map/requirements/17_External_Integration_LINE_Access正式規格.md` — LINE-PREVIEW-01～08、LINE-COPY-01～05、authenticated zero-write preview 與原版本化文案維護。
 - `.arch-map/requirements/20_LINE客服與月嫂自助服務正式規格.md` — LINE notification configuration與delivery邊界。
 - `.arch-map/requirements/12_Global_效能與UX體感架構.md` — 一般畫面資訊層級與closed error boundary。

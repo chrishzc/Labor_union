@@ -437,17 +437,22 @@ def test_review_route_requires_preview_fingerprint_before_apply(monkeypatch) -> 
     assert applied.data.receipt_identity == "line-review:41:pending"
 
 
-def test_direct_review_decision_route_is_retired() -> None:
-    with pytest.raises(HTTPException) as captured:
-        line_identity.retired_direct_review_decision(
-            41,
-            LineReviewDecision.APPROVE,
-            SimpleNamespace(),
-        )
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_removed_direct_review_decision_returns_404(decision, monkeypatch) -> None:
+    from api.main import app
+    from api.nas_apps import line_app
 
-    assert captured.value.status_code == 410
-    assert captured.value.detail["code"] == "line_review_preview_required"
+    path = f"/api/v1/line/identity/reviews/41/{decision}"
+    monkeypatch.setitem(app.dependency_overrides, line_identity.require_line_identity_reviewer, lambda: object())
+    # Use the real router and middleware without launching a service or app lifespan.
+    assert TestClient(app).post(path).status_code == 404
+    assert TestClient(line_app()).post(path).status_code == 404
 
+    def unexpected_authentication():
+        pytest.fail("The removed route must not resolve a reviewer session")
+
+    monkeypatch.setitem(app.dependency_overrides, line_identity.require_line_identity_reviewer, unexpected_authentication)
+    assert TestClient(app).post(path).status_code == 404
 
 def _registration_payload():
     return ProvisionalRegistrationRequest(

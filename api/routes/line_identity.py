@@ -793,23 +793,6 @@ def delete_pending_review(
     return BaseResponse(data=None)
 
 
-@review_router.post("/{request_id}/{decision}", include_in_schema=False)
-def retired_direct_review_decision(
-    request_id: int,
-    decision: LineReviewDecision,
-    principal: AdminPrincipal = Depends(require_line_identity_reviewer),
-):
-    del request_id, decision, principal
-    raise HTTPException(
-        status_code=410,
-        detail={
-            "code": "line_review_preview_required",
-            "message": "此審核入口已退役，請先預覽再套用。",
-            "retryable": False,
-        },
-    )
-
-
 from api.registration_contracts import registration_intent as _registration_intent
 
 

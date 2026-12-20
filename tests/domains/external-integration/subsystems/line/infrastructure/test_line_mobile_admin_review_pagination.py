@@ -47,6 +47,37 @@ def test_every_active_mobile_admin_route_rejects_a_web_admin_session_dependency(
         assert require_persisted_admin not in dependency_calls, path
 
 
+@pytest.mark.parametrize("split_line", [False, True], ids=["main", "line"])
+def test_retired_single_step_identity_review_is_unregistered(split_line):
+    from fastapi.routing import iter_route_contexts
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from api.nas_apps import line_app
+
+    application = line_app() if split_line else app
+    prefix = "/api/v1/line/mobile-admin/identity-reviews"
+    decision = prefix + "/{request_id}/decision"
+    registrations = [
+        (method, route.path)
+        for route in iter_route_contexts(application.routes)
+        for method in route.methods or ()
+    ]
+    response = TestClient(application).post(
+        prefix + "/42/decision",
+        json={"line_id_token": "synthetic", "decision": "approve", "expected_version": 1},
+    )
+    assert response.status_code == 404
+    assert not any(method == "POST" and path == decision for method, path in registrations)
+    for method, path in (
+        ("POST", prefix),
+        ("POST", decision + "/preview"),
+        ("POST", decision + "/apply"),
+    ):
+        assert sum(registered_method == method and registered_path == path
+                   for registered_method, registered_path in registrations) == 1
+
+
 def test_retired_customer_profile_review_routes_are_unregistered() -> None:
     prefix = "/api/v1/line/mobile-admin/client-profile/"
     assert not any(route.path.startswith(prefix) for route in line_mobile_admin.router.routes)

@@ -180,7 +180,7 @@ describe('待辦看板 Beta 候選池回讀後刷新正式投影', () => {
     expect(mocks.loadSummaries).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: '關閉測試工作 Drawer' }));
     expect(await screen.findByText('回讀後測試客戶')).toBeInTheDocument();
-    expect(screen.getByText('2026-09-10 ~ 2026-09-30')).toBeInTheDocument();
+    expect(screen.getByText('約定服務：2026-09-10 ~ 2026-09-30')).toBeInTheDocument();
     expect(screen.getByText('T003 回讀後測試月嫂')).toBeInTheDocument();
     expect(screen.queryByText('回讀前測試客戶')).not.toBeInTheDocument();
     expect(mocks.loadSummaries).toHaveBeenCalledTimes(2);
@@ -205,7 +205,7 @@ describe('待辦看板 Beta 候選池回讀後刷新正式投影', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '關閉測試工作 Drawer' })).toBeEnabled());
     expect(mocks.loadSummaries).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: '關閉測試工作 Drawer' }));
-    expect(await screen.findByText('2026-09-10 ~ 2026-09-30')).toBeInTheDocument();
+    expect(await screen.findByText('約定服務：2026-09-10 ~ 2026-09-30')).toBeInTheDocument();
     expect(mocks.loadSummaries).toHaveBeenCalledTimes(2);
     expect(mocks.getCoreStageTimelines).toHaveBeenLastCalledWith(
       expect.objectContaining({ stage: 'confirmed_service_dates' }),

@@ -466,4 +466,28 @@ describe('official date correction panel', () => {
     expect(mocks.apply).not.toHaveBeenCalled();
   });
 
+  it('hides duplicate summary strip when single-segment is unedited, and shows preview strip on edit or multi-segment', async () => {
+    mocks.query.mockReset().mockResolvedValue(original);
+    const { container, unmount } = render(<OrderOfficialDateCorrectionPanel caseNo="ISSUE-346" />);
+    await screen.findByLabelText('目前實際排班摘要');
+    await screen.findByRole('button', { name: '服務日期 2026-09-20' });
+    expect(container.querySelectorAll('.service-date-summary-strip')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-09-20' }));
+    expect(container.querySelectorAll('.service-date-summary-strip')).toHaveLength(2);
+    expect(screen.getByLabelText('調整後服務日期預覽摘要')).toHaveTextContent('調整後預覽');
+    unmount();
+
+    mocks.query.mockReset().mockResolvedValue({
+      ...original,
+      assignments: [
+        { assignment_id: 13, staff_id: 7, staff_name: '王月嫂', service_dates: ['2026-09-19'] },
+        { assignment_id: 14, staff_id: 8, staff_name: '林月嫂', service_dates: ['2026-09-20'] },
+      ],
+    });
+    const multi = render(<OrderOfficialDateCorrectionPanel caseNo="ISSUE-346" />);
+    await screen.findByLabelText('目前實際排班摘要');
+    await screen.findByLabelText('服務月嫂與分段');
+    expect(multi.container.querySelectorAll('.service-date-summary-strip')).toHaveLength(2);
+  });
 });
