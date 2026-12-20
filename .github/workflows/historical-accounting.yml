@@ -491,7 +491,10 @@ jobs:
                       result = subprocess.run(
                           [sys.executable, "-m", "pytest", "-vv",
                            "tests/domains/finance-import/subsystems/finance-import/integration/test_accounting_event_matrix_mysql.py",
-                           "-k", "terminal_sinopac_receipt"],
+                           "-k", ("terminal_sinopac_receipt or "
+                                  "test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mysql or "
+                                  "test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obligation or "
+                                  "test_roc_116_eligible_new_case_auto_defaults_to_advance_and_allows_direct_switch")],
                           check=False,
                       )
                   finally:

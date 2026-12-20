@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 from domains.payroll.tiered_rates import funding_due_date
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem
 from subsystems.finance_import.accounting_workspace import CaseAccounting, AccountingBankFact
-from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffAccountingTransaction
 
 PayoutAccount = Literal["sinopac", "taishin"]
 FundingItem = ClientAccountingItem | StaffAccountingItem
@@ -123,6 +123,30 @@ def _uses_ordinary_forecast_timing(case: CaseAccounting, category: str) -> bool:
     )
 
 
+def _settled_staff_payout_account(
+    case: CaseAccounting, item: StaffAccountingItem,
+) -> PayoutAccount | None:
+    # Bank evidence describes the paid obligation, not another open balance.
+    if not item.settled or item.actual_ntd <= 0 or item.remaining_ntd != 0:
+        return None
+    payouts = tuple(
+        txn for txn in case.transactions
+        if isinstance(txn, StaffAccountingTransaction) and txn.item_identity == item.identity
+    )
+    if any(
+        txn.kind != "payout" or txn.amount_ntd <= 0
+        or txn.bank_amount_ntd is None or txn.bank_amount_ntd <= 0
+        for txn in payouts
+    ) or sum(txn.amount_ntd for txn in payouts) != item.actual_ntd:
+        return None
+    banks = {txn.bank for txn in payouts}
+    if banks == {"sinopac"}:
+        return "sinopac"
+    if banks == {"taishin"}:
+        return "taishin"
+    return None
+
+
 def _project_items(
     case: CaseAccounting, item: FundingItem, *, category: str, advance_route_verified: bool = False, historically_marked: bool = False,
 ) -> tuple[MonthlyAccountingItem, ...]:
@@ -175,6 +199,21 @@ def _project_items(
             case.subsidy_ntd == 0 or (category == "non_citizen" and case.subsidy_ntd is None)
         )
         account = "sinopac" if not portions and (legacy_self_pay or advance_route_verified) else None
+        if account is None and portions:
+            positive_kinds = {
+                portion.funding_kind
+                for portion in portions
+                if portion.amount_ntd > 0
+            }
+            if len(positive_kinds) == 1:
+                account = _PAYOUT_ACCOUNT.get(next(iter(positive_kinds)))
+        if account is None and not portions:
+            account = _settled_staff_payout_account(case, item)
+        if account is None and not portions and not case.scheme_conflict:
+            if case.full_subsidy and case.scheme == "split":
+                account = "taishin"
+            elif not case.full_subsidy and case.scheme == "direct":
+                account = "sinopac"
     elif item.direction == "payable" and isinstance(item, ClientAccountingItem):
         if item.obligation_type == "subsidy_return":
             account = "taishin"
@@ -252,7 +291,8 @@ class MonthlyAccountingQuery:
                         continue
                     if (
                         isinstance(item, StaffAccountingItem) and item.direction == "payable"
-                        and not item.funding_portions and item.remaining_ntd > 0
+                        and not item.funding_portions
+                        and (item.expected_ntd > 0 or item.actual_ntd > 0 or item.noncash_ntd > 0)
                         and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date
                     ):
                         advance_candidates.append(case_no)
@@ -295,7 +335,8 @@ class MonthlyAccountingQuery:
                     continue
                 advance = (
                     isinstance(item, StaffAccountingItem) and item.direction == "payable"
-                    and not item.funding_portions and item.remaining_ntd > 0
+                    and not item.funding_portions
+                    and (item.expected_ntd > 0 or item.actual_ntd > 0 or item.noncash_ntd > 0)
                     and case.scheme == "advance" and (case.subsidy_ntd or 0) > 0
                     and not case.full_subsidy and not case.scheme_conflict
                     and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date

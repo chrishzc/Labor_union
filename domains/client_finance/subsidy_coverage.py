@@ -315,3 +315,34 @@ __all__ = [
     "is_full_subsidy_case",
     "is_full_subsidy_client_cash_reconciled",
 ]
+
+
+DEFAULT_ADVANCE_START_ROC_YEAR = 116
+SYSTEM_DEFAULT_SUBSIDY_PLAN_ACTOR = "system_default"
+SYSTEM_DEFAULT_ADVANCE_OPERATION_PREFIX = "system-default-advance"
+
+
+def is_default_advance_case_no(case_no: str) -> bool:
+    """Return True iff case_no starts with a 3-digit ROC year >= 116 (excludes A* non-citizen)."""
+    prefix = str(case_no).strip()[:3]
+    return len(prefix) == 3 and prefix.isascii() and prefix.isdigit() and int(prefix) >= DEFAULT_ADVANCE_START_ROC_YEAR
+
+
+def should_seed_default_advance_subsidy_plan(
+    *,
+    case_no: str,
+    identity_status: str | None,
+    subsidy_ntd: int | None,
+    full_subsidy: bool | None,
+    existing_plan_version: int,
+) -> bool:
+    """Decide whether a new case qualifies for automatic default scheme='advance'."""
+    if existing_plan_version != 0:
+        return False
+    if not is_default_advance_case_no(case_no):
+        return False
+    if identity_status is None or identity_status.strip() == "非市民":
+        return False
+    if full_subsidy is not False:
+        return False
+    return subsidy_ntd is not None and subsidy_ntd > 0

@@ -43,16 +43,41 @@ def snapshot(case):
     result['government_allocations'] = rows('SELECT a.id,a.transaction_id,a.allocation_type,a.allocated_amount FROM government_subsidy_allocations a JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id WHERE i.case_no=%s ORDER BY a.id', (case,))
     return result
 
-def next_case():
-    return f"116{rows('SELECT COUNT(*) AS n FROM orders')[0]['n'] + 1:06d}"
+def next_case(prefix: str = '115'):
+    return f"{prefix}{rows('SELECT COUNT(*) AS n FROM orders')[0]['n'] + 1:06d}"
 
-def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None):
-    case = next_case()
-    if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None):
+def _register_historical_case_virtual_account(case: str) -> None:
+    from hashlib import sha256
+
+    from subsystems.client_finance.virtual_account_resolution import (
+        build_client_virtual_account,
+        uses_imported_case_virtual_account,
+    )
+
+    if not uses_imported_case_virtual_account(case):
+        return
+    virtual = build_client_virtual_account(case)
+    assert virtual is not None
+    write(
+        "INSERT INTO client_legacy_virtual_accounts "
+        "(case_no,virtual_account,source_content_digest,source_row,created_by) "
+        "VALUES (%s,%s,%s,2,'event-matrix-fixture')",
+        (case, virtual, sha256(f"event-matrix:{case}".encode()).hexdigest()),
+    )
+    assert rows(
+        "SELECT virtual_account FROM client_legacy_virtual_accounts WHERE case_no=%s", (case,)
+    ) == [{"virtual_account": virtual}]
+
+
+def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None, case_no: str | None = None, start_on: date = date(2026, 10, 1)):
+    case = case_no or next_case()
+    if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None) and start_on == date(2026, 10, 1):
         staff = h['seed_case'](http, case)
+        _register_historical_case_virtual_account(case)
         return (case, staff)
     client = write("INSERT INTO clients(case_no,name,identity_status,service_type,created_at) VALUES (%s,'Synthetic event acceptance',%s,'連續服務','2026-09-01')", (case, identity))
-    write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,'2026-10-01',%s,%s,%s,'08:00:00','17:00:00',0)", (case, client, days, hours, floor))
+    write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,%s,%s,%s,%s,'08:00:00','17:00:00',0)", (case, client, start_on, days, hours, floor))
+    _register_historical_case_virtual_account(case)
     if survey is not None:
         write('INSERT INTO beclass_records(query_no,bound_case_no,client_id,survey_details) VALUES (%s,%s,%s,%s)', (case, case, client, json.dumps(survey, ensure_ascii=False)))
     if pricing_policy_id is not None:
@@ -87,7 +112,8 @@ def classified_return(case, amount, transaction_date, classification, *, account
         (uuid4().hex + uuid4().hex, transaction_date, amount, account, account, json.dumps(reference), classification),
     )
 
-def stage(case, amount, sequence, *, account=None, incoming=False, government=False, refund_account=None):
+def stage(case, amount, sequence, *, account=None, incoming=False, government=False, refund_account=None,
+          sinopac_staff_payout=False):
     day = f'2026/11/{sequence:02d}'
     if refund_account:
         refund_due = rows("SELECT due_date FROM client_obligations WHERE case_no=%s AND obligation_type='refund' "
@@ -103,7 +129,9 @@ def stage(case, amount, sequence, *, account=None, incoming=False, government=Fa
         reference = refund_account or account
         memo = f'HC{virtual[-6:]} 客戶退款' if refund_account else 'synthetic'
         row = ['1' * 12, day + f' 09:08:{sequence:02d}', day, day, '轉帳', 'TWD', None if incoming else amount, amount if incoming else None, 300000 + int(case[3:]) * 100 + sequence, None if reference else virtual, reference or f'{case}:{sequence}', memo, None, 'fixture']
-    if refund_account or (incoming and not government):
+    if sinopac_staff_payout:
+        assert account and not (incoming or government or refund_account)
+    if sinopac_staff_payout or refund_account or (incoming and not government):
         from domains.finance_import.statement_archive import STATEMENT_COLUMNS
         headers = list(STATEMENT_COLUMNS)
         row.insert(9, None)  # 票據號碼
@@ -126,6 +154,12 @@ def stage(case, amount, sequence, *, account=None, incoming=False, government=Fa
         events = rows('SELECT classification_type,reason FROM finance_import_classification_events '
                       'WHERE finance_import_row_id=%s ORDER BY id', (row_id,))
         assert events and events[-1]['classification_type'] == 'client_receipt', events
+    if sinopac_staff_payout:
+        source, = rows("SELECT format_id,direction,debit,COALESCE(credit,0) AS credit "
+                       "FROM finance_import_rows WHERE id=%s", (row_id,))
+        assert (source['format_id'], source['direction'], source['debit'], source['credit']) == (
+            'sinopac', 'outgoing', amount, 0,
+        )
     return row_id, plan
 
 def jobs(accepted, *, expected_status="succeeded"):
@@ -180,7 +214,7 @@ def complete(case):
     checked(http.post(url + '/apply', json=body, headers=headers))
     assert snapshot(case) == after
 
-def seed_service(case, days=30, *, splits=None, double_days=()):
+def seed_service(case, days=30, *, splits=None, double_days=(), start_on: date = date(2026, 10, 1)):
     policy = rows('SELECT policy_version,policy_kind,hourly_rate_ntd,source_identity_status FROM case_payroll_rate_policy_snapshots WHERE case_no=%s', (case,))[0]
     splits = splits or (days,)
     connection = mysql_adapter.get_connection()
@@ -196,7 +230,7 @@ def seed_service(case, days=30, *, splits=None, double_days=()):
                 sid = q.lastrowid
                 staff.append(sid)
                 q.execute("INSERT INTO staff_bank_accounts(staff_id,is_primary,bank_code,account_no) VALUES (%s,1,'synthetic',%s)", (sid, h['staff_account'](sid)))
-                start = date(2026, 10, 1) + timedelta(days=offset)
+                start = start_on + timedelta(days=offset)
                 end = start + timedelta(days=count - 1)
                 q.execute("INSERT INTO case_staff_assignments(case_no,generation_id,candidate_key,staff_id,assignment_sequence,assigned_start_date,assigned_end_date,status) VALUES (%s,%s,%s,%s,%s,%s,%s,'active')", (case, generation, f'{case}:g1:a{sequence}', sid, sequence, start, end))
                 assignment = q.lastrowid
@@ -209,7 +243,7 @@ def seed_service(case, days=30, *, splits=None, double_days=()):
                     if double:
                         q.execute("INSERT INTO payroll_special_pay_events(assignment_id,service_date,event_type,source_event_identity,actor,reason,idempotency_key) VALUES (%s,%s,'double_pay',%s,'synthetic','confirmed special day',%s)", (assignment, day, f'{case}:special', f'{case}:special:{day}'))
                 offset += count
-            q.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',actual_end_date=%s WHERE case_no=%s", (date(2026, 10, 1) + timedelta(days=days - 1), case))
+            q.execute("UPDATE orders SET status='服務中',actual_start_date=%s,actual_end_date=%s WHERE case_no=%s", (start_on, start_on + timedelta(days=days - 1), case))
         connection.commit()
     finally:
         connection.close()
@@ -1142,6 +1176,7 @@ def test_terminal_sinopac_receipt_reconciles_historical_unserved_without_prior_f
         "VALUES (%s,%s,'歷史訂單－未服務',0,'2026-10-01',30,8,0,'08:00:00','17:00:00',0)",
         (case, client),
     )
+    _register_historical_case_virtual_account(case)
     url = f"/api/v1/orders/{case}/cancellation"
     correction = {"confirmed_service_days": [], "historical_unserved_correction": {
         "reason": "Synthetic workbook correction with no finance root", "confirmed_actual_service_day_count": 0,
@@ -1698,3 +1733,384 @@ def test_terminal_sinopac_receipt_keeps_current_shortened_total_after_holiday_ch
     assert (case_result.outcome, case_result.case_total_amount) == ('preserved_cash_history', 36000)
     assert snapshot(case)['ledger'] == before_ledger
     assert int(checked(http.get(accounting_url))['case_total_ntd']) == 36000
+
+
+def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mysql(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from dataclasses import replace
+
+    from fastapi import FastAPI
+
+    from api.dependencies.admin_auth import require_admin
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    from infrastructure.mysql.accounting_workspace_repository import (
+        build_accounting_workspace,
+        query_subsidy_payable_handoff,
+    )
+    from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+    from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.access.authentication_session import AdminPrincipal
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
+
+    client = http
+    assert client is not None and isinstance(client.app, FastAPI)
+    policy_id = 9975
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+
+    def _confirm_advance(case_no: str, key: str):
+        plan_url = f'/api/v1/finance-import/cases/{case_no}/accounting/subsidy-plan'
+        command = {'scheme': 'advance', 'expected_version': 0}
+        preview = checked(client.post(plan_url + '/preview', json=command))
+        checked(
+            client.post(
+                plan_url,
+                json={**command, 'preview_fingerprint': preview['preview_fingerprint']},
+                headers={'Idempotency-Key': f'{case_no}:{key}'},
+            )
+        )
+
+    # 1. Completed + fully settled advance case (remaining_ntd == 0)
+    # An earlier matrix case creates a double-pay holiday on Oct 2. Keep
+    # this settled agreement (pricing and payroll alike) outside that window.
+    settled_start = date(2026, 10, 3)
+    assert not rows(
+        "SELECT holiday_date FROM holidays WHERE holiday_date BETWEEN %s AND %s AND is_double_pay_default=1",
+        (settled_start, settled_start + timedelta(days=5)),
+    )
+    settled_case, _ = new_case(days=6, pricing_policy_id=policy_id, start_on=settled_start)
+    settled_staff_id, = seed_service(settled_case, 6, start_on=settled_start)
+    _confirm_advance(settled_case, 'settled-adv')
+    all_receipts(settled_case)
+    complete(settled_case)
+    settled_row, = rows(
+        "SELECT obligation_identity,amount_due_ntd FROM staff_obligations "
+        "WHERE case_no=%s AND staff_id=%s AND status<>'cancelled' "
+        "AND obligation_kind='service_pay' AND direction='payable_to_staff'",
+        (settled_case, settled_staff_id),
+    )
+    settled_ob = settled_row['obligation_identity']
+    settled_amount = int(settled_row['amount_due_ntd'])
+    with mysql_adapter.get_connection() as connection:
+        settled_pricing = build_accounting_workspace(connection).query(settled_case)
+    fixture_funding = settled_pricing.funding
+    assert fixture_funding is not None
+    assert fixture_funding.total_ntd == settled_pricing.staff_receivable_ntd == settled_amount == 6 * 8 * 300
+    bank_row, _ = stage(
+        settled_case, settled_amount, 15, account=h['staff_account'](settled_staff_id),
+        sinopac_staff_payout=True,
+    )
+    # This case verifies monthly reporting after a formal payout, not whether
+    # the general bank batch happens to auto-dispatch the source row.
+    owner_apply(
+        '/api/v1/staff-payables/payout',
+        {'finance_import_row_ids': [bank_row], 'obligation_identities': [settled_ob]},
+        case=settled_case,
+        key=settled_case + ':settled-adv-payout',
+        versions={'staff_payables': 'staff_payables_version', 'bank_facts': 'bank_facts_version'},
+    )
+    assert rows(
+        "SELECT event.amount_ntd FROM staff_payout_events event "
+        "JOIN staff_payout_obligation_links link ON link.payout_event_id=event.id "
+        "WHERE event.finance_import_row_id=%s AND link.obligation_identity=%s",
+        (bank_row, settled_ob),
+    ) == [{'amount_ntd': settled_amount}]
+    assert rows(
+        'SELECT balance_ntd FROM staff_payable_projections WHERE obligation_identity=%s',
+        (settled_ob,),
+    ) == [{'balance_ntd': 0}]
+
+    # 2. Completed + Root-closed advance case (historically_marked=True, remaining_ntd == 0)
+    root_case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    seed_service(root_case, 6)
+    _confirm_advance(root_case, 'root-adv')
+    all_receipts(root_case)
+    complete(root_case)
+    # Mark a historical service fixture, not a regular completed order.
+    write("UPDATE orders SET status=%s WHERE case_no=%s",
+          (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, root_case))
+    root_accounting_url = f'/api/v1/finance-import/cases/{root_case}/accounting'
+    root_current = checked(client.get(root_accounting_url))
+    assert root_current['accounting_close_eligible'] is True
+    root_principal = replace(
+        AdminPrincipal(1, 'event-matrix', 'Synthetic accounting verifier', 'system_admin'),
+        is_root=True,
+    )
+    with monkeypatch.context() as auth:
+        auth.setitem(client.app.dependency_overrides, require_admin, lambda: root_principal)
+        checked(
+            client.post(
+                root_accounting_url + '/historical-marker',
+                json={
+                    'confirmed_unverifiable': True,
+                    'allow_existing_bank_evidence': True,
+                    'source_versions': {
+                        item['identity']: item['version']
+                        for item in root_current['client_items'] + root_current['staff_items']
+                    },
+                },
+                headers={'Idempotency-Key': root_case + ':root-adv-close'},
+            )
+        )
+
+    # 3. Confirmed advance case still in service (service_completed=False, remaining_ntd > 0)
+    future_case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    seed_service(future_case, 6)
+    _confirm_advance(future_case, 'future-adv')
+    # seed_service writes the actual start fixture directly, bypassing its
+    # regular payroll synchronization. Materialize the same formal payable.
+    with mysql_adapter.get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (future_case,))
+        PayrollRebuildWorkflow(
+            MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
+        ).synchronize_in_unit_of_work(
+            future_case, actor=ActorContext('event-matrix'),
+            key=IdempotencyKey(f'{future_case}:actual-start-payroll-fixture'),
+            correlation_id=CorrelationId(f'{future_case}:actual-start-payroll-fixture'),
+        )
+        with connection.cursor() as cursor:
+            sync_unpaid_case_due_dates(cursor, future_case, actor='event-matrix')
+        connection.commit()
+
+    target_cases = (settled_case, root_case, future_case)
+    with mysql_adapter.get_connection() as connection:
+        # The incomplete-service warning belongs to the subsidy handoff;
+        # it does not override the ordinary, unsplit staff-payable row.
+        future_handoff = query_subsidy_payable_handoff(connection, future_case)
+        assert future_handoff.service_completed is False
+        assert future_handoff.staff_subsidy_reason == '服務尚未正式結束，補助款尚未交接應付流程。'
+        ordinary_ap_row = {'export_amount_ntd': 14400, 'payout_status': 'payable'}
+        ap_route = _staff_payment_route(ordinary_ap_row, future_handoff)
+        assert ap_route == {**ordinary_ap_row, 'outgoing_bank': '31'}
+
+        batch = get_monthly_accounting_query(build_accounting_workspace(connection))
+        assert batch.monthly_cases_batch is not None
+        assert batch.advance_route_batch is not None
+        single_advance_route = batch.advance_route
+        assert single_advance_route is not None
+        single = MonthlyAccountingQuery(
+            batch.source,
+            batch.case_query,
+            monthly_case_query=batch.monthly_case_query,
+            advance_route=single_advance_route,
+        )
+        today = date(2026, 12, 31)
+        expected = single.query('2026-10', '2026-12', 'all', today=today)
+        actual = batch.query('2026-10', '2026-12', 'all', today=today)
+        assert actual == expected
+        verified_routes = batch.advance_route_batch(target_cases)
+        if verified_routes != {c: True for c in target_cases}:
+            # Diagnostics are restricted to this synthetic settled obligation.
+            settled_handoff = query_subsidy_payable_handoff(connection, settled_case)
+            settled_ap = _staff_payment_route(
+                {'export_amount_ntd': settled_amount, 'payout_status': 'payable'}, settled_handoff,
+            )
+            from infrastructure.mysql.monthly_accounting_repository import MySqlMonthlyAccountingSource
+            from subsystems.finance_import.monthly_accounting import MonthlyAccountingReport
+
+            bank_facts = MySqlMonthlyAccountingSource(connection).case_bank_facts(settled_case)
+            settled_bank = [
+                {
+                    'bank': fact.bank,
+                    'direction': fact.direction,
+                    'cash_flow': fact.cash_flow,
+                    'amount_ntd': fact.amount_ntd,
+                }
+                for fact in bank_facts if fact.identity == f'bank:{bank_row}'
+            ]
+            bank_source = rows(
+                "SELECT b.format_id,b.direction,b.classification_type,l.allocated_amount_ntd "
+                "FROM finance_import_rows b JOIN staff_payout_events e ON e.finance_import_row_id=b.id "
+                "JOIN staff_payout_obligation_links l ON l.payout_event_id=e.id "
+                "WHERE b.id=%s AND l.obligation_identity=%s",
+                (bank_row, settled_ob),
+            )
+
+            def _settled_monthly(report: MonthlyAccountingReport):
+                return [
+                    {
+                        'month': month.month, 'kind': 'split' if ':portion:' in item.identity else 'root',
+                        'expected_ntd': item.expected_ntd, 'actual_ntd': item.actual_ntd,
+                        'remaining_ntd': item.remaining_ntd, 'payout_account': item.payout_account,
+                    }
+                    for month in report.rows for item in month.items
+                    if item.case_no == settled_case and item.staff_id == settled_staff_id
+                    and item.direction == 'payable'
+                ]
+
+            print("synthetic settled route diagnostics:", {
+                'handoff': {
+                    key: getattr(settled_handoff, key)
+                    for key in ('scheme', 'confirmed', 'full_subsidy', 'subsidy_ntd', 'service_completed',
+                                'confirmation_required', 'staff_subsidy_reason')
+                },
+                'ap_route': (settled_ap.get('outgoing_bank'), settled_ap.get('payout_status')),
+                'bank_source': bank_source,
+                'monthly_bank': settled_bank,
+                'single_verified': single_advance_route(settled_case),
+                'batch_verified': verified_routes[settled_case],
+                'single_monthly': _settled_monthly(expected),
+                'batch_monthly': _settled_monthly(actual),
+            })
+        assert verified_routes == {c: True for c in target_cases}
+        assert {c: single_advance_route(c) for c in target_cases} == {c: True for c in target_cases}
+
+        nov_items = {
+            item.case_no: item
+            for month in actual.rows if month.month == '2026-11'
+            for item in month.items
+            if item.case_no in target_cases and item.direction == 'payable' and item.staff_id is not None
+        }
+        assert nov_items[settled_case].payout_account == 'sinopac'
+        assert nov_items[settled_case].remaining_ntd == 0
+        assert nov_items[root_case].payout_account == 'sinopac'
+        assert nov_items[root_case].remaining_ntd == 0
+        assert nov_items[future_case].payout_account == 'sinopac'
+        assert nov_items[future_case].remaining_ntd > 0
+
+
+def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obligation():
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingTransaction
+
+    policy_id = 9976
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+    case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    staff_a, staff_b = seed_service(case, 6, splits=(4, 2))
+    # A posted customer deposit makes this the normal completion path for a
+    # case with prior accounting. Its payroll gap backfill creates real
+    # payable roots without inventing funding installments for either one.
+    deposit, = rows(
+        "SELECT amount_due_ntd FROM client_obligations WHERE case_no=%s "
+        "AND obligation_type='deposit' AND direction='receivable_from_client' AND status='open'",
+        (case,),
+    )
+    bank(case, int(deposit['amount_due_ntd']), 1)
+    assert rows(
+        "SELECT 1 AS posted FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'",
+        (case,),
+    ) == [{'posted': 1}]
+    complete(case)
+    # Positive subsidy with no confirmed routing: neither a self-pay default
+    # nor a verified advance plan may decide B's outgoing bank here.
+    obligations = {
+        row['staff_id']: (row['obligation_identity'], int(row['amount_due_ntd']))
+        for row in rows(
+            "SELECT staff_id,obligation_identity,amount_due_ntd FROM staff_obligations "
+            "WHERE case_no=%s AND status<>'cancelled' "
+            "AND obligation_kind='service_pay' AND direction='payable_to_staff'",
+            (case,),
+        )
+    }
+    assert set(obligations) == {staff_a, staff_b}
+    obligation_a, amount_a = obligations[staff_a]
+    obligation_b, amount_b = obligations[staff_b]
+    assert amount_a > 0 and amount_b > 0
+    assert not rows(
+        "SELECT funding_kind FROM staff_obligation_installments WHERE obligation_identity IN (%s,%s)",
+        (obligation_a, obligation_b),
+    )
+    bank_row, _ = stage(case, amount_a, 15, account=h['staff_account'](staff_a), sinopac_staff_payout=True)
+    owner_apply(
+        '/api/v1/staff-payables/payout',
+        {'finance_import_row_ids': [bank_row], 'obligation_identities': [obligation_a]},
+        case=case, key=f'{case}:pay-only-caregiver-a',
+        versions={'staff_payables': 'staff_payables_version', 'bank_facts': 'bank_facts_version'},
+    )
+
+    with mysql_adapter.get_connection() as connection:
+        batch = get_monthly_accounting_query(build_accounting_workspace(connection))
+        assert batch.monthly_cases_batch is not None
+        assert batch.monthly_case_query is not None
+        assert batch.advance_route is not None
+        assert batch.advance_route_batch is not None
+        case_view = batch.monthly_cases_batch((case,))[case]
+        assert (case_view.subsidy_ntd or 0) > 0 and not case_view.full_subsidy
+        assert case_view.scheme != 'direct'
+        assert all(not item.funding_portions for item in case_view.staff_items)
+        assert batch.advance_route_batch((case,)) == {case: False}
+        payout_transactions = [
+            (entry.item_identity, entry.bank, entry.amount_ntd)
+            for entry in case_view.transactions
+            if isinstance(entry, StaffAccountingTransaction) and entry.kind == 'payout'
+        ]
+        assert payout_transactions == [(obligation_a, 'sinopac', amount_a)]
+
+        single = MonthlyAccountingQuery(
+            batch.source, batch.case_query,
+            monthly_case_query=batch.monthly_case_query, advance_route=batch.advance_route,
+        )
+        today = date(2026, 12, 31)
+        actual = batch.query('2026-10', '2026-12', 'all', today=today)
+        expected = single.query('2026-10', '2026-12', 'all', today=today)
+        assert actual == expected
+        payables = {
+            item.identity: (item.actual_ntd, item.remaining_ntd, item.payout_account)
+            for month in actual.rows for item in month.items
+            if item.case_no == case and item.direction == 'payable' and item.staff_id is not None
+        }
+        assert payables == {
+            obligation_a: (amount_a, 0, 'sinopac'),
+            obligation_b: (0, amount_b, None),
+        }
+
+
+def test_roc_116_eligible_new_case_auto_defaults_to_advance_and_allows_direct_switch():
+    from infrastructure.mysql.automatic_client_accounting import ensure_default_advance_subsidy_plan
+    from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
+
+    assert http is not None
+    policy_id = 9980
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+
+    # 1. Eligible ROC 116 case -> auto-seeded to advance (version=1)
+    c116, _ = new_case(case_no='116000001', identity='一般市民', days=30, hours=8, pricing_policy_id=policy_id)
+    acc116 = checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting'))
+    assert acc116['scheme'] == 'advance'
+    assert acc116['subsidy_plan']['version'] == 1
+    assert acc116['subsidy_plan']['events'][0]['scheme'] == 'advance'
+    assert acc116['subsidy_plan']['events'][0]['actor'] == 'system_default'
+    assert acc116['subsidy_plan']['events'][0]['source'] == 'manual'
+
+    # Idempotent replay does not insert duplicate subsidy_plan events.
+    with mysql_adapter.get_connection() as connection:
+        with connection.cursor() as cursor:
+            order = select_order(cursor, c116, lock=True)
+            facts, _ = load_calculable_client_finance_facts(cursor, order, lock=True)
+            assert ensure_default_advance_subsidy_plan(cursor, c116, facts=facts) is False
+        connection.commit()
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting/subsidy-plan'))['version'] == 1
+
+    # Admin can still manually switch from default advance (version=1) to direct (version=2).
+    plan_url = f'/api/v1/finance-import/cases/{c116}/accounting/subsidy-plan'
+    direct_cmd = {'scheme': 'direct', 'expected_version': 1}
+    preview = checked(http.post(plan_url + '/preview', json=direct_cmd))
+    assert not preview['blocker'], preview
+    applied = checked(
+        http.post(
+            plan_url,
+            json={**direct_cmd, 'preview_fingerprint': preview['preview_fingerprint']},
+            headers={'Idempotency-Key': f'{c116}:switch-direct'},
+        )
+    )
+    assert applied['applied_version'] == 2
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting'))['scheme'] == 'direct'
+
+    # 2. ROC 116 full-subsidy case -> NOT seeded with advance
+    c116_full, _ = new_case(case_no='116000002', identity='補助市民', days=10, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116_full}/accounting/subsidy-plan'))['version'] == 0
+
+    # 3. ROC 116 non-citizen (A116001) -> NOT seeded with advance
+    c116_nc, _ = new_case(case_no='A116001', identity='非市民', days=10, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116_nc}/accounting/subsidy-plan'))['version'] == 0
+
+    # 4. ROC 115 eligible case -> preserves original unconfirmed behavior
+    c115, _ = new_case(case_no='115000999', identity='一般市民', days=30, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c115}/accounting/subsidy-plan'))['version'] == 0
