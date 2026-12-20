@@ -698,3 +698,255 @@ def test_monthly_batch_preserves_invalid_single_case_pricing_boundary(monkeypatc
         single("missing")
     with pytest.raises(LookupError, match="missing"):
         batch(("missing",))
+
+
+def _staff_case_accounting(
+    case_no: str,
+    staff_item: StaffAccountingItem,
+    *,
+    scheme: str = "advance",
+    subsidy_ntd: int | None = 12000,
+    full_subsidy: bool = False,
+    scheme_conflict: bool = False,
+    bank_facts: tuple = (),
+) -> CaseAccounting:
+    return CaseAccounting(
+        case_no=case_no,
+        client_name=f"客戶-{case_no}",
+        receivable_ntd=36000,
+        received_ntd=36000,
+        payable_ntd=staff_item.expected_ntd,
+        paid_ntd=staff_item.actual_ntd,
+        pending_warning_count=0,
+        client_items=(),
+        staff_items=(staff_item,),
+        transactions=(),
+        warnings=(),
+        bank_facts=bank_facts,
+        remaining_in_ntd=0,
+        remaining_out_ntd=staff_item.remaining_ntd,
+        staff_receivable_ntd=staff_item.expected_ntd,
+        customer_amount_ntd=24000,
+        customer_fully_received=True,
+        subsidy_ntd=subsidy_ntd,
+        scheme=scheme,
+        full_subsidy=full_subsidy,
+        scheme_conflict=scheme_conflict,
+    )
+
+
+def test_advance_settled_root_closed_and_uncompleted_route_to_sinopac_without_inflating_remaining(
+    monkeypatch,
+) -> None:
+    """Settled, Root-closed, and confirmed-uncompleted advance staff payables route to sinopac."""
+    from contextlib import nullcontext
+    from domains.staff_payables.subsidy_handoff import SubsidyPayableHandoff
+    from infrastructure.mysql import accounting_workspace_repository, accounts_payable_export_sources
+    from infrastructure.mysql.accounts_payable_export_sources import (
+        _staff_payment_route,
+        query_verified_unsplit_advance_bank,
+        query_verified_unsplit_advance_bank_batch,
+    )
+
+    handoffs = {
+        "ADV-SETTLED": SubsidyPayableHandoff(
+            scheme="advance", manual=True, service_completed=True,
+            subsidy_ntd=12000, full_subsidy=False, confirmed=True,
+        ),
+        "ADV-ROOT": SubsidyPayableHandoff(
+            scheme="advance", manual=True, service_completed=True,
+            subsidy_ntd=12000, full_subsidy=False, confirmed=True,
+        ),
+        "ADV-FUTURE": SubsidyPayableHandoff(
+            scheme="advance", manual=True, service_completed=False,
+            subsidy_ntd=12000, full_subsidy=False, confirmed=True,
+            staff_subsidy_reason="服務尚未正式結束，補助款尚未交接應付流程。",
+        ),
+        "ADV-CONFLICT": SubsidyPayableHandoff(
+            scheme="advance", manual=True, service_completed=False,
+            subsidy_ntd=12000, full_subsidy=False, confirmed=True,
+            staff_subsidy_reason="本案有政府直付安排，請沿原入口核對。",
+        ),
+    }
+
+    def fake_handoff(_conn, case_no, **_kwargs):
+        return handoffs[case_no]
+
+    monkeypatch.setattr(accounting_workspace_repository, "query_subsidy_payable_handoff", fake_handoff)
+
+    class _FakeCursor:
+        def execute(self, *_args):
+            return None
+
+        def fetchall(self):
+            return [
+                {"case_no": c, "status": "服務中" if c in {"ADV-FUTURE", "ADV-CONFLICT"} else "訂單完成",
+                 "has_customer_subsidy_payable": 0}
+                for c in handoffs
+            ]
+
+    conn = SimpleNamespace(cursor=lambda: nullcontext(_FakeCursor()))
+    single_routes = {c: query_verified_unsplit_advance_bank(conn, c) for c in handoffs}
+    batch_routes = query_verified_unsplit_advance_bank_batch(conn, tuple(handoffs.keys()))
+    assert single_routes == {
+        "ADV-SETTLED": True,
+        "ADV-ROOT": True,
+        "ADV-FUTURE": True,
+        "ADV-CONFLICT": False,
+    }
+    assert batch_routes == single_routes
+
+    # AP Export keeps its incomplete-service anomaly block untouched.
+    ap_route = _staff_payment_route({"export_amount_ntd": 36000}, handoffs["ADV-FUTURE"])
+    assert ap_route["payout_status"] == "anomaly"
+    assert ap_route["funding_reason"] == "服務尚未正式結束，補助款尚未交接應付流程。"
+
+    settled_item = StaffAccountingItem(
+        "staff:ADV-SETTLED:1", "payable", "月嫂付款", "王月嫂",
+        36000, 36000, True, 1, "2026-12-15", settled=True, staff_id=1, staff_union_no="U001",
+    )
+    root_item = StaffAccountingItem(
+        "staff:ADV-ROOT:1", "payable", "月嫂付款", "林月嫂",
+        36000, 0, False, 1, "2026-12-15", root_settled_ntd=36000,
+        staff_id=2, staff_union_no="U002",
+    )
+    future_item = StaffAccountingItem(
+        "staff:ADV-FUTURE:1", "payable", "月嫂付款", "陳月嫂",
+        36000, 0, False, 1, "2026-12-15", staff_id=3, staff_union_no="U003",
+    )
+    cases = {
+        "ADV-SETTLED": _staff_case_accounting("ADV-SETTLED", settled_item, scheme="advance"),
+        "ADV-ROOT": _staff_case_accounting("ADV-ROOT", root_item, scheme="advance"),
+        "ADV-FUTURE": _staff_case_accounting("ADV-FUTURE", future_item, scheme="advance"),
+    }
+
+    class _Source:
+        def case_categories(self):
+            return {c: "subsidy" for c in cases}
+
+        def historical_markers(self):
+            return ("ADV-ROOT",)
+
+        def reporting_cases(self, _start, _end):
+            return tuple(cases.keys())
+
+        def prior_receivable_cases(self, _before):
+            return ()
+
+        def bank_facts(self, _start, _end):
+            return ()
+
+        def recognitions(self, _start, _end):
+            return ()
+
+    query = MonthlyAccountingQuery(
+        _Source(),
+        lambda c: cases[c],
+        advance_route=lambda c: query_verified_unsplit_advance_bank(conn, c),
+    )
+    report = query.query("2026-12", "2026-12", "all", today=date(2026, 12, 20))
+    row = report.rows[0]
+    by_case = {item.case_no: item for item in row.items}
+    assert by_case["ADV-SETTLED"].payout_account == "sinopac"
+    assert by_case["ADV-SETTLED"].remaining_ntd == 0
+    assert by_case["ADV-ROOT"].payout_account == "sinopac"
+    assert by_case["ADV-ROOT"].remaining_ntd == 0
+    assert by_case["ADV-FUTURE"].payout_account == "sinopac"
+    assert by_case["ADV-FUTURE"].remaining_ntd == 36000
+    # Only remaining_ntd is summed into sinopac_out_ntd (settled and root-closed add 0).
+    assert row.sinopac_out_ntd == 36000
+    assert row.taishin_out_ntd == 0
+
+
+def test_unconfirmed_split_conflict_and_defensive_single_row_fallbacks() -> None:
+    """Keep ambiguous cases unassigned while routing deterministic fallbacks safely."""
+    from subsystems.finance_import.accounting_workspace import AccountingBankFact
+
+    def _item(case_no: str, *, portions: tuple = (), expected: int = 36000, actual: int = 0):
+        return StaffAccountingItem(
+            f"staff:{case_no}:1", "payable", "月嫂付款", "王月嫂",
+            expected, actual, actual > 0, 1, "2026-12-15",
+            settled=(actual >= expected),
+            funding_portions=portions, staff_id=1, staff_union_no="U001",
+        )
+
+    cases = {
+        "UNKNOWN": _staff_case_accounting("UNKNOWN", _item("UNKNOWN"), scheme="unknown", subsidy_ntd=12000),
+        "SPLIT-UNSPLIT": _staff_case_accounting("SPLIT-UNSPLIT", _item("SPLIT-UNSPLIT"), scheme="split", subsidy_ntd=12000),
+        "CONFLICT": _staff_case_accounting("CONFLICT", _item("CONFLICT"), scheme="advance", subsidy_ntd=12000, scheme_conflict=True),
+        "BANK-PS": _staff_case_accounting(
+            "BANK-PS", _item("BANK-PS", actual=36000), scheme="unknown", subsidy_ntd=12000,
+            bank_facts=(AccountingBankFact("b-ps", "2026-12-15", "out", 36000, ("BANK-PS",), "sinopac", "PS"),),
+        ),
+        "BANK-PT": _staff_case_accounting(
+            "BANK-PT", _item("BANK-PT", actual=36000), scheme="unknown", subsidy_ntd=12000,
+            bank_facts=(AccountingBankFact("b-pt", "2026-12-15", "out", 36000, ("BANK-PT",), "taishin", "PT"),),
+        ),
+        "BANK-MIXED": _staff_case_accounting(
+            "BANK-MIXED", _item("BANK-MIXED", actual=36000), scheme="unknown", subsidy_ntd=12000,
+            bank_facts=(
+                AccountingBankFact("b-ps2", "2026-12-15", "out", 24000, ("BANK-MIXED",), "sinopac", "PS"),
+                AccountingBankFact("b-pt2", "2026-12-15", "out", 12000, ("BANK-MIXED",), "taishin", "PT"),
+            ),
+        ),
+        "PORTION-FALLBACK-CLIENT": _staff_case_accounting(
+            "PORTION-FALLBACK-CLIENT",
+            _item(
+                "PORTION-FALLBACK-CLIENT",
+                # settled_ntd=None forces split projection to fall back to single row.
+                portions=(StaffFundingPortion("client", 36000, date(2026, 12, 15), None, None),),
+            ),
+            scheme="unknown",
+            subsidy_ntd=12000,
+        ),
+        "PORTION-FALLBACK-SUBSIDY": _staff_case_accounting(
+            "PORTION-FALLBACK-SUBSIDY",
+            _item(
+                "PORTION-FALLBACK-SUBSIDY",
+                portions=(StaffFundingPortion("subsidy", 36000, date(2026, 12, 15), None, None),),
+            ),
+            scheme="unknown",
+            subsidy_ntd=36000,
+        ),
+        "FULL-SUBSIDY-SPLIT": _staff_case_accounting(
+            "FULL-SUBSIDY-SPLIT", _item("FULL-SUBSIDY-SPLIT"), scheme="split", subsidy_ntd=36000, full_subsidy=True,
+        ),
+        "DIRECT-NO-FULL": _staff_case_accounting(
+            "DIRECT-NO-FULL", _item("DIRECT-NO-FULL"), scheme="direct", subsidy_ntd=12000, full_subsidy=False,
+        ),
+    }
+
+    class _Source:
+        def case_categories(self):
+            return {c: "subsidy" for c in cases}
+
+        def historical_markers(self):
+            return ()
+
+        def reporting_cases(self, _start, _end):
+            return tuple(cases.keys())
+
+        def prior_receivable_cases(self, _before):
+            return ()
+
+        def bank_facts(self, _start, _end):
+            return ()
+
+        def recognitions(self, _start, _end):
+            return ()
+
+    query = MonthlyAccountingQuery(_Source(), lambda c: cases[c], advance_route=lambda _c: True)
+    report = query.query("2026-12", "2026-12", "all", today=date(2026, 12, 20))
+    accounts = {item.case_no: item.payout_account for item in report.rows[0].items}
+    assert accounts == {
+        "UNKNOWN": None,
+        "SPLIT-UNSPLIT": None,
+        "CONFLICT": None,
+        "BANK-PS": "sinopac",
+        "BANK-PT": "taishin",
+        "BANK-MIXED": None,
+        "PORTION-FALLBACK-CLIENT": "sinopac",
+        "PORTION-FALLBACK-SUBSIDY": "taishin",
+        "FULL-SUBSIDY-SPLIT": "taishin",
+        "DIRECT-NO-FULL": "sinopac",
+    }

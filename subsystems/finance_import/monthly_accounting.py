@@ -175,6 +175,29 @@ def _project_items(
             case.subsidy_ntd == 0 or (category == "non_citizen" and case.subsidy_ntd is None)
         )
         account = "sinopac" if not portions and (legacy_self_pay or advance_route_verified) else None
+        if account is None and portions:
+            positive_kinds = {
+                portion.funding_kind
+                for portion in portions
+                if portion.amount_ntd > 0
+            }
+            if len(positive_kinds) == 1:
+                account = _PAYOUT_ACCOUNT.get(next(iter(positive_kinds)))
+        if account is None and not portions:
+            staff_flows = {
+                bank.cash_flow
+                for bank in case.bank_facts
+                if bank.cash_flow in {"PS", "PT"} and bank.direction == "out" and bank.amount_ntd > 0
+            }
+            if staff_flows == {"PS"}:
+                account = "sinopac"
+            elif staff_flows == {"PT"}:
+                account = "taishin"
+        if account is None and not portions and not case.scheme_conflict:
+            if case.full_subsidy and case.scheme == "split":
+                account = "taishin"
+            elif not case.full_subsidy and case.scheme == "direct":
+                account = "sinopac"
     elif item.direction == "payable" and isinstance(item, ClientAccountingItem):
         if item.obligation_type == "subsidy_return":
             account = "taishin"
@@ -252,7 +275,8 @@ class MonthlyAccountingQuery:
                         continue
                     if (
                         isinstance(item, StaffAccountingItem) and item.direction == "payable"
-                        and not item.funding_portions and item.remaining_ntd > 0
+                        and not item.funding_portions
+                        and (item.expected_ntd > 0 or item.actual_ntd > 0 or item.noncash_ntd > 0)
                         and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date
                     ):
                         advance_candidates.append(case_no)
@@ -295,7 +319,8 @@ class MonthlyAccountingQuery:
                     continue
                 advance = (
                     isinstance(item, StaffAccountingItem) and item.direction == "payable"
-                    and not item.funding_portions and item.remaining_ntd > 0
+                    and not item.funding_portions
+                    and (item.expected_ntd > 0 or item.actual_ntd > 0 or item.noncash_ntd > 0)
                     and case.scheme == "advance" and (case.subsidy_ntd or 0) > 0
                     and not case.full_subsidy and not case.scheme_conflict
                     and item.due_date is not None and start <= date.fromisoformat(item.due_date) <= end_date

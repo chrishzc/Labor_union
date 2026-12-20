@@ -1698,3 +1698,141 @@ def test_terminal_sinopac_receipt_keeps_current_shortened_total_after_holiday_ch
     assert (case_result.outcome, case_result.case_total_amount) == ('preserved_cash_history', 36000)
     assert snapshot(case)['ledger'] == before_ledger
     assert int(checked(http.get(accounting_url))['case_total_ntd']) == 36000
+
+
+
+def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mysql(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from dataclasses import replace
+
+    from fastapi import FastAPI
+
+    from api.dependencies.admin_auth import require_admin
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    from infrastructure.mysql.accounting_workspace_repository import (
+        build_accounting_workspace,
+        query_subsidy_payable_handoff,
+    )
+    from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+    from subsystems.access.authentication_session import AdminPrincipal
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+
+    assert http is not None and isinstance(http.app, FastAPI)
+    policy_id = 9975
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+
+    def _confirm_advance(case_no: str, key: str):
+        plan_url = f'/api/v1/finance-import/cases/{case_no}/accounting/subsidy-plan'
+        command = {'scheme': 'advance', 'expected_version': 0}
+        preview = checked(http.post(plan_url + '/preview', json=command))
+        checked(
+            http.post(
+                plan_url,
+                json={**command, 'preview_fingerprint': preview['preview_fingerprint']},
+                headers={'Idempotency-Key': f'{case_no}:{key}'},
+            )
+        )
+
+    # 1. Completed + fully settled advance case (remaining_ntd == 0)
+    settled_case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    settled_staff_id, = seed_service(settled_case, 6)
+    _confirm_advance(settled_case, 'settled-adv')
+    bank(settled_case, 15360, 1)
+    complete(settled_case)
+    settled_ob = rows(
+        "SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND status<>'cancelled'",
+        (settled_case,),
+    )[0]['obligation_identity']
+    _, staged = stage(settled_case, 14400, 15, account=h['staff_account'](settled_staff_id))
+    jobs(
+        checked(
+            http.post(
+                '/api/v1/finance-import/batches/apply',
+                json={
+                    'batch_identity': staged['batch_identity'],
+                    'expected_batch_version': staged['batch_version'],
+                    'preview_fingerprint': staged['preview_fingerprint'],
+                    'reason': '',
+                },
+                headers={'Idempotency-Key': settled_case + ':settled-adv-payout'},
+            ),
+            202,
+        )
+    )
+    assert rows(
+        'SELECT balance_ntd FROM staff_payable_projections WHERE obligation_identity=%s',
+        (settled_ob,),
+    ) == [{'balance_ntd': 0}]
+
+    # 2. Completed + Root-closed advance case (historically_marked=True, remaining_ntd == 0)
+    root_case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    seed_service(root_case, 6)
+    _confirm_advance(root_case, 'root-adv')
+    bank(root_case, 15360, 1)
+    complete(root_case)
+    root_accounting_url = f'/api/v1/finance-import/cases/{root_case}/accounting'
+    root_current = checked(http.get(root_accounting_url))
+    root_principal = replace(
+        AdminPrincipal(1, 'event-matrix', 'Synthetic accounting verifier', 'system_admin'),
+        is_root=True,
+    )
+    with monkeypatch.context() as auth:
+        auth.setitem(http.app.dependency_overrides, require_admin, lambda: root_principal)
+        checked(
+            http.post(
+                root_accounting_url + '/historical-marker',
+                json={
+                    'confirmed_unverifiable': True,
+                    'allow_existing_bank_evidence': True,
+                    'source_versions': {
+                        item['identity']: item['version']
+                        for item in root_current['client_items'] + root_current['staff_items']
+                    },
+                },
+                headers={'Idempotency-Key': root_case + ':root-adv-close'},
+            )
+        )
+
+    # 3. Confirmed advance case still in service (service_completed=False, remaining_ntd > 0)
+    future_case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    seed_service(future_case, 6)
+    _confirm_advance(future_case, 'future-adv')
+
+    target_cases = (settled_case, root_case, future_case)
+    with mysql_adapter.get_connection() as connection:
+        # AP Export handoff still blocks incomplete service as anomaly.
+        future_handoff = query_subsidy_payable_handoff(connection, future_case)
+        assert future_handoff.service_completed is False
+        assert future_handoff.staff_subsidy_reason == '服務尚未正式結束，補助款尚未交接應付流程。'
+        ap_route = _staff_payment_route({'export_amount_ntd': 14400}, future_handoff)
+        assert ap_route['payout_status'] == 'anomaly'
+
+        batch = get_monthly_accounting_query(build_accounting_workspace(connection))
+        assert batch.monthly_cases_batch is not None
+        assert batch.advance_route_batch is not None
+        single = MonthlyAccountingQuery(
+            batch.source,
+            batch.case_query,
+            monthly_case_query=batch.monthly_case_query,
+            advance_route=batch.advance_route,
+        )
+        today = date(2026, 12, 31)
+        expected = single.query('2026-10', '2026-12', 'all', today=today)
+        actual = batch.query('2026-10', '2026-12', 'all', today=today)
+        assert actual == expected
+        assert batch.advance_route_batch(target_cases) == {c: True for c in target_cases}
+        assert {c: batch.advance_route(c) for c in target_cases} == {c: True for c in target_cases}
+
+        nov_items = {
+            item.case_no: item
+            for month in actual.rows if month.month == '2026-11'
+            for item in month.items
+            if item.case_no in target_cases and item.direction == 'payable' and item.staff_id is not None
+        }
+        assert nov_items[settled_case].payout_account == 'sinopac'
+        assert nov_items[settled_case].remaining_ntd == 0
+        assert nov_items[root_case].payout_account == 'sinopac'
+        assert nov_items[root_case].remaining_ntd == 0
+        assert nov_items[future_case].payout_account == 'sinopac'
+        assert nov_items[future_case].remaining_ntd > 0

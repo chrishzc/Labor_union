@@ -346,6 +346,20 @@ def _staff_payment_route(row, case):
             **({'payout_status': 'anomaly', 'funding_reason': reason} if reason else {})}
 
 
+_INCOMPLETE_SERVICE_HANDOFF_REASON = "服務尚未正式結束，補助款尚未交接應付流程。"
+
+
+def _verify_unsplit_advance_handoff(handoff) -> bool:
+    if handoff.scheme != "advance" or not handoff.confirmed or handoff.full_subsidy:
+        return False
+    if handoff.service_completed:
+        if handoff.staff_subsidy_reason is not None:
+            return False
+        route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
+        return route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+    return handoff.staff_subsidy_reason in {None, _INCOMPLETE_SERVICE_HANDOFF_REASON}
+
+
 def query_verified_unsplit_advance_bank(connection, case_no: str) -> bool:
     """Use the same-case handoff and payable route; never assume a scheme is authority."""
     from infrastructure.mysql.accounting_workspace_repository import query_subsidy_payable_handoff
@@ -354,12 +368,7 @@ def query_verified_unsplit_advance_bank(connection, case_no: str) -> bool:
         handoff = query_subsidy_payable_handoff(connection, case_no)
     except (LookupError, ValueError):
         return False
-    if (handoff.scheme != "advance" or not handoff.confirmed or not handoff.service_completed
-            or handoff.full_subsidy or handoff.staff_subsidy_reason is not None):
-        return False
-    # The monthly caller limits this to positive, unsplit, in-range formal obligations.
-    route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
-    return route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+    return _verify_unsplit_advance_handoff(handoff)
 
 
 def query_verified_unsplit_advance_bank_batch(
@@ -438,17 +447,7 @@ def query_verified_unsplit_advance_bank_batch(
         except (LookupError, ValueError):
             results[case_no] = False
             continue
-        if (
-            handoff.scheme != "advance"
-            or not handoff.confirmed
-            or not handoff.service_completed
-            or handoff.full_subsidy
-            or handoff.staff_subsidy_reason is not None
-        ):
-            results[case_no] = False
-            continue
-        route = _staff_payment_route({"export_amount_ntd": 1}, handoff)
-        results[case_no] = route["outgoing_bank"] == "31" and route.get("payout_status") != "anomaly"
+        results[case_no] = _verify_unsplit_advance_handoff(handoff)
     return results
 
 
