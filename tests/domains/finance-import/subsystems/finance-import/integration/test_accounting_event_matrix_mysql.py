@@ -46,13 +46,38 @@ def snapshot(case):
 def next_case(prefix: str = '115'):
     return f"{prefix}{rows('SELECT COUNT(*) AS n FROM orders')[0]['n'] + 1:06d}"
 
+def _register_historical_case_virtual_account(case: str) -> None:
+    from hashlib import sha256
+
+    from subsystems.client_finance.virtual_account_resolution import (
+        build_client_virtual_account,
+        uses_imported_case_virtual_account,
+    )
+
+    if not uses_imported_case_virtual_account(case):
+        return
+    virtual = build_client_virtual_account(case)
+    assert virtual is not None
+    write(
+        "INSERT INTO client_legacy_virtual_accounts "
+        "(case_no,virtual_account,source_content_digest,source_row,created_by) "
+        "VALUES (%s,%s,%s,2,'event-matrix-fixture')",
+        (case, virtual, sha256(f"event-matrix:{case}".encode()).hexdigest()),
+    )
+    assert rows(
+        "SELECT virtual_account FROM client_legacy_virtual_accounts WHERE case_no=%s", (case,)
+    ) == [{"virtual_account": virtual}]
+
+
 def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None, case_no: str | None = None):
     case = case_no or next_case()
     if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None):
         staff = h['seed_case'](http, case)
+        _register_historical_case_virtual_account(case)
         return (case, staff)
     client = write("INSERT INTO clients(case_no,name,identity_status,service_type,created_at) VALUES (%s,'Synthetic event acceptance',%s,'連續服務','2026-09-01')", (case, identity))
     write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,'2026-10-01',%s,%s,%s,'08:00:00','17:00:00',0)", (case, client, days, hours, floor))
+    _register_historical_case_virtual_account(case)
     if survey is not None:
         write('INSERT INTO beclass_records(query_no,bound_case_no,client_id,survey_details) VALUES (%s,%s,%s,%s)', (case, case, client, json.dumps(survey, ensure_ascii=False)))
     if pricing_policy_id is not None:
@@ -1142,6 +1167,7 @@ def test_terminal_sinopac_receipt_reconciles_historical_unserved_without_prior_f
         "VALUES (%s,%s,'歷史訂單－未服務',0,'2026-10-01',30,8,0,'08:00:00','17:00:00',0)",
         (case, client),
     )
+    _register_historical_case_virtual_account(case)
     url = f"/api/v1/orders/{case}/cancellation"
     correction = {"confirmed_service_days": [], "historical_unserved_correction": {
         "reason": "Synthetic workbook correction with no finance root", "confirmed_actual_service_day_count": 0,
