@@ -1984,6 +1984,19 @@ def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obli
     _record_funding_policy(policy_id, citizen_daily_cap=8)
     case, _ = new_case(days=6, pricing_policy_id=policy_id)
     staff_a, staff_b = seed_service(case, 6, splits=(4, 2))
+    # A posted customer deposit makes this the normal completion path for a
+    # case with prior accounting. Its payroll gap backfill creates real
+    # payable roots without inventing funding installments for either one.
+    deposit, = rows(
+        "SELECT amount_due_ntd FROM client_obligations WHERE case_no=%s "
+        "AND obligation_type='deposit' AND direction='receivable_from_client' AND status='open'",
+        (case,),
+    )
+    bank(case, int(deposit['amount_due_ntd']), 1)
+    assert rows(
+        "SELECT 1 AS posted FROM client_ledger_entries WHERE case_no=%s AND entry_type='receipt'",
+        (case,),
+    ) == [{'posted': 1}]
     complete(case)
     # Positive subsidy with no confirmed routing: neither a self-pay default
     # nor a verified advance plan may decide B's outgoing bank here.
@@ -2000,6 +2013,10 @@ def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obli
     obligation_a, amount_a = obligations[staff_a]
     obligation_b, amount_b = obligations[staff_b]
     assert amount_a > 0 and amount_b > 0
+    assert not rows(
+        "SELECT funding_kind FROM staff_obligation_installments WHERE obligation_identity IN (%s,%s)",
+        (obligation_a, obligation_b),
+    )
     bank_row, _ = stage(case, amount_a, 15, account=h['staff_account'](staff_a), sinopac_staff_payout=True)
     owner_apply(
         '/api/v1/staff-payables/payout',
@@ -2017,6 +2034,7 @@ def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obli
         case_view = batch.monthly_cases_batch((case,))[case]
         assert (case_view.subsidy_ntd or 0) > 0 and not case_view.full_subsidy
         assert case_view.scheme != 'direct'
+        assert all(not item.funding_portions for item in case_view.staff_items)
         assert batch.advance_route_batch((case,)) == {case: False}
         payout_transactions = [
             (entry.item_identity, entry.bank, entry.amount_ntd)
