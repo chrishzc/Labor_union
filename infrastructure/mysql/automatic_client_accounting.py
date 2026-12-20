@@ -52,6 +52,56 @@ def synchronize_client_refund_at_completion(
         )
 
 
+def ensure_default_advance_subsidy_plan(cursor: DictCursor, case_no: str, *, facts) -> bool:
+    """Idempotently seed scheme='advance' (version=1) for eligible ROC 116+ cases."""
+    from domains.client_finance.subsidy_coverage import (
+        SYSTEM_DEFAULT_ADVANCE_OPERATION_PREFIX,
+        SYSTEM_DEFAULT_SUBSIDY_PLAN_ACTOR,
+        is_default_advance_case_no,
+        should_seed_default_advance_subsidy_plan,
+    )
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    if not is_default_advance_case_no(case_no):
+        return False
+    cursor.execute(
+        "SELECT version FROM finance_case_subsidy_plan_events "
+        "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE",
+        (case_no,),
+    )
+    existing = cursor.fetchone()
+    existing_version = int(existing["version"]) if existing is not None else 0
+    if existing_version != 0:
+        return False
+
+    if facts.pricing is not None:
+        full_subsidy = facts.pricing.is_full_subsidy(
+            facts.total_charge_hours, floor_fee=facts.floor_fee.amount,
+        )
+    elif facts.identity_status is not None:
+        full_subsidy = bool(facts.client_service_charge_waived)
+    else:
+        full_subsidy = None
+
+    subsidy_estimate = query_case_subsidy_amount(cursor.connection, case_no, lock=False)
+    if not should_seed_default_advance_subsidy_plan(
+        case_no=case_no,
+        identity_status=facts.identity_status,
+        subsidy_ntd=subsidy_estimate.amount_ntd,
+        full_subsidy=full_subsidy,
+        existing_plan_version=existing_version,
+    ):
+        return False
+
+    operation_key = f"{SYSTEM_DEFAULT_ADVANCE_OPERATION_PREFIX}:{case_no}"
+    cursor.execute(
+        "INSERT IGNORE INTO finance_case_subsidy_plan_events "
+        "(case_no,version,scheme,actor,operation_key) VALUES (%s,1,'advance',%s,%s)",
+        (case_no, SYSTEM_DEFAULT_SUBSIDY_PLAN_ACTOR, operation_key),
+    )
+    return bool(cursor.rowcount)
+
+
 def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, source_family, source_id):
     order = select_order(cursor, case_no, lock=True)
     from infrastructure.mysql.government_period_difference_repository import synchronize_government_case_amount
@@ -74,6 +124,7 @@ def synchronize_client_charges(cursor, case_no, *, actor, key, correlation_id, s
     facts, _ = load_calculable_client_finance_facts(cursor, order, lock=True)
     if facts is None:
         raise ValueError("client_finance_bootstrap_required")
+    ensure_default_advance_subsidy_plan(cursor, case_no, facts=facts)
     candidate = build_client_finance_terms_candidate(facts, f"{source_family}:{source_id}")
     if candidate.blockers:
         return facts.account_version  # Keep protected history; the case query exposes the conflict.

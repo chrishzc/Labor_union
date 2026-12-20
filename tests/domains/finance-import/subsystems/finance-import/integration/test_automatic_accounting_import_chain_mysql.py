@@ -128,7 +128,7 @@ def client():
 
 
 def _verify_accounting_chain(client,complete_before_last_receipt):
-    case = f'116{int(uuid4().hex[:6],16)%1000:06d}'
+    case = f'115{int(uuid4().hex[:6],16)%1000:06d}'
     seed_case(case)
     before = accounting_snapshot(case)
     assert before['obligations'] == [] and before['staff'] == []

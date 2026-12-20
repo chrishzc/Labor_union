@@ -43,11 +43,11 @@ def snapshot(case):
     result['government_allocations'] = rows('SELECT a.id,a.transaction_id,a.allocation_type,a.allocated_amount FROM government_subsidy_allocations a JOIN subsidy_claim_batch_items i ON i.id=a.claim_item_id WHERE i.case_no=%s ORDER BY a.id', (case,))
     return result
 
-def next_case():
-    return f"116{rows('SELECT COUNT(*) AS n FROM orders')[0]['n'] + 1:06d}"
+def next_case(prefix: str = '115'):
+    return f"{prefix}{rows('SELECT COUNT(*) AS n FROM orders')[0]['n'] + 1:06d}"
 
-def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None):
-    case = next_case()
+def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None, case_no: str | None = None):
+    case = case_no or next_case()
     if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None):
         staff = h['seed_case'](http, case)
         return (case, staff)
@@ -1700,7 +1700,6 @@ def test_terminal_sinopac_receipt_keeps_current_shortened_total_after_holiday_ch
     assert int(checked(http.get(accounting_url))['case_total_ntd']) == 36000
 
 
-
 def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mysql(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1836,3 +1835,57 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         assert nov_items[root_case].remaining_ntd == 0
         assert nov_items[future_case].payout_account == 'sinopac'
         assert nov_items[future_case].remaining_ntd > 0
+
+
+def test_roc_116_eligible_new_case_auto_defaults_to_advance_and_allows_direct_switch():
+    from infrastructure.mysql.automatic_client_accounting import ensure_default_advance_subsidy_plan
+    from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order
+
+    assert http is not None
+    policy_id = 9980
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+
+    # 1. Eligible ROC 116 case -> auto-seeded to advance (version=1)
+    c116, _ = new_case(case_no='116000001', identity='一般市民', days=30, hours=8, pricing_policy_id=policy_id)
+    acc116 = checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting'))
+    assert acc116['scheme'] == 'advance'
+    assert acc116['subsidy_plan']['version'] == 1
+    assert acc116['subsidy_plan']['events'][0]['scheme'] == 'advance'
+    assert acc116['subsidy_plan']['events'][0]['actor'] == 'system_default'
+    assert acc116['subsidy_plan']['events'][0]['source'] == 'manual'
+
+    # Idempotent replay does not insert duplicate subsidy_plan events.
+    with mysql_adapter.get_connection() as connection:
+        with connection.cursor() as cursor:
+            order = select_order(cursor, c116, lock=True)
+            facts, _ = load_calculable_client_finance_facts(cursor, order, lock=True)
+            assert ensure_default_advance_subsidy_plan(cursor, c116, facts=facts) is False
+        connection.commit()
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting/subsidy-plan'))['version'] == 1
+
+    # Admin can still manually switch from default advance (version=1) to direct (version=2).
+    plan_url = f'/api/v1/finance-import/cases/{c116}/accounting/subsidy-plan'
+    direct_cmd = {'scheme': 'direct', 'expected_version': 1}
+    preview = checked(http.post(plan_url + '/preview', json=direct_cmd))
+    assert not preview['blocker'], preview
+    applied = checked(
+        http.post(
+            plan_url,
+            json={**direct_cmd, 'preview_fingerprint': preview['preview_fingerprint']},
+            headers={'Idempotency-Key': f'{c116}:switch-direct'},
+        )
+    )
+    assert applied['applied_version'] == 2
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting'))['scheme'] == 'direct'
+
+    # 2. ROC 116 full-subsidy case -> NOT seeded with advance
+    c116_full, _ = new_case(case_no='116000002', identity='弱勢市民', days=10, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116_full}/accounting/subsidy-plan'))['version'] == 0
+
+    # 3. ROC 116 non-citizen (A116001) -> NOT seeded with advance
+    c116_nc, _ = new_case(case_no='A116001', identity='非市民', days=10, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c116_nc}/accounting/subsidy-plan'))['version'] == 0
+
+    # 4. ROC 115 eligible case -> preserves original unconfirmed behavior
+    c115, _ = new_case(case_no='115000999', identity='一般市民', days=30, hours=8, pricing_policy_id=policy_id)
+    assert checked(http.get(f'/api/v1/finance-import/cases/{c115}/accounting/subsidy-plan'))['version'] == 0
