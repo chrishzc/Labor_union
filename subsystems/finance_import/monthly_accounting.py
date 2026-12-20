@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 from domains.payroll.tiered_rates import funding_due_date
 from subsystems.client_finance.case_accounting_query import ClientAccountingItem
 from subsystems.finance_import.accounting_workspace import CaseAccounting, AccountingBankFact
-from subsystems.staff_payables.case_accounting_query import StaffAccountingItem
+from subsystems.staff_payables.case_accounting_query import StaffAccountingItem, StaffAccountingTransaction
 
 PayoutAccount = Literal["sinopac", "taishin"]
 FundingItem = ClientAccountingItem | StaffAccountingItem
@@ -123,6 +123,30 @@ def _uses_ordinary_forecast_timing(case: CaseAccounting, category: str) -> bool:
     )
 
 
+def _settled_staff_payout_account(
+    case: CaseAccounting, item: StaffAccountingItem,
+) -> PayoutAccount | None:
+    # Bank evidence describes the paid obligation, not another open balance.
+    if not item.settled or item.actual_ntd <= 0 or item.remaining_ntd != 0:
+        return None
+    payouts = tuple(
+        txn for txn in case.transactions
+        if isinstance(txn, StaffAccountingTransaction) and txn.item_identity == item.identity
+    )
+    if any(
+        txn.kind != "payout" or txn.amount_ntd <= 0
+        or txn.bank_amount_ntd is None or txn.bank_amount_ntd <= 0
+        for txn in payouts
+    ) or sum(txn.amount_ntd for txn in payouts) != item.actual_ntd:
+        return None
+    banks = {txn.bank for txn in payouts}
+    if banks == {"sinopac"}:
+        return "sinopac"
+    if banks == {"taishin"}:
+        return "taishin"
+    return None
+
+
 def _project_items(
     case: CaseAccounting, item: FundingItem, *, category: str, advance_route_verified: bool = False, historically_marked: bool = False,
 ) -> tuple[MonthlyAccountingItem, ...]:
@@ -184,15 +208,7 @@ def _project_items(
             if len(positive_kinds) == 1:
                 account = _PAYOUT_ACCOUNT.get(next(iter(positive_kinds)))
         if account is None and not portions:
-            staff_flows = {
-                bank.cash_flow
-                for bank in case.bank_facts
-                if bank.cash_flow in {"PS", "PT"} and bank.direction == "out" and bank.amount_ntd > 0
-            }
-            if staff_flows == {"PS"}:
-                account = "sinopac"
-            elif staff_flows == {"PT"}:
-                account = "taishin"
+            account = _settled_staff_payout_account(case, item)
         if account is None and not portions and not case.scheme_conflict:
             if case.full_subsidy and case.scheme == "split":
                 account = "taishin"

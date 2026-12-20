@@ -1951,6 +1951,76 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         assert nov_items[future_case].remaining_ntd > 0
 
 
+def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obligation():
+    from api.dependencies.finance_import import get_monthly_accounting_query
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+    from subsystems.staff_payables.case_accounting_query import StaffAccountingTransaction
+
+    policy_id = 9976
+    _record_funding_policy(policy_id, citizen_daily_cap=8)
+    case, _ = new_case(days=6, pricing_policy_id=policy_id)
+    staff_a, staff_b = seed_service(case, 6, splits=(4, 2))
+    complete(case)
+    # Positive subsidy with no confirmed routing: neither a self-pay default
+    # nor a verified advance plan may decide B's outgoing bank here.
+    obligations = {
+        row['staff_id']: (row['obligation_identity'], int(row['amount_due_ntd']))
+        for row in rows(
+            "SELECT staff_id,obligation_identity,amount_due_ntd FROM staff_obligations "
+            "WHERE case_no=%s AND status<>'cancelled' "
+            "AND obligation_kind='service_pay' AND direction='payable_to_staff'",
+            (case,),
+        )
+    }
+    assert set(obligations) == {staff_a, staff_b}
+    obligation_a, amount_a = obligations[staff_a]
+    obligation_b, amount_b = obligations[staff_b]
+    assert amount_a > 0 and amount_b > 0
+    bank_row, _ = stage(case, amount_a, 15, account=h['staff_account'](staff_a))
+    owner_apply(
+        '/api/v1/staff-payables/payout',
+        {'finance_import_row_ids': [bank_row], 'obligation_identities': [obligation_a]},
+        case=case, key=f'{case}:pay-only-caregiver-a',
+        versions={'staff_payables': 'staff_payables_version', 'bank_facts': 'bank_facts_version'},
+    )
+
+    with mysql_adapter.get_connection() as connection:
+        batch = get_monthly_accounting_query(build_accounting_workspace(connection))
+        assert batch.monthly_cases_batch is not None
+        assert batch.monthly_case_query is not None
+        assert batch.advance_route is not None
+        assert batch.advance_route_batch is not None
+        case_view = batch.monthly_cases_batch((case,))[case]
+        assert (case_view.subsidy_ntd or 0) > 0 and not case_view.full_subsidy
+        assert case_view.scheme != 'direct'
+        assert batch.advance_route_batch((case,)) == {case: False}
+        payout_transactions = [
+            (entry.item_identity, entry.bank, entry.amount_ntd)
+            for entry in case_view.transactions
+            if isinstance(entry, StaffAccountingTransaction) and entry.kind == 'payout'
+        ]
+        assert payout_transactions == [(obligation_a, 'sinopac', amount_a)]
+
+        single = MonthlyAccountingQuery(
+            batch.source, batch.case_query,
+            monthly_case_query=batch.monthly_case_query, advance_route=batch.advance_route,
+        )
+        today = date(2026, 12, 31)
+        actual = batch.query('2026-10', '2026-12', 'all', today=today)
+        expected = single.query('2026-10', '2026-12', 'all', today=today)
+        assert actual == expected
+        payables = {
+            item.identity: (item.actual_ntd, item.remaining_ntd, item.payout_account)
+            for month in actual.rows for item in month.items
+            if item.case_no == case and item.direction == 'payable' and item.staff_id is not None
+        }
+        assert payables == {
+            obligation_a: (amount_a, 0, 'sinopac'),
+            obligation_b: (0, amount_b, None),
+        }
+
+
 def test_roc_116_eligible_new_case_auto_defaults_to_advance_and_allows_direct_switch():
     from infrastructure.mysql.automatic_client_accounting import ensure_default_advance_subsidy_plan
     from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order

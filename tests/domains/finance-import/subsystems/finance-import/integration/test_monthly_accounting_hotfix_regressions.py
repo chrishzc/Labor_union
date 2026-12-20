@@ -20,6 +20,7 @@ from subsystems.finance_import.accounting_workspace import (
 from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
 from subsystems.staff_payables.case_accounting_query import (
     StaffAccountingItem,
+    StaffAccountingTransaction,
     StaffFundingPortion,
 )
 
@@ -708,7 +709,7 @@ def _staff_case_accounting(
     subsidy_ntd: int | None = 12000,
     full_subsidy: bool = False,
     scheme_conflict: bool = False,
-    bank_facts: tuple = (),
+    transactions: tuple[StaffAccountingTransaction, ...] = (),
 ) -> CaseAccounting:
     return CaseAccounting(
         case_no=case_no,
@@ -720,9 +721,8 @@ def _staff_case_accounting(
         pending_warning_count=0,
         client_items=(),
         staff_items=(staff_item,),
-        transactions=(),
+        transactions=transactions,
         warnings=(),
-        bank_facts=bank_facts,
         remaining_in_ntd=0,
         remaining_out_ntd=staff_item.remaining_ntd,
         staff_receivable_ntd=staff_item.expected_ntd,
@@ -860,8 +860,6 @@ def test_advance_settled_root_closed_and_uncompleted_route_to_sinopac_without_in
 
 def test_unconfirmed_split_conflict_and_defensive_single_row_fallbacks() -> None:
     """Keep ambiguous cases unassigned while routing deterministic fallbacks safely."""
-    from subsystems.finance_import.accounting_workspace import AccountingBankFact
-
     def _item(case_no: str, *, portions: tuple = (), expected: int = 36000, actual: int = 0):
         return StaffAccountingItem(
             f"staff:{case_no}:1", "payable", "月嫂付款", "王月嫂",
@@ -870,23 +868,29 @@ def test_unconfirmed_split_conflict_and_defensive_single_row_fallbacks() -> None
             funding_portions=portions, staff_id=1, staff_union_no="U001",
         )
 
+    def _payout(case_no: str, event: str, bank: str, amount: int) -> StaffAccountingTransaction:
+        return StaffAccountingTransaction(
+            f"staff-event:{event}:staff:{case_no}:1", f"staff:{case_no}:1", "2026-12-15",
+            "payout", amount, bank, bank_amount_ntd=amount, payout_event_identity=f"staff-event:{event}",
+        )
+
     cases = {
         "UNKNOWN": _staff_case_accounting("UNKNOWN", _item("UNKNOWN"), scheme="unknown", subsidy_ntd=12000),
         "SPLIT-UNSPLIT": _staff_case_accounting("SPLIT-UNSPLIT", _item("SPLIT-UNSPLIT"), scheme="split", subsidy_ntd=12000),
         "CONFLICT": _staff_case_accounting("CONFLICT", _item("CONFLICT"), scheme="advance", subsidy_ntd=12000, scheme_conflict=True),
         "BANK-PS": _staff_case_accounting(
             "BANK-PS", _item("BANK-PS", actual=36000), scheme="unknown", subsidy_ntd=12000,
-            bank_facts=(AccountingBankFact("b-ps", "2026-12-15", "out", 36000, ("BANK-PS",), "sinopac", "PS"),),
+            transactions=(_payout("BANK-PS", "b-ps", "sinopac", 36000),),
         ),
         "BANK-PT": _staff_case_accounting(
             "BANK-PT", _item("BANK-PT", actual=36000), scheme="unknown", subsidy_ntd=12000,
-            bank_facts=(AccountingBankFact("b-pt", "2026-12-15", "out", 36000, ("BANK-PT",), "taishin", "PT"),),
+            transactions=(_payout("BANK-PT", "b-pt", "taishin", 36000),),
         ),
         "BANK-MIXED": _staff_case_accounting(
             "BANK-MIXED", _item("BANK-MIXED", actual=36000), scheme="unknown", subsidy_ntd=12000,
-            bank_facts=(
-                AccountingBankFact("b-ps2", "2026-12-15", "out", 24000, ("BANK-MIXED",), "sinopac", "PS"),
-                AccountingBankFact("b-pt2", "2026-12-15", "out", 12000, ("BANK-MIXED",), "taishin", "PT"),
+            transactions=(
+                _payout("BANK-MIXED", "b-ps2", "sinopac", 24000),
+                _payout("BANK-MIXED", "b-pt2", "taishin", 12000),
             ),
         ),
         "PORTION-FALLBACK-CLIENT": _staff_case_accounting(
