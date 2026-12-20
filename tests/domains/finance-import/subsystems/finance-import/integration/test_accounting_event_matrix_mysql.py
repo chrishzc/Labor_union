@@ -1740,8 +1740,12 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         query_subsidy_payable_handoff,
     )
     from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
+    from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.access.authentication_session import AdminPrincipal
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
+    from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
     client = http
     assert client is not None and isinstance(client.app, FastAPI)
@@ -1764,7 +1768,7 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     settled_case, _ = new_case(days=6, pricing_policy_id=policy_id)
     settled_staff_id, = seed_service(settled_case, 6)
     _confirm_advance(settled_case, 'settled-adv')
-    bank(settled_case, 15360, 1)
+    all_receipts(settled_case)
     complete(settled_case)
     settled_ob = rows(
         "SELECT obligation_identity FROM staff_obligations WHERE case_no=%s AND status<>'cancelled'",
@@ -1795,10 +1799,14 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     root_case, _ = new_case(days=6, pricing_policy_id=policy_id)
     seed_service(root_case, 6)
     _confirm_advance(root_case, 'root-adv')
-    bank(root_case, 15360, 1)
+    all_receipts(root_case)
     complete(root_case)
+    # Mark a historical service fixture, not a regular completed order.
+    write("UPDATE orders SET status=%s WHERE case_no=%s",
+          (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, root_case))
     root_accounting_url = f'/api/v1/finance-import/cases/{root_case}/accounting'
     root_current = checked(client.get(root_accounting_url))
+    assert root_current['accounting_close_eligible'] is True
     root_principal = replace(
         AdminPrincipal(1, 'event-matrix', 'Synthetic accounting verifier', 'system_admin'),
         is_root=True,
@@ -1824,6 +1832,19 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     future_case, _ = new_case(days=6, pricing_policy_id=policy_id)
     seed_service(future_case, 6)
     _confirm_advance(future_case, 'future-adv')
+    # seed_service writes the actual start fixture directly, bypassing its
+    # regular payroll synchronization. Materialize the same formal payable.
+    with mysql_adapter.get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (future_case,))
+        PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None).synchronize_in_unit_of_work(
+            future_case, actor=ActorContext('event-matrix'),
+            key=IdempotencyKey(f'{future_case}:actual-start-payroll-fixture'),
+            correlation_id=CorrelationId(f'{future_case}:actual-start-payroll-fixture'),
+        )
+        with connection.cursor() as cursor:
+            sync_unpaid_case_due_dates(cursor, future_case, actor='event-matrix')
+        connection.commit()
 
     target_cases = (settled_case, root_case, future_case)
     with mysql_adapter.get_connection() as connection:
@@ -1908,7 +1929,7 @@ def test_roc_116_eligible_new_case_auto_defaults_to_advance_and_allows_direct_sw
     assert checked(http.get(f'/api/v1/finance-import/cases/{c116}/accounting'))['scheme'] == 'direct'
 
     # 2. ROC 116 full-subsidy case -> NOT seeded with advance
-    c116_full, _ = new_case(case_no='116000002', identity='弱勢市民', days=10, hours=8, pricing_policy_id=policy_id)
+    c116_full, _ = new_case(case_no='116000002', identity='補助市民', days=10, hours=8, pricing_policy_id=policy_id)
     assert checked(http.get(f'/api/v1/finance-import/cases/{c116_full}/accounting/subsidy-plan'))['version'] == 0
 
     # 3. ROC 116 non-citizen (A116001) -> NOT seeded with advance
