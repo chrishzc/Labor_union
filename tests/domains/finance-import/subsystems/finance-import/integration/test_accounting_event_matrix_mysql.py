@@ -1717,16 +1717,17 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     from subsystems.access.authentication_session import AdminPrincipal
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
 
-    assert http is not None and isinstance(http.app, FastAPI)
+    client = http
+    assert client is not None and isinstance(client.app, FastAPI)
     policy_id = 9975
     _record_funding_policy(policy_id, citizen_daily_cap=8)
 
     def _confirm_advance(case_no: str, key: str):
         plan_url = f'/api/v1/finance-import/cases/{case_no}/accounting/subsidy-plan'
         command = {'scheme': 'advance', 'expected_version': 0}
-        preview = checked(http.post(plan_url + '/preview', json=command))
+        preview = checked(client.post(plan_url + '/preview', json=command))
         checked(
-            http.post(
+            client.post(
                 plan_url,
                 json={**command, 'preview_fingerprint': preview['preview_fingerprint']},
                 headers={'Idempotency-Key': f'{case_no}:{key}'},
@@ -1746,7 +1747,7 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     _, staged = stage(settled_case, 14400, 15, account=h['staff_account'](settled_staff_id))
     jobs(
         checked(
-            http.post(
+            client.post(
                 '/api/v1/finance-import/batches/apply',
                 json={
                     'batch_identity': staged['batch_identity'],
@@ -1771,15 +1772,15 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     bank(root_case, 15360, 1)
     complete(root_case)
     root_accounting_url = f'/api/v1/finance-import/cases/{root_case}/accounting'
-    root_current = checked(http.get(root_accounting_url))
+    root_current = checked(client.get(root_accounting_url))
     root_principal = replace(
         AdminPrincipal(1, 'event-matrix', 'Synthetic accounting verifier', 'system_admin'),
         is_root=True,
     )
     with monkeypatch.context() as auth:
-        auth.setitem(http.app.dependency_overrides, require_admin, lambda: root_principal)
+        auth.setitem(client.app.dependency_overrides, require_admin, lambda: root_principal)
         checked(
-            http.post(
+            client.post(
                 root_accounting_url + '/historical-marker',
                 json={
                     'confirmed_unverifiable': True,
@@ -1810,18 +1811,20 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         batch = get_monthly_accounting_query(build_accounting_workspace(connection))
         assert batch.monthly_cases_batch is not None
         assert batch.advance_route_batch is not None
+        single_advance_route = batch.advance_route
+        assert single_advance_route is not None
         single = MonthlyAccountingQuery(
             batch.source,
             batch.case_query,
             monthly_case_query=batch.monthly_case_query,
-            advance_route=batch.advance_route,
+            advance_route=single_advance_route,
         )
         today = date(2026, 12, 31)
         expected = single.query('2026-10', '2026-12', 'all', today=today)
         actual = batch.query('2026-10', '2026-12', 'all', today=today)
         assert actual == expected
         assert batch.advance_route_batch(target_cases) == {c: True for c in target_cases}
-        assert {c: batch.advance_route(c) for c in target_cases} == {c: True for c in target_cases}
+        assert {c: single_advance_route(c) for c in target_cases} == {c: True for c in target_cases}
 
         nov_items = {
             item.case_no: item
