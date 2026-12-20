@@ -1742,6 +1742,7 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     from infrastructure.mysql.accounts_payable_export_sources import _staff_payment_route
     from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates
     from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
     from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
     from subsystems.access.authentication_session import AdminPrincipal
     from subsystems.finance_import.monthly_accounting import MonthlyAccountingQuery
@@ -1837,7 +1838,9 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     with mysql_adapter.get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute("INSERT IGNORE INTO payroll_case_accounts(case_no) VALUES(%s)", (future_case,))
-        PayrollRebuildWorkflow(MySqlPayrollRebuildRepository(connection), None).synchronize_in_unit_of_work(
+        PayrollRebuildWorkflow(
+            MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
+        ).synchronize_in_unit_of_work(
             future_case, actor=ActorContext('event-matrix'),
             key=IdempotencyKey(f'{future_case}:actual-start-payroll-fixture'),
             correlation_id=CorrelationId(f'{future_case}:actual-start-payroll-fixture'),
