@@ -69,14 +69,14 @@ def _register_historical_case_virtual_account(case: str) -> None:
     ) == [{"virtual_account": virtual}]
 
 
-def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None, case_no: str | None = None):
+def new_case(*, service=False, identity='一般市民', days=30, hours=8, floor=0, survey=None, pricing_policy_id=None, case_no: str | None = None, start_on: date = date(2026, 10, 1)):
     case = case_no or next_case()
-    if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None):
+    if service and identity == '一般市民' and (days == 30) and (hours == 8) and (floor == 0) and (survey is None) and start_on == date(2026, 10, 1):
         staff = h['seed_case'](http, case)
         _register_historical_case_virtual_account(case)
         return (case, staff)
     client = write("INSERT INTO clients(case_no,name,identity_status,service_type,created_at) VALUES (%s,'Synthetic event acceptance',%s,'連續服務','2026-09-01')", (case, identity))
-    write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,'2026-10-01',%s,%s,%s,'08:00:00','17:00:00',0)", (case, client, days, hours, floor))
+    write("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) VALUES (%s,%s,'待補件',0,%s,%s,%s,%s,'08:00:00','17:00:00',0)", (case, client, start_on, days, hours, floor))
     _register_historical_case_virtual_account(case)
     if survey is not None:
         write('INSERT INTO beclass_records(query_no,bound_case_no,client_id,survey_details) VALUES (%s,%s,%s,%s)', (case, case, client, json.dumps(survey, ensure_ascii=False)))
@@ -112,7 +112,8 @@ def classified_return(case, amount, transaction_date, classification, *, account
         (uuid4().hex + uuid4().hex, transaction_date, amount, account, account, json.dumps(reference), classification),
     )
 
-def stage(case, amount, sequence, *, account=None, incoming=False, government=False, refund_account=None):
+def stage(case, amount, sequence, *, account=None, incoming=False, government=False, refund_account=None,
+          sinopac_staff_payout=False):
     day = f'2026/11/{sequence:02d}'
     if refund_account:
         refund_due = rows("SELECT due_date FROM client_obligations WHERE case_no=%s AND obligation_type='refund' "
@@ -128,7 +129,9 @@ def stage(case, amount, sequence, *, account=None, incoming=False, government=Fa
         reference = refund_account or account
         memo = f'HC{virtual[-6:]} 客戶退款' if refund_account else 'synthetic'
         row = ['1' * 12, day + f' 09:08:{sequence:02d}', day, day, '轉帳', 'TWD', None if incoming else amount, amount if incoming else None, 300000 + int(case[3:]) * 100 + sequence, None if reference else virtual, reference or f'{case}:{sequence}', memo, None, 'fixture']
-    if refund_account or (incoming and not government):
+    if sinopac_staff_payout:
+        assert account and not (incoming or government or refund_account)
+    if sinopac_staff_payout or refund_account or (incoming and not government):
         from domains.finance_import.statement_archive import STATEMENT_COLUMNS
         headers = list(STATEMENT_COLUMNS)
         row.insert(9, None)  # 票據號碼
@@ -151,6 +154,12 @@ def stage(case, amount, sequence, *, account=None, incoming=False, government=Fa
         events = rows('SELECT classification_type,reason FROM finance_import_classification_events '
                       'WHERE finance_import_row_id=%s ORDER BY id', (row_id,))
         assert events and events[-1]['classification_type'] == 'client_receipt', events
+    if sinopac_staff_payout:
+        source, = rows("SELECT format_id,direction,debit,COALESCE(credit,0) AS credit "
+                       "FROM finance_import_rows WHERE id=%s", (row_id,))
+        assert (source['format_id'], source['direction'], source['debit'], source['credit']) == (
+            'sinopac', 'outgoing', amount, 0,
+        )
     return row_id, plan
 
 def jobs(accepted, *, expected_status="succeeded"):
@@ -205,7 +214,7 @@ def complete(case):
     checked(http.post(url + '/apply', json=body, headers=headers))
     assert snapshot(case) == after
 
-def seed_service(case, days=30, *, splits=None, double_days=()):
+def seed_service(case, days=30, *, splits=None, double_days=(), start_on: date = date(2026, 10, 1)):
     policy = rows('SELECT policy_version,policy_kind,hourly_rate_ntd,source_identity_status FROM case_payroll_rate_policy_snapshots WHERE case_no=%s', (case,))[0]
     splits = splits or (days,)
     connection = mysql_adapter.get_connection()
@@ -221,7 +230,7 @@ def seed_service(case, days=30, *, splits=None, double_days=()):
                 sid = q.lastrowid
                 staff.append(sid)
                 q.execute("INSERT INTO staff_bank_accounts(staff_id,is_primary,bank_code,account_no) VALUES (%s,1,'synthetic',%s)", (sid, h['staff_account'](sid)))
-                start = date(2026, 10, 1) + timedelta(days=offset)
+                start = start_on + timedelta(days=offset)
                 end = start + timedelta(days=count - 1)
                 q.execute("INSERT INTO case_staff_assignments(case_no,generation_id,candidate_key,staff_id,assignment_sequence,assigned_start_date,assigned_end_date,status) VALUES (%s,%s,%s,%s,%s,%s,%s,'active')", (case, generation, f'{case}:g1:a{sequence}', sid, sequence, start, end))
                 assignment = q.lastrowid
@@ -234,7 +243,7 @@ def seed_service(case, days=30, *, splits=None, double_days=()):
                     if double:
                         q.execute("INSERT INTO payroll_special_pay_events(assignment_id,service_date,event_type,source_event_identity,actor,reason,idempotency_key) VALUES (%s,%s,'double_pay',%s,'synthetic','confirmed special day',%s)", (assignment, day, f'{case}:special', f'{case}:special:{day}'))
                 offset += count
-            q.execute("UPDATE orders SET status='服務中',actual_start_date='2026-10-01',actual_end_date=%s WHERE case_no=%s", (date(2026, 10, 1) + timedelta(days=days - 1), case))
+            q.execute("UPDATE orders SET status='服務中',actual_start_date=%s,actual_end_date=%s WHERE case_no=%s", (start_on, start_on + timedelta(days=days - 1), case))
         connection.commit()
     finally:
         connection.close()
@@ -1766,8 +1775,15 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
         )
 
     # 1. Completed + fully settled advance case (remaining_ntd == 0)
-    settled_case, _ = new_case(days=6, pricing_policy_id=policy_id)
-    settled_staff_id, = seed_service(settled_case, 6)
+    # An earlier matrix case creates a double-pay holiday on Oct 2. Keep
+    # this settled agreement (pricing and payroll alike) outside that window.
+    settled_start = date(2026, 10, 3)
+    assert not rows(
+        "SELECT holiday_date FROM holidays WHERE holiday_date BETWEEN %s AND %s AND is_double_pay_default=1",
+        (settled_start, settled_start + timedelta(days=5)),
+    )
+    settled_case, _ = new_case(days=6, pricing_policy_id=policy_id, start_on=settled_start)
+    settled_staff_id, = seed_service(settled_case, 6, start_on=settled_start)
     _confirm_advance(settled_case, 'settled-adv')
     all_receipts(settled_case)
     complete(settled_case)
@@ -1779,8 +1795,15 @@ def test_monthly_advance_settled_root_closed_and_uncompleted_batch_parity_on_mys
     )
     settled_ob = settled_row['obligation_identity']
     settled_amount = int(settled_row['amount_due_ntd'])
-    assert settled_amount > 0
-    bank_row, _ = stage(settled_case, settled_amount, 15, account=h['staff_account'](settled_staff_id))
+    with mysql_adapter.get_connection() as connection:
+        settled_pricing = build_accounting_workspace(connection).query(settled_case)
+    fixture_funding = settled_pricing.funding
+    assert fixture_funding is not None
+    assert fixture_funding.total_ntd == settled_pricing.staff_receivable_ntd == settled_amount == 6 * 8 * 300
+    bank_row, _ = stage(
+        settled_case, settled_amount, 15, account=h['staff_account'](settled_staff_id),
+        sinopac_staff_payout=True,
+    )
     # This case verifies monthly reporting after a formal payout, not whether
     # the general bank batch happens to auto-dispatch the source row.
     owner_apply(
@@ -1977,7 +2000,7 @@ def test_monthly_sinopac_payout_does_not_classify_another_caregivers_unpaid_obli
     obligation_a, amount_a = obligations[staff_a]
     obligation_b, amount_b = obligations[staff_b]
     assert amount_a > 0 and amount_b > 0
-    bank_row, _ = stage(case, amount_a, 15, account=h['staff_account'](staff_a))
+    bank_row, _ = stage(case, amount_a, 15, account=h['staff_account'](staff_a), sinopac_staff_payout=True)
     owner_apply(
         '/api/v1/staff-payables/payout',
         {'finance_import_row_ids': [bank_row], 'obligation_identities': [obligation_a]},
