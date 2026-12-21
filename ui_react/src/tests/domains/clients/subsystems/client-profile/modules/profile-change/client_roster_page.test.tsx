@@ -841,12 +841,18 @@ describe('ClientRosterPage', () => {
     render(<ClientRosterPage />);
     const table = await screen.findByRole('table', { name: /^客戶名冊清單/ });
 
-    const initialHeaders = within(table).getAllByRole('columnheader');
-    expect(initialHeaders).toHaveLength(19);
+    const expectDefaultColumns = () => {
+      const headers = within(table).getAllByRole('columnheader');
+      expect(headers).toHaveLength(21);
+      expect(within(table).getByRole('columnheader', { name: /^產婦生日/ })).toBeInTheDocument();
+      expect(within(table).getByRole('columnheader', { name: /^退款銀行帳號/ })).toBeInTheDocument();
+      return headers;
+    };
+    const initialHeaders = expectDefaultColumns();
     expect(initialHeaders[0]).toHaveClass('is-sticky-col');
     expect(initialHeaders[0].style.left).toBe('0px');
 
-    fireEvent.click(screen.getByRole('button', { name: /自訂顯示與凍結欄位 \(19\/19\)/ }));
+    fireEvent.click(screen.getByRole('button', { name: /自訂顯示與凍結欄位 \(21\/21\)/ }));
     const picker = screen.getByRole('dialog', { name: '自訂顯示與凍結欄位' });
 
     fireEvent.click(within(picker).getByRole('button', { name: '取消全選' }));
@@ -855,7 +861,7 @@ describe('ClientRosterPage', () => {
     expect(lockedOnlyHeaders[0]).toHaveTextContent(/^案件編號/);
 
     fireEvent.click(within(picker).getByRole('button', { name: '全選' }));
-    expect(within(table).getAllByRole('columnheader')).toHaveLength(19);
+    expectDefaultColumns();
 
     fireEvent.click(within(picker).getByRole('button', { name: '凍結客戶姓名' }));
     const frozenHeaders = within(table).getAllByRole('columnheader');
@@ -896,8 +902,7 @@ describe('ClientRosterPage', () => {
     expect(persisted.widths?.name).toBe(200);
 
     fireEvent.click(screen.getByRole('button', { name: '重設預設排版' }));
-    const resetHeaders = within(table).getAllByRole('columnheader');
-    expect(resetHeaders).toHaveLength(19);
+    const resetHeaders = expectDefaultColumns();
     expect(resetHeaders[0]).toHaveTextContent(/^案件編號/);
     expect(resetHeaders[0]).toHaveClass('is-sticky-col');
     expect(within(table).getByRole('columnheader', { name: /^服務天數/ })).toBeInTheDocument();

@@ -288,7 +288,10 @@ def test_registration_passbook_controls_and_submission_in_browser(
         passbook = page.locator("#passbook_cover")
         expect(page.locator("#refund_bank_code")).to_be_visible()
         expect(page.locator("#refund_bank_account")).to_be_visible()
-        expect(page.get_by_text("請填入產婦本人銀行帳號。", exact=True)).to_be_visible()
+        refund_notice = page.locator("#refundMotherOnlyNotice")
+        expect(refund_notice).to_be_visible()
+        expect(refund_notice).to_contain_text("須為產婦（媽媽）本人帳戶，不可填寫配偶或家人帳戶")
+        expect(page.locator("#refund_bank_account")).to_have_attribute("placeholder", re.compile("保留前導零"))
         if kind == "non_citizen":
             expect(page.locator('input[type="file"]')).to_have_count(0)
             expect(page.locator("#passbookPreviewBox")).to_have_count(0)
@@ -386,7 +389,23 @@ def test_registration_passbook_controls_and_submission_in_browser(
             assert requests == []
             page.locator("#dt3").check()
 
+        before_confirm = list(requests)
         submit.click()
+        confirmation = page.get_by_role("dialog", name=re.compile("皆為產婦"))
+        expect(confirmation).to_be_visible()
+        refund_summary = confirmation.locator(".confirm-summary-row").filter(
+            has_text="產婦（媽媽）本人銀行帳號"
+        )
+        expect(refund_summary.locator("dd")).to_have_text("0000000000")
+        assert requests == before_confirm
+        if interruption is None:
+            confirmation.get_by_role("button", name="返回修改").click()
+            expect(confirmation).to_be_hidden()
+            assert requests == before_confirm
+            submit.click()
+            expect(confirmation).to_be_visible()
+        confirmation.get_by_role("button", name="確認皆為產婦本人資料，送出").click()
+        expect(confirmation).to_be_hidden()
         retry = page.locator("#registrationStatusButton")
         if interruption:
             expect(retry).to_be_enabled()
