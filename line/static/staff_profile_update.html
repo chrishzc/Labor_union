@@ -400,6 +400,12 @@ function chipGroup(parent, key, label, currentValues, candidateList) {
   });
 
   group.append(container);
+  if (key === "holiday_availability") {
+    const note = document.createElement("p");
+    note.className = "help";
+    note.textContent = "僅春節（小年夜至初三）、端午節及中秋節為雙薪。";
+    group.append(note);
+  }
   parent.append(group);
 }
 
