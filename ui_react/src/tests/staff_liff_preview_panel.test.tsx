@@ -40,7 +40,7 @@ afterEach(() => {
 });
 
 describe('StaffLiffPreviewPanel', () => {
-  it('支援搜尋月嫂、顯示 LINE 綁定狀態、切換三個頁籤並於 onLoad 同源傳送 token（URL 不含 token）', async () => {
+  it('支援搜尋月嫂、顯示 LINE 綁定狀態、切換四個頁籤並於 onLoad 同源傳送 token（URL 不含 token）', async () => {
     const queryPage = vi.fn().mockResolvedValue({ items: STAFF_LIST, next_cursor: null }) as unknown as StaffDirectoryClient['queryPage'];
     const previewClient: StaffLiffPreviewClient = {
       getContext: vi.fn(async (staffId: number) => CONTEXTS[staffId]),
@@ -90,6 +90,27 @@ describe('StaffLiffPreviewPanel', () => {
     expect(payoutIframe.getAttribute('src')).toBe(
       '/api/v1/line/identity/studio-preview/staff-payout?admin_preview=1&staff_id=42',
     );
+
+    // 切換頁籤：我的資料
+    fireEvent.click(screen.getByRole('tab', { name: '我的資料' }));
+    const profileIframe = screen.getByTitle('月嫂我的資料唯讀預覽') as HTMLIFrameElement;
+    expect(profileIframe.getAttribute('src')).toBe(
+      '/api/v1/line/identity/studio-preview/staff-profile?admin_preview=1&staff_id=42',
+    );
+    expect(profileIframe.getAttribute('src')).not.toContain(secretToken);
+    const profilePostMessageSpy = vi.fn();
+    Object.defineProperty(profileIframe, 'contentWindow', {
+      configurable: true,
+      value: { postMessage: profilePostMessageSpy },
+    });
+    fireEvent.load(profileIframe);
+    expect(profilePostMessageSpy).toHaveBeenCalledWith(
+      { type: 'union:staff-liff-preview-auth', token: secretToken },
+      window.location.origin,
+    );
+
+    // 切回薪資查詢後再驗證切換月嫂
+    fireEvent.click(screen.getByRole('tab', { name: '薪資查詢' }));
 
     // 搜尋並切換至未綁定月嫂 E099
     fireEvent.change(screen.getByLabelText('快速篩選（公會編號或姓名，選填）'), {

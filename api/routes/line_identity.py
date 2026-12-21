@@ -197,6 +197,12 @@ def studio_preview_staff_payout_page():
     return staff_payout_page()
 
 
+@public_router.get("/studio-preview/staff-profile", include_in_schema=False)
+def studio_preview_staff_profile_page():
+    """Serve staff profile update HTML under /api/ for same-origin admin read-only preview."""
+    return staff_profile_update_page()
+
+
 @page_router.get("/line-staff-orders")
 def staff_orders_page():
     return FileResponse(_STAFF_ORDERS_PAGE, headers=_NO_CACHE_HEADERS)

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Path, Query, Response
 
 from api.dependencies.admin_auth import require_admin
 from api.dependencies.staff_availability import (
     StaffAvailabilityApplication,
     get_staff_availability_application,
+)
+from api.dependencies.staff_profile_change import (
+    staff_profile_change_application,
+    staff_profile_change_staging,
 )
 from api.error_contracts import typed_http_error
 from api.routes.staff_availability import (
@@ -28,6 +32,8 @@ from api.schemas.staff_availability import StaffUnavailabilityBlockView
 from domains.scheduling.staff_availability import StaffAvailabilityBlockStatus
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.mysql_adapter import get_connection
+from infrastructure.redis.registration_connection import RegistrationRedisConfigurationError
+from infrastructure.redis.staff_profile_change_staging import StaffProfileStagingUnavailable
 from shared_kernel.identities import CorrelationId
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.scheduling import staff_monthly_calendar_query as _staff_monthly_calendar_query
@@ -164,6 +170,29 @@ def preview_staff_payouts(
             unscheduled_items=list(unscheduled_items),
         )
     )
+
+
+@router.get("/{staff_id}/profile", response_model=BaseResponse[dict[str, object]])
+def preview_staff_profile(
+    response: Response,
+    staff_id: int = Path(..., gt=0),
+    _: AdminPrincipal = Depends(require_admin),
+):
+    """Return the exact read-only profile form payload visible to the caregiver in LIFF."""
+    with open_line_unit_of_work() as unit_of_work:
+        _required_preview_staff(unit_of_work, staff_id)
+    with staff_profile_change_application() as (application, _):
+        form = application.form(staff_id)
+    try:
+        applications = [
+            {key: item[key] for key in ("id", "status", "version")}
+            for item in staff_profile_change_staging().for_staff(staff_id)
+        ]
+    except (RegistrationRedisConfigurationError, StaffProfileStagingUnavailable):
+        applications = []
+    form["applications"] = applications
+    response.headers["Cache-Control"] = "no-store"
+    return BaseResponse(data=form)
 
 
 __all__ = ["router"]
