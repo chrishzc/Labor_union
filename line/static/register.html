@@ -66,6 +66,53 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         .title { font-size: 20px; font-weight: 600; color: var(--text-dark); margin-bottom: 6px; }
         .subtitle { font-size: 14px; color: var(--text-muted); line-height: 1.4; }
 
+        .mother-notice-box {
+            background: #fffbeb;
+            border: 2px solid #f59e0b;
+            border-radius: 14px;
+            padding: 14px 16px;
+            margin-bottom: 18px;
+            color: #78350f;
+            font-size: 14px;
+            line-height: 1.6;
+        }
+        .mother-notice-title {
+            font-weight: 700;
+            color: #92400e;
+            margin-bottom: 6px;
+            font-size: 15px;
+        }
+        .refund-mother-notice {
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            border-radius: 10px;
+            padding: 10px 12px;
+            margin-bottom: 14px;
+            color: #991b1b;
+            font-size: 13px;
+            line-height: 1.5;
+            font-weight: 500;
+        }
+        .confirm-summary-list {
+            background: #f8fafc;
+            border: 1px solid rgba(0, 0, 0, 0.08);
+            border-radius: 12px;
+            padding: 12px 14px;
+            margin-top: 12px;
+        }
+        .confirm-summary-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 7px 0;
+            border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+            font-size: 14px;
+        }
+        .confirm-summary-row:last-child { border-bottom: none; }
+        .confirm-summary-row dt { color: #64748b; flex-shrink: 0; }
+        .confirm-summary-row dd { font-weight: 700; color: #0f172a; text-align: right; word-break: break-all; }
+        .confirm-summary-row dd.highlight-account { color: #c45c30; }
+
         .section-title {
             font-size: 18px;
             font-weight: 600;
@@ -257,21 +304,26 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
 
     <p id="studioPreviewNotice" hidden>表單預覽，可試選服務條件。請使用測試資料。</p>
     <form id="registerForm" novalidate>
+        <div class="mother-notice-box" id="motherOnlyNotice" role="note">
+            <div class="mother-notice-title">⚠️ 請填寫產婦（媽媽）本人的資料</div>
+            <p>若由爸爸或其他家人代為接洽填寫，姓名、身分證字號、出生年月日及退款銀行帳戶<strong>一律須填寫媽媽本人資料</strong>（依政府補助規定，補助款退款帳戶須為產婦本人帳戶）。</p>
+        </div>
+
         <!-- Section 1: 基本資料 -->
         <div class="section-title">👩 1. 基本資料</div>
         <div class="grid-2">
             <div class="form-group">
-                <label class="form-label required">產婦姓名</label>
-                <input type="text" class="form-input" id="name" required maxlength="30" placeholder="請填寫真實姓名">
+                <label class="form-label required">產婦（媽媽）本人姓名</label>
+                <input type="text" class="form-input" id="name" required maxlength="30" placeholder="請填寫產婦（媽媽）本人真實姓名">
             </div>
             <div class="form-group">
-                <label class="form-label">身分證字號</label>
-                <input type="text" class="form-input" id="id_number" maxlength="12" placeholder="身分證，例如: A123456789" style="text-transform: uppercase;">
+                <label class="form-label">產婦（媽媽）身分證字號</label>
+                <input type="text" class="form-input" id="id_number" maxlength="12" placeholder="產婦本人身分證，例如: A123456789" style="text-transform: uppercase;">
             </div>
         </div>
         <div class="grid-2">
             <div class="form-group">
-                <label class="form-label">出生年月日</label>
+                <label class="form-label">產婦（媽媽）出生年月日</label>
                 <input type="date" class="form-input" id="birth_date">
             </div>
             <div class="form-group">
@@ -519,15 +571,16 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             </select>
             <div class="form-hint" id="holidayDoublePayHint">詢問端午、中秋、除夕、初一及初二服務時的雙薪意願。答案只作紀錄，不影響帳務。</div>
         </div>
+        <div class="refund-mother-notice" id="refundMotherOnlyNotice">⚠️ 依政府補助規定，須為產婦（媽媽）本人帳戶，不可填寫配偶或家人帳戶。</div>
         <div class="form-group">
             <label class="form-label required">補助款退款銀行代號加分行</label>
             <input type="text" class="form-input" id="refund_bank_code" inputmode="numeric" maxlength="7" data-survey="補助款退款:銀行代號+分行代號" required placeholder="請輸入 7 位數字">
             <div class="form-hint">請輸入 7 位數字；可至 <a href="https://www.fisc.com.tw/TC/Service?CAID=51254999-5d15-4ddf-8e54-4b2cdb2a8399" target="_blank" rel="noopener noreferrer">財金資訊股份有限公司</a> 查詢銀行與分行代號。</div>
         </div>
         <div class="form-group">
-            <label class="form-label required">銀行帳號</label>
-            <input type="text" class="form-input" id="refund_bank_account" data-survey="銀行帳號" required placeholder="請輸入完整帳號">
-            <div class="form-hint">請填入產婦本人銀行帳號。</div>
+            <label class="form-label required">產婦（媽媽）本人銀行帳號</label>
+            <input type="text" class="form-input" id="refund_bank_account" data-survey="銀行帳號" required placeholder="請輸入產婦本人完整帳號（保留前導零）">
+            <div class="form-hint">依政府補助規定，須為產婦（媽媽）本人帳戶，不可填寫配偶或家人帳戶；帳號開頭的 0 請勿省略。</div>
         </div>
         <template id="passbookCoverTemplate">
             <div class="form-group">
@@ -599,6 +652,20 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             <div class="modal-footer">
                 <button type="button" class="btn-secondary" id="refundPolicyCancel">返回再確認</button>
                 <button type="button" class="btn-submit" id="refundPolicyAccept" style="margin-top:0;">已閱讀並同意</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="motherConfirmModal" role="dialog" aria-modal="true" aria-labelledby="motherConfirmTitle">
+        <div class="modal-card">
+            <div class="modal-header" id="motherConfirmTitle">⚠️ 送出前請再次確認：皆為產婦（媽媽）本人資料</div>
+            <div class="modal-body">
+                <p>依政府補助規定，<strong>補助款退款銀行帳戶與基本資料須為產婦（媽媽）本人</strong>，不可填寫配偶或家人資料。請確認以下資料無誤後再送出：</p>
+                <dl class="confirm-summary-list" id="motherConfirmSummaryList"></dl>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-secondary" id="motherConfirmCancel">返回修改</button>
+                <button type="button" class="btn-submit" id="motherConfirmSubmit" style="margin-top:0;">確認皆為產婦本人資料，送出</button>
             </div>
         </div>
     </div>
@@ -859,7 +926,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             for (const id of [...nonCitizenFields, 'city', 'gender', 'birth_date']) document.getElementById(id).required = true;
             document.getElementById('service_days').removeAttribute('max');
             document.getElementById('refund_bank_code').previousElementSibling.textContent = '退款銀行與分行代號';
-            document.getElementById('refund_bank_account').previousElementSibling.textContent = '退款帳戶';
+            document.getElementById('refund_bank_account').previousElementSibling.textContent = '產婦（媽媽）本人銀行帳號';
         } else {
             passbookTemplate.replaceWith(passbookTemplate.content);
             setupPassbookCoverPreview();
@@ -870,6 +937,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         document.getElementById('registrationReceiptStatusButton').addEventListener('click',
             () => queryRegistrationStatus({ fromCompletion: true }));
         setupRefundPolicyAgreement();
+        setupMotherConfirmModal();
         if (!studioPreview) autofillFromQueryParams();
         setupIdNumberAutoUppercase();
         setupEmailTypoHint();
@@ -1478,7 +1546,48 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
         }
     });
 
-    document.getElementById("registerForm").addEventListener("submit", async function(e) {
+    function openMotherConfirmModal() {
+        const list = document.getElementById('motherConfirmSummaryList');
+        const rows = [
+            ['產婦（媽媽）姓名', document.getElementById('name').value.trim() || '未填寫', false],
+            ['產婦（媽媽）身分證字號', document.getElementById('id_number').value.trim().toUpperCase() || '未填寫', false],
+            ['產婦（媽媽）出生年月日', document.getElementById('birth_date').value.trim() || '未填寫', false],
+            ['退款銀行代碼', document.getElementById('refund_bank_code').value.trim() || '未填寫', false],
+            ['產婦（媽媽）本人銀行帳號', document.getElementById('refund_bank_account').value.trim() || '未填寫', true],
+        ];
+        list.replaceChildren(...rows.map(([label, value, highlight]) => {
+            const row = document.createElement('div');
+            row.className = 'confirm-summary-row';
+            const dt = document.createElement('dt');
+            dt.textContent = label;
+            const dd = document.createElement('dd');
+            if (highlight) dd.className = 'highlight-account';
+            dd.textContent = value;
+            row.append(dt, dd);
+            return row;
+        }));
+        document.getElementById('motherConfirmModal').classList.add('visible');
+    }
+
+    function closeMotherConfirmModal() {
+        document.getElementById('motherConfirmModal').classList.remove('visible');
+    }
+
+    function setupMotherConfirmModal() {
+        const modal = document.getElementById('motherConfirmModal');
+        const cancelBtn = document.getElementById('motherConfirmCancel');
+        const submitBtn = document.getElementById('motherConfirmSubmit');
+        cancelBtn.addEventListener('click', closeMotherConfirmModal);
+        modal.addEventListener('click', event => {
+            if (event.target.id === 'motherConfirmModal') closeMotherConfirmModal();
+        });
+        submitBtn.addEventListener('click', () => {
+            closeMotherConfirmModal();
+            void executeRegistrationSubmission();
+        });
+    }
+
+    document.getElementById("registerForm").addEventListener("submit", function(e) {
         e.preventDefault();
         if (studioPreview || !currentIdToken || registrationSubmissionPending || registrationResultUnknown || registrationConflict) return;
         const validation = validateRegistrationForm();
@@ -1489,7 +1598,11 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             requiredMessage.style.display = "block";
             return;
         }
-        
+        openMotherConfirmModal();
+    });
+
+    async function executeRegistrationSubmission() {
+        if (studioPreview || !currentIdToken || registrationSubmissionPending || registrationResultUnknown || registrationConflict) return;
         const loader = document.getElementById("loaderOverlay");
         const statusMsg = document.getElementById("statusMessage");
         statusMsg.style.display = "none";
@@ -1630,7 +1743,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             registrationSubmissionPending = false;
             updateRegistrationControls();
         }
-    });
+    }
 
     function showRegistrationMessage(message, isError) {
         const status = document.getElementById('statusMessage');

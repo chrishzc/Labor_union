@@ -517,21 +517,28 @@ describe('ClientRosterPage', () => {
     expect(orderRow).toHaveFocus();
   });
 
-  it.each([true, false])('only shows the full refund account when the detail grants visibility (%s)', async (visible) => {
+  it('shows the full unmasked refund account as plain text and editable birth_date in the detail drawer', async () => {
     const fixture = await mocks.query();
     mocks.query.mockResolvedValue({
       ...fixture,
       beclass: {
-        ...fixture.beclass, full_refund_account_visible: visible,
-        values: { ...fixture.beclass.values, refund_account_no: visible ? '000000009876' : '****9876' },
+        ...fixture.beclass, full_refund_account_visible: true,
+        values: { ...fixture.beclass.values, birth_date: '1993-05-18', refund_account_no: '000000009876' },
+        field_capabilities: {
+          ...fixture.beclass.field_capabilities,
+          birth_date: { owner: 'client_beclass', editable: true, reason: null, options: null },
+        },
       },
     });
     render(<ClientRosterPage />);
     fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
     const input = await screen.findByLabelText('退款帳號（文字，保留前導零）');
-    expect(input).toHaveAttribute('type', visible ? 'text' : 'password');
-    expect(input).toHaveValue(visible ? '000000009876' : '****9876');
-    expect(screen.queryByText(/退款帳號顯示末四碼/)).toBe(visible ? null : screen.getByText(/退款帳號顯示末四碼/));
+    expect(input).toHaveAttribute('type', 'text');
+    expect(input).toHaveValue('000000009876');
+    expect(screen.queryByText(/退款帳號顯示末四碼/)).not.toBeInTheDocument();
+    const birthDateInput = await screen.findByLabelText('產婦生日');
+    expect(birthDateInput).toHaveAttribute('type', 'date');
+    expect(birthDateInput).toHaveValue('1993-05-18');
   });
 
   it('clears filters through another unfiltered server request and sorts through the server', async () => {

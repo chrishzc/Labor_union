@@ -118,6 +118,7 @@ assert set(_FIELD_OPTIONS["client_beclass"]["multi_birth_count"]) == VALID_MULTI
 @router.get("", response_model=BaseResponse[ClientRegistryPageView])
 def list_client_registry(
     request: Request,
+    response: Response,
     query: str | None = Query(default=None, max_length=100),
     multi_birth_count: Literal["單胞胎", "雙胞胎"] | None = Query(default=None),
     order_status: str | None = Query(default=None, min_length=1, max_length=50),
@@ -145,6 +146,7 @@ def list_client_registry(
             offset=offset,
             column_filters=parse_column_filters(column_filters),
         )
+        response.headers["Cache-Control"] = "no-store"
         return BaseResponse(
             data=ClientRegistryPageView.model_validate(result, from_attributes=True),
             message="成功取得客戶名冊",
@@ -273,17 +275,16 @@ def get_client_registry(
     request: Request,
     response: Response,
     case_no: str = Path(..., min_length=1, max_length=50),
-    include_refund_account: bool = False,
+    include_refund_account: bool = True,
     principal: AdminPrincipal = Depends(require_registry_reader),
     application: ClientRegistryQueryApplication = Depends(get_client_registry_query_application),
     order_terms=Depends(get_order_terms_application),
 ):
-    full_account = include_refund_account and has_required_capability(principal, "data_browser.write")
+    full_account = bool(include_refund_account)
     correlation = query_correlation_id(request)
     try:
-        detail = application.query(case_no, include_refund_account=True) if full_account else application.query(case_no)
-        if full_account or detail.beclass.values and detail.beclass.values.get("id_number"):
-            response.headers["Cache-Control"] = "no-store"
+        detail = application.query(case_no, include_refund_account=full_account)
+        response.headers["Cache-Control"] = "no-store"
         client_capabilities = _field_capabilities(detail.client.values, "client_profile", True)
         if str(detail.client.values.get("identity_status") or "").strip() == "非市民":
             client_capabilities["district"] = {
@@ -524,7 +525,7 @@ def _field_capabilities(
 
 
 def _readonly_fields(owner):
-    return {"identity_status", "baby_info"} if owner == "client_profile" else {"birth_date", "refund_account_status"}
+    return {"identity_status", "baby_info"} if owner == "client_profile" else {"refund_account_status"}
 
 
 def _beclass_field_capabilities(detail: ClientRegistryDetail) -> dict[str, dict[str, Any]]:

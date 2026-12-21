@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date, datetime
 from math import isfinite
+import re
+from zoneinfo import ZoneInfo
 
 from domains.case_import.order_information import ORDER_INFORMATION_KEYS, VALID_MULTI_BIRTH_COUNTS
 from domains.case_import.refund_account import REFUND_FIELDS, normalize_refund_field
 from domains.case_import.registration_details import REGISTRATION_DETAIL_FIELDS, normalize_holiday_double_pay, normalize_id_number, normalize_ingredient_purchase
 
+_TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 BECLASS_CORRECTION_FIELDS = (
-    "name", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes",
+    "name", "birth_date", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes",
     *ORDER_INFORMATION_KEYS, *REFUND_FIELDS, *REGISTRATION_DETAIL_FIELDS,
 )
 _MAXIMUMS = {
     "name": 100,
+    "birth_date": 10,
     "email": 100,
     "phone": 20,
     "tel": 20,
@@ -36,6 +42,29 @@ class BeClassCorrectionError(ValueError):
         super().__init__(code if field is None else f"{code}:{field}")
 
 
+def _normalize_birth_date(raw_value: object) -> str | None:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, date) and not isinstance(raw_value, datetime):
+        parsed = raw_value
+    elif isinstance(raw_value, str):
+        value = raw_value.strip()
+        if not value:
+            return None
+        if not _ISO_DATE_RE.fullmatch(value):
+            raise BeClassCorrectionError("beclass_birth_date_invalid", "birth_date")
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            raise BeClassCorrectionError("beclass_birth_date_invalid", "birth_date") from None
+    else:
+        raise BeClassCorrectionError("beclass_birth_date_invalid", "birth_date")
+    today = datetime.now(_TAIPEI_TZ).date()
+    if parsed > today:
+        raise BeClassCorrectionError("beclass_birth_date_in_future", "birth_date")
+    return parsed.isoformat()
+
+
 def normalize_beclass_changes(changes: Mapping[str, object]) -> dict[str, str | bool | int | float | None]:
     if not isinstance(changes, Mapping) or not changes:
         raise BeClassCorrectionError("beclass_changes_required")
@@ -43,6 +72,9 @@ def normalize_beclass_changes(changes: Mapping[str, object]) -> dict[str, str | 
     for field, raw_value in changes.items():
         if field not in BECLASS_CORRECTION_FIELDS:
             raise BeClassCorrectionError("beclass_field_not_allowed", str(field))
+        if field == "birth_date":
+            normalized[field] = _normalize_birth_date(raw_value)
+            continue
         if field in REGISTRATION_DETAIL_FIELDS:
             try:
                 normalized[field] = {"id_number": normalize_id_number, "holiday_double_pay": normalize_holiday_double_pay, "ingredient_purchase": normalize_ingredient_purchase}[field](raw_value)

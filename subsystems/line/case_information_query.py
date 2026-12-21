@@ -11,14 +11,29 @@ from subsystems.orders.order_information import CandidateInformationSection
 
 
 @dataclass(frozen=True, slots=True)
+class ClientVerificationProfile:
+    client_name: str | None = None
+    birth_date: str | None = None
+    id_number: str | None = None
+    refund_bank_code: str | None = None
+    refund_account_no: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CustomerCaseInformation:
     staff_name: str
     client_name: str | None
     information_one: tuple[CandidateInformationSection, ...]
     information_two: tuple[CandidateInformationSection, ...]
+    client_verification: ClientVerificationProfile | None = None
 
 
-def load_case_information_card(unit_of_work: Any, case_no: str) -> dict[str, Any] | None:
+def load_case_information_card(
+    unit_of_work: Any,
+    case_no: str,
+    *,
+    include_client_verification: bool = False,
+) -> dict[str, Any] | None:
     """Build a reply after the caller has resolved an authorized case number."""
     view = unit_of_work.order_information.load_customer_case_information(case_no)
     if view is None:
@@ -33,6 +48,11 @@ def load_case_information_card(unit_of_work: Any, case_no: str) -> dict[str, Any
     if is_signed:
         with unit_of_work._connection.cursor() as cursor:
             bank_account = resolve_case_bank_account_info(cursor, case_no)
+    verification = (
+        getattr(view, "client_verification", None)
+        if include_client_verification
+        else None
+    )
     return customer_case_information_card(
         case_no,
         view.staff_name,
@@ -41,4 +61,5 @@ def load_case_information_card(unit_of_work: Any, case_no: str) -> dict[str, Any
         client_name=view.client_name,
         bank_account_info=bank_account,
         contract_completed=is_signed,
+        client_verification=verification,
     )

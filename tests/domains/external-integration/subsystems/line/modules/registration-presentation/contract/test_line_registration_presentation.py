@@ -725,7 +725,7 @@ def test_registration_form_normalizes_fullwidth_taiwan_ids_and_keeps_identity_op
     assert not id_is_valid("A123456788")
     assert "請輸入有效身分證字號" in source
     assert "startsWith('O')" not in source
-    assert 'placeholder="身分證，例如: A123456789"' in source
+    assert 'placeholder="產婦本人身分證，例如: A123456789"' in source
     assert 'id="id_number" required' not in source
     assert 'class="form-label required">身分證字號</label>' not in source
     assert "請填寫身分證字號。" not in source
@@ -753,7 +753,7 @@ def test_registration_bank_code_help_links_to_the_official_lookup_without_changi
     assert 'class="form-label required">補助款退款銀行代號加分行</label>' in source
     assert 'id="refund_bank_code" inputmode="numeric" maxlength="7"' in source
     assert 'data-survey="補助款退款:銀行代號+分行代號"' in source
-    assert 'class="form-label required">銀行帳號</label>' in source
+    assert 'class="form-label required">產婦（媽媽）本人銀行帳號</label>' in source
     assert 'id="refund_bank_account" data-survey="銀行帳號" required' in source
     assert "請輸入 7 位數字" in source
     assert "請輸入補助款退款銀行代號加分行。" in source

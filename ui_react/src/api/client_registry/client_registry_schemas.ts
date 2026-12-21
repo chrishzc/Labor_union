@@ -82,6 +82,9 @@ export const ClientRegistrySummarySchema = z.strictObject({
   staff_obligation_dates: z.array(staffObligationDate).optional(),
   claim_application_year: z.number().int().min(1).max(9999).nullable().optional(),
   claim_application_month: z.number().int().min(1).max(12).nullable().optional(),
+  birth_date: nullableText.optional(),
+  refund_bank_code: nullableText.optional(),
+  refund_account_no: nullableText.optional(),
 });
 export const ClientRegistryPageSchema = z.strictObject({
   items: z.array(ClientRegistrySummarySchema), next_cursor: z.string().nullable(),
@@ -172,4 +175,4 @@ export type ClientRegistryChangeHistoryItem = z.infer<typeof ClientRegistryChang
 export type RegistryMutationPreview = z.infer<typeof RegistryMutationPreviewSchema>;
 export type RegistryMutationReceipt = z.infer<typeof RegistryMutationReceiptSchema>;
 export type ClientProfileChanges = Partial<Omit<z.infer<typeof profileValues>, 'baby_info'>>;
-export type BeClassChanges = Partial<Omit<z.infer<typeof beclassValues>, 'birth_date' | 'refund_account_status'> & z.infer<typeof orderInformationValues>>;
+export type BeClassChanges = Partial<Omit<z.infer<typeof beclassValues>, 'refund_account_status'> & z.infer<typeof orderInformationValues>>;

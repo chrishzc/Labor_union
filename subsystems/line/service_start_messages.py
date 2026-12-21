@@ -680,6 +680,95 @@ def _build_bank_account_box(bank_account_info: Any) -> dict[str, Any] | None:
 build_bank_account_box = _build_bank_account_box
 
 
+
+
+def _verification_field(source: Any, key: str) -> str:
+    value = source.get(key) if isinstance(source, dict) else getattr(source, key, None)
+    text = str(value).strip() if value is not None else ''
+    return text or '未填寫'
+
+
+def _build_client_verification_blocks(client_verification: Any) -> list[dict[str, Any]]:
+    """建立僅供客戶 1 對 1 私訊核對之產婦登記資料區塊。"""
+    if client_verification is None:
+        return []
+    rows = (
+        ('產婦（媽媽）姓名', _verification_field(client_verification, 'client_name'), False),
+        ('產婦出生日期', _verification_field(client_verification, 'birth_date'), False),
+        ('產婦身分證字號', _verification_field(client_verification, 'id_number'), False),
+        ('補助款退款銀行代碼', _verification_field(client_verification, 'refund_bank_code'), False),
+        ('補助款退款銀行帳號', _verification_field(client_verification, 'refund_account_no'), True),
+    )
+    row_contents: list[dict[str, Any]] = []
+    for idx, (label, val, highlight) in enumerate(rows):
+        if idx > 0:
+            row_contents.append({'type': 'separator', 'margin': 'xs', 'color': '#F1F5F9'})
+        row_contents.append({
+            'type': 'box',
+            'layout': 'horizontal',
+            'justifyContent': 'space-between',
+            'alignItems': 'flex-start',
+            'spacing': 'sm',
+            'margin': 'xs',
+            'contents': [
+                {'type': 'text', 'text': label, 'size': 'xs', 'color': '#64748B', 'flex': 5, 'wrap': True},
+                {
+                    'type': 'text',
+                    'text': val,
+                    'size': 'sm' if highlight else 'xs',
+                    'weight': 'bold',
+                    'color': '#C45C30' if highlight and val != '未填寫' else '#0F172A',
+                    'align': 'end',
+                    'wrap': True,
+                    'flex': 5,
+                },
+            ],
+        })
+    return [
+        {
+            'type': 'box',
+            'layout': 'horizontal',
+            'alignItems': 'center',
+            'spacing': 'xs',
+            'margin': 'none',
+            'contents': [
+                {'type': 'text', 'text': '👩', 'size': 'sm', 'flex': 0},
+                {'type': 'text', 'text': '產婦登記資料核對', 'weight': 'bold', 'size': 'sm', 'color': '#92400E', 'flex': 1},
+            ],
+        },
+        {
+            'type': 'box',
+            'layout': 'vertical',
+            'backgroundColor': '#FFFFFF',
+            'cornerRadius': '10px',
+            'borderWidth': '1px',
+            'borderColor': '#FCD34D',
+            'paddingAll': '12px',
+            'spacing': 'xs',
+            'contents': row_contents,
+        },
+        {
+            'type': 'box',
+            'layout': 'vertical',
+            'backgroundColor': '#FFFBEB',
+            'cornerRadius': '10px',
+            'borderWidth': '1px',
+            'borderColor': '#FCD34D',
+            'paddingAll': '10px',
+            'margin': 'xs',
+            'contents': [
+                {
+                    'type': 'text',
+                    'text': '⚠️ 以上須為產婦（媽媽）本人資料（依政府補助規定，退款帳戶須為媽媽本人）。若由配偶／家人代填或與存摺不符，請直接回覆訊息通知工會更正。',
+                    'size': 'xxs',
+                    'color': '#92400E',
+                    'wrap': True,
+                },
+            ],
+        },
+    ]
+
+
 def case_information_card(
     case_no: str,
     staff_name: str,
@@ -689,9 +778,10 @@ def case_information_card(
     bank_account_info: Any = None,
     title: str = '服務條件與費用約定',
     contract_completed: bool | None = None,
+    client_verification: Any = None,
 ) -> dict[str, Any]:
     """生成案件資訊（服務條件與費用約定）LINE Flex Bubble 卡片。"""
-    body_contents: list[dict[str, Any]] = []
+    body_contents: list[dict[str, Any]] = _build_client_verification_blocks(client_verification)
 
     section_icons = {
         '服務約定': '📋',
@@ -854,6 +944,7 @@ def customer_case_information_card(
     client_name: str | None,
     bank_account_info: Any,
     contract_completed: bool | None = None,
+    client_verification: Any = None,
 ) -> dict[str, Any]:
     """Present current customer data as two cards without image URLs."""
     effective_bank_account = None if contract_completed is False else bank_account_info
@@ -870,6 +961,7 @@ def customer_case_information_card(
                 case_no, staff_name, information_one,
                 client_name=client_name, bank_account_info=effective_bank_account,
                 title='訂單資訊－1｜服務條件與費用', contract_completed=contract_completed,
+                client_verification=client_verification,
             )['contents'],
             case_information_card(
                 case_no, staff_name, information_two,

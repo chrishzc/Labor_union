@@ -20,7 +20,7 @@ from subsystems.case_import.beclass_correction_workflow import (
 
 
 _SOURCE_FIELDS = (
-    "name", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes", "refund_bank_code", "refund_account_no",
+    "name", "birth_date", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes", "refund_bank_code", "refund_account_no",
 )
 _FAMILY = "client_beclass_correction/v1"
 
@@ -83,7 +83,7 @@ class MySqlBeClassCorrectionRepository:
             )
             state = cursor.fetchone()
         order_information = project_order_information(source.get("survey_details"))
-        original = {field: source.get(field) for field in _SOURCE_FIELDS}
+        original = {field: (str(source.get(field)) if field == "birth_date" and source.get(field) is not None else source.get(field)) for field in _SOURCE_FIELDS}
         original.update(project_registration_details(source.get("survey_details")))
         original.update({
             field: value if field not in order_information.issues else None
@@ -192,6 +192,11 @@ class MySqlBeClassCorrectionRepository:
                     (snapshot.case_no,),
                 )
                 beclass_record_id = int(cursor.lastrowid)
+            if "birth_date" in after and after.get("birth_date") != snapshot.effective.get("birth_date"):
+                cursor.execute(
+                    "UPDATE beclass_records SET birth_date=%s WHERE id=%s",
+                    (after.get("birth_date"), beclass_record_id),
+                )
             cursor.execute(
                 "INSERT INTO beclass_record_correction_states "
                 "(beclass_record_id,aggregate_version,effective_values_json,updated_by) "

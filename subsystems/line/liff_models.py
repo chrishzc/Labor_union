@@ -176,10 +176,10 @@ def non_citizen_registration_page(registration: LiffPage) -> LiffPage:
     page.success_title = "申請已送出"
     page.success_description = "待工會核准後才建立正式案件並配發案件編號。"
     fields = {field.id: field for field in page.fields}
-    labels = {"gender":"性別", "email":"Email", "city":"縣市", "birth_date":"出生日期",
+    labels = {"gender":"性別", "email":"Email", "city":"縣市", "birth_date":"產婦（媽媽）出生年月日",
               "service_start_date":"預計服務開始日", "service_time":"服務時間",
               "residence_type":"居住型態", "delivery_type":"生產方式", "service_type":"服務方式",
-              "baby_info":"寶寶資訊", "notes":"其他事項（無則填「無」）", "line_id":"LINE ID（未設定填「無」）", "refund_bank_code":"退款銀行與分行代號", "refund_bank_account":"退款帳戶"}
+              "baby_info":"寶寶資訊", "notes":"其他事項（無則填「無」）", "line_id":"LINE ID（未設定填「無」）", "refund_bank_code":"退款銀行與分行代號", "refund_bank_account":"產婦（媽媽）本人銀行帳號"}
     for index, (name, kind) in enumerate(NON_CITIZEN_FIELDS.items(), start=100):
         previous = fields.get(name)
         fields[name] = LiffField(id=name, label=labels[name], type=kind, required=True, enabled=True,

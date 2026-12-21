@@ -462,7 +462,7 @@ def test_customer_menu_case_information_postback_replies_flex_card(monkeypatch):
         "contents": {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": []}},
     }
     monkeypatch.setattr("subsystems.line.webhook_identity_handlers.load_case_information_card",
-                        lambda _, case_no: card_payload if case_no == "115000179" else None)
+                        lambda _, case_no, **kwargs: card_payload if case_no == "115000179" and kwargs.get("include_client_verification") is True else None)
     rows = iter(({"subject_reference": "21"}, {"case_no": "115000179"}))
     uow = SimpleNamespace(
         delivery_tasks=DeliveryTasks(),
@@ -640,7 +640,12 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
 
     assert group_app.handle_postback(group_inbox("G-case-info"), uow)
     group_request = uow.delivery_tasks.requests[-1]
-    assert group_request.payload_json == request.payload_json
+    customer_bubbles = json.loads(request.payload_json)["contents"]["contents"]
+    group_bubbles = json.loads(group_request.payload_json)["contents"]["contents"]
+    assert len(customer_bubbles) == len(group_bubbles) == 2
+    assert "產婦登記資料核對" in json.dumps(customer_bubbles[0], ensure_ascii=False)
+    assert "產婦登記資料核對" not in json.dumps(group_bubbles[0], ensure_ascii=False)
+    assert group_bubbles[1] == customer_bubbles[1]
     assert group_request.recipient.identity.value == "G-case-info"
     assert group_request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     before = len(queries)
