@@ -361,7 +361,7 @@ def test_preview_routes_match_self_service_schemas_and_include_actual_dates(monk
 
 def test_staff_order_sql_and_preview_context_sql() -> None:
     assert "o.actual_start_date,o.actual_end_date" in _STAFF_ORDER_SQL
-    assert "ORDER BY COALESCE(o.actual_start_date,o.start_date) DESC,o.case_no DESC LIMIT 20" in _STAFF_ORDER_SQL
+    assert "ORDER BY {order_by_clause} LIMIT 20" in _STAFF_ORDER_SQL
     assert "SELECT s.id AS staff_id,s.union_no,s.name AS staff_name,s.status" in _STAFF_PREVIEW_CONTEXT_SQL
     assert "phone" not in _STAFF_PREVIEW_CONTEXT_SQL
     assert "identity_card" not in _STAFF_PREVIEW_CONTEXT_SQL

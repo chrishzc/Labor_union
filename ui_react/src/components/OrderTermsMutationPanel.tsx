@@ -3,6 +3,7 @@ import { useUnsavedDraft } from './UnsavedChanges';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 import { OrderServiceDateCalendar } from './OrderServiceDateCalendar';
+import SharedShiftTemplatesDialog from './SharedShiftTemplatesDialog';
 import { HistoricalAccountingPending } from './HistoricalCorrectionAccounting';
 import './OrderWorkbenchV2Drawer.css';
 /**
@@ -384,6 +385,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     setError(null);
   };
 
+  const [showShiftTemplates, setShowShiftTemplates] = useState(false);
   const isPresetActive = (preset: typeof COMMON_SHIFT_PRESETS[number]) => (
     draft.startTime === preset.startTime
     && draft.endTime === preset.endTime
@@ -391,7 +393,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
     && Number(draft.serviceHoursPerDay) === calculateDailyServiceHours(preset.startTime, preset.endTime, preset.endDayOffset)
   );
 
-  const applyPreset = (preset: typeof COMMON_SHIFT_PRESETS[number]) => {
+  const applyPreset = (preset: { startTime: string; endTime: string; endDayOffset: '0' | '1' }) => {
     setDraft((current) => {
       const calculated = calculateDailyServiceHours(preset.startTime, preset.endTime, preset.endDayOffset);
       return {
@@ -739,6 +741,21 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
             <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#6d4c3d' }}>常用班次快捷填入：</span>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              <button type="button" className="btn-secondary-action order-shift-preset" onClick={() => setShowShiftTemplates(true)}>
+                自訂模板
+              </button>
+              {showShiftTemplates && <SharedShiftTemplatesDialog
+                locked={quantityLocked}
+                validateWindow={validateServiceTimeWindow}
+                onClose={() => setShowShiftTemplates(false)}
+                onApply={item => {
+                  if (!quantityLocked) applyPreset({
+                    startTime: item.start_time,
+                    endTime: item.end_time,
+                    endDayOffset: item.end_day_offset ? '1' : '0',
+                  });
+                }}
+              />}
               {COMMON_SHIFT_PRESETS.map((preset) => (
                 <button
                   key={preset.label}

@@ -20,7 +20,7 @@ from api.routes.client_registry import (
     list_client_registry,
     preview_beclass_correction,
 )
-from api.schemas.client_registry import BeClassCorrectionPreviewRequest
+from api.schemas.client_registry import BeClassCorrectionPreviewRequest, ClientBeClassValuesView
 from domains.client_finance.obligation_planning import (
     ClientChargeDay,
     ClientFinanceTermsFacts,
@@ -500,7 +500,7 @@ def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(
             "address": None, "residence_type": None, "delivery_type": None,
             "baby_info": None, "notes": None,
         },
-        ({"beclass_record_id": 12, "record_origin": "imported", "survey_details": '{"特殊計費:胎數":"雙胞胎","餐點喜忌備註":"不吃牛肉"}', "name": "原始姓名", "email": None, "phone": "0911111111", "tel": None, "ext": None, "city": None, "zip_code": None, "address": None, "admin_notes": None},),
+        ({"beclass_record_id": 12, "record_origin": "imported", "survey_details": '{"特殊計費:胎數":"雙胞胎","餐點喜忌備註":"不吃牛肉","第幾胎":2}', "name": "原始姓名", "email": None, "phone": "0911111111", "tel": None, "ext": None, "city": None, "zip_code": None, "address": None, "admin_notes": None},),
         {"aggregate_version": 3, "effective_values_json": '{"phone":"0922222222","email":"beclass-effective@example.com","multi_birth_count":"單胞胎"}'},
     ])
 
@@ -519,6 +519,10 @@ def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(
     assert detail["beclass_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["meal_preferences"] == "不吃牛肉"
+    assert ClientBeClassValuesView.model_validate(detail["beclass_values"]).birth_order == "2"
+    assert detail["beclass_values"]["birth_order"] == "2"
+    assert "birth_order" not in detail["client_values"]
+    assert "birth_order" not in detail["order_information_values"]
 
 
 @pytest.mark.parametrize("service_type", [None, "週休2日", "每週依需求排班，含週末服務"])

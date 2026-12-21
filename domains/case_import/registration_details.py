@@ -9,6 +9,8 @@ REGISTRATION_DETAIL_FIELDS = ("id_number", "holiday_double_pay", "ingredient_pur
 INGREDIENT_PURCHASE_SURVEY_FIELD = "代購食材"
 INGREDIENT_PURCHASE_OPTIONS = ("需月嫂代購(實報實銷)", "自行準備")
 HOLIDAY_DOUBLE_PAY_SURVEY_FIELD = "三節假日是否願意支付雙倍薪水"
+BIRTH_ORDER_SURVEY_FIELD = "第幾胎"
+_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _FULLWIDTH_ASCII = str.maketrans({chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)})
 
 
@@ -53,13 +55,32 @@ def normalize_ingredient_purchase(value: object) -> str | None:
     return value.strip()
 
 
-def project_registration_details(raw: object) -> dict[str, str | None]:
+def _registration_survey(raw: object) -> Mapping[str, object]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except (ValueError, TypeError):
             raw = None
-    survey = raw if isinstance(raw, Mapping) else {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def normalize_birth_order(value: object) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or abs(value) > _MAX_SAFE_INTEGER:
+        raise ValueError("birth_order_invalid")
+    return value
+
+
+def project_birth_order(raw: object) -> int | None:
+    try:
+        return normalize_birth_order(_registration_survey(raw).get(BIRTH_ORDER_SURVEY_FIELD))
+    except ValueError:
+        return None
+
+
+def project_registration_details(raw: object) -> dict[str, str | None]:
+    survey = _registration_survey(raw)
     try:
         id_number = normalize_id_number(survey.get("身分證字號"))
     except ValueError:

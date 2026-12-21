@@ -288,6 +288,59 @@ def subsidy_return_preflight_blocker(
     return None, True
 
 
+def split_self_pay_preflight_blocker(
+    *,
+    order_status: str | None,
+    scheme: str | None,
+    scheme_conflict: bool,
+    full_subsidy: bool,
+    scheme_case_total_ntd: int | None,
+    subsidy_ntd: int | None,
+    open_client_receivable_ntd: int,
+    nominal_client_receivable_ntd: int,
+    customer_paid_ntd: int,
+) -> str | None:
+    """Guard split cases where open client receivables exceed expected self-pay."""
+    if (
+        order_status == "訂單取消"
+        or scheme != "split"
+        or scheme_conflict
+        or full_subsidy
+        or scheme_case_total_ntd is None
+        or subsidy_ntd is None
+    ):
+        return None
+    if open_client_receivable_ntd <= 0:
+        return None
+    expected_self_pay = scheme_case_total_ntd - subsidy_ntd
+    if nominal_client_receivable_ntd > expected_self_pay or customer_paid_ntd >= expected_self_pay:
+        return "方案一（split）客戶自付額已與應收不符，尚有未結清尾款，請先核對案件帳務。"
+    return None
+
+
+def staff_total_drift_preflight_blocker(
+    *,
+    order_status: str | None,
+    scheme_conflict: bool,
+    scheme_case_total_ntd: int | None,
+    staff_obligations_total_ntd: int | None,
+) -> str | None:
+    """Guard cases where non-cancelled staff obligations disagree with scheme_case_total_ntd."""
+    if (
+        order_status == "訂單取消"
+        or scheme_conflict
+        or scheme_case_total_ntd is None
+        or staff_obligations_total_ntd is None
+    ):
+        return None
+    if staff_obligations_total_ntd != scheme_case_total_ntd:
+        return (
+            f"月嫂應付總額（NT$ {staff_obligations_total_ntd:,}）與案件總額（NT$ {scheme_case_total_ntd:,}）不符，"
+            "請先核對案件帳務。"
+        )
+    return None
+
+
 def _with_export_exclusions(
     preflight: AccountsPayablePreflight,
     staff_facts: tuple[StaffPayableExportFact, ...],
@@ -473,4 +526,4 @@ def _require_positive_money(value: MoneyNTD) -> None:
     require_positive_integer(value.amount, "export amount")
 
 
-__all__ = ['AccountsPayableExportReceipt', 'AccountsPayableExportWorkflow', 'AccountsPayableRow', 'ArchivedWorkbook', 'ArchivedWorkbookRecord', 'ClientRefundExportFact', 'ClientRefundExportSource', 'ReadSnapshot', 'StaffPayableExportFact', 'StaffPayableExportSource', 'WorkbookArchivePort', 'aggregate_accounts_payable_rows', 'build_accounts_payable_workbook', 'subsidy_return_preflight_blocker']
+__all__ = ['AccountsPayableExportReceipt', 'AccountsPayableExportWorkflow', 'AccountsPayableRow', 'ArchivedWorkbook', 'ArchivedWorkbookRecord', 'ClientRefundExportFact', 'ClientRefundExportSource', 'ReadSnapshot', 'StaffPayableExportFact', 'StaffPayableExportSource', 'WorkbookArchivePort', 'aggregate_accounts_payable_rows', 'build_accounts_payable_workbook', 'subsidy_return_preflight_blocker', 'split_self_pay_preflight_blocker', 'staff_total_drift_preflight_blocker']

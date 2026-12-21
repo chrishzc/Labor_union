@@ -295,6 +295,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       {section === 'beclass' && <><p>退款帳戶：{detail.beclass.status !== 'ready' ? '來源待確認' : detail.beclass.values?.refund_account_status === 'complete' ? '已登錄' : '待補齊'}</p><p>缺少銀行或帳號時為待補，儲存不會更動既有退款快照。</p></>}
       {unavailable ? <p>{detail.beclass.status === 'duplicate_binding' ? '同一案件綁定多筆 BeClass，請先處理綁定異常。' : '此案件尚無可編輯的 BeClass 資料。'}</p> : <>
         {section === 'care' && <p className="registry-section-note">樓層費總額請在下方訂單條件登錄。</p>}
+        {section === 'beclass' && <dl className="registry-information-fields"><div><dt>第幾胎</dt><dd>{detail.beclass.values?.birth_order ?? '未提供'}</dd></div></dl>}
         <div className="registry-fields">{Object.entries(labels[section]).map(([field, label]) => {
           const draftValue = drafts[section][field] ?? '';
           const formalValue = detail.beclass.values?.multi_birth_count;

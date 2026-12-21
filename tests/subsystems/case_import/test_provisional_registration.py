@@ -103,6 +103,34 @@ def test_holiday_double_pay_preference_is_optional_and_only_kept_in_survey(non_c
         build_provisional_registration_candidate(invalid)
 
 
+@pytest.mark.parametrize("value", [2, 0, -2])
+def test_birth_order_keeps_the_exact_integer_without_changing_pricing_facts(value):
+    intent = _intent(id_number=None)
+    baseline = build_provisional_registration_candidate(intent)
+    with_answer = replace(intent, survey_details={**intent.survey_details, "第幾胎": value})
+    candidate = build_provisional_registration_candidate(with_answer)
+    assert "第幾胎" not in baseline.beclass_payload["survey_details"]
+    assert candidate.beclass_payload["survey_details"]["第幾胎"] == value
+    assert type(candidate.beclass_payload["survey_details"]["第幾胎"]) is int
+    assert candidate.beclass_payload["survey_details"]["特殊計費:胎數"] == "單胞胎"
+    assert candidate.client_payload == baseline.client_payload
+
+
+@pytest.mark.parametrize("invalid", (True, 2.0, 1.5, "2", "abc", 9_007_199_254_740_992))
+def test_birth_order_rejects_non_integer_or_unrepresentable_answers(invalid):
+    intent = _intent(id_number=None)
+    with_answer = replace(intent, survey_details={**intent.survey_details, "第幾胎": invalid})
+    with pytest.raises(ProvisionalRegistrationDomainError, match="第幾胎請填整數"):
+        build_provisional_registration_candidate(with_answer)
+
+
+def test_birth_order_omits_empty_value():
+    intent = _intent(id_number=None)
+    blank = replace(intent, survey_details={**intent.survey_details, "第幾胎": None})
+    baseline = build_provisional_registration_candidate(intent)
+    assert build_provisional_registration_candidate(blank) == baseline
+
+
 @pytest.mark.parametrize("service_time", [
     "08:30-12:30 (4小時)", "08:30-16:30 (8小時)", "09:00-17:00 (8小時)", "13:00-17:00 (4小時)",
 ])

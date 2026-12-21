@@ -13,7 +13,15 @@ from domains.case_import.beclass_correction import VALID_MULTI_BIRTH_COUNTS
 from domains.case_import.cooking_requirement import CookingRequirementDomainError, normalize_cooking_requirement
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from domains.case_import.refund_account import refund_fields_from_survey
-from domains.case_import.registration_details import HOLIDAY_DOUBLE_PAY_SURVEY_FIELD, normalize_holiday_double_pay, normalize_id_number, INGREDIENT_PURCHASE_SURVEY_FIELD, normalize_ingredient_purchase
+from domains.case_import.registration_details import (
+    BIRTH_ORDER_SURVEY_FIELD,
+    HOLIDAY_DOUBLE_PAY_SURVEY_FIELD,
+    INGREDIENT_PURCHASE_SURVEY_FIELD,
+    normalize_birth_order,
+    normalize_holiday_double_pay,
+    normalize_id_number,
+    normalize_ingredient_purchase,
+)
 from shared_kernel.validation import require_canonical_text, require_positive_integer
 
 
@@ -124,6 +132,17 @@ def build_provisional_registration_candidate(
     optional = _optional_payload(intent)
     survey_details = dict(_survey_details(intent.survey_details))
     survey_details["特殊計費:胎數"] = _required_multi_birth_count(survey_details)
+    if intent.registration_kind == "subsidy" and BIRTH_ORDER_SURVEY_FIELD in survey_details:
+        try:
+            birth_order = normalize_birth_order(survey_details[BIRTH_ORDER_SURVEY_FIELD])
+        except ValueError:
+            raise ProvisionalRegistrationDomainError(
+                ProvisionalRegistrationIssue.INVALID_ROOT_FACTS, "第幾胎請填整數。"
+            ) from None
+        if birth_order is None:
+            survey_details.pop(BIRTH_ORDER_SURVEY_FIELD)
+        else:
+            survey_details[BIRTH_ORDER_SURVEY_FIELD] = birth_order
     try:
         purchase = normalize_ingredient_purchase(survey_details.get(INGREDIENT_PURCHASE_SURVEY_FIELD))
         if purchase is None:
