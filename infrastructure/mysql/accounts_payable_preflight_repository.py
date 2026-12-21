@@ -97,6 +97,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
     blocked: dict[str, str] = {}
     unselected: dict[str, str] = {}
     establishable_splits: dict[str, frozenset[str]] = {}
+    export_month_orders: dict[str, str] = {}
     with connection.cursor() as cursor:
         cursor.execute(query, (target, target, target, started))
         for row in cursor.fetchall():
@@ -124,6 +125,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
             ) or (row["obligation_due"] is None and inferred == target)
             if not in_export_month:
                 continue
+            export_month_orders.setdefault(case_no, str(row["order_status"] or ""))
             if row["scheme"] is None and row["order_status"] in {"訂單完成", "歷史訂單－服務完成"}:
                 unselected[case_no] = row["identity_status"] or ""
             if not row["funding_not_held"]:
@@ -212,8 +214,39 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 identity = str(row["obligation_identity"])
                 subsidy_return_settlements[identity] = query_subsidy_return_settlement_state(cursor, identity)
 
+        staff_totals_by_case: dict[str, int] = {}
+        client_receivables_by_case: dict[str, tuple[int, int]] = {}
+        audit_cases = tuple(sorted(c for c in export_month_orders if c not in blocked))
+        if audit_cases:
+            audit_marks = ",".join("%s" for _ in audit_cases)
+            cursor.execute(
+                f"SELECT s.case_no, COALESCE(SUM({effective_staff_obligation_amount('s')}), 0) AS staff_total_ntd "
+                "FROM staff_obligations s "
+                f"WHERE s.case_no IN ({audit_marks}) AND s.status IN ('open', 'settled') "
+                f"AND s.direction='payable_to_staff' AND s.obligation_kind='service_pay' "
+                f"AND {selectable_staff_obligation('s')} GROUP BY s.case_no",
+                audit_cases,
+            )
+            for agg_row in cursor.fetchall():
+                staff_totals_by_case[str(agg_row["case_no"])] = int(agg_row["staff_total_ntd"])
+            cursor.execute(
+                "SELECT c.case_no, "
+                "COALESCE(SUM(CASE WHEN c.status='open' THEN c.amount_due_ntd ELSE 0 END), 0) AS open_receivable_ntd, "
+                "COALESCE(SUM(e.after_amount_ntd), 0) AS nominal_receivable_ntd "
+                "FROM client_obligations c "
+                "JOIN client_obligation_events e ON e.id=c.current_event_id "
+                f"WHERE c.case_no IN ({audit_marks}) AND c.obligation_type IN ('deposit','first','second') "
+                "AND c.status IN ('open','settled') GROUP BY c.case_no",
+                audit_cases,
+            )
+            for rec_row in cursor.fetchall():
+                client_receivables_by_case[str(rec_row["case_no"])] = (
+                    int(rec_row["open_receivable_ntd"]),
+                    int(rec_row["nominal_receivable_ntd"]),
+                )
         names: dict[str, list[str]] = {}
-        cash = load_full_subsidy_client_cash(cursor, tuple(unselected))
+        cash_cases = tuple(dict.fromkeys((*unselected, *client_receivables_by_case)))
+        cash = load_full_subsidy_client_cash(cursor, cash_cases)
         if unselected:
             marks = ",".join("%s" for _ in unselected)
             cursor.execute(
@@ -298,6 +331,52 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 blocked.setdefault(case_no, reason)
             elif needs_refresh:
                 refresh_by_case.setdefault(case_no, []).append("amount")
+    drift_check_cases = tuple(sorted(set(staff_totals_by_case) | set(client_receivables_by_case)))
+    if drift_check_cases:
+        from subsystems.staff_payables.accounts_payable_export import (
+            split_self_pay_preflight_blocker,
+            staff_total_drift_preflight_blocker,
+        )
+
+        workspace = build_accounting_workspace(connection, include_staff_availability=False)
+        for case_no in drift_check_cases:
+            if case_no in blocked:
+                continue
+            try:
+                case = workspace.query(case_no)
+            except (ValueError, LookupError) as error:
+                _logger.warning("Accounts payable drift preflight unavailable: case_no=%s reason=%s", case_no, error)
+                continue
+            order_status = export_month_orders.get(case_no)
+            staff_reason = staff_total_drift_preflight_blocker(
+                order_status=order_status,
+                scheme_conflict=bool(case.scheme_conflict),
+                scheme_case_total_ntd=case.scheme_case_total_ntd,
+                staff_obligations_total_ntd=staff_totals_by_case.get(case_no),
+            )
+            if staff_reason is not None:
+                blocked.setdefault(case_no, staff_reason)
+                continue
+            if case_no in client_receivables_by_case:
+                open_rec, nominal_rec = client_receivables_by_case[case_no]
+                case_cash = cash.get(case_no)
+                customer_paid = (
+                    max(0, case_cash.net_received_ntd - case_cash.net_general_refunded_ntd)
+                    if case_cash is not None else 0
+                )
+                split_reason = split_self_pay_preflight_blocker(
+                    order_status=order_status,
+                    scheme=case.scheme,
+                    scheme_conflict=bool(case.scheme_conflict),
+                    full_subsidy=bool(case.full_subsidy),
+                    scheme_case_total_ntd=case.scheme_case_total_ntd,
+                    subsidy_ntd=case.subsidy_ntd,
+                    open_client_receivable_ntd=open_rec,
+                    nominal_client_receivable_ntd=nominal_rec,
+                    customer_paid_ntd=customer_paid,
+                )
+                if split_reason is not None:
+                    blocked.setdefault(case_no, split_reason)
     categories = [kind for case_no, kinds in refresh_by_case.items() if case_no not in blocked for kind in kinds]
     refresh = {kind: categories.count(kind) for kind in ("date", "amount", "scheme")}
     return AccountsPayablePreflight(

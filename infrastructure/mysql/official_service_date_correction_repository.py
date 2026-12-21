@@ -489,16 +489,28 @@ class MySqlOfficialServiceDateCorrectionRepository:
             after = {str(result.assignment_resolution.assignment_id_by_candidate_key[a.candidate_key]):
                      [d.isoformat() for d in a.service_dates] for a in command.candidate.assignments}
             dates_changed = {d for dates in before.values() for d in dates} != {d for dates in after.values() for d in dates}
-            if preview.accounting_freeze_reminder is not None or preview.funding_review_staff:
+            dates = tuple(day for assignment in command.candidate.assignments for day in assignment.service_dates)
+            end = max(dates) if dates_changed else facts.actual_end_date
+            start = min(dates)
+            order = select_order(cursor, facts.case_no, lock=True)
+            cursor.execute(
+                "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s FOR UPDATE",
+                (facts.case_no,),
+            )
+            root_closed = cursor.fetchone() is not None
+            if root_closed:
                 persist_payroll_rate_snapshots(cursor, payroll)
+            elif preview.accounting_freeze_reminder is not None or preview.funding_review_staff:
+                _persist_unpaid_payroll_terms_or_snapshots(
+                    cursor, facts.case_no, payroll, preview.funding_review_staff,
+                )
             else:
                 persist_payroll_terms_impact(cursor, payroll)
             if (
-                preview.accounting_freeze_reminder is None
+                not root_closed
                 and dates_changed
                 and facts.client_finance_version is not None
             ):
-                order = select_order(cursor, facts.case_no, lock=True)
                 client_facts, _ = load_calculable_client_finance_facts(
                     cursor, order, lock=True, allow_planned=False, preserve_payment_due_dates=True,
                 )
@@ -519,12 +531,12 @@ class MySqlOfficialServiceDateCorrectionRepository:
                                 client_candidate, command.idempotency_key, command.actor,
                                 command.reason, command.correlation_id,
                                 "service-attribution", result.rebuild_event_id,
+                                completion_correction_end_date=(
+                                    end if preview.accounting_freeze_reminder is not None else None
+                                ),
                             ),
                             synchronize_government=False,
                         )
-            dates = tuple(day for assignment in command.candidate.assignments for day in assignment.service_dates)
-            end = max(dates) if dates_changed else facts.actual_end_date
-            start = min(dates)
             cursor.execute(
                 "INSERT INTO order_lifecycle_state_events "
                 "(case_no,trigger_event,before_status,after_status,actor,business_date,"
@@ -622,3 +634,63 @@ class MySqlOfficialServiceDateCorrectionRepository:
             preview.fingerprint,
             accounting_freeze_reminder=preview.accounting_freeze_reminder,
         )
+
+
+
+def _persist_unpaid_payroll_terms_or_snapshots(
+    cursor, case_no: str, payroll: PayrollImpactPersistenceCommand, funding_review_staff,
+) -> None:
+    """Recalculate only unpaid open staff obligations while keeping paid or review-held rows untouched."""
+    protected_staff = frozenset(funding_review_staff or ())
+    cursor.execute(
+        "SELECT o.obligation_identity, o.staff_id, o.status, o.payout_history_exists, "
+        "EXISTS(SELECT 1 FROM staff_payout_obligation_links l "
+        "WHERE l.obligation_identity=o.obligation_identity) AS has_payout_links "
+        "FROM staff_obligations o WHERE o.case_no=%s AND o.status<>'cancelled'",
+        (case_no,),
+    )
+    by_identity = {str(row["obligation_identity"]): row for row in cursor.fetchall()}
+    protected_identities = frozenset(
+        identity for identity, row in by_identity.items()
+        if (
+            int(row["staff_id"]) in protected_staff
+            or row["status"] != "open"
+            or bool(row["payout_history_exists"])
+            or bool(row["has_payout_links"])
+        )
+    )
+    protected_staff_ids = protected_staff | frozenset(
+        int(row["staff_id"]) for identity, row in by_identity.items()
+        if identity in protected_identities
+    )
+    eligible_actions = tuple(
+        action for action in payroll.candidate.actions
+        if (
+            action.staff_id not in protected_staff_ids
+            and action.obligation_identity not in protected_identities
+            and (
+                action.source_obligation_identity is None
+                or action.source_obligation_identity not in protected_identities
+            )
+        )
+    )
+    if not eligible_actions:
+        persist_payroll_rate_snapshots(cursor, payroll)
+        return
+    scoped_candidate = replace(
+        payroll.candidate,
+        actions=eligible_actions,
+        frozen_settlements=(),
+    )
+    scoped_installment_staff = frozenset(
+        sid for sid in payroll.installment_staff_ids
+        if sid not in protected_staff_ids
+    )
+    persist_payroll_terms_impact(
+        cursor,
+        replace(
+            payroll,
+            candidate=scoped_candidate,
+            installment_staff_ids=scoped_installment_staff,
+        ),
+    )
