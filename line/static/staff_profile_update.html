@@ -152,6 +152,11 @@
       font-size: 16px;
       line-height: 1;
     }
+    .admin-preview-banner { margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; border: 2px solid #d97706; background: #fffbeb; color: #92400e; font-size: 14px; font-weight: 800; line-height: 1.5; }
+    .chip-btn:disabled { cursor: default; opacity: .88; }
+    .chip-btn:disabled:hover { background: #fff; border-color: #cfb8aa; }
+    .chip-btn[aria-pressed="true"]:disabled:hover { background: #ab421f; border-color: #883314; }
+    input:disabled, textarea:disabled, select:disabled { opacity: .88; cursor: default; }
     .status { margin-top: 14px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--paper); }
     .status[data-state="ready"] { display: none; }
     .status[data-state="error"] { color: #972923; background: #fff1ef; border-color: #e6ada7; }
@@ -227,11 +232,45 @@ const submitStatus = document.getElementById("submit-status");
 const replacement = document.getElementById("replace-bank");
 const bankFields = document.getElementById("bank-fields");
 const recovery = document.getElementById("submission-recovery");
+const _previewParams = new URLSearchParams(location.search);
+const _previewStaffRaw = _previewParams.get("staff_id") || "";
+const isAdminPreview = _previewParams.get("admin_preview") === "1" && /^[1-9]\d*$/.test(_previewStaffRaw);
+const adminPreviewStaffId = isAdminPreview ? Number(_previewStaffRaw) : 0;
+let adminPreviewToken = "";
+let adminPreviewInitialized = false;
 const submissionKey = "staff-profile-change:submission";
 const conflictKey = submissionKey + ":conflict";
-let submissionId = sessionStorage.getItem(submissionKey);
-let submissionConflict = Boolean(submissionId) && sessionStorage.getItem(conflictKey) === submissionId;
+let submissionId = isAdminPreview ? null : sessionStorage.getItem(submissionKey);
+let submissionConflict = !isAdminPreview && Boolean(submissionId) && sessionStorage.getItem(conflictKey) === submissionId;
 let identity, snapshot, pendingSubmission;
+
+function ensureAdminPreviewBanner() {
+  if (!isAdminPreview || document.getElementById("adminPreviewBanner")) return;
+  const banner = document.createElement("div");
+  banner.id = "adminPreviewBanner";
+  banner.className = "admin-preview-banner";
+  banner.setAttribute("role", "status");
+  banner.textContent = `管理員唯讀預覽模式（月嫂 #${adminPreviewStaffId}）— 僅供除錯檢視，已停用所有送出與修改動作`;
+  const main = document.querySelector("main") || document.body;
+  main.prepend(banner);
+}
+
+function applyAdminPreviewReadonly() {
+  if (!isAdminPreview) return;
+  replacement.checked = false;
+  replacement.disabled = true;
+  bankFields.hidden = true;
+  recovery.hidden = true;
+  recovery.disabled = true;
+  for (const el of form.querySelectorAll("input, textarea, select, button")) {
+    el.disabled = true;
+    if ("readOnly" in el) el.readOnly = true;
+  }
+  send.disabled = true;
+  send.textContent = "唯讀預覽模式（已停用送出）";
+  submitStatus.textContent = "管理員唯讀預覽模式已停用所有修改與送出動作。";
+  submitStatus.removeAttribute("data-error");
+}
 const photoForm = createProfilePhotoForm();
 const applicationStatuses = { pending: "待工會審核", approving: "工會處理中", approved: "已核准", rejected: "已退回", conflict: "資料已更新，請重新申請" };
 
@@ -272,6 +311,10 @@ function input(parent, id, label, value, options = {}) {
     hint.textContent = options.hint;
     wrapper.append(hint);
     element.setAttribute("aria-describedby", hint.id);
+  }
+  if (isAdminPreview) {
+    element.disabled = true;
+    element.readOnly = true;
   }
   wrapper.append(element);
   parent.append(wrapper);
@@ -390,7 +433,9 @@ function chipGroup(parent, key, label, currentValues, candidateList) {
     text.textContent = val;
 
     btn.append(icon, text);
+    if (isAdminPreview) btn.disabled = true;
     btn.onclick = () => {
+      if (isAdminPreview) return;
       const nowPressed = btn.getAttribute("aria-pressed") === "true";
       const nextPressed = !nowPressed;
       btn.setAttribute("aria-pressed", nextPressed ? "true" : "false");
@@ -414,6 +459,7 @@ function render(data) {
     emergency: ["emergency_contact_name", "emergency_contact_phone"] };
   const types = { phone: "tel", tel: "tel", emergency_contact_phone: "tel" };
   for (const [group, fields] of Object.entries(groups)) {
+    document.getElementById(group).replaceChildren();
     for (const key of fields) {
       input(document.getElementById(group), key, profileLabels[key], data.profile[key],
         { type: types[key], inputMode: key === "email" ? "email" : undefined,
@@ -428,7 +474,8 @@ function render(data) {
 
   document.getElementById("current-bank").textContent = hasBank
     ? "目前帳號末四碼 " + data.bank.account_last4 : "尚未設定收款帳戶。勾選下方即可新增。";
-  replacement.disabled = false;
+  replacement.disabled = isAdminPreview;
+  bankFields.replaceChildren();
   input(bankFields, "bank_branch_code", "金融機構與分行代碼（共 7 碼）", "", {
     numeric: true, maximum: 7, hint: "請填寫 7 碼數字（前 3 碼為銀行代碼，後 4 碼為分行代碼）"
   });
@@ -436,6 +483,7 @@ function render(data) {
     numeric: true, maximum: 20, wide: true
   });
   const preferences = document.getElementById("preferences");
+  preferences.replaceChildren();
   const parsedPeriods = parseServicePeriods(data.relations.service_periods || []);
   for (const [key, label] of Object.entries(relationLabels)) {
     if (key === "service_periods") {
@@ -510,6 +558,11 @@ function changes() {
 }
 
 async function request(path, body) {
+  if (isAdminPreview) {
+    const error = new Error("管理員唯讀預覽模式已停用所有寫入與送出動作。");
+    error.code = "admin_preview_readonly";
+    throw error;
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
@@ -543,6 +596,7 @@ function enableForm(enabled) {
 }
 
 function clearSubmission() {
+  if (isAdminPreview) return;
   sessionStorage.removeItem(submissionKey);
   sessionStorage.removeItem(conflictKey);
   submissionId = null;
@@ -577,6 +631,7 @@ function showRecovery(message) {
 }
 
 async function sendSubmission(retrying = false) {
+  if (isAdminPreview) return;
   try {
     showReceipt(await request("submit", pendingSubmission));
   } catch (error) {
@@ -604,8 +659,35 @@ async function loadForm() {
   show("", "ready");
 }
 
+async function loadAdminPreviewForm() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(`/api/v1/line/admin/staff-liff-preview/${adminPreviewStaffId}/profile`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${adminPreviewToken}` },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result?.success === false || !result?.data) {
+      const detail = result?.detail?.error || result?.error;
+      throw new Error(detail?.message || result?.message || "無法載入月嫂個人資料預覽。");
+    }
+    snapshot = result.data;
+    render(snapshot);
+    photoForm.load(snapshot.web_profile);
+    showApplications(snapshot.applications ?? []);
+    form.hidden = false;
+    applyAdminPreviewReadonly();
+    show("", "ready");
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function recoverSubmission() {
-  if (!submissionId || recovery.disabled) return;
+  if (isAdminPreview || !submissionId || recovery.disabled) return;
   recovery.disabled = true;
   try {
     const result = await request("submission-status", { submission_id: submissionId });
@@ -630,12 +712,17 @@ async function recoverSubmission() {
 }
 
 replacement.addEventListener("change", () => {
+  if (isAdminPreview) {
+    replacement.checked = false;
+    bankFields.hidden = true;
+    return;
+  }
   bankFields.hidden = !replacement.checked;
   if (!replacement.checked) document.getElementById("account_no").value = "";
 });
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  if (send.disabled || submissionId) return;
+  if (isAdminPreview || send.disabled || submissionId) return;
   enableForm(false);
   send.textContent = "正在送出…";
   submitStatus.textContent = "";
@@ -671,6 +758,31 @@ function loadLiffSdk() {
 }
 
 async function init() {
+  if (isAdminPreview) {
+    ensureAdminPreviewBanner();
+    recovery.hidden = true;
+    recovery.disabled = true;
+    send.disabled = true;
+    show("正在連線管理員唯讀預覽授權...");
+    window.addEventListener("message", async event => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || data.type !== "union:staff-liff-preview-auth" || typeof data.token !== "string" || !data.token.trim()) return;
+      const nextToken = data.token.trim();
+      if (adminPreviewInitialized && adminPreviewToken === nextToken) return;
+      adminPreviewToken = nextToken;
+      adminPreviewInitialized = true;
+      try {
+        await loadAdminPreviewForm();
+      } catch (error) {
+        show(error.message || "無法載入月嫂個人資料預覽。", "error");
+      }
+    });
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "union:staff-liff-preview-ready", staff_id: adminPreviewStaffId }, window.location.origin);
+    }
+    return;
+  }
   try {
     const flow = new URLSearchParams(location.search).get("flow_id") || "";
     const [response, sdk] = await Promise.all([

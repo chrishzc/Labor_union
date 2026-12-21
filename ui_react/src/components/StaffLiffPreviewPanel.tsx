@@ -3,7 +3,7 @@
  * Description: 提供管理員選擇任一月嫂，透過同源 iframe 與同源 postMessage 唯讀預覽其真實 LIFF 畫面。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarDays, PackageSearch, RefreshCw, ShieldCheck, TriangleAlert, WalletCards } from 'lucide-react';
+import { CalendarDays, PackageSearch, RefreshCw, ShieldCheck, TriangleAlert, UserRound, WalletCards } from 'lucide-react';
 import { compareStaffUnionNumbers, staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 import { sessionClient } from '../api/auth/session_client';
 import {
@@ -19,7 +19,7 @@ import {
 } from '../api/staff_directory/staff_directory_client';
 import type { StaffDirectorySummary } from '../api/staff_directory/staff_directory_schemas';
 
-export type StaffLiffPreviewTab = 'staff-schedule' | 'staff-orders' | 'staff-payout';
+export type StaffLiffPreviewTab = 'staff-schedule' | 'staff-orders' | 'staff-payout' | 'staff-profile';
 
 const PREVIEW_TABS: ReadonlyArray<{
   id: StaffLiffPreviewTab;
@@ -30,6 +30,7 @@ const PREVIEW_TABS: ReadonlyArray<{
   { id: 'staff-schedule', label: '排班月曆', title: '月嫂排班月曆唯讀預覽', icon: CalendarDays },
   { id: 'staff-orders', label: '案件查詢', title: '月嫂案件查詢唯讀預覽', icon: PackageSearch },
   { id: 'staff-payout', label: '薪資查詢', title: '月嫂薪資查詢唯讀預覽', icon: WalletCards },
+  { id: 'staff-profile', label: '我的資料', title: '月嫂我的資料唯讀預覽', icon: UserRound },
 ];
 
 export interface StaffLiffPreviewPanelProps {
@@ -177,7 +178,7 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
       <div className="line-section-heading">
         <div>
           <h2>月嫂 LIFF 唯讀預覽（除錯視角）</h2>
-          <p>以手機寬度載入真實月嫂 LIFF 頁面檢視排班、訂單與薪資。已停用所有寫入與送出動作。</p>
+          <p>以手機寬度載入真實月嫂 LIFF 頁面檢視排班、訂單、薪資與個人資料。已停用所有寫入與送出動作。</p>
         </div>
         {selectedStaffId !== null && (
           <button

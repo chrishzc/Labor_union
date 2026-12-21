@@ -247,6 +247,92 @@ def _make_preview_client(
     )
     app.dependency_overrides[get_staff_availability_application] = lambda: _FakeAvailabilityApp()
 
+    fake_profile_writes: list[str] = []
+
+    class _FakeProfileChangeApp:
+        def form(self, staff_id: int):
+            assert staff_id == 42
+            return {
+                "profile": {
+                    "phone": "0911111111",
+                    "tel": None,
+                    "tel_ext": None,
+                    "email": "mei@example.test",
+                    "city": "新竹市",
+                    "zip_code": "300",
+                    "address": "東區光復路一段 1 號",
+                    "emergency_contact_name": "林先生",
+                    "emergency_contact_phone": "0922222222",
+                },
+                "bank": {
+                    "bank_code": "807",
+                    "branch_code": "0012",
+                    "account_last4": "6789",
+                },
+                "relations": {
+                    "service_regions": [{"value": "東區"}],
+                    "service_periods": [{"value": "8小時(09:00-17:30)"}],
+                    "rest_schedule": [{"value": "週休二日"}],
+                    "baby_types": [{"value": "單胞胎"}],
+                    "holiday_availability": [{"value": "國定假日可接案"}],
+                },
+                "relation_options": {
+                    "service_regions": ["東區", "北區"],
+                    "service_periods": ["4小時", "8小時"],
+                    "rest_schedule": ["週休二日", "排休"],
+                    "baby_types": ["單胞胎", "雙胞胎"],
+                    "holiday_availability": ["國定假日可接案", "農曆春節可接案"],
+                },
+                "transportation": ["機車"],
+                "matching": {
+                    "preferred_service_days": {"min": 15, "max": 30},
+                    "daily_service_hours": [8],
+                },
+                "basis": {
+                    "profile": 3,
+                    "bank": 2,
+                    "relations": "a" * 64,
+                    "transportation": "b" * 64,
+                    "matching": 1,
+                },
+                "web_profile": {
+                    "templates": [{"item_id": 1, "name": "生活照", "category": "photo", "version": 1}],
+                    "published": [],
+                },
+            }
+
+        def prepare(self, *_args, **_kwargs):
+            fake_profile_writes.append("prepare")
+            raise AssertionError("read-only preview must not call prepare")
+
+        def apply(self, *_args, **_kwargs):
+            fake_profile_writes.append("apply")
+            raise AssertionError("read-only preview must not call apply")
+
+    class _FakeProfileStaging:
+        def for_staff(self, staff_id: int):
+            assert staff_id == 42
+            return [{"id": 12, "status": "pending", "version": 1, "staff_id": staff_id, "secret": "hidden"}]
+
+        def submit(self, *_args, **_kwargs):
+            fake_profile_writes.append("submit")
+            raise AssertionError("read-only preview must not call submit")
+
+    @contextmanager
+    def _fake_profile_change_application():
+        yield _FakeProfileChangeApp(), SimpleNamespace()
+
+    monkeypatch.setattr(
+        line_staff_liff_preview,
+        "staff_profile_change_application",
+        _fake_profile_change_application,
+    )
+    monkeypatch.setattr(
+        line_staff_liff_preview,
+        "staff_profile_change_staging",
+        lambda: _FakeProfileStaging(),
+    )
+
     if auth_mode == "admin":
         app.dependency_overrides[require_admin] = lambda: SimpleNamespace(admin_user_id=1, role="admin")
     elif auth_mode == "forbidden":
@@ -265,6 +351,7 @@ def test_preview_routes_require_admin_auth(monkeypatch) -> None:
         "/api/v1/line/admin/staff-liff-preview/42/availability-blocks",
         "/api/v1/line/admin/staff-liff-preview/42/orders",
         "/api/v1/line/admin/staff-liff-preview/42/payouts?year=2026&month=4",
+        "/api/v1/line/admin/staff-liff-preview/42/profile",
     ):
         assert unauth.get(path).status_code == 401
 
@@ -275,6 +362,7 @@ def test_preview_routes_require_admin_auth(monkeypatch) -> None:
         "/api/v1/line/admin/staff-liff-preview/42/availability-blocks",
         "/api/v1/line/admin/staff-liff-preview/42/orders",
         "/api/v1/line/admin/staff-liff-preview/42/payouts?year=2026&month=4",
+        "/api/v1/line/admin/staff-liff-preview/42/profile",
     ):
         assert forbidden.get(path).status_code == 403
 
@@ -287,6 +375,7 @@ def test_preview_routes_return_404_when_staff_missing(monkeypatch) -> None:
         "/api/v1/line/admin/staff-liff-preview/999/availability-blocks",
         "/api/v1/line/admin/staff-liff-preview/999/orders",
         "/api/v1/line/admin/staff-liff-preview/999/payouts?year=2026&month=4",
+        "/api/v1/line/admin/staff-liff-preview/999/profile",
     ):
         res = client.get(path)
         assert res.status_code == 404
@@ -412,10 +501,11 @@ def test_studio_preview_staff_html_routes_serve_200(monkeypatch) -> None:
         "/api/v1/line/identity/studio-preview/staff-schedule",
         "/api/v1/line/identity/studio-preview/staff-orders",
         "/api/v1/line/identity/studio-preview/staff-payout",
+        "/api/v1/line/identity/studio-preview/staff-profile",
     ):
         res = client.get(route)
         assert res.status_code == 200
-        assert "<!DOCTYPE html>" in res.text
+        assert "<!doctype html>" in res.text.lower()
 
 
 def test_static_staff_schedule_admin_preview_blocks_writes_and_skips_liff() -> None:
@@ -764,3 +854,297 @@ vm.runInContext(SOURCE, context);
     assert len(out["requests"]) == 1
     assert out["requests"][0]["url"].startswith("/api/v1/line/admin/staff-liff-preview/42/payouts?year=")
     assert out["requests"][0]["auth"] == "Bearer adm-tok-payout"
+
+
+def test_preview_staff_profile_returns_readonly_payload_and_handles_missing_redis(monkeypatch) -> None:
+    client = _make_preview_client(monkeypatch)
+    res = client.get("/api/v1/line/admin/staff-liff-preview/42/profile")
+    assert res.status_code == 200
+    assert res.headers.get("cache-control") == "no-store"
+    data = res.json()["data"]
+    assert data["profile"]["phone"] == "0911111111"
+    assert data["profile"]["city"] == "新竹市"
+    assert data["bank"] == {"bank_code": "807", "branch_code": "0012", "account_last4": "6789"}
+    assert "account_no" not in data["bank"]
+    assert data["relations"]["holiday_availability"] == [{"value": "國定假日可接案"}]
+    assert data["relation_options"]["holiday_availability"] == ["國定假日可接案", "農曆春節可接案"]
+    assert data["transportation"] == ["機車"]
+    assert data["applications"] == [{"id": 12, "status": "pending", "version": 1}]
+    assert "secret" not in data["applications"][0]
+
+    # Write HTTP methods must not be exposed on preview profile endpoint
+    for method in ("post", "put", "patch", "delete"):
+        assert getattr(client, method)("/api/v1/line/admin/staff-liff-preview/42/profile").status_code == 405
+
+    # Graceful fallback when Redis staging is unconfigured
+    from infrastructure.redis.registration_connection import RegistrationRedisConfigurationError
+
+    def _raise_unconfigured():
+        raise RegistrationRedisConfigurationError("missing redis")
+
+    monkeypatch.setattr(line_staff_liff_preview, "staff_profile_change_staging", _raise_unconfigured)
+    res_no_redis = client.get("/api/v1/line/admin/staff-liff-preview/42/profile")
+    assert res_no_redis.status_code == 200
+    assert res_no_redis.json()["data"]["applications"] == []
+
+
+def test_static_staff_profile_update_admin_preview_readonly_and_holiday_note() -> None:
+    html = (ROOT / "line/static/staff_profile_update.html").read_text(encoding="utf-8")
+    # Extract the inline <script> block (the second <script> tag after staff_profile_web_photos.js)
+    source = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    harness = r"""
+const vm = require('node:vm');
+const elements = new Map();
+const makeEl = (id = '', tag = 'div') => {
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    type: '',
+    value: '',
+    checked: false,
+    textContent: '',
+    disabled: false,
+    readOnly: false,
+    hidden: false,
+    inert: false,
+    className: '',
+    dataset: {},
+    attributes: {},
+    children: [],
+    listeners: {},
+    setAttribute(k, v) { this.attributes[k] = String(v); },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object' && n.id) elements.set(n.id, n);
+        this.children.push(n);
+      }
+    },
+    appendChild(node) { this.append(node); return node; },
+    prepend(node) {
+      if (node && typeof node === 'object' && node.id) elements.set(node.id, node);
+      this.children.unshift(node);
+    },
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    },
+    querySelector(sel) {
+      if (sel === 'ul') return this.children.find(c => c.tagName === 'UL') || (this.children.push(makeEl('', 'ul')), this.children[this.children.length - 1]);
+      return null;
+    },
+    querySelectorAll(sel) {
+      const results = [];
+      const wantTags = sel.split(',').map(s => s.trim().toUpperCase());
+      const walk = node => {
+        if (!node || typeof node !== 'object') return;
+        for (const child of node.children || []) {
+          if (child && typeof child === 'object') {
+            if (wantTags.includes(child.tagName)) results.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return results;
+    },
+    reset() {},
+  };
+  return el;
+};
+const get = id => {
+  if (!elements.has(id)) {
+    const tag = id === 'send' || id === 'submission-recovery' ? 'button'
+      : id === 'replace-bank' || id === 'photo-files' ? 'input'
+      : id === 'photo-template' ? 'select'
+      : id === 'form' ? 'form' : 'div';
+    elements.set(id, makeEl(id, tag));
+  }
+  return elements.get(id);
+};
+const mainEl = makeEl('main', 'main');
+const formEl = get('form');
+formEl.append(
+  get('contact'),
+  get('address-fields'),
+  get('emergency'),
+  get('replace-bank'),
+  get('bank-fields'),
+  get('preferences'),
+  get('photo-template'),
+  get('photo-files'),
+  get('profile-applications'),
+  get('send'),
+);
+const listeners = {};
+const requests = [];
+const parentMessages = [];
+const storageOps = [];
+let liffInitCalls = 0;
+
+const context = vm.createContext({
+  URL,
+  URLSearchParams,
+  Set,
+  Map,
+  Error,
+  Number,
+  Object,
+  Array,
+  String,
+  Boolean,
+  JSON,
+  Promise,
+  AbortController,
+  setTimeout: () => 1,
+  clearTimeout() {},
+  crypto: { randomUUID: () => 'uuid-preview-1' },
+  location: { search: '?admin_preview=1&staff_id=42', origin: 'https://union.example.test', href: 'https://union.example.test/api/v1/line/identity/studio-preview/staff-profile?admin_preview=1&staff_id=42' },
+  sessionStorage: {
+    getItem(k) { storageOps.push(['get', k]); return null; },
+    setItem(k, v) { storageOps.push(['set', k, v]); },
+    removeItem(k) { storageOps.push(['remove', k]); },
+  },
+  createProfilePhotoForm: () => ({
+    load(wp) {
+      get('photo-template').disabled = !(wp?.templates?.length);
+    },
+    async upload() { throw new Error('upload_should_not_be_called'); },
+    clear() {},
+  }),
+  document: {
+    body: mainEl,
+    getElementById: id => (id === 'adminPreviewBanner' ? mainEl.children.find(c => c.id === id) || null : get(id)),
+    querySelector: sel => (sel === 'main' ? mainEl : null),
+    querySelectorAll: () => [],
+    createElement: tag => makeEl('', tag),
+  },
+  window: {
+    location: { origin: 'https://union.example.test' },
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    parent: { postMessage(msg, origin) { parentMessages.push({ msg, origin }); } },
+    scrollTo() {},
+  },
+  liff: { init() { liffInitCalls++; }, login() { liffInitCalls++; } },
+  fetch: async (url, init = {}) => {
+    requests.push({ url, method: init.method || 'GET', auth: init.headers?.Authorization || '' });
+    if (url === '/api/v1/line/admin/staff-liff-preview/42/profile') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            profile: {
+              phone: '0911111111', tel: '', tel_ext: '', email: 'mei@example.test',
+              city: '新竹市', zip_code: '300', address: '東區光復路',
+              emergency_contact_name: '林先生', emergency_contact_phone: '0922222222',
+            },
+            bank: { bank_code: '807', branch_code: '0012', account_last4: '6789' },
+            relations: {
+              service_regions: [{ value: '東區' }],
+              service_periods: [{ value: '8小時(09:00-17:30)' }],
+              rest_schedule: [{ value: '週休二日' }],
+              baby_types: [{ value: '單胞胎' }],
+              holiday_availability: [{ value: '國定假日可接案' }],
+            },
+            relation_options: {
+              holiday_availability: ['國定假日可接案', '農曆春節可接案'],
+            },
+            transportation: ['機車'],
+            web_profile: { templates: [{ item_id: 1, name: '生活照', category: 'photo', version: 1 }], published: [] },
+            applications: [{ id: 12, status: 'pending', version: 1 }],
+            basis: { profile: 1, bank: 1, relations: 'a'.repeat(64), transportation: 'b'.repeat(64), matching: 1 },
+          },
+        }),
+      };
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  },
+});
+
+vm.runInContext(SOURCE, context);
+(async () => {
+  await Promise.resolve();
+  // Cross-origin message must be ignored
+  for (const fn of listeners.message || []) {
+    await fn({ origin: 'https://evil.example', data: { type: 'union:staff-liff-preview-auth', token: 'evil-tok' } });
+  }
+  const requestsAfterEvil = requests.length;
+  // Same-origin auth message loads read-only profile
+  for (const fn of listeners.message || []) {
+    await fn({ origin: 'https://union.example.test', data: { type: 'union:staff-liff-preview-auth', token: 'adm-tok-profile' } });
+  }
+
+  // Try clicking a holiday chip: aria-pressed must remain unchanged
+  const holidayGroup = get('group-holiday_availability');
+  const holidayChips = get('chips-holiday_availability').children;
+  const firstChip = holidayChips[0];
+  const beforePressed = firstChip.getAttribute('aria-pressed');
+  if (typeof firstChip.onclick === 'function') firstChip.onclick();
+  const afterPressed = firstChip.getAttribute('aria-pressed');
+
+  // Check double-pay note text under holiday_availability group
+  const holidayNoteTexts = holidayGroup.children.filter(c => c.className === 'help').map(c => c.textContent);
+
+  // Try submitting form: must not call fetch
+  for (const fn of formEl.listeners.submit || []) {
+    await fn({ preventDefault() {} });
+  }
+  // Try programmatic write via request(): must throw admin_preview_readonly
+  let writeThrew = false;
+  try {
+    await vm.runInContext('request("submit", {})', context);
+  } catch (e) {
+    writeThrew = e.code === 'admin_preview_readonly';
+  }
+
+  process.stdout.write(JSON.stringify({
+    liffInitCalls,
+    storageOps,
+    parentMessages,
+    requestsAfterEvil,
+    requests,
+    writeThrew,
+    bannerText: mainEl.children[0]?.textContent || '',
+    phoneValue: get('phone').value,
+    phoneDisabled: get('phone').disabled,
+    replaceBankDisabled: get('replace-bank').disabled,
+    photoTemplateDisabled: get('photo-template').disabled,
+    sendDisabled: get('send').disabled,
+    firstChipDisabled: firstChip.disabled,
+    beforePressed,
+    afterPressed,
+    holidayNoteTexts,
+  }));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+""".replace("SOURCE", json.dumps(source))
+    proc = subprocess.run(["node"], input=harness, text=True, encoding="utf-8", capture_output=True, timeout=10, cwd=ROOT)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["liffInitCalls"] == 0
+    assert out["storageOps"] == []
+    assert out["requestsAfterEvil"] == 0
+    assert out["parentMessages"] == [
+        {"msg": {"type": "union:staff-liff-preview-ready", "staff_id": 42}, "origin": "https://union.example.test"}
+    ]
+    assert out["requests"] == [
+        {
+            "url": "/api/v1/line/admin/staff-liff-preview/42/profile",
+            "method": "GET",
+            "auth": "Bearer adm-tok-profile",
+        }
+    ]
+    assert out["writeThrew"] is True
+    assert out["bannerText"] == "管理員唯讀預覽模式（月嫂 #42）— 僅供除錯檢視，已停用所有送出與修改動作"
+    assert out["phoneValue"] == "0911111111"
+    assert out["phoneDisabled"] is True
+    assert out["replaceBankDisabled"] is True
+    assert out["photoTemplateDisabled"] is True
+    assert out["sendDisabled"] is True
+    assert out["firstChipDisabled"] is True
+    assert out["beforePressed"] == "true"
+    assert out["afterPressed"] == "true"
+    assert "僅春節（小年夜至初三）、端午節及中秋節為雙薪。" in out["holidayNoteTexts"]
