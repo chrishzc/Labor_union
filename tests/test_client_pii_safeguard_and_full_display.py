@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import Response
 
-from api.routes.client_registry import _beclass_field_capabilities
+from api.routes.client_registry import _beclass_field_capabilities, _raise_owner_error
 from api.routes.registration_applications import _view, application_detail, pending_applications
 from domains.case_import.beclass_correction import (
     BECLASS_CORRECTION_FIELDS,
@@ -326,3 +326,17 @@ def test_liff_register_html_contains_maternal_safeguards_and_confirmation_modal(
     assert "返回修改" in html
     assert "openMotherConfirmModal(" in html
     assert "executeRegistrationSubmission(" in html
+
+
+def test_raise_owner_error_maps_birth_date_validation_messages():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as invalid_exc:
+        _raise_owner_error(BeClassCorrectionError("beclass_birth_date_invalid", "birth_date"), "corr-1", "fallback")
+    assert invalid_exc.value.status_code == 422
+    assert "YYYY-MM-DD" in invalid_exc.value.detail["error"]["message"]
+
+    with pytest.raises(HTTPException) as future_exc:
+        _raise_owner_error(BeClassCorrectionError("beclass_birth_date_in_future", "birth_date"), "corr-2", "fallback")
+    assert future_exc.value.status_code == 422
+    assert "不可晚於今日" in future_exc.value.detail["error"]["message"]

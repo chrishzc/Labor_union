@@ -556,6 +556,10 @@ def _raise_owner_error(error: Exception, correlation: str, message: str) -> None
     code = str(error) or "registry_mutation_failed"
     if code == "profile_identity_change_unavailable":
         message = "只有尚未開始服務的補助市民或原住民案件可改為一般市民。"
+    elif code.startswith("beclass_birth_date_invalid"):
+        message = "出生日期格式不正確，請輸入 YYYY-MM-DD。"
+    elif code.startswith("beclass_birth_date_in_future"):
+        message = "出生日期不可晚於今日。"
     if isinstance(error, (ClientProfileNotFoundError, BeClassCorrectionNotFound)):
         status, category = 404, "not_found"
     elif isinstance(error, (ClientProfileStaleError, ClientProfileRequestConflictError, BeClassCorrectionConflict, BeClassCorrectionBlocked, PricingConflict)) or "stale" in code or "idempotency" in code or "collision" in code:

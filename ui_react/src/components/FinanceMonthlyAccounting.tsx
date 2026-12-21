@@ -84,7 +84,14 @@ function compareMonthlyItems(sort: PayableSort, a: MonthlyItem, b: MonthlyItem) 
     return left === right ? caseOrder : left > right ? -1 : 1;
   }
   if (sort === 'due') return (a.due_date ?? '9999').localeCompare(b.due_date ?? '9999') || caseOrder;
-  if (sort === 'staff') return compareMonthlyText(a.staff_union_no || '￿', b.staff_union_no || '￿') || caseOrder;
+  if (sort === 'staff') {
+    const left = a.staff_union_no?.trim() ?? '';
+    const right = b.staff_union_no?.trim() ?? '';
+    if (!left && !right) return caseOrder;
+    if (!left) return 1;
+    if (!right) return -1;
+    return compareMonthlyText(left, right) || caseOrder;
+  }
   return caseOrder;
 }
 
