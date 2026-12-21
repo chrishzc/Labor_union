@@ -1,0 +1,198 @@
+.famp {
+  display: grid;
+  gap: 0.9rem;
+  container-type: inline-size;
+}
+
+.famp-toolbar,
+.famp-toolbar-group {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.famp-toolbar {
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.famp button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.famp button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.famp button:focus-visible {
+  outline: 2px solid #b8440e;
+  outline-offset: 2px;
+}
+
+.famp-year {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem;
+  border: 1px solid #e2d4ca;
+  border-radius: 0.75rem;
+  background: #faf7f4;
+}
+
+.famp .famp-year button {
+  display: grid;
+  place-items: center;
+  min-width: 2rem;
+  min-height: 2rem;
+  border: 0;
+  border-radius: 0.5rem;
+  color: #334155;
+  background: transparent;
+}
+
+.famp .famp-year button:hover:not(:disabled) {
+  background: #fff;
+}
+
+.famp-arrow {
+  display: block;
+  width: 0.45rem;
+  height: 0.45rem;
+  border: solid currentColor;
+  border-width: 0.12rem 0.12rem 0 0;
+  transform: rotate(45deg);
+}
+
+.famp-arrow-prev {
+  transform: rotate(225deg);
+}
+
+.famp-year-label {
+  padding: 0 0.75rem;
+  font-size: 0.875rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #0f172a;
+}
+
+.famp .famp-shortcut,
+.famp .famp-range-toggle {
+  min-height: 1.875rem;
+  padding: 0.3rem 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.famp .famp-shortcut {
+  border: 1px solid #d8c5b8;
+  border-radius: 999px;
+  color: #8a3b12;
+  background: #fff;
+}
+
+.famp .famp-shortcut:hover:not(:disabled) {
+  background: #fff5ee;
+}
+
+.famp .famp-range-toggle {
+  border: 1px solid #e2d4ca;
+  border-radius: 0.75rem;
+  color: #334155;
+  background: #faf7f4;
+}
+
+.famp .famp-range-toggle:hover {
+  background: #fff;
+}
+
+.famp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+@container (min-width: 32rem) {
+  .famp-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 58rem) {
+  .famp-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+}
+
+.famp .famp-cell {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.15rem;
+  min-width: 0;
+  min-height: 3.5rem;
+  padding: 0.45rem 0.2rem;
+  border: 1px solid #e8dcd4;
+  border-radius: 0.75rem;
+  color: #334155;
+  background: #faf7f4;
+}
+
+.famp .famp-cell:hover {
+  border-color: #c45c30;
+  background: #fff;
+}
+
+.famp .famp-cell[data-in-range] {
+  border-color: #c45c30;
+  color: #8a3b12;
+  background: #fff0e6;
+}
+
+.famp .famp-cell[aria-pressed='true'] {
+  border-color: #b8440e;
+  color: #fff;
+  background: #b8440e;
+}
+
+.famp-cell-month {
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.famp-cell-count {
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+}
+
+.famp-cell-count[data-has-items] {
+  color: #9a370b;
+  font-weight: 600;
+}
+
+.famp-cell[aria-pressed='true'] .famp-cell-count {
+  color: #fff3e7;
+}
+
+.famp-current-dot {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: #b8440e;
+}
+
+.famp-cell[aria-pressed='true'] .famp-current-dot {
+  background: #fde68a;
+}
+
+.famp-range-panel {
+  border-top: 1px solid #f0e6df;
+  padding-top: 0.75rem;
+}

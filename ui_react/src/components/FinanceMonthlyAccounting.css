@@ -130,3 +130,32 @@
 .monthly-open-details {
   margin-block: 1rem;
 }
+
+/* Monthly accounting: quick search, payable totals and grouped drill-down. */
+.monthly-period-caption { padding: 0 2px; border: 0; }
+.monthly-case-category, .monthly-sort { display: flex; align-items: center; gap: .45rem; font-size: .8rem; color: #5b483c; font-weight: 600; }
+.monthly-case-category select, .monthly-sort select, .monthly-quick-search input {
+  border: 1px solid #dfc9ba; border-radius: .65rem; background: #fff; padding: .5rem .7rem; color: #1e293b; font: inherit;
+}
+.monthly-payable-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }
+.monthly-payable-kpi { display: grid; align-content: start; gap: .25rem; border: 1px solid #e8dcd4; border-radius: .8rem; background: #fff; padding: .9rem; min-width: 0; }
+.monthly-payable-kpi strong { font-size: clamp(1rem, 2vw, 1.28rem); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.monthly-payable-kpi small { color: #526071; overflow-wrap: anywhere; }
+.monthly-payable-kpi-sinopac strong { color: #b8440e; }
+.monthly-payable-kpi-taishin strong { color: #075985; }
+.monthly-payable-kpi-remaining strong { color: #047857; }
+.monthly-quick-filters { display: grid; gap: .65rem; padding: .8rem 0; }
+.monthly-quick-filter-row { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: .6rem; }
+.monthly-quick-search { display: grid; flex: 1 1 15rem; min-width: 0; gap: .35rem; color: #5b483c; font-size: .8rem; font-weight: 600; }
+.monthly-quick-search input { min-width: 0; width: 100%; box-sizing: border-box; }
+.monthly-quick-search input:focus-visible, .monthly-case-category select:focus-visible, .monthly-sort select:focus-visible {
+  outline: 2px solid #b8440e; outline-offset: 2px;
+}
+.monthly-payable-groups { display: grid; gap: .5rem; margin-block: .75rem; }
+.monthly-payable-groups details { border: 1px solid #efe2d9; border-radius: .65rem; padding: .65rem .75rem; min-width: 0; }
+.monthly-payable-groups summary { cursor: pointer; color: #503326; }
+.monthly-payable-groups summary > * { display: inline-block; margin-inline-end: .65rem; margin-block: .15rem; }
+.monthly-payable-groups summary span { font-variant-numeric: tabular-nums; }
+.monthly-group-tools { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; margin: .5rem 0; }
+@media (max-width: 760px) { .monthly-payable-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 420px) { .monthly-payable-kpi { padding: .65rem; } }
