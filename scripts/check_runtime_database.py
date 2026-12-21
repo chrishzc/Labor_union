@@ -77,8 +77,31 @@ def configured_database(*, require_remote: bool = False, windows_production: boo
     return ReadOnlyRuntimeConfig(settings), database
 
 
-def check_database(*, dry_run: bool = False, require_remote: bool = False, windows_production: bool = False):
+def check_staff_application_intake_config() -> None:
+    """Verify staff_application_intake() resolves its Redis client config without logging secrets."""
+    from fastapi import HTTPException
+    from api.dependencies.staff_applications import staff_application_intake
+    from infrastructure.redis.registration_connection import RegistrationRedisConfigurationError
+
+    try:
+        staff_application_intake()
+    except (RegistrationRedisConfigurationError, HTTPException):
+        raise RuntimeDatabaseBlocked(
+            "staff_application_intake Redis credential is not configured; "
+            "verify REGISTRATION_REDIS_INTAKE_PASSWORD_FILE and union-app.service LoadCredential"
+        ) from None
+
+
+def check_database(
+    *,
+    dry_run: bool = False,
+    require_remote: bool = False,
+    windows_production: bool = False,
+    check_staff_application_intake: bool = False,
+):
     config, database = configured_database(require_remote=require_remote, windows_production=windows_production)
+    if check_staff_application_intake:
+        check_staff_application_intake_config()
     try:
         blocked = restore_startup_blocked(config.host, config.port, database)
     except (MaintenanceBlocked, OSError) as error:
@@ -86,7 +109,10 @@ def check_database(*, dry_run: bool = False, require_remote: bool = False, windo
     if blocked:
         raise RuntimeDatabaseBlocked("MySQL restore has not finished verifying the configured database")
     if dry_run:
-        return {"status": "configured", "connection": "not_run", "schema": "not_run"}
+        result = {"status": "configured", "connection": "not_run", "schema": "not_run"}
+        if check_staff_application_intake:
+            result["staff_application_intake"] = "configured"
+        return result
     preview = updater.build_additive_preview(
         config, database, updater.DEFAULT_RECEIPT_ROOT,
     )
@@ -95,16 +121,24 @@ def check_database(*, dry_run: bool = False, require_remote: bool = False, windo
             "MySQL schema is not current; provision or upgrade the target database separately"
         )
     updater.require_current_database(preview)
-    return {"status": "passed", "connection": "passed", "schema": "current"}
+    result = {"status": "passed", "connection": "passed", "schema": "current"}
+    if check_staff_application_intake:
+        result["staff_application_intake"] = "configured"
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--windows-production", action="store_true")
+    parser.add_argument("--check-staff-application-intake", action="store_true")
     args = parser.parse_args()
     try:
-        result = check_database(dry_run=args.dry_run, windows_production=args.windows_production)
+        result = check_database(
+            dry_run=args.dry_run,
+            windows_production=args.windows_production,
+            check_staff_application_intake=args.check_staff_application_intake,
+        )
     except RuntimeDatabaseBlocked as error:
         result = {"status": "blocked", "error": str(error)}
     except Exception:

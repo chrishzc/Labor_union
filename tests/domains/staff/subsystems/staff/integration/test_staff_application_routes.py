@@ -228,3 +228,15 @@ def test_public_runtime_mounts_only_intake_endpoints_and_caps_request_size(route
     response = _submit(client, excessive="a" * (310 * 1024))
     assert response.status_code == 413
     assert staging.calls == 0
+
+
+def test_staff_application_terminology_uses_union_gonghui():
+    from pathlib import Path
+    from api.routes import staff_applications as routes_module
+
+    assert "工會編號" in routes_module._MESSAGES["staff_application_union_no_invalid"]
+    assert "工會編號" in routes_module._MESSAGES["staff_application_union_no_conflict"]
+    assert all("公會編號" not in msg for msg in routes_module._MESSAGES.values())
+    html_text = Path("line/static/staff_application.html").read_text(encoding="utf-8")
+    assert "工會編號" in html_text
+    assert "公會編號" not in html_text

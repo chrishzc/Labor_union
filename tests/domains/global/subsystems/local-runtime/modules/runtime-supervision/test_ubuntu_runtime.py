@@ -728,3 +728,47 @@ def test_restore_mysql_timeout_is_bounded_and_restore_only(value, restore, allow
     else:
         with pytest.raises(native_restore.RestoreBlocked):
             native_restore.validate_restore_mode(args)
+
+
+def test_union_app_service_and_runtime_export_intake_and_admin_redis_credentials(tmp_path):
+    target = tmp_path / "prefix"
+    target.mkdir()
+    result = run_installer("--prepare-only", "--root", target)
+    assert result.returncode == 0, result.stderr
+
+    unit = (target / "etc/systemd/system/union-app.service").read_text(encoding="utf-8")
+    assert "LoadCredential=reg-admin-redis-pass:/etc/union/secrets/reg-admin-redis-pass" in unit
+    assert "LoadCredential=reg-intake-redis-pass:/etc/union/secrets/reg-intake-redis-pass" in unit
+
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "printf 'ADMIN=%s\nINTAKE=%s\n' "
+        "\"$REGISTRATION_REDIS_ADMIN_PASSWORD_FILE\" \"$REGISTRATION_REDIS_INTAKE_PASSWORD_FILE\"\n"
+        "printf 'ARGS=%s\n' \"$*\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o700)
+    launcher = tmp_path / "union-runtime"
+    launcher.write_text(
+        (target / "opt/union/bin/union-runtime").read_text(encoding="utf-8").replace(
+            "python=/opt/union/current/runtime/bin/python3", f'python="{python}"',
+        ),
+        encoding="utf-8",
+    )
+    creds = tmp_path / "creds"
+    creds.mkdir()
+    env = {"PATH": os.environ["PATH"], "CREDENTIALS_DIRECTORY": str(creds), "APP_ENV": "production"}
+
+    app_run = subprocess.run(["bash", str(launcher), "app"], env=env, capture_output=True, text=True, timeout=5)
+    assert app_run.returncode == 0, app_run.stderr
+    assert f"ADMIN={creds}/reg-admin-redis-pass" in app_run.stdout.splitlines()
+    assert f"INTAKE={creds}/reg-intake-redis-pass" in app_run.stdout.splitlines()
+
+    check_run = subprocess.run(
+        ["bash", str(launcher), "schema-check"], env=env, capture_output=True, text=True, timeout=5,
+    )
+    assert check_run.returncode == 0, check_run.stderr
+    assert f"ADMIN={creds}/reg-admin-redis-pass" in check_run.stdout.splitlines()
+    assert f"INTAKE={creds}/reg-intake-redis-pass" in check_run.stdout.splitlines()
+    assert "--check-staff-application-intake" in check_run.stdout

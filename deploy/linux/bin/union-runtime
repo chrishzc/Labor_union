@@ -3,11 +3,14 @@ set -euo pipefail
 python=/opt/union/current/runtime/bin/python3
 case "${1:-}" in
   schema-check)
+    export REGISTRATION_REDIS_ADMIN_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-admin-redis-pass"
+    export REGISTRATION_REDIS_INTAKE_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-intake-redis-pass"
     # Use the existing read-only canonical schema gate, not a migration.
     # Its production checks are named for Windows but cover only APP_ENV and same-host DB.
-    exec "$python" -m scripts.check_runtime_database --windows-production ;;
+    exec "$python" -m scripts.check_runtime_database --windows-production --check-staff-application-intake ;;
   app)
     export REGISTRATION_REDIS_ADMIN_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-admin-redis-pass"
+    export REGISTRATION_REDIS_INTAKE_PASSWORD_FILE="$CREDENTIALS_DIRECTORY/reg-intake-redis-pass"
     # This loopback service is the management entry, not the public LINE app.
     proxy_args=()
     if [[ "${UNION_TRUST_CLOUDFLARED_CLIENT_IP:-}" == 1 ]]; then

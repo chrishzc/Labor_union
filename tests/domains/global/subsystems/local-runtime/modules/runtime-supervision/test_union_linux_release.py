@@ -371,3 +371,39 @@ class TestSignedLinuxRelease(unittest.TestCase):
         self.assertEqual((target / "VERSION").read_text(), "1.1.0")
         self.assertFalse(self.hook_log.exists())
         self.check_old_untouched()
+
+    def test_release_switch_syncs_and_rolls_back_union_runtime_wrapper(self):
+        scope = runpy.run_path(str(UPDATER))
+        sync = scope["sync_runtime_wrapper"]
+        restore = scope["restore_runtime_wrapper"]
+        old_wrapper = b"#!/bin/bash\n# v1.0.0\n"
+        new_wrapper = b"#!/bin/bash\n# v1.1.0\n"
+        installed = self.root / "bin/union-runtime"
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.write_bytes(old_wrapper)
+        installed.chmod(0o755)
+
+        candidate = self.root / "releases/v1.1.0"
+        candidate_wrapper = candidate / "deploy/linux/bin/union-runtime"
+        candidate_wrapper.parent.mkdir(parents=True, exist_ok=True)
+        candidate_wrapper.write_bytes(new_wrapper)
+
+        previous, changed = sync(self.root, candidate)
+        self.assertTrue(changed)
+        self.assertEqual(previous, old_wrapper)
+        self.assertEqual(installed.read_bytes(), new_wrapper)
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+        # Idempotent when already in sync.
+        _, changed_again = sync(self.root, candidate)
+        self.assertFalse(changed_again)
+
+        # Rollback restores the prior wrapper bytes.
+        restore(self.root, self.old, previous)
+        self.assertEqual(installed.read_bytes(), old_wrapper)
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+        # Rejects CRLF in candidate wrapper.
+        candidate_wrapper.write_bytes(b"#!/bin/bash\r\n")
+        with self.assertRaisesRegex(scope["UpdateError"], "CR/CRLF"):
+            sync(self.root, candidate)
