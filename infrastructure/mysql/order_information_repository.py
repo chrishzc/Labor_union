@@ -19,7 +19,9 @@ from infrastructure.mysql.contract_full_preview_repository import (
     MySqlFullContractProjectionRepository,
 )
 from shared_kernel.money import MoneyNTD
-from subsystems.line.case_information_query import CustomerCaseInformation
+from domains.case_import.refund_account import refund_fields_from_survey
+from domains.case_import.registration_details import project_registration_details
+from subsystems.line.case_information_query import ClientVerificationProfile, CustomerCaseInformation
 from subsystems.orders.order_information import (
     OrderInformationOwnerSnapshot,
     projection_fingerprint,
@@ -122,6 +124,7 @@ class MySqlOrderInformationRepository:
             client_name=str(case.get("client_name") or "").strip() or None,
             information_one=build_formal_information_sections(1, facts, issues),
             information_two=build_formal_information_sections(2, facts, issues),
+            client_verification=_client_verification_profile(case),
         )
 
     def preview_case_information(self, case_no: str, info_type: int, *, for_update: bool = False):
@@ -856,6 +859,9 @@ SELECT o.case_no, o.service_days, o.service_hours_per_day, o.requires_cooking,
        c.identity_status AS client_identity_status,
        c.name AS client_name, c.phone AS client_phone, c.address AS client_address,
        c.notes AS client_notes, b.survey_details AS _case_import_payload,
+       b.birth_date AS _case_import_birth_date,
+       b.refund_bank_code AS _case_import_refund_bank_code,
+       b.refund_account_no AS _case_import_refund_account_no,
        correction.effective_values_json AS _case_import_corrections,
        payment_terms.client_hourly_rate_ntd,
        payroll_policy.hourly_rate_ntd AS payroll_hourly_rate_ntd
@@ -941,5 +947,69 @@ SELECT staff.name AS staff_name
  ORDER BY segment.segment_order,segment.id
 """
 
+
+
+def _decode_json_mapping(raw: object) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
+def _clean_verification_text(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    return text or None
+
+
+def _client_verification_profile(case: Mapping[str, object]) -> ClientVerificationProfile:
+    survey = _decode_json_mapping(case.get("_case_import_payload"))
+    corrections = _decode_json_mapping(case.get("_case_import_corrections"))
+    registration = project_registration_details(survey)
+    survey_refund = refund_fields_from_survey(survey)
+
+    client_name = _clean_verification_text(case.get("client_name"))
+    if "birth_date" in corrections:
+        birth_date = _clean_verification_text(corrections.get("birth_date"))
+    else:
+        birth_date = _clean_verification_text(case.get("_case_import_birth_date"))
+
+    if "id_number" in corrections:
+        id_number = _clean_verification_text(corrections.get("id_number"))
+    else:
+        id_number = _clean_verification_text(
+            registration.get("id_number") or survey.get("身分證字號")
+        )
+
+    if "refund_bank_code" in corrections:
+        refund_bank_code = _clean_verification_text(corrections.get("refund_bank_code"))
+    else:
+        refund_bank_code = _clean_verification_text(
+            case.get("_case_import_refund_bank_code") or survey_refund.get("refund_bank_code")
+        )
+
+    if "refund_account_no" in corrections:
+        refund_account_no = _clean_verification_text(corrections.get("refund_account_no"))
+    else:
+        refund_account_no = _clean_verification_text(
+            case.get("_case_import_refund_account_no") or survey_refund.get("refund_account_no")
+        )
+
+    return ClientVerificationProfile(
+        client_name=client_name,
+        birth_date=birth_date,
+        id_number=id_number,
+        refund_bank_code=refund_bank_code,
+        refund_account_no=refund_account_no,
+    )
 
 __all__ = ["MySqlOrderInformationRepository", "effective_preview_period", "load_confirmed_service_dates"]

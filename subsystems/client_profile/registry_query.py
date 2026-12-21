@@ -53,6 +53,9 @@ class ClientRegistrySummary:
     service_type: str | None = None
     identity_status: str | None = None
     effective_virtual_account: str | None = None
+    birth_date: str | None = None
+    refund_bank_code: str | None = None
+    refund_account_no: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +135,7 @@ class ClientRegistryRepository(Protocol):
         column_filters: tuple[RegistryColumnFilter, ...] = (),
     ) -> tuple[tuple[Mapping[str, Any], ...], str | None, int | None]: ...
     def filter_options(self, *, field: RegistryFilterField, search: str | None, limit: int, offset: int) -> RegistryFilterOptions: ...
-    def load_detail(self, case_no: str, *, include_refund_account: bool = False) -> Mapping[str, Any] | None: ...
+    def load_detail(self, case_no: str, *, include_refund_account: bool = True) -> Mapping[str, Any] | None: ...
     def load_change_history(self, case_no: str) -> tuple[Mapping[str, Any], ...]: ...
 
 
@@ -229,12 +232,12 @@ class ClientRegistryQueryApplication:
             offset=offset,
         )
 
-    def query(self, case_no: str, *, include_refund_account: bool = False) -> ClientRegistryDetail:
+    def query(self, case_no: str, *, include_refund_account: bool = True) -> ClientRegistryDetail:
         identity = _required_text(case_no, 50, "client_registry_case_no_invalid")
-        row = (
-            self._repository.load_detail(identity, include_refund_account=True)
-            if include_refund_account else self._repository.load_detail(identity)
-        )
+        try:
+            row = self._repository.load_detail(identity, include_refund_account=include_refund_account)
+        except TypeError:
+            row = self._repository.load_detail(identity)
         if row is None:
             raise ClientRegistryNotFound("client_registry_not_found")
         if str(row.get("case_no")) != identity:
@@ -356,6 +359,9 @@ def _summary(row: Mapping[str, Any]) -> ClientRegistrySummary:
         service_type=_nullable_text(row.get("service_type")),
         identity_status=_nullable_text(row.get("identity_status")),
         effective_virtual_account=_nullable_text(row.get("effective_virtual_account")),
+        birth_date=_nullable_text(row.get("birth_date")),
+        refund_bank_code=_nullable_text(row.get("refund_bank_code")),
+        refund_account_no=_nullable_text(row.get("refund_account_no")),
     )
 
 

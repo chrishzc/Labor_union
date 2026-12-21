@@ -18,7 +18,7 @@ def test_refund_normalization_preserves_leading_zero_and_readonly_allowlists():
     with pytest.raises(ValidationError):
         ClientProfileChangeSet.model_validate({"identity_status": "unauthorized"})
     assert ClientProfileChangeSet.model_validate({"admin_notes": "合成"}).admin_notes == "合成"
-    with pytest.raises(ValidationError): BeClassChangeSet.model_validate({"birth_date": "2000-01-01"})
+    assert BeClassChangeSet.model_validate({"birth_date": "2000-01-01"}).birth_date == "2000-01-01"
     for field in ("identity_status", "birth_date"):
         with pytest.raises(BeClassCorrectionError): normalize_beclass_changes({field: "unauthorized"})
     capabilities = _field_capabilities({"identity_status": "原住民", "admin_notes": "合成", "name": "合成"}, "client_profile", True)

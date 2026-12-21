@@ -33,8 +33,10 @@ export type ClientRosterColumnId =
   | 'case_no'
   | 'virtual_account'
   | 'name'
+  | 'birth_date'
   | 'identity_status'
   | 'phone'
+  | 'refund_account_no'
   | 'district'
   | 'multi_birth_count'
   | 'service_days'
@@ -61,8 +63,10 @@ export const clientRosterColumns: readonly ClientRosterColumnConfig[] = [
   { id: 'case_no', label: '案件編號', group: '基本識別', defaultWidth: 120, locked: true, defaultFrozen: true, filterField: 'case_no', sortBy: 'case_no' },
   { id: 'virtual_account', label: '虛擬帳號', group: '基本識別', defaultWidth: 150 },
   { id: 'name', label: '客戶姓名', group: '基本識別', defaultWidth: 110, filterField: 'name', sortBy: 'customer_name' },
+  { id: 'birth_date', label: '產婦生日', group: '基本識別', defaultWidth: 115 },
   { id: 'identity_status', label: '補助身分', group: '基本識別', defaultWidth: 115, filterField: 'identity_status' },
   { id: 'phone', label: '電話', group: '基本識別', defaultWidth: 120, filterField: 'phone' },
+  { id: 'refund_account_no', label: '退款銀行帳號', group: '基本識別', defaultWidth: 180 },
   { id: 'district', label: '行政區', group: '基本識別', defaultWidth: 95, filterField: 'district' },
   { id: 'multi_birth_count', label: 'BeClass 胎數', group: '服務與訂單條件', defaultWidth: 125, filterField: 'multi_birth_count' },
   { id: 'service_days', label: '服務天數', group: '服務與訂單條件', defaultWidth: 105, filterField: 'service_days', sortBy: 'service_days' },

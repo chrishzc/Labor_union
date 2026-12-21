@@ -83,7 +83,7 @@ export const clientRegistryClient = {
     });
     return decode(ApprovedPendingCaseCitizensPageResponseSchema, raw, '已核准待建案市民回應結構異常');
   },
-  async query(caseNo: string, signal?: AbortSignal, includeRefundAccount = false): Promise<ClientRegistryDetail> {
+  async query(caseNo: string, signal?: AbortSignal, includeRefundAccount = true): Promise<ClientRegistryDetail> {
     const raw = await transport.get(`/api/v1/admin/registries/clients/${encodeURIComponent(caseNo)}`, {
       token: token(), signal, params: includeRefundAccount ? { include_refund_account: true } : undefined,
     });

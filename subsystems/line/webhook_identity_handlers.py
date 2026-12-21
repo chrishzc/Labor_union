@@ -443,7 +443,7 @@ class LineWebhookIdentityHandlers:
                 )
                 return True
 
-        card = load_case_information_card(unit_of_work, str(order_row["case_no"]))
+        card = load_case_information_card(unit_of_work, str(order_row["case_no"]), include_client_verification=True)
         if card is None:
             return True
         unit_of_work.delivery_tasks.enqueue(

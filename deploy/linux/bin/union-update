@@ -363,18 +363,75 @@ def wait_ready(command, old, candidate, timeout):
     return False
 
 
+def _write_runtime_wrapper(dest: Path, contents: bytes) -> None:
+    bin_dir = dest.parent
+    bin_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    guarded_dir(bin_dir)
+    require(not dest.is_symlink(), "installed union-runtime must not be a symlink")
+    fd, temp_name = tempfile.mkstemp(prefix=".union-runtime-", dir=bin_dir)
+    try:
+        os.fchmod(fd, 0o755)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, dest)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def sync_runtime_wrapper(root: Path, candidate: Path) -> tuple[bytes | None, bool]:
+    """Keep <root>/bin/union-runtime in sync with the candidate release's wrapper."""
+    source = candidate / "deploy/linux/bin/union-runtime"
+    dest = root / "bin/union-runtime"
+    require(not source.is_symlink(), "candidate union-runtime must not be a symlink")
+    if not source.is_file():
+        if root == NATIVE_ROOT and (dest.exists() or dest.is_symlink()):
+            raise UpdateError("candidate release is missing deploy/linux/bin/union-runtime")
+        return None, False
+    raw = source.read_bytes()
+    require(b"\r" not in raw, "candidate union-runtime contains CR/CRLF")
+    require(not dest.is_symlink(), "installed union-runtime must not be a symlink")
+    previous_bytes = dest.read_bytes() if dest.is_file() else None
+    if previous_bytes == raw and stat.S_IMODE(dest.stat().st_mode) == 0o755:
+        return previous_bytes, False
+    _write_runtime_wrapper(dest, raw)
+    return previous_bytes, True
+
+
+def restore_runtime_wrapper(root: Path, origin: Path, previous_bytes: bytes | None) -> None:
+    dest = root / "bin/union-runtime"
+    if previous_bytes is not None:
+        _write_runtime_wrapper(dest, previous_bytes)
+        return
+    fallback = origin / "deploy/linux/bin/union-runtime"
+    if fallback.is_file() and not fallback.is_symlink():
+        raw = fallback.read_bytes()
+        if b"\r" not in raw:
+            _write_runtime_wrapper(dest, raw)
+
+
 def switch_and_check(root, current, previous, candidate, commands, *,
                      readiness_timeout=READINESS_TIMEOUT,
                      rollback_readiness_timeout=ROLLBACK_READINESS_TIMEOUT):
     target = root / candidate
     origin_path = root / current
+    previous_runtime = None
+    runtime_synced = False
     try:
+        previous_runtime, runtime_synced = sync_runtime_wrapper(root, target)
         select(root, "previous", current)
         select(root, "current", candidate)
         require(run_hook(commands["restart"], origin_path, target, 30), "restart failed")
         require(wait_ready(commands["readiness"], origin_path, target, readiness_timeout),
                 "new release readiness timeout")
     except (UpdateError, KeyboardInterrupt, OSError) as exc:
+        if runtime_synced:
+            restore_runtime_wrapper(root, origin_path, previous_runtime)
         select(root, "current", current)
         select(root, "previous", previous)
         restarted = run_hook(commands["restart"], target, origin_path, 30)

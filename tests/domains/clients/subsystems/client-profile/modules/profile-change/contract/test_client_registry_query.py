@@ -169,13 +169,16 @@ def test_registry_list_route_preserves_optional_false_and_returns_roster_fields(
             },), None, None)
 
     repository = _RouteRepository()
+    http_response = Response()
     response = list_client_registry(
         request=_http_request(),
+        response=http_response,
         query=None, multi_birth_count="雙胞胎", order_status="洽談中", requires_cooking=False,
         sort_by="case_no", sort_order="asc", limit=25, after=None, offset=0,
         principal=AdminPrincipal(9, "registry-reader", "Registry Reader", "system_admin"),
         application=ClientRegistryQueryApplication(repository),
     )
+    assert http_response.headers["Cache-Control"] == "no-store"
 
     assert repository.captured == {
         "query": None, "multi_birth_count": "雙胞胎", "order_status": "洽談中", "requires_cooking": False,
@@ -194,6 +197,9 @@ def test_registry_list_route_preserves_optional_false_and_returns_roster_fields(
         "estimated_subsidy_payment_date": None,
         "claim_application_year": None,
         "claim_application_month": None,
+        "birth_date": None,
+        "refund_bank_code": None,
+        "refund_account_no": None,
     }
     assert response.data.next_offset is None
 
@@ -427,9 +433,9 @@ def test_general_skip_history_search_wildcard_survives_mysql_parameter_binding()
 
 
 @pytest.mark.parametrize("may_edit,include,visible", [
-    (True, True, True), (True, False, False), (False, True, False),
+    (True, True, True), (True, False, False), (False, True, True), (False, False, False),
 ])
-def test_registry_refund_account_requires_edit_capability_and_detail_opt_in(monkeypatch, may_edit, include, visible):
+def test_registry_refund_account_visible_to_authorized_readers_with_no_store(monkeypatch, may_edit, include, visible):
     monkeypatch.setattr(
         "infrastructure.mysql.client_registry_query_repository._finance_values",
         lambda *_: ("not_ready", "client_finance_bootstrap_required", None),
@@ -458,7 +464,7 @@ def test_registry_refund_account_requires_edit_capability_and_detail_opt_in(monk
 
     assert result.full_refund_account_visible is visible
     assert result.values.refund_account_no == ("000000009876" if visible else "****9876")
-    assert (response.headers.get("Cache-Control") == "no-store") is visible
+    assert response.headers.get("Cache-Control") == "no-store"
 
 
 @pytest.mark.parametrize("overlay,expected", [({}, "是"), ({"holiday_double_pay": "否"}, "否"), ({"holiday_double_pay": None}, None)])
@@ -584,7 +590,7 @@ def test_mysql_registry_list_preserves_filters_and_batches_visible_page_dates():
     ), (
         {"case_no": "115000002", "obligation_identity": "staff-service", "obligation_kind": "service_pay", "due_date": None,
          "installment_identity": None, "installment_due_date": None, "staff_id": 8, "staff_name": None},
-    )])
+    ), ()])
 
     rows, next_cursor, next_offset = MySqlClientRegistryQueryRepository(connection).list_page(
         query="王", multi_birth_count="雙胞胎", order_status="洽談中", requires_cooking=True,
@@ -592,7 +598,7 @@ def test_mysql_registry_list_preserves_filters_and_batches_visible_page_dates():
     )
 
     statement, parameters = connection.cursor_instance.statements[0]
-    assert len(connection.cursor_instance.statements) == 4
+    assert len(connection.cursor_instance.statements) == 5
     assert "AS multi_birth_count" in statement and "o.service_days,o.requires_cooking" in statement
     assert "c.city,c.district,c.address" in statement
     assert "$.multi_birth_count" in statement and "特殊計費:胎數" in statement
@@ -647,7 +653,7 @@ def test_registry_list_and_filter_use_clients_district_column(monkeypatch):
         CREATE TABLE clients(id INTEGER,name TEXT,phone TEXT,city TEXT,district TEXT,address TEXT,service_type TEXT,identity_status TEXT);
         CREATE TABLE orders(case_no TEXT,client_id INTEGER,service_days INTEGER,requires_cooking INTEGER,start_date TEXT,status TEXT,staff_payment_due_date TEXT,actual_end_date TEXT,end_date TEXT);
         CREATE TABLE staff_schedule(case_no TEXT,work_date TEXT,effective_marker INTEGER,is_work_day INTEGER);
-        CREATE TABLE beclass_records(id INTEGER,bound_case_no TEXT,survey_details TEXT);
+        CREATE TABLE beclass_records(id INTEGER,bound_case_no TEXT,survey_details TEXT,birth_date DATE,refund_bank_code TEXT,refund_account_no TEXT);
         CREATE TABLE beclass_record_correction_states(beclass_record_id INTEGER,effective_values_json TEXT);
     """)
     sqlite_conn.executemany(

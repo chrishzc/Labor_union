@@ -66,6 +66,10 @@ _OPEN_CLIENT_PRINCIPAL = """
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open'
             AND c.obligation_type IN ('deposit','first','second') AND c.amount_due_ntd>0)
 """
+_OPEN_SUBSIDY_RETURN = """
+    EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open'
+            AND c.obligation_type='subsidy_return' AND c.direction='payable_to_client')
+"""
 _OPEN_STAFF_PRINCIPAL = f"""
     EXISTS (
         SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open'
@@ -202,7 +206,8 @@ class MySqlOpenAccountingRefreshRepository:
                 cursor.execute(
                     f"SELECT o.status AS order_status,{_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
                     f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical,"
-                    f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll "
+                    f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll,"
+                    f"{_OPEN_SUBSIDY_RETURN} AS open_subsidy_return "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
@@ -243,6 +248,11 @@ class MySqlOpenAccountingRefreshRepository:
                         self.connection, cursor, case_no, actor=actor, split_already_planned=formal_historical,
                     )
                 )
+                synced_subsidy_refunds = (
+                    _sync_unpaid_subsidy_return_amount(self.connection, cursor, case_no, actor=actor)
+                    if not client_review and facts.get("open_subsidy_return") and funding.created_refunds == 0
+                    else 0
+                )
                 change = sync_unpaid_case_due_dates(
                     cursor, case_no, completed=True, include_cancelled_refunds=True, include_subsidy_refunds=True,
                     include_staff=not formal_historical, include_refunds=not client_review,
@@ -260,7 +270,7 @@ class MySqlOpenAccountingRefreshRepository:
                 )
                 result = CaseRefreshResult(
                     orders=change.orders, staff_obligations=change.staff_obligations,
-                    installments=change.installments, refunds=change.refunds,
+                    installments=change.installments, refunds=change.refunds + synced_subsidy_refunds,
                     rebalanced_installments=funding.added_installments + change.rebalanced_installments,
                     synced_projections=change.synced_projections, recomputed_principal=int(recomputed),
                     created_subsidy_refunds=funding.created_refunds,
@@ -435,3 +445,83 @@ def _require_early_end_refund_covered(connection: Any, cursor: Any, case_no: str
         total -= subsidy
     if cash.net_received_ntd - cash.net_general_refunded_ntd - total > cash.open_general_refund_ntd:
         raise SettlementReviewRequired("client_early_end_refund_missing")
+
+
+
+def _sync_unpaid_subsidy_return_amount(connection: Any, cursor: Any, case_no: str, *, actor: str) -> int:
+    """Sync a single unpaid open subsidy_return for eligible advance cases before due-date locking."""
+    from datetime import date
+
+    from domains.client_finance.obligation_planning import ClientSubsidyReturnPlan, subsidy_advance_due_date
+    from infrastructure.mysql.accounting_workspace_repository import build_accounting_workspace
+    from infrastructure.mysql.client_difference_repository import query_subsidy_return_settlement_state
+    from infrastructure.mysql.payroll_installments import query_subsidy_completion_date
+    from infrastructure.mysql.subsidy_confirmation_repository import persist_confirmed_refund
+    from shared_kernel.money import MoneyNTD
+
+    cursor.execute("SELECT status FROM orders WHERE case_no=%s", (case_no,))
+    order_row = cursor.fetchone()
+    if order_row is None or order_row["status"] == OrderLifecycleStatus.CANCELLED.value:
+        return 0
+    cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s", (case_no,))
+    if cursor.fetchone() is not None:
+        return 0
+    cursor.execute(
+        "SELECT obligation_identity,status,direction,amount_due_ntd,due_date,current_event_id "
+        "FROM client_obligations WHERE case_no=%s AND obligation_type='subsidy_return' "
+        "ORDER BY obligation_identity",
+        (case_no,),
+    )
+    rows = tuple(cursor.fetchall())
+    if len(rows) != 1:
+        return 0
+    current = rows[0]
+    if current["status"] != "open" or current["direction"] != "payable_to_client":
+        return 0
+    identity = str(current["obligation_identity"])
+    settlement = query_subsidy_return_settlement_state(cursor, identity)
+    if (
+        settlement["paid"] != 0
+        or settlement["recovered"] != 0
+        or settlement["noncash"] != 0
+        or settlement["amount_mode"] == "manual"
+    ):
+        return 0
+    case = build_accounting_workspace(connection, include_staff_availability=False).query(case_no)
+    if (
+        case.scheme != "advance"
+        or case.scheme_conflict
+        or case.full_subsidy
+        or case.subsidy_ntd is None
+        or int(case.subsidy_ntd) < 0
+    ):
+        return 0
+    target_ntd = int(case.subsidy_ntd)
+    if int(current["amount_due_ntd"]) == target_ntd:
+        return 0
+    raw_due = current["due_date"]
+    if isinstance(raw_due, str):
+        due_date = date.fromisoformat(raw_due)
+    elif isinstance(raw_due, date):
+        due_date = raw_due
+    else:
+        completed_on = query_subsidy_completion_date(cursor, case_no, for_update=False)
+        if completed_on is None:
+            return 0
+        due_date = subsidy_advance_due_date(completed_on)
+    event_id = int(current["current_event_id"])
+    key_digest = fingerprint_payload({
+        "case": case_no,
+        "current_event_id": event_id,
+        "subsidy_ntd": target_ntd,
+    }).value
+    persist_confirmed_refund(
+        connection,
+        case_no,
+        ClientSubsidyReturnPlan(identity, MoneyNTD(target_ntd), due_date),
+        ActorContext(actor),
+        IdempotencyKey("refresh-subsidy-return:" + key_digest),
+        CorrelationId("subsidy-return-refresh:" + case_no),
+        f"{case_no}:subsidy-return-refresh:{event_id}",
+    )
+    return 1

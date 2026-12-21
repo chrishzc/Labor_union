@@ -59,6 +59,9 @@ class ClientRegistrySummaryView(_StrictViewModel):
     claim_application_month: int | None = Field(default=None, ge=1, le=12)
     estimated_self_funded_staff_due_date: date | None = None
     estimated_subsidy_payment_date: date | None = None
+    birth_date: str | None = None
+    refund_bank_code: str | None = None
+    refund_account_no: str | None = None
 
 
 class ClientRegistryPageView(_StrictViewModel):
@@ -157,7 +160,7 @@ class ClientRegistryBeClassView(_StrictViewModel):
     record_id: int | None = Field(default=None, gt=0)
     source_kind: Literal["imported", "admin_manual"] | None = None
     version: int | None = Field(default=None, ge=0)
-    full_refund_account_visible: bool = False
+    full_refund_account_visible: bool = True
     birth_count_correction_mode: BeClassBirthCountCorrectionMode = BeClassBirthCountCorrectionMode.STANDARD
     values: ClientBeClassValuesView | None = None
     field_capabilities: dict[str, RegistryFieldCapabilityView]
@@ -254,6 +257,7 @@ class ClientProfileChangeSet(_StrictModel):
 
 class BeClassChangeSet(_StrictModel):
     id_number: str | None = None
+    birth_date: str | None = None
     holiday_double_pay: Literal["是", "否"] | None = None
     ingredient_purchase: Literal["需月嫂代購(實報實銷)", "自行準備"] | None = None
     refund_bank_code: str | None = None

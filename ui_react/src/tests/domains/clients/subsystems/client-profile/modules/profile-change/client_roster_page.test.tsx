@@ -517,21 +517,28 @@ describe('ClientRosterPage', () => {
     expect(orderRow).toHaveFocus();
   });
 
-  it.each([true, false])('only shows the full refund account when the detail grants visibility (%s)', async (visible) => {
+  it('shows the full unmasked refund account as plain text and editable birth_date in the detail drawer', async () => {
     const fixture = await mocks.query();
     mocks.query.mockResolvedValue({
       ...fixture,
       beclass: {
-        ...fixture.beclass, full_refund_account_visible: visible,
-        values: { ...fixture.beclass.values, refund_account_no: visible ? '000000009876' : '****9876' },
+        ...fixture.beclass, full_refund_account_visible: true,
+        values: { ...fixture.beclass.values, birth_date: '1993-05-18', refund_account_no: '000000009876' },
+        field_capabilities: {
+          ...fixture.beclass.field_capabilities,
+          birth_date: { owner: 'client_beclass', editable: true, reason: null, options: null },
+        },
       },
     });
     render(<ClientRosterPage />);
     fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
     const input = await screen.findByLabelText('退款帳號（文字，保留前導零）');
-    expect(input).toHaveAttribute('type', visible ? 'text' : 'password');
-    expect(input).toHaveValue(visible ? '000000009876' : '****9876');
-    expect(screen.queryByText(/退款帳號顯示末四碼/)).toBe(visible ? null : screen.getByText(/退款帳號顯示末四碼/));
+    expect(input).toHaveAttribute('type', 'text');
+    expect(input).toHaveValue('000000009876');
+    expect(screen.queryByText(/退款帳號顯示末四碼/)).not.toBeInTheDocument();
+    const birthDateInput = await screen.findByLabelText('產婦生日');
+    expect(birthDateInput).toHaveAttribute('type', 'date');
+    expect(birthDateInput).toHaveValue('1993-05-18');
   });
 
   it('clears filters through another unfiltered server request and sorts through the server', async () => {
@@ -834,12 +841,18 @@ describe('ClientRosterPage', () => {
     render(<ClientRosterPage />);
     const table = await screen.findByRole('table', { name: /^客戶名冊清單/ });
 
-    const initialHeaders = within(table).getAllByRole('columnheader');
-    expect(initialHeaders).toHaveLength(19);
+    const expectDefaultColumns = () => {
+      const headers = within(table).getAllByRole('columnheader');
+      expect(headers).toHaveLength(21);
+      expect(within(table).getByRole('columnheader', { name: /^產婦生日/ })).toBeInTheDocument();
+      expect(within(table).getByRole('columnheader', { name: /^退款銀行帳號/ })).toBeInTheDocument();
+      return headers;
+    };
+    const initialHeaders = expectDefaultColumns();
     expect(initialHeaders[0]).toHaveClass('is-sticky-col');
     expect(initialHeaders[0].style.left).toBe('0px');
 
-    fireEvent.click(screen.getByRole('button', { name: /自訂顯示與凍結欄位 \(19\/19\)/ }));
+    fireEvent.click(screen.getByRole('button', { name: /自訂顯示與凍結欄位 \(21\/21\)/ }));
     const picker = screen.getByRole('dialog', { name: '自訂顯示與凍結欄位' });
 
     fireEvent.click(within(picker).getByRole('button', { name: '取消全選' }));
@@ -848,7 +861,7 @@ describe('ClientRosterPage', () => {
     expect(lockedOnlyHeaders[0]).toHaveTextContent(/^案件編號/);
 
     fireEvent.click(within(picker).getByRole('button', { name: '全選' }));
-    expect(within(table).getAllByRole('columnheader')).toHaveLength(19);
+    expectDefaultColumns();
 
     fireEvent.click(within(picker).getByRole('button', { name: '凍結客戶姓名' }));
     const frozenHeaders = within(table).getAllByRole('columnheader');
@@ -889,8 +902,7 @@ describe('ClientRosterPage', () => {
     expect(persisted.widths?.name).toBe(200);
 
     fireEvent.click(screen.getByRole('button', { name: '重設預設排版' }));
-    const resetHeaders = within(table).getAllByRole('columnheader');
-    expect(resetHeaders).toHaveLength(19);
+    const resetHeaders = expectDefaultColumns();
     expect(resetHeaders[0]).toHaveTextContent(/^案件編號/);
     expect(resetHeaders[0]).toHaveClass('is-sticky-col');
     expect(within(table).getByRole('columnheader', { name: /^服務天數/ })).toBeInTheDocument();

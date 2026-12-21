@@ -137,3 +137,40 @@ def test_driver_error_does_not_print_credentials(database_environment, monkeypat
 def test_restore_startup_blocked_is_always_false_for_single_run_restore(database_environment, tmp_path):
     assert nas.restore_startup_blocked("nas.test", 3307, "lu_test_nas", environment_file=tmp_path / ".env") is False
     assert readiness.check_database(dry_run=True)["status"] == "configured"
+
+
+def test_staff_application_intake_gate_blocks_missing_credential_without_leaking_secrets(
+    database_environment, monkeypatch, tmp_path, capsys,
+):
+    from api.dependencies import staff_applications as staff_app_deps
+
+    staff_app_deps._workflow.cache_clear()
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("ACCESS_CONTROL_PROFILE", "production")
+    monkeypatch.setenv("DB_HOST", "127.0.0.1")
+    monkeypatch.setenv("REGISTRATION_REDIS_HOST", "127.0.0.1")
+    monkeypatch.setenv("REGISTRATION_REDIS_PORT", "6380")
+    monkeypatch.delenv("REGISTRATION_USE_SHARED_REDIS_FOR_TEST", raising=False)
+    monkeypatch.delenv("REGISTRATION_REDIS_INTAKE_PASSWORD_FILE", raising=False)
+
+    with pytest.raises(readiness.RuntimeDatabaseBlocked, match="REGISTRATION_REDIS_INTAKE_PASSWORD_FILE"):
+        readiness.check_database(
+            dry_run=True, windows_production=True, check_staff_application_intake=True,
+        )
+
+    secret_value = "synthetic-intake-secret-never-log-me-12345"
+    secret_file = tmp_path / "reg-intake-redis-pass"
+    secret_file.write_text(secret_value, encoding="utf-8")
+    monkeypatch.setenv("REGISTRATION_REDIS_INTAKE_PASSWORD_FILE", str(secret_file))
+    staff_app_deps._workflow.cache_clear()
+    try:
+        monkeypatch.setattr(
+            "sys.argv",
+            ["check_runtime_database", "--dry-run", "--windows-production", "--check-staff-application-intake"],
+        )
+        assert readiness.main() == 0
+        output = capsys.readouterr().out
+        assert '"staff_application_intake": "configured"' in output
+        assert secret_value not in output
+    finally:
+        staff_app_deps._workflow.cache_clear()

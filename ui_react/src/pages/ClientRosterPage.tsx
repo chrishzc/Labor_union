@@ -299,8 +299,12 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
           : item.built_in_virtual_account ?? '—';
       }
       case 'name': return item.name ?? '—';
+      case 'birth_date': return item.birth_date ?? '—';
       case 'identity_status': return item.identity_status ?? '尚未登錄';
       case 'phone': return item.phone ?? '—';
+      case 'refund_account_no': return item.refund_account_no
+        ? (item.refund_bank_code ? `${item.refund_bank_code} / ${item.refund_account_no}` : item.refund_account_no)
+        : '—';
       case 'district': return item.district ?? '';
       case 'multi_birth_count': return item.multi_birth_count ?? '—';
       case 'service_days': return item.service_days ?? '—';

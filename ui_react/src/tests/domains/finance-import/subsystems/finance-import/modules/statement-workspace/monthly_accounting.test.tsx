@@ -46,8 +46,11 @@ describe('每月帳務',()=>{
     );
     expect(screen.getByLabelText('起始月份')).toHaveValue('2026-12');
     expect(screen.getByLabelText('結束月份')).toHaveValue('2026-12');
-    expect(within(screen.getByRole('group', { name: '快速區間' })).getAllByRole('button').map(button => button.textContent))
-      .toEqual(['本月', '上個月', '近三個月']);
+    expect(within(screen.getByRole('group', { name: '快速月份' })).getAllByRole('button').map(button => button.textContent))
+      .toEqual(['上個月', '本月 (12月)', '下個月 (1月)']);
+    expect(screen.getByRole('button', { name: /進階：多月區間/ })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByRole('button', { name: /進階：多月區間/ }));
+    expect(screen.getByLabelText('起始月份')).toBeVisible();
     expect(screen.getAllByRole('tab')).toHaveLength(2);
     expect(screen.queryByText('查未列入原因')).not.toBeInTheDocument();
     expect(screen.queryByText('永豐帳戶需準備')).not.toBeInTheDocument();
@@ -145,7 +148,7 @@ describe('每月帳務',()=>{
     render(<FinanceMonthlyAccounting initialRange={{start_month:'2026-09',end_month:'2026-10',category:'subsidy'}} onCase={vi.fn()} />);
     await screen.findByLabelText('收支總覽');
     fireEvent.change(screen.getByLabelText('起始月份'), { target:{ value:'2026-11' } });
-    fireEvent.click(screen.getByRole('button',{name:'查詢'}));
+    fireEvent.click(screen.getByRole('button',{name:'套用區間查詢'}));
     expect(screen.getByRole('alert')).toHaveTextContent('起始月份不可晚於');
     expect(screen.getByLabelText('收支總覽')).toBeVisible();
     expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
@@ -241,4 +244,59 @@ it('falls back to all payables when the selected month no longer has unassigned 
   fireEvent.click(screen.getByRole('button', { name: '2027-02' }));
   expect(screen.getByRole('button', { name: '全部（1）' })).toHaveAttribute('aria-pressed', 'true');
   expect(within(screen.getByRole('table', { name: '應付明細' })).getByRole('row', { name: /SYN-FEB/ })).toBeInTheDocument();
+});
+
+it('browses calendar years without loading and selects a month with the existing query and category', async () => {
+  render(<FinanceMonthlyAccounting initialRange={{ start_month: '2026-12', end_month: '2026-12', category: 'all' }} onCase={vi.fn()} />);
+  const grid = within(screen.getByRole('group', { name: '選擇月份' }));
+  expect(grid.getAllByRole('button')).toHaveLength(12);
+  expect(grid.getByRole('button', { name: /2026 年 12 月/ })).toHaveAttribute('aria-pressed', 'true');
+  await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole('button', { name: '下一年' }));
+  expect(grid.getByRole('button', { name: '2027 年 1 月，未查詢' })).toBeVisible();
+  expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
+  fireEvent.click(grid.getByRole('button', { name: '2027 年 1 月，未查詢' }));
+  await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+    { start_month: '2027-01', end_month: '2027-01', category: 'all' }, expect.any(AbortSignal)));
+  fireEvent.change(screen.getByLabelText('案件類別'), { target: { value: 'non_citizen' } });
+  await waitFor(() => expect(monthlyAccountingClient.query).toHaveBeenLastCalledWith(
+    { start_month: '2027-01', end_month: '2027-01', category: 'non_citizen' }, expect.any(AbortSignal)));
+});
+
+it('wires caregiver and case search to rows, bank amounts and grouped monthly totals without refetching', async () => {
+  const data = report();
+  const template = { ...data.rows[0].items[0], direction: 'payable' as const, due_date: '2026-09-20',
+    client_name: '合成客戶', actual_ntd: 0, noncash_ntd: 0 };
+  const a = { ...template, case_no: 'SYN-A01', identity: 'a1', staff_id: 27, staff_union_no: 'E027',
+    party: '林示範', expected_ntd: 2000, remaining_ntd: 2000, payout_account: 'sinopac' as const };
+  const b = { ...a, case_no: 'SYN-A02', identity: 'a2', expected_ntd: 3000, remaining_ntd: 3000, payout_account: 'taishin' as const };
+  const c = { ...a, case_no: 'SYN-B01', identity: 'b1', staff_id: 91, staff_union_no: 'E091',
+    party: '另一月嫂', expected_ntd: 6000, remaining_ntd: 6000 };
+  const refund = { ...template, case_no: 'SYN-C01', identity: 'c1', label: '客戶退款', party: '合成客戶',
+    expected_ntd: 4000, remaining_ntd: 4000, payout_account: null };
+  vi.mocked(monthlyAccountingClient.query).mockResolvedValue({ ...data, rows: [
+    { ...data.rows[0], items: [a, b, c, refund], expected_out_ntd: 15000, remaining_out_ntd: 15000 },
+  ] });
+  const onCase = vi.fn();
+  render(<FinanceMonthlyAccounting initialRange={{ start_month: '2026-09', end_month: '2026-09', category: 'all' }} onCase={onCase} />);
+  const table = within(await screen.findByRole('table', { name: '應付明細' }));
+  const search = screen.getByRole('searchbox', { name: '月嫂／案件快速搜尋' });
+  fireEvent.change(search, { target: { value: 'ｅ０２７' } });
+  expect(table.getByRole('row', { name: /SYN-A01/ })).toBeVisible();
+  expect(table.queryByRole('row', { name: /SYN-B01|SYN-C01/ })).not.toBeInTheDocument();
+  expect(screen.getByLabelText('依篩選的應付總覽')).toHaveTextContent('NT$ 5,000');
+  expect(within(screen.getByLabelText('依篩選的應付總覽')).getByText('永豐應付').parentElement).toHaveTextContent('NT$ 2,000');
+  fireEvent.click(screen.getByRole('button', { name: '依月嫂彙總' }));
+  const groups = within(screen.getByLabelText('依月嫂彙總'));
+  expect(groups.getByText('2 案／2 筆')).toBeInTheDocument();
+  expect(groups.getByText('應付 NT$ 5,000')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '逐筆明細' }));
+  fireEvent.change(search, { target: { value: 'SYN-A02' } });
+  expect(within(screen.getByRole('table', { name: '應付明細' })).queryByRole('row', { name: /SYN-A01/ })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '查看案件' }));
+  expect(onCase).toHaveBeenCalledWith('SYN-A02');
+  fireEvent.click(screen.getByRole('button', { name: '清除搜尋' }));
+  fireEvent.click(screen.getByRole('button', { name: '客戶退款／補助退還（1）' }));
+  expect(within(screen.getByRole('table', { name: '應付明細' })).getByRole('row', { name: /SYN-C01/ })).toBeVisible();
+  expect(monthlyAccountingClient.query).toHaveBeenCalledTimes(1);
 });

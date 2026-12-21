@@ -95,9 +95,12 @@ describe('FinancePage query and guarded import presentation', () => {
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     window.history.replaceState(null, '', '#finance?tab=monthly');
     render(<FinancePage />);
+    if (screen.getByRole('button', { name: /進階：多月區間/ }).getAttribute('aria-expanded') === 'false') {
+      fireEvent.click(screen.getByRole('button', { name: /進階：多月區間/ }));
+    }
     fireEvent.change(screen.getByLabelText('起始月份'), { target: { value: '2026-09' } });
     fireEvent.change(screen.getByLabelText('結束月份'), { target: { value: '2026-09' } });
-    fireEvent.click(screen.getByRole('button', { name: '查詢' }));
+    fireEvent.click(screen.getByRole('button', { name: '套用區間查詢' }));
     fireEvent.click(await screen.findByRole('tab', { name: '應付明細（出）' }));
     const payables = screen.getByRole('tabpanel', { name: '應付明細（出）' });
     expect(await within(payables).findByText('去敏人員')).toBeVisible();

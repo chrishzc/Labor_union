@@ -1,5 +1,6 @@
 """Read the selected month's repair and scheme candidates in the export snapshot."""
 
+from calendar import monthrange
 import logging
 from datetime import date
 from typing import Any
@@ -185,6 +186,32 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
             elif missing_split:
                 refresh_by_case.setdefault(case_no, []).append("scheme")
 
+        month_end = target.replace(day=monthrange(target.year, target.month)[1])
+        cursor.execute(
+            f"""
+            SELECT c.case_no,c.obligation_identity,c.amount_due_ntd,e.after_amount_ntd AS nominal_ntd,
+                   (SELECT COUNT(*) FROM client_obligations all_sr
+                    WHERE all_sr.case_no=c.case_no AND all_sr.obligation_type='subsidy_return') AS lineage_count
+            FROM client_obligations c
+            JOIN orders o ON o.case_no=c.case_no
+            JOIN client_obligation_events e ON e.id=c.current_event_id
+            WHERE c.obligation_type='subsidy_return' AND c.direction='payable_to_client'
+              AND c.status='open' AND c.due_date BETWEEN %s AND %s
+              AND o.status<>'訂單取消'
+              AND NOT {root_accounting_marker_exists_sql('o')}
+            ORDER BY c.case_no,c.obligation_identity
+            """,
+            (started, month_end),
+        )
+        subsidy_return_rows = tuple(cursor.fetchall())
+        subsidy_return_settlements: dict[str, dict[str, int | str | None]] = {}
+        if subsidy_return_rows:
+            from infrastructure.mysql.client_difference_repository import query_subsidy_return_settlement_state
+
+            for row in subsidy_return_rows:
+                identity = str(row["obligation_identity"])
+                subsidy_return_settlements[identity] = query_subsidy_return_settlement_state(cursor, identity)
+
         names: dict[str, list[str]] = {}
         cash = load_full_subsidy_client_cash(cursor, tuple(unselected))
         if unselected:
@@ -221,6 +248,56 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
             except (ValueError, LookupError) as error:
                 _logger.warning("Accounts payable preflight case unavailable: case_no=%s reason=%s", case_no, error)
                 blocked.setdefault(case_no, "正式計價或收款資料不完整，請先核對案件帳務。")
+    if subsidy_return_rows:
+        from subsystems.staff_payables.accounts_payable_export import subsidy_return_preflight_blocker
+
+        workspace = build_accounting_workspace(connection, include_staff_availability=False)
+        case_cache: dict[str, Any] = {}
+        for row in subsidy_return_rows:
+            case_no = str(row["case_no"])
+            identity = str(row["obligation_identity"])
+            lineage_count = int(row["lineage_count"])
+            settlement = subsidy_return_settlements[identity]
+            if lineage_count > 1:
+                reason, _ = subsidy_return_preflight_blocker(
+                    scheme=None, scheme_conflict=False, full_subsidy=False, subsidy_ntd=None,
+                    obligation_amount_ntd=int(row["amount_due_ntd"]), nominal_amount_ntd=int(row["nominal_ntd"]),
+                    paid_ntd=int(settlement["paid"]), recovered_ntd=int(settlement["recovered"]),
+                    noncash_ntd=int(settlement["noncash"]), amount_mode=settlement["amount_mode"],
+                    lineage_count=lineage_count,
+                )
+                if reason is not None:
+                    blocked.setdefault(case_no, reason)
+                continue
+            if settlement["amount_mode"] == "manual":
+                continue
+            if case_no not in case_cache:
+                try:
+                    case_cache[case_no] = workspace.query(case_no)
+                except (ValueError, LookupError) as error:
+                    _logger.warning("Accounts payable subsidy_return preflight unavailable: case_no=%s reason=%s", case_no, error)
+                    case_cache[case_no] = None
+            case = case_cache[case_no]
+            if case is None:
+                blocked.setdefault(case_no, "補助退款的案件帳務資料不完整，請先核對案件帳務。")
+                continue
+            reason, needs_refresh = subsidy_return_preflight_blocker(
+                scheme=case.scheme,
+                scheme_conflict=bool(case.scheme_conflict),
+                full_subsidy=bool(case.full_subsidy),
+                subsidy_ntd=case.subsidy_ntd,
+                obligation_amount_ntd=int(row["amount_due_ntd"]),
+                nominal_amount_ntd=int(row["nominal_ntd"]),
+                paid_ntd=int(settlement["paid"]),
+                recovered_ntd=int(settlement["recovered"]),
+                noncash_ntd=int(settlement["noncash"]),
+                amount_mode=settlement["amount_mode"],
+                lineage_count=lineage_count,
+            )
+            if reason is not None:
+                blocked.setdefault(case_no, reason)
+            elif needs_refresh:
+                refresh_by_case.setdefault(case_no, []).append("amount")
     categories = [kind for case_no, kinds in refresh_by_case.items() if case_no not in blocked for kind in kinds]
     refresh = {kind: categories.count(kind) for kind in ("date", "amount", "scheme")}
     return AccountsPayablePreflight(

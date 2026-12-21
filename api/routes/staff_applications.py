@@ -105,8 +105,8 @@ _MESSAGES = {
     "staff_application_not_found": "找不到這筆月嫂申請。",
     "staff_application_expired": "這筆申請已到期，請重新提出申請。",
     "staff_application_stale": "申請狀態已更新，請重新讀取後確認。",
-    "staff_application_union_no_invalid": "請輸入有效的公會編號。",
-    "staff_application_union_no_conflict": "已有月嫂使用這個公會編號，包含已退役名冊。",
+    "staff_application_union_no_invalid": "請輸入有效的工會編號。",
+    "staff_application_union_no_conflict": "已有月嫂使用這個工會編號，包含已退役名冊。",
     "staff_application_line_role_conflict": "這個 LINE 已有其他身分類型綁定，請先由工會核對。",
     "staff_application_identity_conflict": "這個身分證／居留證字號已登錄，請先核對月嫂名冊。",
     "staff_application_account_conflict": "這個收款帳號已登錄，請先核對月嫂名冊。",
@@ -238,7 +238,7 @@ def approve(
     except Exception as exc:
         raise internal_query_error(
             "staff_application_approval_unconfirmed",
-            "目前無法確認核准結果。請使用原公會編號再次核對，不要重複建立月嫂資料。",
+            "目前無法確認核准結果。請使用原工會編號再次核對，不要重複建立月嫂資料。",
             _correlation(request),
         ) from exc
     publish_line_wakeup_best_effort()

@@ -133,7 +133,6 @@ async function openGovernment() {
 
 function changeCategory(category: AccountingRange['category']) {
   fireEvent.change(screen.getByLabelText('案件類別'), { target: { value: category } });
-  fireEvent.click(screen.getByRole('button', { name: '查詢' }));
 }
 
 function caseListFixture() {
@@ -320,7 +319,7 @@ describe('current finance workspaces', () => {
     }
 
     paid = 0;
-    fireEvent.click(screen.getByRole('button', { name: '查詢' }));
+    fireEvent.click(screen.getByRole('button', { name: '重新整理' }));
     await expectMonthlyAmount('待付餘額（未核銷）', 'NT$ 29,000');
     const reopenedCells = within((await monthDetails()).getByRole('row', { name: /HISTORICAL/ })).getAllByRole('cell');
     expect(reopenedCells[5]).toHaveTextContent('NT$ 0');

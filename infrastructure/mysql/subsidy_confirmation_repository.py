@@ -882,7 +882,10 @@ def preview_manual_subsidy_plan(
             if subsidy_ntd is None:
                 blocker = blocker or '案件總額或正式補助金額來源待確認。'
             elif not blocker and completed_on is not None and scheme == 'advance':
-                from infrastructure.mysql.client_difference_repository import query_subsidy_return_obligations
+                from infrastructure.mysql.client_difference_repository import (
+                    query_subsidy_return_obligations,
+                    query_subsidy_return_settlement_state,
+                )
 
                 refunds = query_subsidy_return_obligations(cursor, case_no, include_cancelled=True, lock=for_update)
                 if len(refunds) > 1:
@@ -899,6 +902,32 @@ def preview_manual_subsidy_plan(
                         payables = (SubsidyPlanPayable(
                             refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat(),
                         ),)
+                elif (
+                    refunds[0]['status'] == 'open'
+                    and int(refunds[0]['amount_due_ntd']) != int(subsidy_ntd)
+                    and not case.scheme_conflict
+                    and not full_subsidy
+                    and not case.full_subsidy
+                    and int(subsidy_ntd) > 0
+                ):
+                    cursor.execute("SELECT status FROM orders WHERE case_no=%s", (case_no,))
+                    order_row = cursor.fetchone()
+                    if order_row and order_row['status'] != '訂單取消':
+                        identity = refunds[0]['obligation_identity']
+                        settlement = query_subsidy_return_settlement_state(cursor, identity)
+                        if (
+                            settlement['paid'] == 0
+                            and settlement['recovered'] == 0
+                            and settlement['noncash'] == 0
+                            and settlement['amount_mode'] != 'manual'
+                        ):
+                            refund = replace(
+                                confirmed_subsidy_return_plan(case_no, MoneyNTD(subsidy_ntd), completed_on),
+                                obligation_identity=identity,
+                            )
+                            payables = (SubsidyPlanPayable(
+                                refund.obligation_identity, 'client', refund.amount.amount, refund.due_date.isoformat(),
+                            ),)
             elif not blocker and scheme == 'split' and staff_total_ntd is None:
                 blocker = 'staff_subsidy_split_selection_invalid'
             elif not blocker and completed_on is not None and scheme == 'split' and staff_total_ntd is not None:

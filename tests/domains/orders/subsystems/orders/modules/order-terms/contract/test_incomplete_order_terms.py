@@ -89,8 +89,13 @@ def registry_client(order_row):
     app = FastAPI()
     app.include_router(client_registry.router)
     app.dependency_overrides[client_registry.require_registry_reader] = lambda: None
+    def query_registry_detail(requested_case_no, *, include_refund_account):
+        assert requested_case_no == case_no
+        assert isinstance(include_refund_account, bool)
+        return detail
+
     app.dependency_overrides[client_registry.get_client_registry_query_application] = (
-        lambda: SimpleNamespace(query=lambda _: detail)
+        lambda: SimpleNamespace(query=query_registry_detail)
     )
     app.dependency_overrides[client_registry.get_order_terms_application] = lambda: terms
     with TestClient(app) as client:

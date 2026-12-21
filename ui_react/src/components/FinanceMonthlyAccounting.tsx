@@ -4,6 +4,7 @@ import { useAdminOperationsViews, useOperationsQuery } from '../pages/admin_oper
 import { monthlyAccountingClient, type AccountingRange, type MonthlyAccountingReport } from '../api/finance_import/monthly_accounting_client';
 import { accountsPayableExportClient } from '../api/accounts_payable/accounts_payable_export_client';
 import { AccountsPayableExportPreflight } from './AccountsPayableExportPreflight';
+import { FinanceAccountingMonthPicker } from './FinanceAccountingMonthPicker';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 import './FinanceMonthlyAccounting.css';
@@ -12,6 +13,8 @@ type MonthRow = MonthlyAccountingReport['rows'][number];
 type MonthlyItem = MonthRow['items'][number];
 type Direction = 'payable' | 'receivable';
 type ReceiptFilter = 'all' | 'overdue' | 'not-overdue';
+type PayableRole = 'all' | 'staff' | 'client';
+type PayableSort = 'staff' | 'due' | 'amount' | 'case';
 type MonthlyCache = ReturnType<typeof useAdminOperationsViews>['finance']['monthly'];
 type MonthlyProps = {
   onCase: (caseNo: string) => void;
@@ -22,15 +25,12 @@ type MonthlyProps = {
 
 const categories = { all: '全部案件', subsidy: '僅市民補助案', non_citizen: '僅非市民自費案' };
 const payoutName = { sinopac: '永豐', taishin: '台新' };
+const payableRoles = { all: '全部對象', staff: '月嫂薪資', client: '客戶退款／補助退還' };
+const monthlySorts = { staff: '月嫂編號（小到大）', due: '預計撥款日', amount: '應付金額（大到小）', case: '案件編號' };
 const flowTabs = [
   { value: 'payable', label: '應付明細（出）' },
   { value: 'receivable', label: '未核銷收款（進）' },
 ] as const;
-
-function offsetMonth(month: string, offset: number): string {
-  const [year, number] = month.split('-').map(Number);
-  return new Date(Date.UTC(year, number - 1 + offset, 1)).toISOString().slice(0, 7);
-}
 
 function defaultRange(): AccountingRange {
   const start_month = taipeiDate().slice(0, 7);
@@ -63,6 +63,96 @@ function totalRemaining(items: readonly MonthlyItem[]) {
 
 function totalExpected(items: readonly MonthlyItem[]) {
   return items.reduce((sum, item) => sum + BigInt(item.expected_ntd), 0n);
+}
+
+function isStaffPayment(item: MonthlyItem) {
+  return item.staff_id != null || Boolean(item.staff_union_no?.trim());
+}
+
+function normalizeSearch(value: string) {
+  return value.normalize('NFKC').trim().toLowerCase();
+}
+
+function compareMonthlyText(a: string, b: string) {
+  return a.localeCompare(b, 'zh-Hant', { numeric: true });
+}
+
+function compareMonthlyItems(sort: PayableSort, a: MonthlyItem, b: MonthlyItem) {
+  const caseOrder = compareMonthlyText(a.case_no, b.case_no);
+  if (sort === 'amount') {
+    const left = BigInt(a.expected_ntd), right = BigInt(b.expected_ntd);
+    return left === right ? caseOrder : left > right ? -1 : 1;
+  }
+  if (sort === 'due') return (a.due_date ?? '9999').localeCompare(b.due_date ?? '9999') || caseOrder;
+  if (sort === 'staff') {
+    const left = a.staff_union_no?.trim() ?? '';
+    const right = b.staff_union_no?.trim() ?? '';
+    if (!left && !right) return caseOrder;
+    if (!left) return 1;
+    if (!right) return -1;
+    return compareMonthlyText(left, right) || caseOrder;
+  }
+  return caseOrder;
+}
+
+function PayableSelectionSummary({ items, search, rangeLabel }: {
+  items: readonly MonthlyItem[]; search: string; rangeLabel: string;
+}) {
+  const sinopac = items.filter(item => item.payout_account === 'sinopac');
+  const taishin = items.filter(item => item.payout_account === 'taishin');
+  const settled = items.reduce((sum, item) => sum + BigInt(item.actual_ntd) + BigInt(item.noncash_ntd), 0n);
+  const tiles = [
+    { title: search ? `篩選「${search}」應付合計` : '應付總額', value: totalExpected(items), note: `${items.length} 筆`, className: 'total' },
+    { title: '永豐應付', value: totalExpected(sinopac), note: `${sinopac.length} 筆`, className: 'sinopac' },
+    { title: '台新應付', value: totalExpected(taishin), note: `${taishin.length} 筆`, className: 'taishin' },
+    { title: '待付餘額', value: totalRemaining(items), note: `已付／非現金：${financeMoney(settled)}`, className: 'remaining' },
+  ];
+  return <section className="monthly-payable-kpis" aria-label="依篩選的應付總覽">
+    {tiles.map(tile => <article className={`monthly-payable-kpi monthly-payable-kpi-${tile.className}`} key={tile.className}>
+      <small>{tile.title}</small><strong>{financeMoney(tile.value)}</strong><small>{tile.note}</small>
+      {tile.className === 'total' && <small>{rangeLabel}</small>}
+    </article>)}
+  </section>;
+}
+
+function PayableGroups({ items, onSearch, onCase, asOf }: {
+  items: readonly MonthlyItem[]; onSearch: (value: string) => void;
+  onCase: MonthlyProps['onCase']; asOf: string;
+}) {
+  const staffIdentity = useStaffIdentityLabels();
+  const groups = new Map<string, MonthlyItem[]>();
+  for (const item of items) {
+    const key = item.staff_id != null ? `staff:${item.staff_id}` : item.staff_union_no
+      ? `member:${normalizeSearch(item.staff_union_no)}` : `case:${item.case_no}`;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  if (!items.length) return <p className="finance-state">目前條件下沒有應付項目。</p>;
+  const sorted = [...groups.values()].sort((a, b) => {
+    const left = totalExpected(a), right = totalExpected(b);
+    return left === right ? compareMonthlyText(a[0].case_no, b[0].case_no) : left > right ? -1 : 1;
+  });
+  return <div className="monthly-payable-groups" aria-label="依月嫂彙總">
+    {sorted.map(group => {
+      const first = group[0];
+      const isStaff = isStaffPayment(first);
+      const memberNo = group.find(item => item.staff_union_no)?.staff_union_no;
+      const label = isStaff ? staffIdentity.label(first.staff_id, first.party, memberNo) : first.party;
+      const cases = new Set(group.map(item => item.case_no)).size;
+      const sinopac = group.filter(item => item.payout_account === 'sinopac');
+      const taishin = group.filter(item => item.payout_account === 'taishin');
+      return <details key={first.staff_id != null ? `staff:${first.staff_id}` : memberNo ? `member:${memberNo}` : `case:${first.case_no}`}>
+        <summary><strong>{label}</strong><small>{!isStaff && `${first.case_no} · `}{cases} 案／{group.length} 筆</small>
+          <span>應付 {financeMoney(totalExpected(group))}</span><span>待付 {financeMoney(totalRemaining(group))}</span></summary>
+        <div className="monthly-group-tools"><small>永豐 {financeMoney(totalExpected(sinopac))} · 台新 {financeMoney(totalExpected(taishin))}</small>
+          {(memberNo || !isStaff) && <button type="button" className="finance-btn-link"
+            onClick={() => onSearch(memberNo || first.case_no)}>篩選{isStaff ? '這位月嫂' : '此案件'}</button>}
+        </div>
+        <OpenFlowTable items={group} direction="payable" asOf={asOf} onCase={onCase} />
+      </details>;
+    })}
+  </div>;
 }
 
 function FlowSummary({ direction, label, expected, remaining, count, overdue, onSelect }: {
@@ -125,6 +215,12 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const [tab, setTab] = useState<Direction>('payable');
   const [account, setAccount] = useState<'all' | keyof typeof payoutName | 'unassigned'>('all');
   const [receiptFilter, setReceiptFilter] = useState<ReceiptFilter>('all');
+  const [rangePanelOpen, setRangePanelOpen] = useState(range.start_month !== range.end_month);
+  const [payableRole, setPayableRole] = useState<PayableRole>('all');
+  const [payableSort, setPayableSort] = useState<PayableSort>('staff');
+  const [payableView, setPayableView] = useState<'detail' | 'grouped'>('detail');
+  const [search, setSearch] = useState('');
+  const staffIdentity = useStaffIdentityLabels();
   const [invalid, setInvalid] = useState('');
   const [manualRefresh, setManualRefresh] = useState(0);
   const prevRevision = useRef(revision);
@@ -139,6 +235,13 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const rows = data?.rows.filter(row => !selectedMonth || row.month === selectedMonth) ?? [];
   const asOf = data?.as_of ?? taipeiDate();
   const allItems = rows.flatMap(row => row.items);
+  const normalizedSearch = normalizeSearch(search);
+  function matchesSearch(item: MonthlyItem) {
+    if (!normalizedSearch) return true;
+    const fields = [item.case_no, item.party, item.staff_union_no, isStaffPayment(item)
+      ? staffIdentity.label(item.staff_id, item.party, item.staff_union_no) : ''];
+    return fields.some(value => value != null && normalizeSearch(value).includes(normalizedSearch));
+  }
   const incoming = allItems
     .filter(item => item.direction === 'receivable' && BigInt(item.remaining_ntd) > 0n)
     .sort((a, b) => Number(isOverdue(b, asOf)) - Number(isOverdue(a, asOf)) || (a.due_date ?? '').localeCompare(b.due_date ?? ''));
@@ -153,27 +256,22 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
   const undatedItems = data?.undated_items ?? [];
   const total = (key: 'expected_in_ntd' | 'expected_out_ntd' | 'remaining_in_ntd' | 'remaining_out_ntd') =>
     rows.reduce((sum, row) => sum + BigInt(row[key]), 0n);
-  const forecasts = rows.flatMap(row => row.forecast_items ?? []);
+  const forecasts = rows.flatMap(row => row.forecast_items ?? []).filter(matchesSearch);
+  const payableByRole = outgoing.filter(item => payableRole === 'all' || isStaffPayment(item) === (payableRole === 'staff'));
+  const payableSearchResults = payableByRole.filter(matchesSearch);
   const hasUnassigned = outgoing.some(item => item.payout_account == null);
   const accountOptions = hasUnassigned
     ? (['all', 'sinopac', 'taishin', 'unassigned'] as const)
     : (['all', 'sinopac', 'taishin'] as const);
   const effectiveAccount = account === 'unassigned' && !hasUnassigned ? 'all' : account;
-  const visibleItems = tab === 'payable'
-    ? outgoing.filter(item =>
-        effectiveAccount === 'all'
-          ? true
-          : effectiveAccount === 'unassigned'
-            ? item.payout_account == null
-            : item.payout_account === effectiveAccount)
-    : incoming.filter(item => receiptFilter === 'all' || isOverdue(item, asOf) === (receiptFilter === 'overdue'));
+  const matchesAccount = (item: MonthlyItem, value: typeof effectiveAccount) => value === 'all' || (
+    value === 'unassigned' ? item.payout_account == null : item.payout_account === value);
+  const visiblePayables = payableSearchResults.filter(item => matchesAccount(item, effectiveAccount))
+    .sort((a, b) => compareMonthlyItems(payableSort, a, b));
+  const visibleItems = tab === 'payable' ? visiblePayables : incoming.filter(item => matchesSearch(item)
+    && (receiptFilter === 'all' || isOverdue(item, asOf) === (receiptFilter === 'overdue')));
   const month = taipeiDate().slice(0, 7);
-  const previousMonth = offsetMonth(month, -1);
-  const presets = [
-    { label: '本月', start_month: month, end_month: month },
-    { label: '上個月', start_month: previousMonth, end_month: previousMonth },
-    { label: '近三個月', start_month: offsetMonth(month, -2), end_month: month },
-  ];
+  const monthCounts = Object.fromEntries((data?.rows ?? []).map(row => [row.month, row.items.length]));
   const summaryDownload = useRef<AbortController | null>(null);
   const payablesDownloadRequest = useRef<AbortController | null>(null);
   const [summaryDownloading, setSummaryDownloading] = useState(false);
@@ -280,26 +378,41 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
           disabled={payablesDownloading} onClick={() => { setPayablesTargetMonth(selectedMonth ?? range.start_month); setShowPayablesModal(true); }}>匯出應付帳款 Excel（會計十欄版）</button>
       </div>
     </div>
-    <section className="case-accounting-card finance-month-controls" aria-label="查詢每月帳務">
-      <form className="finance-month-filter" onSubmit={event => { event.preventDefault(); query(draft); }}>
-        <label>起始月份<input type="month" required value={draft.start_month} onChange={event => setDraft({ ...draft, start_month: event.target.value })} /></label>
-        <label>結束月份<input type="month" required value={draft.end_month} onChange={event => setDraft({ ...draft, end_month: event.target.value })} /></label>
-        <label>案件類別<select value={draft.category} onChange={event => {
+    <FinanceAccountingMonthPicker
+      range={range}
+      todayMonth={month}
+      monthCounts={monthCounts}
+      rangePanelOpen={rangePanelOpen}
+      onToggleRangePanel={() => setRangePanelOpen(open => !open)}
+      onSelectMonth={value => {
+        setRangePanelOpen(false);
+        query({ ...range, start_month: value, end_month: value });
+      }}
+      categoryControl={<label className="monthly-case-category">案件類別<select value={range.category}
+        onChange={event => {
           const category = event.target.value;
-          if (category === 'all' || category === 'subsidy' || category === 'non_citizen') setDraft({ ...draft, category });
-        }}>{Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-        <button type="submit" className="finance-btn-primary">查詢</button>
-      </form>
-      <div className="finance-month-controls-footer">
-        <div className="finance-forecast-months" role="group" aria-label="快速區間">
-          {presets.map(({ label, start_month, end_month }) => <button type="button" key={label}
-            className="finance-btn-secondary" aria-pressed={range.start_month === start_month && range.end_month === end_month}
-            onClick={() => query({ start_month, end_month, category: draft.category })}>{label}</button>)}
-        </div>
-        <small>{rangeLabel} · {categories[range.category]}{data && ` · 資料截至 ${data.as_of}`}</small>
-      </div>
-      {invalid && <p role="alert">{invalid}</p>}
-    </section>
+          if (category === 'all' || category === 'subsidy' || category === 'non_citizen') query({ ...range, category });
+        }}>{Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>}
+      rangePanel={
+        <form className="finance-month-filter" onSubmit={event => { event.preventDefault(); query(draft); }}>
+          <label>起始月份<input type="month" required value={draft.start_month} onChange={event => setDraft({ ...draft, start_month: event.target.value })} /></label>
+          <label>結束月份<input type="month" required value={draft.end_month} onChange={event => setDraft({ ...draft, end_month: event.target.value })} /></label>
+          <button type="submit" className="finance-btn-primary">套用區間查詢</button>
+          <button type="button" className="finance-btn-secondary" onClick={() => {
+            const value = selectedMonth ?? range.start_month;
+            setRangePanelOpen(false);
+            if (!singleMonth) query({ ...range, start_month: value, end_month: value });
+            else { setDraft(range); setInvalid(''); }
+          }}>切回單月點選</button>
+        </form>
+      }
+    />
+    <div className="finance-month-controls-footer monthly-period-caption">
+      <small>目前檢視：{selectedMonth ?? rangeLabel} · {categories[range.category]}</small>
+      {data && <small>資料截至 {data.as_of} · 點擊月份即時切換</small>}
+      <button type="button" className="finance-btn-secondary" onClick={reload} disabled={refreshing}>重新整理</button>
+    </div>
+    {invalid && <p role="alert">{invalid}</p>}
     {!singleMonth && data && <div className="finance-forecast-months monthly-period-pills" role="group" aria-label="月份">
       <button type="button" className="finance-btn-secondary" aria-pressed={!selectedMonth} onClick={() => setSelectedMonth(undefined)}>全部月份（區間合計）</button>
       {months.map(value => <button type="button" className="finance-btn-secondary" key={value}
@@ -321,6 +434,7 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
       {undatedItems.length > 0 && <p className="subsidy-refund-note">
         另有 {undatedItems.length} 筆（{financeMoney(data.undated_payable_ntd ?? 0)}）尚未確定撥款日的待付項目，未計入月份。
       </p>}
+      {tab === 'payable' && <PayableSelectionSummary items={visiblePayables} search={search.trim()} rangeLabel={selectedMonth ?? rangeLabel} />}
       <section className="case-accounting-card monthly-open-details" aria-label="未核銷帳務明細">
         <div className="finance-tab-bar" role="tablist" aria-label="未核銷收付款">
           {flowTabs.map(({ value, label }, index) => <button type="button" key={value} role="tab" id={`monthly-tab-${value}`}
@@ -336,13 +450,34 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
             }}>{label}</button>)}
         </div>
         <div id="monthly-open-panel" role="tabpanel" aria-labelledby={`monthly-tab-${tab}`}>
+          <div className="monthly-quick-filters">
+            {tab === 'payable' && <div className="monthly-quick-filter-row">
+              <div role="group" aria-label="應付對象" className="finance-forecast-months">
+                {(Object.entries(payableRoles) as [PayableRole, string][]).map(([role, label]) =>
+                  <button type="button" key={role} className="finance-btn-secondary" aria-pressed={payableRole === role}
+                    onClick={() => setPayableRole(role)}>{label}（{outgoing.filter(item => matchesSearch(item)
+                      && (role === 'all' || isStaffPayment(item) === (role === 'staff'))).length}）</button>)}
+              </div>
+              <div role="group" aria-label="應付明細顯示方式" className="finance-forecast-months">
+                <button type="button" className="finance-btn-secondary" aria-pressed={payableView === 'detail'} onClick={() => setPayableView('detail')}>逐筆明細</button>
+                <button type="button" className="finance-btn-secondary" aria-pressed={payableView === 'grouped'} onClick={() => setPayableView('grouped')}>依月嫂彙總</button>
+              </div>
+            </div>}
+            <div className="monthly-quick-filter-row">
+              <label className="monthly-quick-search">月嫂／案件快速搜尋<input type="search" value={search} onChange={event => setSearch(event.target.value)}
+                placeholder="搜尋月嫂編號、姓名或案件編號" /></label>
+              {search && <button type="button" className="finance-btn-secondary" onClick={() => setSearch('')}>清除搜尋</button>}
+              {tab === 'payable' && <label className="monthly-sort">排序<select value={payableSort}
+                onChange={event => setPayableSort(event.target.value as PayableSort)}>
+                {Object.entries(monthlySorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select></label>}
+            </div>
+          </div>
           <div className="finance-month-controls-footer">
             {tab === 'payable' ? <div className="finance-forecast-months" role="group" aria-label="撥款帳戶">
               {accountOptions.map(value => <button type="button" className="finance-btn-secondary"
                 key={value} aria-pressed={effectiveAccount === value} onClick={() => setAccount(value)}>
-                {value === 'all' ? '全部' : value === 'unassigned' ? '未分配' : payoutName[value]}（{outgoing.filter(item =>
-                  value === 'all' ? true : value === 'unassigned' ? item.payout_account == null : item.payout_account === value
-                ).length}）
+                {value === 'all' ? '全部' : value === 'unassigned' ? '未分配' : payoutName[value]}（{payableSearchResults.filter(item => matchesAccount(item, value)).length}）
               </button>)}
             </div> : <div className="finance-forecast-months" role="group" aria-label="收款狀態">
               {([['all', '全部未收'], ['overdue', '已逾期'], ['not-overdue', '未到期／今日']] as const).map(([value, label]) =>
@@ -353,7 +488,9 @@ export function FinanceMonthlyAccounting({ onCase, initialRange, onRangeChange, 
               ? <small>顯示 {visibleItems.length} 筆・應付合計 {financeMoney(totalExpected(visibleItems))}・待付餘額 {financeMoney(totalRemaining(visibleItems))}</small>
               : <small>顯示 {visibleItems.length} 筆・待收合計 {financeMoney(totalRemaining(visibleItems))}</small>}
           </div>
-          <OpenFlowTable items={visibleItems} direction={tab} asOf={asOf} onCase={onCase} />
+          {tab === 'payable' && payableView === 'grouped'
+            ? <PayableGroups items={visibleItems} asOf={asOf} onSearch={setSearch} onCase={onCase} />
+            : <OpenFlowTable items={visibleItems} direction={tab} asOf={asOf} onCase={onCase} />}
           {tab === 'payable' && forecasts.length > 0 && <section aria-label="預估付款">
             <h3>月嫂付款預估（不計入正式應付）</h3>
             <small>預估合計 {financeMoney(totalExpected(forecasts))}</small>

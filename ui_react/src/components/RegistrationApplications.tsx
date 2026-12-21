@@ -79,8 +79,8 @@ function formFromSource(detail: ClientRegistryDetail): ManualCaseForm {
     endTime: terms?.service_time.end_time?.slice(0, 5) ?? '',
     requires_cooking: terms?.requires_cooking ?? false,
     baby_info: birthCount === '雙胞胎' ? '雙胞胎' : '單胞胎',
-    refund_bank_code: detail.beclass.full_refund_account_visible ? survey?.refund_bank_code ?? '' : '',
-    refund_account_no: detail.beclass.full_refund_account_visible ? survey?.refund_account_no ?? '' : '',
+    refund_bank_code: detail.beclass.full_refund_account_visible !== false ? survey?.refund_bank_code ?? '' : '',
+    refund_account_no: detail.beclass.full_refund_account_visible !== false ? survey?.refund_account_no ?? '' : '',
   };
 }
 

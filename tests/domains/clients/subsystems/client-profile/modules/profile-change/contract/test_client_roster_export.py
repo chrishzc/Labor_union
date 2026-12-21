@@ -302,7 +302,7 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
             101,
             json.dumps(
                 {
-                    "birth_date": "1980-01-01",  # birth_date must still come from beclass_records.birth_date
+                    "birth_date": "1980-01-01",  # corrected birth_date overrides beclass_records.birth_date
                     "tel": "035559999",
                     "refund_account_no": "000111222333",
                     "multi_birth_count": "雙胞胎",
@@ -332,7 +332,7 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
     c1, c2, c3, c4 = data.personal_rows
     assert c1.assigned_staff_names == ("月嫂甲", "月嫂乙")
     assert c4.assigned_staff_names == ("歷史月嫂",)
-    assert c1.birth_date == "1992-03-10"
+    assert c1.birth_date == "1980-01-01"
     assert c1.tel == "035559999"
     assert c1.ext == "88"
     assert c1.zip_code == "300"
@@ -361,7 +361,7 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
     wb = load_workbook(BytesIO(content))
     assert wb["個人資料"].max_row == 5
     assert wb["訂單資訊"].max_row == 5
-    assert wb["個人資料"]["G2"].value == 34
+    assert wb["個人資料"]["G2"].value == 46
     assert wb["個人資料"]["G4"].value is None
     assert wb["個人資料"]["AB2"].value == "000111222333"
     assert wb["個人資料"]["D5"].value == "歷史月嫂"

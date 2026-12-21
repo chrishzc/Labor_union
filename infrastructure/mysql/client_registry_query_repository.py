@@ -135,12 +135,16 @@ class MySqlClientRegistryQueryRepository:
             obligation_dates = _load_obligation_dates(
                 cursor, visible_case_nos
             )
+            beclass_summary = _load_list_beclass_summary(
+                cursor, visible_case_nos
+            )
         visible = tuple({
             **row,
             "imported_virtual_accounts": imported_virtual_accounts[str(row["case_no"])],
             "built_in_virtual_account": formula_accounts[str(row["case_no"])],
             "effective_virtual_account": effective_accounts.get(str(row["case_no"])),
             "district": str(row.get("district") or "").strip() or None,
+            **beclass_summary[str(row["case_no"])],
             **obligation_dates[str(row["case_no"])],
             **_claim_application_month(row),
             **_registry_payment_estimates(row),
@@ -485,7 +489,7 @@ class MySqlClientRegistryQueryRepository:
                 beclass_values.update({
                     field: effective_values[field]
                     for field in _BECLASS_FIELDS
-                    if field in effective_values and field != "birth_date"
+                    if field in effective_values
                 })
                 projected = project_order_information(
                     beclass_record.get("survey_details"),
@@ -536,7 +540,7 @@ class MySqlClientRegistryQueryRepository:
             order_accounting_rows=order_rows,
         )
 
-    def load_detail(self, case_no: str, *, include_refund_account: bool = False) -> Mapping[str, Any] | None:
+    def load_detail(self, case_no: str, *, include_refund_account: bool = True) -> Mapping[str, Any] | None:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT c.id AS client_id,o.case_no,o.status AS order_status,c.client_profile_version,"
@@ -590,7 +594,7 @@ class MySqlClientRegistryQueryRepository:
             beclass_values.update({
                 field: effective_values[field]
                 for field in _BECLASS_FIELDS
-                if field in effective_values and field != "birth_date"
+                if field in effective_values
             })
         if beclass_status == "ready":
             registration = project_registration_details(beclass_rows[0].get("survey_details") if beclass_rows else None)
@@ -683,6 +687,51 @@ class MySqlClientRegistryQueryRepository:
             )
             return tuple(cursor.fetchall() or ())
 
+
+
+def _load_list_beclass_summary(
+    cursor, case_nos: tuple[str, ...],
+) -> dict[str, dict[str, str | None]]:
+    result: dict[str, dict[str, str | None]] = {
+        case_no: {"birth_date": None, "refund_bank_code": None, "refund_account_no": None}
+        for case_no in case_nos
+    }
+    if not case_nos:
+        return result
+    placeholders = ",".join(("%s",) * len(case_nos))
+    cursor.execute(
+        "SELECT id,bound_case_no,birth_date,refund_bank_code,refund_account_no "
+        f"FROM beclass_records WHERE bound_case_no IN ({placeholders}) ORDER BY bound_case_no,id",
+        case_nos,
+    )
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in cursor.fetchall() or ():
+        groups.setdefault(str(row["bound_case_no"]), []).append(row)
+    single_records = {
+        case_no: records[0] for case_no, records in groups.items() if len(records) == 1
+    }
+    corrections_by_id: dict[int, dict[str, Any]] = {}
+    record_ids = tuple(int(rec["id"]) for rec in single_records.values())
+    if record_ids:
+        rec_placeholders = ",".join(("%s",) * len(record_ids))
+        cursor.execute(
+            "SELECT beclass_record_id,effective_values_json "
+            f"FROM beclass_record_correction_states WHERE beclass_record_id IN ({rec_placeholders})",
+            record_ids,
+        )
+        for row in cursor.fetchall() or ():
+            corrections_by_id[int(row["beclass_record_id"])] = _decode(row.get("effective_values_json"))
+    for case_no, record in single_records.items():
+        effective = corrections_by_id.get(int(record["id"]), {})
+        raw_birth = effective["birth_date"] if "birth_date" in effective else record.get("birth_date")
+        raw_bank = effective["refund_bank_code"] if "refund_bank_code" in effective else record.get("refund_bank_code")
+        raw_acc = effective["refund_account_no"] if "refund_account_no" in effective else record.get("refund_account_no")
+        result[case_no] = {
+            "birth_date": str(raw_birth).strip() or None if raw_birth is not None else None,
+            "refund_bank_code": _clean_text(raw_bank),
+            "refund_account_no": _clean_text(raw_acc),
+        }
+    return result
 
 def _load_imported_virtual_accounts(cursor, case_nos: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
     result: dict[str, list[str]] = {case_no: [] for case_no in case_nos}

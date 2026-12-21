@@ -22,7 +22,6 @@ from subsystems.case_import.provisional_registration_types import (
 )
 from subsystems.line.identity_application import LineIdentityConflictError
 from subsystems.case_import.registration_staging import RegistrationReviewApplication
-from domains.case_import.refund_account import mask_refund_values, REFUND_SURVEY_FIELDS
 from shared_kernel.identities import CorrelationId
 from subsystems.case_import.case_import_workflow import CaseImportWorkflowError
 
@@ -178,10 +177,6 @@ def _view(snapshot, existing_match: dict[str, object] | None = None) -> Applicat
     values = {**candidate.client_payload, **{key: value for key, value in candidate.beclass_payload.items() if key != "survey_details"}}
     values.pop("line_user_id", None)
     values.update({key: value for key, value in candidate.beclass_payload["survey_details"].items() if not key.startswith("_")})
-    # Review is authorized to see the questionnaire, but routine views still mask bank accounts.
-    values = mask_refund_values(values)
-    if REFUND_SURVEY_FIELDS[1] in values:
-        values[REFUND_SURVEY_FIELDS[1]] = mask_refund_values({"refund_account_no": values[REFUND_SURVEY_FIELDS[1]]})["refund_account_no"]
     fields = [ApplicationField(label=labels.get(key, key), value=("未填寫" if value is None else
               json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)))
               for key, value in values.items()]
@@ -234,9 +229,10 @@ def _translate(operation):
 
 
 @router.get("", response_model=BaseResponse[list[ApplicationView]])
-def pending_applications(after_id: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
+def pending_applications(response: Response, after_id: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
                          principal=Depends(require_admin),
                          application: RegistrationReviewApplication = Depends(get_registration_review_application)):
+    response.headers["Cache-Control"] = "no-store"
     def load():
         snapshots = application.pending_registrations(after_id=after_id, limit=limit)
         matches = _lookup_existing_matches(snapshots)
@@ -263,8 +259,9 @@ def application_passbook_image(
 
 
 @router.get("/{registration_id}", response_model=BaseResponse[ApplicationView])
-def application_detail(registration_id: int, principal=Depends(require_admin),
+def application_detail(registration_id: int, response: Response, principal=Depends(require_admin),
                         application: RegistrationReviewApplication = Depends(get_registration_review_application)):
+    response.headers["Cache-Control"] = "no-store"
     def load():
         snapshot = application.registration_application(registration_id)
         matches = _lookup_existing_matches((snapshot,))
@@ -281,8 +278,9 @@ def _approval_message(view: ApplicationView) -> str:
 
 
 @router.post("/{registration_id}/approve", response_model=BaseResponse[ApplicationView])
-def approve_application(registration_id: int, body: ApprovalRequest, principal=Depends(require_admin),
+def approve_application(registration_id: int, body: ApprovalRequest, response: Response, principal=Depends(require_admin),
                          application: RegistrationReviewApplication = Depends(get_registration_review_application)):
+    response.headers["Cache-Control"] = "no-store"
     def approve():
         snapshot = application.approve_registration(registration_id, body.expected_version,
             admin_actor_context(principal).actor_id, CorrelationId(f"registration-approval:{registration_id}"))
@@ -295,8 +293,9 @@ def approve_application(registration_id: int, body: ApprovalRequest, principal=D
 
 
 @router.post("/{registration_id}/reject", response_model=BaseResponse[ApplicationView])
-def reject_application(registration_id: int, body: ApprovalRequest, principal=Depends(require_admin),
+def reject_application(registration_id: int, body: ApprovalRequest, response: Response, principal=Depends(require_admin),
                        application: RegistrationReviewApplication = Depends(get_registration_review_application)):
+    response.headers["Cache-Control"] = "no-store"
     snapshot = _translate(lambda: application.reject_registration(
         registration_id, body.expected_version, admin_actor_context(principal).actor_id))
     return BaseResponse(data=_view(snapshot), message=("申請已到期，問卷內容已清除。"
