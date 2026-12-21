@@ -164,13 +164,16 @@ function renderPaymentCard(item) {
   detailRow(details, "還沒付的金額", money(item.amount_remaining));
   detailRow(details, "預計付款日", item.due_date || "還沒確定");
   detailRow(details, "實際付款日", item.paid_at || (item.payment_status === "completed" ? "已由工會核銷結清" : "尚未付款"));
-  const feeNotice = document.createElement("p");
-  feeNotice.className = "hint";
-  feeNotice.style.margin = "10px 0 0";
-  feeNotice.style.fontSize = "15px";
-  feeNotice.style.color = "#7c2d0e";
-  feeNotice.textContent = "跨行匯款，銀行會扣 15 元手續費。若是政府補助方案一，客戶付的部分和政府補助的部分會在不同日期匯款。";
-  article.append(summary, details, feeNotice);
+  article.append(summary, details);
+  if (Number(item.amount_remaining) > 0) {
+    const feeNotice = document.createElement("p");
+    feeNotice.className = "hint";
+    feeNotice.style.margin = "10px 0 0";
+    feeNotice.style.fontSize = "15px";
+    feeNotice.style.color = "#7c2d0e";
+    feeNotice.textContent = "跨行匯款，銀行會扣 15 元手續費。若是政府補助方案一，客戶付的部分和政府補助的部分會在不同日期匯款。";
+    article.append(feeNotice);
+  }
   if (item.transactions.length) {
     const transactions = document.createElement("ul");
     transactions.className = "transactions";
@@ -190,7 +193,7 @@ function money(value) {
 }
 
 function statusLabel(status) {
-  return ({pending: "待付款", payable: "待付款", partially_paid: "部分付款", completed: "已完成", paid: "已付款", anomaly: "需工會確認"})[status] || "需工會確認";
+  return ({pending: "待付款", payable: "待付款", partially_paid: "部分付款", completed: "已完成", paid: "已付款", succeeded: "已匯款", failed: "匯款失敗", reversed: "已沖正", anomaly: "需工會確認"})[status] || "需工會確認";
 }
 
 function detailRow(list, label, value) {

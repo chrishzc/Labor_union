@@ -1,5 +1,7 @@
 """Contract tests for the verified staff payout LIFF view."""
 
+import shutil
+import subprocess
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -144,3 +146,42 @@ def test_staff_payout_route_exposes_unscheduled_items_without_fabricating_month(
     assert len(response.data.unscheduled_items) == 1
     assert response.data.unscheduled_items[0].case_no == "CASE-UNDATED"
     assert response.data.unscheduled_items[0].due_date is None
+
+
+def test_staff_payout_card_renders_transfers_and_only_notices_unpaid_balance() -> None:
+    if shutil.which("node") is None:
+        pytest.skip("Node.js is required to exercise the payout card renderer")
+    source = (ROOT / "line" / "static" / "staff_payout.html").read_text(encoding="utf-8")
+    script = source.split("<script>", 1)[1].split(
+        'document.getElementById("loadPayouts").addEventListener', 1
+    )[0]
+    runner = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const document = {createElement: () => ({
+  children: [],
+  style: {},
+  append(...nodes) { this.children.push(...nodes); },
+  appendChild(node) { this.append(node); },
+})};
+const context = {document, URLSearchParams, location: {search: ""}};
+vm.runInNewContext(fs.readFileSync(0, "utf8"), context);
+const render = (payment_status, amount_remaining, transactions = []) =>
+  context.renderPaymentCard({
+    case_no: "CASE-TEST", total_payable: 3000, amount_paid: 3000 - Number(amount_remaining),
+    amount_remaining, payment_status, transactions,
+  });
+const completed = render("completed", 0, [
+  {transaction_status: "succeeded", amount: 3000},
+  {transaction_status: "failed", amount: 3000},
+  {transaction_status: "reversed", amount: 3000},
+]);
+const rows = completed.children.find(node => node.className === "transactions").children;
+assert.deepEqual(rows.map(row => row.textContent.split("｜")[1]), ["已匯款", "匯款失敗", "已沖正"]);
+const notice = card => card.children.find(node => node.className === "hint");
+assert.equal(notice(completed), undefined);
+assert.equal(notice(render("completed", "0")), undefined);
+assert.match(notice(render("partially_paid", "1800")).textContent, /跨行匯款/);
+"""
+    subprocess.run(["node", "-e", runner], input=script, text=True, encoding="utf-8", check=True)
