@@ -24,7 +24,7 @@ const beclassValues = z.strictObject({
   birth_date: nullableText.optional(), refund_bank_code: nullableText.optional(), refund_account_no: nullableText.optional(),
   name: nullableText, email: nullableText, phone: nullableText, tel: nullableText,
   ext: nullableText, city: nullableText, zip_code: nullableText, address: nullableText,
-  admin_notes: nullableText, multi_birth_count: nullableText,
+  admin_notes: nullableText, multi_birth_count: nullableText, birth_order: nullableText.optional(),
 });
 const orderInformationValue = z.union([z.string(), z.boolean(), z.number()]).nullable();
 const orderInformationValues = z.strictObject({

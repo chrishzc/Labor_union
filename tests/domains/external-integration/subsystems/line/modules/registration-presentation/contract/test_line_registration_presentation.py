@@ -286,6 +286,11 @@ def test_registration_passbook_controls_and_submission_in_browser(
         continue_binding = page.get_by_role("button", name="繼續核對姓名與手機")
         expect(continue_binding).to_be_hidden()
         passbook = page.locator("#passbook_cover")
+        birth_order = page.get_by_label("第幾胎", exact=True)
+        if kind == "non_citizen":
+            expect(birth_order).to_be_hidden()
+        else:
+            expect(birth_order).to_be_visible()
         expect(page.locator("#refund_bank_code")).to_be_visible()
         expect(page.locator("#refund_bank_account")).to_be_visible()
         refund_notice = page.locator("#refundMotherOnlyNotice")
@@ -390,6 +395,12 @@ def test_registration_passbook_controls_and_submission_in_browser(
             page.locator("#dt3").check()
 
         before_confirm = list(requests)
+        if kind == "subsidy" and not survey_first:
+            birth_order.fill("1.5")
+            submit.click()
+            expect(page.get_by_text("第幾胎請填整數。", exact=True).first).to_be_visible()
+            assert requests == before_confirm
+            birth_order.fill("2")
         submit.click()
         confirmation = page.get_by_role("dialog", name=re.compile("皆為產婦"))
         expect(confirmation).to_be_visible()
@@ -529,6 +540,11 @@ def test_registration_passbook_controls_and_submission_in_browser(
                     assert payload["flow_id"] is None
             assert payload["survey_details"]["補助款退款:銀行代號+分行代號"] == "0000000"
             assert payload["survey_details"]["銀行帳號"] == "0000000000"
+            if kind == "subsidy" and not survey_first:
+                assert type(payload["survey_details"]["第幾胎"]) is int
+                assert payload["survey_details"]["第幾胎"] == 2
+            else:
+                assert "第幾胎" not in payload["survey_details"]
             for _, key, answer in CARE_ANSWERS:
                 assert payload["survey_details"][key] == answer
 
@@ -913,6 +929,8 @@ const agree1 = makeControl('agree1'); agree1.checked = true;
 const agree2 = makeControl('agree2'); agree2.checked = true;
 const agree3 = makeControl('agree3'); agree3.checked = true;
 const otherBabies = makeControl('other_babies', '無');
+const birthOrder = makeControl('birth_order');
+birthOrder.validity = {badInput: false};
 const ingredientPurchase = makeControl('ingredient_purchase', '自行準備');
 const needsCooking = makeControl('needs_cooking_checked', '需要下廚'); needsCooking.checked = true;
 let refundPolicyAccepted = true;
@@ -942,6 +960,16 @@ for (const nonCitizenFlag of [false, true]) {
   birthSelected = { value: nonCitizenFlag ? '雙胞胎' : '單胞胎', checked: true };
   const valid = validateRegistrationForm();
   assert.equal(valid.ok, true);
+  birthOrder.value = '1.5';
+  birthOrder.valueAsNumber = 1.5;
+  const birthOrderCheck = validateRegistrationForm();
+  assert.equal(birthOrderCheck.ok, nonCitizenFlag);
+  if (!nonCitizenFlag) assert.equal(birthOrderCheck.message, '第幾胎請填整數。');
+  birthOrder.value = '2';
+  birthOrder.valueAsNumber = 2;
+  assert.equal(validateRegistrationForm().ok, true);
+  birthOrder.value = '';
+  birthOrder.valueAsNumber = NaN;
   for (const answer of ['', '其他']) {
     ingredientPurchase.value = answer;
     const invalidPurchase = validateRegistrationForm();

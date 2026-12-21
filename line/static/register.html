@@ -427,6 +427,10 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
                 <div class="radio-item"><input type="radio" name="multi_birth_count" value="雙胞胎" id="multi_birth_twins"><label for="multi_birth_twins">雙胞胎<span id="registrationTwinsRate"></span></label></div>
             </div>
         </div>
+        <div class="form-group" id="birthOrderGroup" hidden>
+            <label class="form-label" for="birth_order">第幾胎</label>
+            <input type="number" class="form-input" id="birth_order" step="1">
+        </div>
         <div class="form-group">
             <label class="form-label required">服務時間內是否有其他大寶/寶寶</label>
             <input type="text" class="form-input" data-survey="服務時間內是否有其他寶寶" required placeholder="例如: 無 / 有一個3歲大寶">
@@ -928,6 +932,7 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             document.getElementById('refund_bank_code').previousElementSibling.textContent = '退款銀行與分行代號';
             document.getElementById('refund_bank_account').previousElementSibling.textContent = '產婦（媽媽）本人銀行帳號';
         } else {
+            document.getElementById('birthOrderGroup').hidden = false;
             passbookTemplate.replaceWith(passbookTemplate.content);
             setupPassbookCoverPreview();
         }
@@ -1423,6 +1428,12 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             addError(errors, document.getElementById('multi_birth_single'), '請選擇胎數（單胞胎／雙胞胎）。');
         }
 
+        const birthOrder = document.getElementById('birth_order');
+        if (!isNonCitizen && (birthOrder.validity.badInput ||
+            (birthOrder.value !== '' && !Number.isSafeInteger(birthOrder.valueAsNumber)))) {
+            addError(errors, birthOrder, '第幾胎請填整數。');
+        }
+
         if (!needsCooking) {
             addError(errors, document.getElementById('needs_cooking_yes'), '請選擇是否需要下廚。');
         }
@@ -1658,6 +1669,10 @@ Description: 提供 LIFF 客戶服務登記 Preview/Apply 與同源預覽載入�
             surveyDetails['我確實了解並願意遵照辦理以上相關規定，說明及退費原則(勾選後等同簽名確認)'] = document.getElementById('agree2').checked ? 'Y' : '';
             surveyDetails['需自行負擔銀行轉帳手續費'] = document.getElementById('agree3').checked ? 'Y' : '';
             Object.assign(surveyDetails, collectCustomFields());
+            const birthOrder = document.getElementById('birth_order');
+            if (!isNonCitizen && birthOrder.value !== '') {
+                surveyDetails['第幾胎'] = birthOrder.valueAsNumber;
+            }
 
             const payload = {
                 name: document.getElementById("name").value,

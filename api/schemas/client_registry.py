@@ -153,6 +153,7 @@ class ClientBeClassValuesView(_StrictViewModel):
     address: str | None = None
     admin_notes: str | None = None
     multi_birth_count: str | None = None
+    birth_order: str | None = None
 
 
 class ClientRegistryBeClassView(_StrictViewModel):

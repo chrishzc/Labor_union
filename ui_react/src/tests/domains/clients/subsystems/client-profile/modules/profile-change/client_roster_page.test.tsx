@@ -541,6 +541,19 @@ describe('ClientRosterPage', () => {
     expect(birthDateInput).toHaveValue('1993-05-18');
   });
 
+  it.each([['2', '2'], [null, '未提供']])('reads birth order %s without making it editable', async (value, label) => {
+    const fixture = await mocks.query();
+    mocks.query.mockResolvedValue({
+      ...fixture,
+      beclass: { ...fixture.beclass, values: { ...fixture.beclass.values, birth_order: value } },
+    });
+    render(<ClientRosterPage />);
+    fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
+    const section = await screen.findByRole('region', { name: '報名問卷資料（BeClass）' });
+    expect(within(section).getByText('第幾胎').nextElementSibling).toHaveTextContent(label);
+    expect(within(section).queryByRole('textbox', { name: '第幾胎' })).not.toBeInTheDocument();
+  });
+
   it('clears filters through another unfiltered server request and sorts through the server', async () => {
     render(<ClientRosterPage />);
     await screen.findByText('CASE-001');
