@@ -44,6 +44,46 @@ def _noncash(cursor, identity):
     return int(cursor.fetchone()['amount'])
 
 
+def query_subsidy_return_settlement_state(cursor, identity: str) -> dict[str, int | str | None]:
+    """Read paid/recovered/noncash totals and manual control without locking obligations."""
+    from infrastructure.mysql.client_ledger_allocation_sql import (
+        ALLOCATION_REVERSAL_TYPES_SQL,
+        SUBSIDY_PAYOUT_TYPES_SQL,
+    )
+
+    cursor.execute(
+        f"SELECT COALESCE(SUM(CASE WHEN ledger.entry_type IN ({SUBSIDY_PAYOUT_TYPES_SQL}) "
+        f"THEN allocation.amount_ntd WHEN ledger.entry_type IN ({ALLOCATION_REVERSAL_TYPES_SQL}) "
+        "THEN -allocation.amount_ntd ELSE 0 END),0) AS paid "
+        "FROM client_ledger_obligation_allocations allocation "
+        "JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id "
+        "WHERE allocation.obligation_identity=%s",
+        (identity,),
+    )
+    paid = int(cursor.fetchone()["paid"])
+    cursor.execute(
+        "SELECT COALESCE(SUM(CASE WHEN ledger.entry_type='receipt' THEN allocation.amount_ntd "
+        "WHEN ledger.entry_type='reversal' THEN -allocation.amount_ntd ELSE 0 END),0) AS recovered "
+        "FROM client_ledger_obligation_allocations allocation "
+        "JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id "
+        "WHERE allocation.obligation_identity=%s",
+        (identity + ":difference",),
+    )
+    recovered = int(cursor.fetchone()["recovered"])
+    noncash = _noncash(cursor, identity)
+    cursor.execute(
+        "SELECT amount_mode FROM client_finance_amount_controls WHERE obligation_identity=%s",
+        (identity,),
+    )
+    control = cursor.fetchone()
+    return {
+        "paid": paid,
+        "recovered": recovered,
+        "noncash": noncash,
+        "amount_mode": control["amount_mode"] if control else None,
+    }
+
+
 def _subsidy_return_rows(cursor, case_no, *, for_update=False):
     """Read the original payable and any history, not merely net bank cash."""
     cursor.execute(

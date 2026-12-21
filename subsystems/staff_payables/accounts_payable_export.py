@@ -248,6 +248,46 @@ class AccountsPayableExportWorkflow:
         return aggregate_accounts_payable_rows(staff, refunds)
 
 
+def subsidy_return_preflight_blocker(
+    *,
+    scheme: str | None,
+    scheme_conflict: bool,
+    full_subsidy: bool,
+    subsidy_ntd: int | None,
+    obligation_amount_ntd: int,
+    nominal_amount_ntd: int,
+    paid_ntd: int,
+    recovered_ntd: int,
+    noncash_ntd: int,
+    amount_mode: str | None,
+    lineage_count: int,
+) -> tuple[str | None, bool]:
+    """Return (blocker_reason, needs_amount_refresh) for a target-month open subsidy_return row."""
+    if lineage_count > 1:
+        return "補助退款明細存在多筆紀錄，請先人工核對案件帳務。", False
+    if amount_mode == "manual":
+        return None, False
+    if scheme_conflict:
+        return "補助方案存在衝突且有未結補助退款，請先核對案件帳務。", False
+    if scheme != "advance" or full_subsidy:
+        return "非方案二案件存在未結補助退款，請先人工核對案件帳務。", False
+    if subsidy_ntd is None or subsidy_ntd < 0:
+        return "正式補助金額待確認，無法核對補助退款金額。", False
+    has_settlement = paid_ntd != 0 or recovered_ntd != 0 or noncash_ntd != 0
+    mismatched = nominal_amount_ntd != subsidy_ntd or (
+        not has_settlement and obligation_amount_ntd != subsidy_ntd
+    )
+    if not mismatched:
+        return None, False
+    if has_settlement:
+        return (
+            f"補助退款金額（NT$ {nominal_amount_ntd:,}）與最新補助額（NT$ {subsidy_ntd:,}）不符，"
+            "且已有出款或核銷紀錄，請先人工核對案件帳務。",
+            False,
+        )
+    return None, True
+
+
 def _with_export_exclusions(
     preflight: AccountsPayablePreflight,
     staff_facts: tuple[StaffPayableExportFact, ...],
@@ -433,4 +473,4 @@ def _require_positive_money(value: MoneyNTD) -> None:
     require_positive_integer(value.amount, "export amount")
 
 
-__all__ = ['AccountsPayableExportReceipt', 'AccountsPayableExportWorkflow', 'AccountsPayableRow', 'ArchivedWorkbook', 'ArchivedWorkbookRecord', 'ClientRefundExportFact', 'ClientRefundExportSource', 'ReadSnapshot', 'StaffPayableExportFact', 'StaffPayableExportSource', 'WorkbookArchivePort', 'aggregate_accounts_payable_rows', 'build_accounts_payable_workbook']
+__all__ = ['AccountsPayableExportReceipt', 'AccountsPayableExportWorkflow', 'AccountsPayableRow', 'ArchivedWorkbook', 'ArchivedWorkbookRecord', 'ClientRefundExportFact', 'ClientRefundExportSource', 'ReadSnapshot', 'StaffPayableExportFact', 'StaffPayableExportSource', 'WorkbookArchivePort', 'aggregate_accounts_payable_rows', 'build_accounts_payable_workbook', 'subsidy_return_preflight_blocker']

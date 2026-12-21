@@ -463,7 +463,7 @@ def test_preflight_only_offers_recompute_for_missing_splits_the_apply_path_can_c
                          "staff_payment_due_date": None, "obligation_due": None}
                         if case == "BAD-SCHEDULE" else {})} for case in cases
                 ]
-            elif "FROM staff_obligation_installments" in sql:
+            elif "FROM staff_obligation_installments" in sql or "FROM client_obligations" in sql:
                 self.rows = []
             else:
                 raise AssertionError(f"unexpected statement {sql}")
