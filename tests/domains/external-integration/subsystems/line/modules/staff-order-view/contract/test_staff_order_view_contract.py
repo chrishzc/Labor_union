@@ -72,7 +72,8 @@ def staff_order_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
             );
             CREATE TABLE orders (
                 case_no TEXT PRIMARY KEY, client_id INT, staff_id INT, status TEXT,
-                start_date TEXT, end_date TEXT, service_days INT, service_hours_per_day REAL
+                start_date TEXT, end_date TEXT, service_days INT, service_hours_per_day REAL,
+                actual_start_date TEXT, actual_end_date TEXT
             );
             CREATE TABLE staff (id INT PRIMARY KEY, name TEXT);
             CREATE TABLE line_identity_role_bindings (
@@ -93,7 +94,7 @@ def staff_order_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
             CREATE TABLE beclass_record_correction_states (beclass_record_id INT PRIMARY KEY, effective_values_json TEXT);
             INSERT INTO clients (id, name) VALUES
                 (1,'非市民測試客戶'), (2,'另一位客戶'), (3,'已完工客戶'), (4,'市民測試客戶');
-            INSERT INTO orders VALUES
+            INSERT INTO orders (case_no, client_id, staff_id, status, start_date, end_date, service_days, service_hours_per_day) VALUES
                 ('A115101',1,NULL,'訂單成立','2026-08-01',NULL,20,4),
                 ('A115102',2,37,'訂單成立','2026-08-02',NULL,12,4),
                 ('115000003',3,37,'訂單完成','2026-07-01','2026-07-10',10,4),
@@ -161,7 +162,7 @@ def test_staff_order_api_lists_own_accepted_pre_first_schedule_and_completed_cas
 ) -> None:
     client, _ = staff_order_fixture
     assert _visible_cases(client, "U-fixture-own") == ["115000004", "A115101", "115000003"]
-    assert _visible_cases(client, "U-fixture-own", closure_filter="open") == ["115000004", "A115101"]
+    assert _visible_cases(client, "U-fixture-own", closure_filter="open") == ["A115101", "115000004"]
     assert _visible_cases(client, "U-fixture-own", closure_filter="closed") == ["115000003"]
     assert _visible_cases(client, "U-fixture-own", "A115101") == ["A115101"]
     assert _visible_cases(client, "U-fixture-own", "非市民測試") == ["A115101"]
@@ -197,3 +198,44 @@ def test_staff_order_api_rejects_ineligible_pre_first_schedule_cases(
     client, db = staff_order_fixture
     db.executescript(change)
     assert _visible_cases(client, "U-fixture-own", "A115101") == []
+
+
+@pytest.mark.parametrize("closure_filter", ["closed", "all"])
+def test_staff_order_api_keeps_existing_date_and_case_sort(
+    staff_order_fixture: tuple[TestClient, sqlite3.Connection], closure_filter: str
+) -> None:
+    client, db = staff_order_fixture
+    db.executescript("""
+        INSERT INTO orders (case_no, client_id, status, start_date, actual_start_date) VALUES
+            ('SORT-C1', 1, '訂單完成', '2026-08-20', '2026-08-25'),
+            ('SORT-C2', 1, '訂單完成', '2026-08-20', NULL),
+            ('SORT-C3', 1, '訂單完成', '2026-08-20', NULL),
+            ('SORT-C4', 1, '訂單完成', '2026-08-19', NULL);
+        INSERT INTO case_staff_assignments (case_no, staff_id, status)
+            SELECT case_no, 37, 'completed' FROM orders WHERE case_no LIKE 'SORT-C%';
+    """)
+    assert _visible_cases(client, "U-fixture-own", "SORT-C", closure_filter) == [
+        "SORT-C1", "SORT-C3", "SORT-C2", "SORT-C4"
+    ]
+
+
+def test_staff_order_api_open_prioritizes_running_cases_then_dates_and_case_number(
+    staff_order_fixture: tuple[TestClient, sqlite3.Connection],
+) -> None:
+    client, db = staff_order_fixture
+    db.executescript("""
+        INSERT INTO orders (case_no, client_id, status, start_date, actual_start_date) VALUES
+            ('SORT-O6', 1, '訂單成立', NULL, NULL),
+            ('SORT-O5', 1, '訂單成立', '2026-09-15', NULL),
+            ('SORT-O7', 1, '訂單成立', NULL, '2026-09-20'),
+            ('SORT-O4', 1, '訂單成立', '2026-10-01', '2026-09-01'),
+            ('SORT-O3', 1, '服務中', '2026-08-12', NULL),
+            ('SORT-O2', 1, '歷史訂單－服務中', '2026-08-05', NULL),
+            ('SORT-O1', 1, '服務中', '2026-08-10', '2026-08-05'),
+            ('SORT-CLOSED', 1, '訂單完成', '2026-08-01', NULL);
+        INSERT INTO case_staff_assignments (case_no, staff_id, status)
+            SELECT case_no, 37, 'planned' FROM orders WHERE case_no LIKE 'SORT-%';
+    """)
+    assert _visible_cases(client, "U-fixture-own", "SORT-", "open") == [
+        "SORT-O1", "SORT-O2", "SORT-O3", "SORT-O4", "SORT-O5", "SORT-O7", "SORT-O6"
+    ]

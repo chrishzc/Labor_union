@@ -356,7 +356,8 @@ class MySqlCustomerServiceRepository:
             status_clause = " AND o.status IN " + _CLOSED_ORDER_STATUSES_SQL
         else:
             raise ValueError(f"unsupported closure_filter: {closure_filter}")
-        sql = _STAFF_ORDER_SQL.format(status_clause=status_clause)
+        order_by_clause = _OPEN_STAFF_ORDER_SORT_SQL if closure_filter == "open" else _DEFAULT_STAFF_ORDER_SORT_SQL
+        sql = _STAFF_ORDER_SQL.format(status_clause=status_clause, order_by_clause=order_by_clause)
         with self._connection.cursor() as cursor:
             cursor.execute(sql, (staff_id, staff_id, pattern, pattern))
             return list(cursor.fetchall() or ())
@@ -521,6 +522,13 @@ _STAFF_PREVIEW_CONTEXT_SQL = (
 _OPEN_ORDER_STATUSES_SQL = "('待補件','洽談中','訂單成立','服務中','歷史訂單－服務中')"
 _CLOSED_ORDER_STATUSES_SQL = "('訂單完成','訂單取消','成立後未服務','歷史訂單－未服務','歷史訂單－服務完成','歷史訂單－帳務完成')"
 
+_OPEN_STAFF_ORDER_SORT_SQL = (
+    "CASE WHEN o.status IN ('服務中','歷史訂單－服務中') THEN 0 ELSE 1 END ASC, "
+    "COALESCE(o.actual_start_date,o.start_date) IS NULL ASC, "
+    "COALESCE(o.actual_start_date,o.start_date) ASC, o.case_no ASC"
+)
+_DEFAULT_STAFF_ORDER_SORT_SQL = "COALESCE(o.actual_start_date,o.start_date) DESC,o.case_no DESC"
+
 _STAFF_ORDER_SQL = (
     "WITH visible_cases AS ("
     "SELECT a.case_no FROM case_staff_assignments a "
@@ -543,7 +551,7 @@ _STAFF_ORDER_SQL = (
     "FROM visible_cases v JOIN orders o ON o.case_no=v.case_no JOIN clients c ON c.id=o.client_id"
     + BIRTH_COUNT_JOINS
     + "WHERE (o.case_no LIKE %s OR c.name LIKE %s){status_clause} "
-    "ORDER BY COALESCE(o.actual_start_date,o.start_date) DESC,o.case_no DESC LIMIT 20"
+    "ORDER BY {order_by_clause} LIMIT 20"
 )
 
 
