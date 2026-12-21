@@ -47,6 +47,14 @@ def refresh_open_staff_payables(
             raise SettlementReviewRequired("staff_funding_review_required")
         if row["projected_status"] in {"recovery_required", "anomaly"}:
             raise SettlementReviewRequired("staff_settlement_review_required")
+        if (
+            not principal.mutable
+            and row["projected_status"] == "completed"
+            and row.get("balance_ntd") is not None
+            and int(row["effective_total"]) == principal.paid_ntd
+            and int(row["balance_ntd"]) == 0
+        ):
+            continue
         portions = tuple(PayrollInstallment(part.funding_kind, part.amount_ntd, part.due_date) for part in funding)
         paid = {part.funding_kind: part.decision.paid_ntd for part in funding}
         net = principal.paid_ntd

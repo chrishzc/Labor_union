@@ -226,3 +226,68 @@ def test_plan_partial_split_installment_update_rules(monkeypatch):
     two_cur = _FakeCursor({"obligation_identity": "two-adjustable", "paid": 0, "settlement_base_ntd": None})
     with pytest.raises(PayrollAmountConflict, match="^staff_subsidy_split_amount_conflict$"):
         repo._plan_partial_split_installment_update(two_cur, "synthetic", "two-adjustable", 72000, 67200)
+
+
+def test_refresh_skips_fully_settled_completed_root_even_with_repairable_funding_row(monkeypatch):
+    """Completed roots with effective_total == paid_ntd and balance_ntd == 0 must not raise review error."""
+    settled_principal = StaffDetailMutability("payroll_detail_reconciled", 14400)
+    facts = _facts(
+        ("settled-with-repairable-leg", settled_principal, (
+            _funding("client", 14400, _MANUAL),
+        )),
+        ("settled-with-mutable-leg", StaffDetailMutability("payroll_detail_reconciled", 18000), (
+            _funding("client", 18000, _MUTABLE),
+        )),
+    )
+    roots = (
+        {
+            "obligation_identity": "settled-with-repairable-leg",
+            "due_date": _OLD,
+            "effective_total": 14400,
+            "funding_not_held": True,
+            "projected_status": "completed",
+            "balance_ntd": 0,
+        },
+        {
+            "obligation_identity": "settled-with-mutable-leg",
+            "due_date": _OLD,
+            "effective_total": 18000,
+            "funding_not_held": True,
+            "projected_status": "completed",
+            "balance_ntd": 0,
+        },
+    )
+    monkeypatch.setattr(refresh, "lock_staff_payable_refresh_roots", lambda *_: (roots, facts))
+    cursor = RecordingCursor()
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=True) == (0, 0, 0, 0, 0)
+    assert refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False) == (0, 0, 0, 0, 0)
+    assert cursor.writes == []
+
+
+@pytest.mark.parametrize(
+    ("effective_total", "paid_ntd", "projected_status", "balance_ntd"),
+    [
+        (14000, 14400, "completed", 0),
+        (14400, 14400, "recovery_required", 0),
+        (14400, 14400, "anomaly", 0),
+    ],
+)
+def test_refresh_still_blocks_overpayment_and_anomalous_projected_status(
+    monkeypatch, effective_total, paid_ntd, projected_status, balance_ntd,
+):
+    """True overpayment (effective_total < net_paid) or recovery_required/anomaly must still be blocked."""
+    principal = StaffDetailMutability("payroll_detail_reconciled", paid_ntd)
+    facts = _facts(("blocked", principal, (_funding("client", paid_ntd, principal), _funding("subsidy", 0, _MANUAL))))
+    root = {
+        "obligation_identity": "blocked",
+        "due_date": _OLD,
+        "effective_total": effective_total,
+        "funding_not_held": True,
+        "projected_status": projected_status,
+        "balance_ntd": balance_ntd,
+    }
+    monkeypatch.setattr(refresh, "lock_staff_payable_refresh_roots", lambda *_: ((root,), facts))
+    cursor = RecordingCursor()
+    with pytest.raises(SettlementReviewRequired, match="^staff_settlement_review_required$"):
+        refresh.refresh_open_staff_payables(cursor, _ORDER, _END, _TARGET, dry_run=False)
+    assert cursor.writes == []
