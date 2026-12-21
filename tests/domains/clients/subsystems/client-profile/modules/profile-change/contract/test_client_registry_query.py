@@ -20,7 +20,7 @@ from api.routes.client_registry import (
     list_client_registry,
     preview_beclass_correction,
 )
-from api.schemas.client_registry import BeClassCorrectionPreviewRequest
+from api.schemas.client_registry import BeClassCorrectionPreviewRequest, ClientBeClassValuesView
 from domains.client_finance.obligation_planning import (
     ClientChargeDay,
     ClientFinanceTermsFacts,
@@ -519,7 +519,8 @@ def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(
     assert detail["beclass_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["meal_preferences"] == "不吃牛肉"
-    assert detail["beclass_values"]["birth_order"] == 2
+    assert ClientBeClassValuesView.model_validate(detail["beclass_values"]).birth_order == "2"
+    assert detail["beclass_values"]["birth_order"] == "2"
     assert "birth_order" not in detail["client_values"]
     assert "birth_order" not in detail["order_information_values"]
 
