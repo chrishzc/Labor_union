@@ -12,7 +12,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pymysql.err import OperationalError
 
-from api.dependencies.admin_auth import require_system_admin
+from api.dependencies.admin_auth import require_persisted_admin, require_system_admin
+from api.error_contracts import typed_http_error
 from api.dependencies.order_terms import (
     OrderTermsApplication,
     get_order_terms_application,
@@ -24,7 +25,12 @@ from api.schemas.order_terms import (
     OrderTermsReceiptView,
 )
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
-from subsystems.access.authentication_session import AdminPrincipal
+from subsystems.access.authentication_session import AdminPrincipal, has_required_capability
+from api.schemas.shift_templates import SaveSharedShiftTemplates, SharedShiftTemplatesView
+from infrastructure.file.storage_layout import StorageLayoutError
+from infrastructure.runtime.shared_shift_templates import (
+    ShiftTemplateConflict, ShiftTemplateUnavailable, read_shift_templates, save_shift_templates, shift_template_path,
+)
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import (
@@ -43,6 +49,50 @@ from subsystems.orders.terms_workflow import (
 
 router = APIRouter(prefix="/api/v1/orders", tags=["Orders Terms"])
 _RETRYABLE_MYSQL_CODES = frozenset({1205, 1213})
+
+
+def _can_manage_shift_templates(principal: AdminPrincipal) -> bool:
+    return (principal.is_root or principal.role == "system_admin") and has_required_capability(
+        principal, "system.configuration.manage"
+    )
+
+
+def _shift_template_unavailable():
+    return typed_http_error(503, "unavailable", "shift_templates_unavailable",
+                            "共用模板目前無法讀寫，請稍後重新載入。", "shift-templates")
+
+
+@router.get("/shift-templates", response_model=BaseResponse[SharedShiftTemplatesView])
+def read_shared_shift_templates(principal: AdminPrincipal = Depends(require_persisted_admin)):
+    try:
+        saved = read_shift_templates(shift_template_path())
+        view = SharedShiftTemplatesView.model_validate({
+            **saved, "can_manage": _can_manage_shift_templates(principal),
+        })
+    except (OSError, ValueError, StorageLayoutError, ShiftTemplateUnavailable):
+        raise _shift_template_unavailable() from None
+    return BaseResponse[SharedShiftTemplatesView](data=view)
+
+
+@router.put("/shift-templates", response_model=BaseResponse[SharedShiftTemplatesView])
+def update_shared_shift_templates(
+    payload: SaveSharedShiftTemplates, principal: AdminPrincipal = Depends(require_persisted_admin)
+):
+    if not _can_manage_shift_templates(principal):
+        raise typed_http_error(403, "forbidden", "shift_templates_forbidden",
+                               "只有具系統設定權限的管理員可以維護共用模板。", "shift-templates")
+    try:
+        path = shift_template_path()
+        current = read_shift_templates(path)
+        SharedShiftTemplatesView.model_validate({**current, "can_manage": True})
+        saved = save_shift_templates(path, payload.expected_version, [t.model_dump() for t in payload.templates])
+        view = SharedShiftTemplatesView.model_validate({**saved, "can_manage": True})
+    except ShiftTemplateConflict:
+        raise typed_http_error(409, "conflict", "shift_templates_conflict",
+                               "共用模板已變更或正在儲存，請重新載入。", "shift-templates") from None
+    except (OSError, ValueError, StorageLayoutError, ShiftTemplateUnavailable):
+        raise _shift_template_unavailable() from None
+    return BaseResponse[SharedShiftTemplatesView](data=view)
 
 
 class ServiceTimeTermsInput(BaseModel):

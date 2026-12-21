@@ -88,6 +88,11 @@ Issue #326：同一 Terms command 可承接完整替代日期與明確既有指�
 - `.arch-map/requirements/01_Orders_Domain.md` — Orders Terms 與 Query／Preview／Apply 語意。
 - `.arch-map/requirements/02_Assignments_Scheduling_Domain.md` — Scheduling generation ownership。
 
+## 共用班次模板
+- 「自訂模板」在既有四顆快捷按鈕左側。啟用的內部使用者可讀；只有 root 或具系統設定能力的 system_admin 能儲存共用清單。透過既有 Orders router 的 `GET/PUT /api/v1/orders/shift-templates` 讀寫。
+- 共用清單是部署層設定，獨立存於既有持久化儲存根，非案件資料；跨程序鎖與版本衝突防止同時編輯覆蓋。系統預設四顆不變，舊資料無須遷移。
+- 套用只帶入時段、跨日與既有公式算出的時數；案件鎖定不能套用。模板管理不改案件保存、原 Preview／Apply、帳務、排班或其他案件。
+
 ## Verification
 - integration_root: `tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py` — opt-in localhost：完整替代班表後的帳務候選、結案樓層費、原收付款不變、失敗回滾／重送、連續更正、個案計價、提前結束後原流水核銷及昨日到期完工／結算讀回。
 - integration_root: `tests/domains/orders/subsystems/orders/integration/test_historical_accounting_scenarios_mysql.py` — 歷史採納既有收付、樓層費、補助時數／費率、原流水核銷、重送、stale 與回滾。
