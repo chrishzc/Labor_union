@@ -353,6 +353,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 scheme_conflict=bool(case.scheme_conflict),
                 scheme_case_total_ntd=case.scheme_case_total_ntd,
                 staff_obligations_total_ntd=staff_totals_by_case.get(case_no),
+                expected_staff_total_ntd=case.staff_receivable_ntd,
             )
             if staff_reason is not None:
                 blocked.setdefault(case_no, staff_reason)

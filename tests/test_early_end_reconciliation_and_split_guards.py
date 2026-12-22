@@ -862,11 +862,11 @@ def test_split_self_pay_and_staff_total_drift_preflight_guards(monkeypatch):
     workspace_cases = {
         "115000038": SimpleNamespace(
             scheme="split", scheme_conflict=False, full_subsidy=False,
-            scheme_case_total_ntd=42000, subsidy_ntd=12000,
+            scheme_case_total_ntd=42000, staff_receivable_ntd=42000, subsidy_ntd=12000,
         ),
         "115000128": SimpleNamespace(
             scheme="advance", scheme_conflict=False, full_subsidy=False,
-            scheme_case_total_ntd=26000, subsidy_ntd=12000,
+            scheme_case_total_ntd=26000, staff_receivable_ntd=26000, subsidy_ntd=12000,
         ),
     }
     monkeypatch.setattr(
