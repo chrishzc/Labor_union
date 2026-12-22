@@ -357,7 +357,9 @@ def test_liff_only_submits_changed_preferences_in_browser(monkeypatch, edit):
     from base64 import b64decode
     from playwright.sync_api import expect, sync_playwright
     from api.routes.line_identity import page_router
-    from domains.staff.case_preference_manual import RELATION_KEYS, RELATION_OPTIONS, normalize_relations, validate_proposed_relations
+    from domains.staff.case_preference_manual import RELATION_KEYS, RELATION_OPTIONS
+    from subsystems.staff.case_preference_manual_workflow import StaffCasePreferenceManualWorkflow
+    from subsystems.staff.profile_change_approval import StaffProfileChangeApproval
 
     root = next(path for path in Path(__file__).resolve().parents if (path / "line" / "static").is_dir())
     photo_script = (root / "line/static/staff_profile_web_photos.js").read_text(encoding="utf-8")
@@ -387,15 +389,24 @@ def test_liff_only_submits_changed_preferences_in_browser(monkeypatch, edit):
     prepared = []
     file_id = "cf_" + "a" * 32
     receipt = {"id": 17, "status": "pending", "version": 1}
+    relation_repository = SimpleNamespace(
+        staff_exists=lambda staff_id: staff_id == 7,
+        load_relations=lambda staff_id, for_update: {
+            key: form_data["relations"].get(key, []) for key in RELATION_KEYS
+        },
+    )
+    relation_workflow = StaffCasePreferenceManualWorkflow(relation_repository, None)
+    basis["relations"] = relation_workflow.query(7).snapshot_fingerprint.value
+    approval = StaffProfileChangeApproval(None, None, None, relation_workflow, None, None)
 
     @contextmanager
     def application():
         def prepare(staff_id, proposed, expected):
             assert staff_id == 7 and expected == basis
-            before = {key: form_data["relations"].get(key, []) for key in RELATION_KEYS}
-            validate_proposed_relations(normalize_relations(before), normalize_relations({
-                **before, **proposed.get("relations", {}),
-            }))
+            if proposed.get("relations"):
+                # Use the real approval prepare and owner preview; only persistence is replaced.
+                content, review = approval.prepare(staff_id, {"relations": proposed["relations"]}, expected)
+                assert "relations" in content and "relations" in review
             prepared.append(proposed)
             return {}, {}
         yield SimpleNamespace(prepare=prepare), SimpleNamespace(
