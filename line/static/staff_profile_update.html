@@ -328,13 +328,13 @@ function relationText(rows) {
 }
 
 const standardRelationOptions = {
-  service_regions: ["東區", "北區", "香山區", "竹北市", "竹東鎮", "新埔鎮", "關西鎮", "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "寶山鄉"],
+  service_regions: ["東區", "北區", "香山區", "竹北市", "竹東鎮", "新埔鎮", "關西鎮", "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "北埔鄉", "寶山鄉", "峨眉鄉", "尖石鄉", "五峰鄉"],
   service_periods: [
     "4小時", "8小時"
   ],
-  rest_schedule: ["週休二日", "隔週休", "排休", "配合案家需求", "不限"],
-  baby_types: ["單胞胎", "雙胞胎", "早產兒照護", "大寶照護"],
-  holiday_availability: ["國定假日可接案", "農曆春節可接案", "特殊節日可配合", "依勞基法休假"],
+  rest_schedule: ["週休一日", "週休二日", "連續服務"],
+  baby_types: ["單胞胎", "雙胞胎"],
+  holiday_availability: ["國定假日", "農曆春節", "中秋", "端午", "國定假日必休"],
   transportation: ["機車", "自用小客車", "公車/客運", "步行/自行車", "家人接送"]
 };
 const standardStartTimes = ["8:00", "8:30", "9:00", "9:30"];
@@ -498,10 +498,24 @@ function render(data) {
   chipGroup(preferences, "transportation", "交通方式", data.transportation || [], standardRelationOptions.transportation);
 }
 
+function sameValueSet(left, right) {
+  const a = new Set(left);
+  const b = new Set(right);
+  return a.size === b.size && [...a].every(value => b.has(value));
+}
+
+function preserveRelationDetails(values, snapshotRows) {
+  const existing = new Map(snapshotRows.map(item => [item.value, item]));
+  return values.map(value => {
+    const previous = existing.get(value);
+    return previous?.detail != null ? { value, detail: previous.detail } : { value };
+  });
+}
+
 function changes() {
   const profile = {};
   for (const key of Object.keys(profileLabels)) {
-    if (value(key) !== (snapshot.profile[key] ?? "")) profile[key] = value(key) || null;
+    if (value(key) !== String(snapshot.profile[key] ?? "").trim()) profile[key] = value(key) || null;
   }
   const relations = {};
   for (const key of Object.keys(relationLabels)) {
@@ -509,11 +523,9 @@ function changes() {
     const container = document.getElementById("chips-" + key);
     const selectedBtns = container ? container.querySelectorAll('.chip-btn[aria-pressed="true"]') : [];
     const currentValues = Array.from(selectedBtns).map(btn => btn.dataset.value);
-    const snapshotValues = (snapshot.relations[key] || []).map(item => item.value);
-    const isDifferent = currentValues.length !== snapshotValues.length ||
-      currentValues.some((v, idx) => v !== snapshotValues[idx]);
-    if (isDifferent) {
-      relations[key] = currentValues.map(v => ({ value: v }));
+    const snapshotRows = snapshot.relations[key] || [];
+    if (!sameValueSet(currentValues, snapshotRows.map(item => item.value))) {
+      relations[key] = preserveRelationDetails(currentValues, snapshotRows);
     }
   }
 
@@ -525,21 +537,34 @@ function changes() {
   const selectedStartBtns = startsContainer ? startsContainer.querySelectorAll('.chip-btn[aria-pressed="true"]') : [];
   const selectedStarts = Array.from(selectedStartBtns).map(btn => btn.dataset.value);
 
-  const nextPeriods = composeServicePeriods(selectedHours, selectedStarts);
-  const snapPeriods = (snapshot.relations.service_periods || []).map(item => item.value);
-  const isPeriodDiff = nextPeriods.length !== snapPeriods.length ||
-    nextPeriods.some((p, idx) => p !== snapPeriods[idx]);
+  const snapPeriods = snapshot.relations.service_periods || [];
+  const initialPeriods = parseServicePeriods(snapPeriods);
+  const isPeriodDiff = !sameValueSet(selectedHours, initialPeriods.hours) ||
+    !sameValueSet(selectedStarts, initialPeriods.starts);
   if (isPeriodDiff) {
-    relations.service_periods = nextPeriods.map(v => ({ value: v }));
+    if (selectedHours.length && !selectedStarts.length) {
+      throw new Error("請先選擇偏好服務開始時間，再送出服務時段異動。");
+    }
+    const nextPeriods = composeServicePeriods(selectedHours, selectedStarts);
+    if (!sameValueSet(nextPeriods, snapPeriods.map(item => item.value))) {
+      relations.service_periods = preserveRelationDetails(nextPeriods, snapPeriods);
+    }
   }
 
   let bankUpdate = null;
   if (replacement.checked) {
-    const rawBankBranch = value("bank_branch_code").replace(/\D/g, "");
+    const rawBankBranch = value("bank_branch_code");
+    const accountNo = value("account_no");
+    if (!/^[0-9]{7}$/.test(rawBankBranch)) {
+      throw new Error("請填寫 7 碼數字的銀行及分行代碼（銀行 3 碼、分行 4 碼）。");
+    }
+    if (!/^[0-9]{6,20}$/.test(accountNo)) {
+      throw new Error("收款帳號須為 6 至 20 碼數字。");
+    }
     bankUpdate = {
       bank_code: rawBankBranch.slice(0, 3),
       branch_code: rawBankBranch.slice(3, 7),
-      account_no: value("account_no")
+      account_no: accountNo
     };
   }
 
@@ -547,11 +572,11 @@ function changes() {
   const selectedTransBtns = transportContainer ? transportContainer.querySelectorAll('.chip-btn[aria-pressed="true"]') : [];
   const currentTrans = Array.from(selectedTransBtns).map(btn => btn.dataset.value);
   const snapTrans = snapshot.transportation || [];
-  const isTransDiff = currentTrans.length !== snapTrans.length ||
-    currentTrans.some((v, idx) => v !== snapTrans[idx]);
+  const isTransDiff = !sameValueSet(currentTrans, snapTrans);
 
   return {
-    profile, relations,
+    ...(Object.keys(profile).length ? { profile } : {}),
+    ...(Object.keys(relations).length ? { relations } : {}),
     ...(isTransDiff ? { transportation: currentTrans } : {}),
     ...(bankUpdate ? { bank: bankUpdate } : {})
   };
@@ -576,7 +601,7 @@ async function request(path, body) {
       const detail = result?.detail?.error || result?.error;
       const error = new Error(detail?.message || "處理失敗，請核對資料後再試。");
       error.httpStatus = response.status;
-      error.definitive = Boolean(detail?.code) && [400, 401, 403, 404, 422].includes(response.status);
+      error.definitive = [400, 401, 403, 404, 422].includes(response.status);
       throw error;
     }
     return result?.data;
@@ -731,6 +756,7 @@ form.addEventListener("submit", async event => {
     const proposed = changes();
     const photos = await photoForm.upload(identity);
     if (photos.length) proposed.web_contents = photos;
+    if (!Object.keys(proposed).length) throw new Error("目前沒有任何異動內容");
     const id = crypto.randomUUID();
     sessionStorage.setItem(submissionKey, id);
     submissionId = id;

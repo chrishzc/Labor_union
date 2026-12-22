@@ -306,3 +306,232 @@ def test_review_detail_includes_staff_union_no_and_name(monkeypatch):
         fallback = client.get("/api/v1/admin/staff-profile-change-requests/3").json()["data"]
         assert fallback["staff_union_no"] is None
         assert fallback["staff_name"] is None
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    ("staff_profile_change_empty", "沒有可送出的異動項目"),
+    ("staff_profile_email_invalid", "電子郵件格式不正確"),
+    ("staff_profile_value_too_long", "填寫的資料超過欄位長度限制"),
+    ("staff_case_preference_time_invalid", "服務時段的開始或結束時間格式不正確"),
+    ("staff_case_preference_time_duration_mismatch", "服務時段與開始、結束時間不一致"),
+    ("staff_case_preference_time_required", "請選擇偏好服務開始時間"),
+    ("staff_case_preference_detail_not_editable", "既有服務偏好的備註無法在此修改"),
+    ("staff_case_preference_option_invalid", "服務偏好包含不支援的選項"),
+    ("staff_case_preference_relation_duplicate", "服務偏好有重複的選項"),
+    ("staff_profile_change_bank_replacement_required", "請使用收款帳號更換功能"),
+    ("synthetic-private-value", "請核對異動欄位與格式"),
+])
+def test_profile_change_validation_error_has_safe_code_and_log(code, message, caplog):
+    from fastapi import HTTPException
+
+    safe_code = "staff_profile_change_invalid" if code == "synthetic-private-value" else code
+    from domains.staff.profile import StaffProfileValidationError
+
+    with pytest.raises(HTTPException) as raised, route._translate_errors():
+        if code in {"staff_profile_email_invalid", "staff_profile_value_too_long"}:
+            raise StaffProfileValidationError(code, "email")
+        raise ValueError(code)
+    assert raised.value.status_code == 422
+    detail = raised.value.detail["error"]
+    assert detail["code"] == safe_code
+    assert message in detail["message"]
+    assert safe_code in caplog.text
+    assert "synthetic-private-value" not in caplog.text
+
+
+def test_profile_change_error_does_not_log_unrecognized_field(caplog):
+    from fastapi import HTTPException
+    from domains.staff.profile import StaffProfileValidationError
+
+    with pytest.raises(HTTPException), route._translate_errors():
+        raise StaffProfileValidationError("staff_profile_value_too_long", "synthetic-private-field")
+    assert "staff_profile_value_too_long" in caplog.text
+    assert "synthetic-private-field" not in caplog.text
+
+
+@pytest.mark.parametrize("edit", [
+    "phone", "email", "address", "photo", "relation", "transportation", "period-without-time",
+    "period-with-time", "period-reverted", "native-422", "bank-code-invalid", "bank-account-invalid", "empty",
+])
+def test_liff_only_submits_changed_preferences_in_browser(monkeypatch, edit):
+    from base64 import b64decode
+    from playwright.sync_api import expect, sync_playwright
+    from api.routes.line_identity import page_router
+    from domains.staff.case_preference_manual import RELATION_KEYS, RELATION_OPTIONS, normalize_relations, validate_proposed_relations
+
+    root = next(path for path in Path(__file__).resolve().parents if (path / "line" / "static").is_dir())
+    photo_script = (root / "line/static/staff_profile_web_photos.js").read_text(encoding="utf-8")
+    origin = "https://staff-profile-edits.example.test"
+    prefix = "/api/v1/line/staff-self-service/profile-change"
+    basis = {"profile": 0, "bank": 0, "relations": "a" * 64, "transportation": "b" * 64, "matching": 0}
+    form_data = {
+        "basis": basis,
+        "profile": {"phone": " 0900000000 ", "email": " before@example.test ", "address": " 舊地址 "},
+        "relations": {
+            "service_regions": [{"value": "北區", "detail": "舊備註"}, {"value": "東區", "detail": None}],
+            "rest_schedule": [{"value": "週休二日"}, {"value": "週休一日"}],
+            "baby_types": [{"value": "雙胞胎"}, {"value": "單胞胎"}],
+            "holiday_availability": [{"value": "農曆春節"}, {"value": "國定假日"}],
+            "service_periods": [{"value": "8小時"}, {"value": "4小時"}],
+        },
+        "transportation": ["自用小客車", "機車"],
+        "web_profile": {"templates": [{"item_id": 1, "version": 1, "name": "測試照片", "category": "photo"}]},
+    }
+    if edit in {"email", "address"}:
+        # Asymmetric legacy windows must not be expanded into a Cartesian product in unrelated edits.
+        form_data["relations"]["service_periods"] = [
+            {"value": "8小時(08:00-16:30)", "detail": "既有備註"},
+            {"value": "4小時(09:00-13:00)"},
+        ]
+    submissions = []
+    prepared = []
+    file_id = "cf_" + "a" * 32
+    receipt = {"id": 17, "status": "pending", "version": 1}
+
+    @contextmanager
+    def application():
+        def prepare(staff_id, proposed, expected):
+            assert staff_id == 7 and expected == basis
+            before = {key: form_data["relations"].get(key, []) for key in RELATION_KEYS}
+            validate_proposed_relations(normalize_relations(before), normalize_relations({
+                **before, **proposed.get("relations", {}),
+            }))
+            prepared.append(proposed)
+            return {}, {}
+        yield SimpleNamespace(prepare=prepare), SimpleNamespace(
+            load=lambda staff_id, lock=False: SimpleNamespace(state=StaffLifecycleState.ACTIVE)
+        )
+
+    monkeypatch.setattr(route, "staff_profile_change_application", application)
+    monkeypatch.setattr(route, "_bound_staff_id", lambda body: 7)
+    monkeypatch.setattr(route, "staff_profile_change_staging", lambda: SimpleNamespace(
+        find_submission=lambda *_: None, submit=lambda *_: receipt,
+    ))
+    app = FastAPI()
+    app.include_router(page_router)
+    app.include_router(route.router)
+
+    with TestClient(app) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+
+        def handle(request):
+            url = request.request.url
+            if url == f"{origin}/line-staff-profile-update":
+                response = client.get("/line-staff-profile-update")
+                request.fulfill(status=response.status_code, body=response.text, content_type="text/html; charset=utf-8")
+            elif url.endswith("/sdk.js"):
+                request.fulfill(content_type="text/javascript", body=(
+                    'window.liff = {init: async () => {}, isLoggedIn: () => true, getIDToken: () => "fixture-token"};'
+                ))
+            elif url == f"{origin}/static/staff_profile_web_photos.js":
+                request.fulfill(content_type="text/javascript", body=photo_script)
+            elif url == f"{origin}/api/v1/line/identity/runtime-config":
+                request.fulfill(json={"data": {"liff_id": "fixture"}})
+            elif url == f"{origin}{prefix}/query":
+                request.fulfill(json={"data": form_data})
+            elif url == f"{origin}{prefix}/photos":
+                request.fulfill(json={"data": {"file_id": file_id}})
+            elif url == f"{origin}{prefix}/submit":
+                payload = request.request.post_data_json
+                submissions.append(payload)
+                if edit == "native-422" and len(submissions) == 1:
+                    # Actual FastAPI/Pydantic request-validation envelope, not a typed domain error.
+                    response = client.post(f"{prefix}/submit", json={**payload, "profile": {"phone": "x" * 21}})
+                else:
+                    response = client.post(f"{prefix}/submit", json=payload)
+                request.fulfill(status=response.status_code, json=response.json())
+            else:
+                request.abort()
+
+        page.route("**/*", handle)
+        page.goto(f"{origin}/line-staff-profile-update")
+        expect(page.locator("#send")).to_be_enabled()
+        options = {
+            key: page.locator(f"#chips-{key} .chip-btn").evaluate_all("els => els.map(el => el.dataset.value)")
+            for key in ("service_regions", "rest_schedule", "baby_types", "holiday_availability")
+        }
+        if edit in {"phone", "native-422"}:
+            page.locator("#phone").fill("0911111111")
+        elif edit == "email":
+            page.locator("#email").fill("after@example.test")
+        elif edit == "address":
+            page.locator("#address").fill("新地址")
+        elif edit == "photo":
+            page.locator("#photo-template").select_option("1")
+            page.locator("#photo-files").set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+            )})
+        elif edit == "relation":
+            page.locator('#chips-service_regions [data-value="東區"]').click()
+            page.locator('#chips-service_regions [data-value="北埔鄉"]').click()
+        elif edit == "transportation":
+            page.locator('#chips-transportation [data-value="機車"]').click()
+        elif edit == "period-without-time":
+            page.locator('#chips-service_periods [data-value="4小時"]').click()
+        elif edit == "period-reverted":
+            period = page.locator('#chips-service_periods [data-value="4小時"]')
+            period.click()
+            period.click()
+            page.locator("#phone").fill("0911111111")
+        elif edit == "period-with-time":
+            page.locator('#chips-preferred_start_time [data-value="8:00"]').click()
+        elif edit.startswith("bank-"):
+            page.locator("#replace-bank").check()
+            page.locator("#bank_branch_code").fill("123" if edit == "bank-code-invalid" else "1234567")
+            page.locator("#account_no").fill("12" if edit == "bank-account-invalid" else "123456")
+        page.locator("#send").click()
+        if edit in {"period-without-time", "bank-code-invalid", "bank-account-invalid", "empty"}:
+            message = {
+                "period-without-time": "請先選擇偏好服務開始時間",
+                "bank-code-invalid": "請填寫 7 碼數字",
+                "bank-account-invalid": "收款帳號須為 6 至 20 碼數字",
+                "empty": "目前沒有任何異動內容",
+            }[edit]
+            expect(page.locator("#submit-status")).to_contain_text(message)
+            expect(page.locator("#send")).to_be_enabled()
+            assert submissions == prepared == []
+            assert page.evaluate("Object.values(sessionStorage)") == []
+        elif edit == "native-422":
+            expect(page.locator("#submit-status")).to_contain_text("請核對資料後再試")
+            expect(page.locator("#send")).to_be_enabled()
+            expect(page.locator("#submission-recovery")).to_be_hidden()
+            assert page.evaluate("Object.values(sessionStorage)") == []
+            assert len(submissions) == 1 and not prepared
+            page.locator("#phone").fill("0922222222")
+            page.locator("#send").click()
+            expect(page.locator("#status")).to_contain_text("申請 #17")
+            assert len(submissions) == 2 and len(prepared) == 1
+            assert submissions[0]["submission_id"] != submissions[1]["submission_id"]
+            assert prepared[0]["profile"] == {"phone": "0922222222"}
+        else:
+            expect(page.locator("#status")).to_contain_text("申請 #17")
+            assert len(submissions) == len(prepared) == 1
+            payload = submissions[0]
+            if edit != "transportation":
+                assert "transportation" not in payload
+            if edit in {"phone", "period-reverted"}:
+                assert payload["profile"] == {"phone": "0911111111"}
+                assert "relations" not in payload
+            elif edit == "email":
+                assert payload["profile"] == {"email": "after@example.test"}
+                assert "relations" not in payload
+            elif edit == "address":
+                assert payload["profile"] == {"address": "新地址"}
+                assert "relations" not in payload
+            elif edit == "photo":
+                assert payload["web_contents"][0]["original_file_id"] == file_id
+                assert "profile" not in payload and "relations" not in payload
+            elif edit == "transportation":
+                assert payload["transportation"] == ["自用小客車"]
+                assert "relations" not in payload
+            elif edit == "relation":
+                assert payload["relations"] == {"service_regions": [
+                    {"value": "北區", "detail": "舊備註"}, {"value": "北埔鄉"},
+                ]}
+            else:
+                assert payload["relations"] == {"service_periods": [
+                    {"value": "4小時(08:00-12:00)"}, {"value": "8小時(08:00-16:30)"},
+                ]}
+        assert options == {key: list(RELATION_OPTIONS[key]) for key in options}
+        browser.close()
