@@ -399,7 +399,12 @@ class _Step3SalaryConnection:
         elif "confirmed_service_date_versions" in statement:
             self.rows = [{"service_date": day} for day in self.dates]
         elif "FROM holidays" in statement:
-            self.rows = [{"holiday_date": self.dates[3]}] if self.segmented else []
+            self.rows = []
+            if self.segmented:
+                row = {"holiday_date": self.dates[3]}
+                if "holiday_name" in statement:
+                    row["holiday_name"] = "測試國定假日"
+                self.rows = [row]
         else:
             self.rows = []
 
@@ -436,6 +441,13 @@ def test_workbench_full_case_http_previews_match_line_document(monkeypatch, segm
             document = data
             if "documents" in data:
                 document = next(item for item in data["documents"] if item["info_type"] == 1)
+                weekly_document = next(item for item in data["documents"] if item["info_type"] == 3)
+                weekly_values = [value for section in weekly_document["line_sections"] for _, value in section["rows"]]
+                if segmented_fixture:
+                    notice = f"{connection.dates[3].isoformat()} 測試國定假日"
+                    assert any(value.splitlines()[-1] == notice for value in weekly_values)
+                else:
+                    assert all(len(value.splitlines()) == 1 for value in weekly_values)
             sections = {section["title"]: dict(section["rows"]) for section in document["line_sections"]}
             assert sections["月嫂薪資"]["預估總薪資"] == f"預估 NT$ {amount}"
 
