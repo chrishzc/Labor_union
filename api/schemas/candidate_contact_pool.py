@@ -99,6 +99,7 @@ class CaseWeeklyServiceRowView(BaseModel):
     service_hours_per_day: float = Field(gt=0, le=24, multiple_of=0.5)
     weekly_work_days: int = Field(ge=0, le=7)
     weekly_hours: float = Field(ge=0, multiple_of=0.5)
+    special_leave_text: str = ""
 
 
 class CaseWeeklyServicePreviewView(BaseModel):
@@ -120,6 +121,7 @@ class CandidateWeeklyServiceRowView(BaseModel):
     service_hours_per_day: float = Field(gt=0, le=24, multiple_of=0.5)
     weekly_work_days: int = Field(ge=0, le=7)
     weekly_hours: float = Field(ge=0, multiple_of=0.5)
+    special_leave_text: str = ""
 
 
 class CandidateWeeklyServiceDatesPreviewRequest(BaseModel):

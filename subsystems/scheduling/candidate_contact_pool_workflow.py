@@ -917,6 +917,7 @@ def preview_weekly_service(case_no: str, candidate_id: int, service_dates: tuple
                     "service_hours_per_day": row["service_hours_per_day"],
                     "weekly_work_days": row["weekly_work_days"],
                     "weekly_hours": row["weekly_hours"],
+                    "special_leave_text": row.get("special_leave_text", ""),
                 }
                 for row in rows
             ),

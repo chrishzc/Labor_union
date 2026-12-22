@@ -191,12 +191,12 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
         second_payment_amount_ntd: 3000, floor_fee_ntd: 1000,
         total_amount_ntd: 61000,
       },
-      special_leave_reminders: ['2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定'],
+      special_leave_reminders: ['2026-09-03 國定假日'],
       order_information_1: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－1',
         line_sections: [{ title: '客戶付款約定', rows: [['客戶應付總額', 'NT$ 48,000']] }] }],
       order_information_2: [{ segment_id: 71, staff_id: 8892, staff_name: '月嫂甲', text: '訂單資訊－2',
         line_sections: [{ title: '飲食與照護需求', rows: [['飲食習慣', '清淡']] }] }],
-      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40, special_leave_text: '2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定' }],
+      weekly_service_rows: [{ serial_number: 1, staff_name: '月嫂甲', week_start_date: '2026-09-01', week_end_date: '2026-09-07', service_hours_per_day: 8, weekly_work_days: 5, weekly_hours: 40, special_leave_text: '2026-09-03 國定假日' }],
       caregiver_web_profiles: [profilePreview(8892, '月嫂甲')],
       blockers: [], send_allowed: true,
     }));
@@ -664,7 +664,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(await screen.findByText('訂金：NT$ 13,000（含樓層費 NT$ 1,000）')).toBeInTheDocument();
     expect(screen.getByText('第一期：NT$ 45,000')).toBeInTheDocument();
     expect(screen.getByText('第二期：NT$ 3,000')).toBeInTheDocument();
-    expect(screen.getByText('2026-09-03 國定假日：服務區間內國定假日，是否服務依雙方議定')).toBeInTheDocument();
+    expect(screen.getByText('2026-09-03 國定假日')).toBeInTheDocument();
   });
 
   it('既有方案不重複載入候選池，仍可查看推薦及記錄客戶決定', async () => {

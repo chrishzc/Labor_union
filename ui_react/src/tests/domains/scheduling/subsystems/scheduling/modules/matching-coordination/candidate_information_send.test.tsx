@@ -90,7 +90,7 @@ beforeEach(() => {
   vi.mocked(client.previewWeeklyService).mockResolvedValue({ case_no: 'CASE-1', candidate_id: 3,
     required_service_days: 2, projected_service_days: 2, date_basis: 'planned', warnings: [], rows: [{
     serial_number: 1, staff_name: '測試月嫂', week_start_date: '2026-09-28', week_end_date: '2026-10-04',
-    service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16,
+    service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16, special_leave_text: "2026-10-01 國定假日",
   }] });
   vi.mocked(client.sendInformation).mockImplementation(async () => {
     sent = true;
@@ -521,6 +521,7 @@ it('previews weekly service in the same earlier information step', async () => {
   fireEvent.click(screen.getByText('每週服務時間說明'));
 
   expect(await screen.findByRole('table')).toHaveTextContent('16 小時');
+  expect(screen.getByText('2026-10-01 國定假日', { exact: false })).toBeInTheDocument();
   expect(client.previewWeeklyService).toHaveBeenCalledWith('CASE-1', 3, expect.objectContaining({ signal: expect.any(AbortSignal) }));
 });
 
@@ -544,6 +545,35 @@ it('shows missing order-information values as non-blocking warnings', async () =
   expect(await screen.findByText('部分資料尚未提供，已在欄位中標示；不影響目前資料的預覽。')).toBeInTheDocument();
   expect(screen.getAllByText('待確認').length).toBeGreaterThan(0);
   expect(screen.queryByText('模板或資料投影發生技術錯誤，目前無法完成預覽。')).not.toBeInTheDocument();
+});
+
+it.each([
+  ['absent', null, '無'],
+  ['missing', null, '無'],
+  ['resolved', '', '無'],
+  ['resolved', '已協議', '已協議'],
+] as const)('renders other agreement %s value %s without a missing style', async (status, value, expected) => {
+  vi.mocked(queryOrderInformation).mockResolvedValue({
+    template_id: 'tpl_info_01', case_no: 'CASE-1', assignment_id: 7,
+    fields: [
+      { field_id: 'f_114_ce', label: '特殊休假日', owner: 'orders', source: null, requiredness: 'optional', status, value },
+      { field_id: 'f_115_cf', label: '注意事項', owner: 'clients', source: null, requiredness: 'optional', status, value },
+      { field_id: 'f_108_c8', label: '服務地址', owner: 'orders', source: null, requiredness: 'required', status: 'missing', value: null },
+    ],
+    owner_fingerprints: {}, blockers: [], warnings: [], preview_fingerprint: 'c'.repeat(64), can_render: true,
+  });
+  render(<OrderInformationSheets caseNo="CASE-1" assignments={[{
+    assignment_id: 7, sequence: 1, staff_id: 2,
+    assigned_start_date: '2026-09-01', assigned_end_date: '2026-09-05',
+  }] as never} />);
+
+  await screen.findByText('其他約定');
+  for (const label of ['特殊休假日', '注意事項']) {
+    const row = screen.getByText(label).nextElementSibling;
+    expect(row).toHaveTextContent(expected);
+    expect(row).not.toHaveClass('is-missing');
+  }
+  expect(screen.getByText('預計服務開始日').nextElementSibling).toHaveClass('is-missing');
 });
 
 it('shows the missing information 1 service-hour and cooking fields in the contract excerpt', async () => {

@@ -63,6 +63,7 @@ def test_candidate_weekly_preview_exposes_only_public_projection(monkeypatch):
                         "service_hours_per_day": 8,
                         "weekly_work_days": 5,
                         "weekly_hours": 40,
+                            "special_leave_text": "2026-10-10 國慶日",
                     },
                 )}
             },
@@ -87,6 +88,7 @@ def test_candidate_weekly_preview_exposes_only_public_projection(monkeypatch):
                 "service_hours_per_day": 8,
                 "weekly_work_days": 5,
                 "weekly_hours": 40,
+                "special_leave_text": "2026-10-10 國慶日",
             },
         ),
     }

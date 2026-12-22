@@ -73,6 +73,12 @@ function projectedSections(kind: 1 | 2, result: OrderInformation | null): Displa
     fields: configuredFields.map(([id, label]) => {
       const field = result?.fields.find((item) => item.field_id === id);
       const rawValue = field?.status === 'resolved' ? field.value : null;
+      if (result && (id === 'f_114_ce' || id === 'f_115_cf') && (
+        field?.status === 'absent' || field?.status === 'missing' || field?.value == null ||
+        (typeof field.value === 'string' && field.value.trim() === '')
+      )) {
+        return { label, value: '無', missing: false };
+      }
       const value = rawValue == null || rawValue === ''
         ? field?.status === 'absent' && field.requiredness === 'conditional'
           ? '不適用'
@@ -214,7 +220,7 @@ export function OrderInformationSheets({ caseNo, assignments, initialKind = 1, o
       <p>約定服務 {weeklyPreview.required_service_days ?? '待確認'} 天；目前日期可提供 {weeklyPreview.projected_service_days} 天。</p>
       {weeklyPreview.warnings.map((warning) => <p role="status" key={warning}>{warning}</p>)}
       <div className="formal-recommendation-weekly-preview"><table><thead><tr><th>週次</th><th>服務人員</th><th>期間</th><th>工作日</th><th>時數</th></tr></thead><tbody>
-        {weeklyPreview.rows.map((item) => <tr key={item.serial_number}><td>第 {item.serial_number} 週</td><td>{staffIdentity.label(candidates.find(person => person.id === selectedCandidateId)?.staff_id, item.staff_name, candidates.find(person => person.id === selectedCandidateId)?.staff_union_no)}</td><td>{item.week_start_date}～{item.week_end_date}</td><td>{item.weekly_work_days} 日</td><td>{item.weekly_hours} 小時</td></tr>)}
+        {weeklyPreview.rows.map((item) => <tr key={item.serial_number}><td>第 {item.serial_number} 週</td><td>{staffIdentity.label(candidates.find(person => person.id === selectedCandidateId)?.staff_id, item.staff_name, candidates.find(person => person.id === selectedCandidateId)?.staff_union_no)}</td><td>{item.week_start_date}～{item.week_end_date}{item.special_leave_text && <><br />{item.special_leave_text}</>}</td><td>{item.weekly_work_days} 日</td><td>{item.weekly_hours} 小時</td></tr>)}
       </tbody></table></div>
     </article>}
     <div className="order-case-action-row">{onOpenCandidates && kind !== 'weekly' && <button type="button" onClick={onOpenCandidates}>到候選月嫂清單寄送資訊－{kind}</button>}<span>從個別月嫂的寄送入口確認收件人與內容後，才會建立寄送任務。</span></div>

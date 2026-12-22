@@ -10,11 +10,47 @@ import pytest
 from subsystems.orders.order_information import (
     build_case_information,
     build_candidate_information,
+    build_formal_information_sections,
     OrderInformationOwnerSnapshot,
     OrderInformationQueryService,
     OrderInformationTemplate,
 )
+from subsystems.line.service_start_messages import case_information_card
 from subsystems.line.table_image_contracts import candidate_information_document, information_document
+
+
+@pytest.mark.parametrize("audience", ["customer", "staff"])
+@pytest.mark.parametrize(("facts", "issues", "expected"), [
+    ({}, {}, ("無", "無")),
+    ({"special_holidays": "", "notes": "  "}, {}, ("無", "無")),
+    ({}, {"special_holidays": "missing", "notes": "missing"}, ("無", "無")),
+    ({"special_holidays": "2027-02-04", "notes": "請先聯絡"}, {}, ("2027-02-04", "請先聯絡")),
+])
+def test_other_agreement_values_in_order_preview_and_line_card(audience, facts, issues, expected):
+    sections = (
+        build_formal_information_sections(1, facts, issues)
+        if audience == "customer"
+        else build_candidate_information(
+            "CASE-1", 9, 1, {**facts, "staff_name": "測試月嫂"}, issues, "recipient-a"
+        ).line_sections
+    )
+    other = dict(next(section.rows for section in sections if section.title == "其他約定"))
+    labels = ("特殊休假日", "注意事項")
+    assert tuple(other[label] for label in labels) == expected
+
+    def flex_rows(node):
+        if not isinstance(node, dict):
+            return
+        children = node.get("contents", ())
+        if node.get("layout") == "horizontal" and len(children) == 2:
+            if all(child.get("type") == "text" for child in children):
+                yield tuple(child["text"] for child in children)
+        for child in children:
+            yield from flex_rows(child)
+
+    message = case_information_card("CASE-1", "測試月嫂", sections)
+    rendered = dict(flex_rows(message["contents"]["body"]))
+    assert tuple(rendered[label] for label in labels) == expected
 
 
 def test_candidate_information_works_without_assignment_or_beclass_and_binds_content():

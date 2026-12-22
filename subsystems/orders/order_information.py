@@ -215,8 +215,14 @@ def case_information_preview(case_no, info_type, start_date, sections, send_allo
 
 
 def build_weekly_information(case_no, start_date, weekly):
-    rows = tuple((f"{row['week_start_date']} ～ {row['week_end_date']}",
-                  f"每日 {row['service_hours_per_day']:g} 小時 · {row['weekly_work_days']} 天 · 共 {row['weekly_hours']:g} 小時") for row in weekly["rows"])
+    def weekly_details(row):
+        details = (f"每日 {row['service_hours_per_day']:g} 小時 · "
+                   f"{row['weekly_work_days']} 天 · 共 {row['weekly_hours']:g} 小時")
+        reminder = row.get("special_leave_text")
+        return f"{details}\n{reminder}" if reminder else details
+
+    rows = tuple((f"{row['week_start_date']} ～ {row['week_end_date']}", weekly_details(row))
+                 for row in weekly["rows"])
     sections = tuple(CandidateInformationSection("每週服務說明", rows[index:index + 30]) for index in range(0, len(rows), 30))
     if not sections:
         sections = (CandidateInformationSection("每週服務說明", (("預計服務日期", "尚未保存"),)),)
@@ -330,6 +336,10 @@ def _candidate_line_sections(
 
 
 def _candidate_field_value(item: OrderInformationFieldView) -> str:
+    if item.field_id in {"f_114_ce", "f_115_cf"} and (
+        item.status in {"absent", "missing"} or _is_missing(item.value)
+    ):
+        return "無"
     if item.status == "absent":
         return "不適用" if item.requiredness == "conditional" else "待確認"
     if item.status in {"missing", "unresolved"} or _is_missing(item.value):

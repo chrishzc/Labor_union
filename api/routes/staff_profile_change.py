@@ -1,5 +1,6 @@
 """LIFF self-service intake and admin decisions for one atomic Staff change."""
 from contextlib import contextmanager
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -14,6 +15,7 @@ from api.schemas.base import BaseResponse
 from api.schemas.line_staff_self_service import StaffLiffRequest
 from api.schemas.staff_matching_preferences import IntegerRangePreferenceInput, IntegerSetPreferenceInput
 from api.schemas.staff_web_profile import WebProfilePhotoInput
+from domains.staff.profile import StaffProfileValidationError
 from domains.staff.retirement import StaffLifecycleState
 from domains.staff.web_profile import WebProfileConflict
 from infrastructure.file.storage_layout import StorageLayoutError
@@ -28,6 +30,9 @@ from subsystems.controlled_files.workflow import ControlledFileWorkflowError
 from subsystems.staff.bank_account_workflow import StaffBankAccountConflict
 from subsystems.staff.profile_change_approval import StaffProfileChangeConflict, restore_staff_profile_change
 from subsystems.staff.profile_workflow import StaffProfileMutationConflict
+
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(tags=["Staff profile change requests"])
@@ -280,7 +285,7 @@ def _translate_errors():
         raise typed_http_error(404, "not_found", "staff_profile_request_not_found",
                                "找不到此申請，或申請已到期。", "staff-profile-change") from None
     except ValueError as error:
-        code = str(error)
+        code = error.code if isinstance(error, StaffProfileValidationError) else str(error)
         if code.startswith("staff_web_"):
             messages = {
                 "staff_web_expiry_required": "「其他」項目必須填寫有效到期日。",
@@ -290,9 +295,30 @@ def _translate_errors():
                 "staff_web_photo_format_invalid": "系統無法讀取這張照片。請選擇可開啟的單張 JPEG、PNG 或 WebP。",
             }
             message = messages.get(code, "請核對照片、模板項目與日期。")
+            logger.warning("Staff profile change photo validation rejected: %s",
+                           code if code in messages else "staff_web_validation_invalid")
             raise typed_http_error(422, "validation", code, message, "staff-web-profile") from None
-        raise typed_http_error(422, "validation", "staff_profile_change_invalid",
-                               "請核對異動欄位與格式。", "staff-profile-change") from None
+        messages = {
+            "staff_profile_change_empty": "沒有可送出的異動項目，請先修改資料或新增照片。",
+            "staff_profile_email_invalid": "電子郵件格式不正確，請核對後再試。",
+            "staff_profile_value_too_long": "填寫的資料超過欄位長度限制，請縮短後再試。",
+            "staff_case_preference_time_invalid": "服務時段的開始或結束時間格式不正確，請重新選擇。",
+            "staff_case_preference_time_duration_mismatch": "服務時段與開始、結束時間不一致，請重新選擇。",
+            "staff_case_preference_time_required": "請選擇偏好服務開始時間。",
+            "staff_case_preference_detail_not_editable": "既有服務偏好的備註無法在此修改，請聯絡工會。",
+            "staff_case_preference_option_invalid": "服務偏好包含不支援的選項，請重新選擇。",
+            "staff_case_preference_relation_duplicate": "服務偏好有重複的選項，請移除重複項目。",
+            "staff_profile_change_bank_replacement_required": "請使用收款帳號更換功能，並填寫完整銀行資料。",
+        }
+        # Never log raw exception text; only recognized, non-sensitive error codes.
+        safe_code = code if code in messages else "staff_profile_change_invalid"
+        safe_field = (
+            error.field if isinstance(error, StaffProfileValidationError)
+            and error.field in ContactChanges.model_fields else None
+        )
+        logger.warning("Staff profile change validation rejected: %s field=%s", safe_code, safe_field or "-")
+        raise typed_http_error(422, "validation", safe_code,
+                               messages.get(safe_code, "請核對異動欄位與格式。"), "staff-profile-change") from None
     except (StaffProfileStagingUnavailable, RegistrationRedisConfigurationError):
         raise typed_http_error(503, "unavailable", "staff_profile_change_unavailable",
                                "暫時無法讀取或保存申請，請稍後重試。", "staff-profile-change", retryable=True) from None

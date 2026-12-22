@@ -14,7 +14,7 @@ export function CandidateWeeklyServiceTable({ weekly }: { weekly: CaseWeeklyServ
   return <>
     {weekly.warnings.map(value => <p key={value} role="status">{value}</p>)}
     {weekly.rows.length > 0 && <div className="candidate-weekly-table"><table><thead><tr><th>週次</th><th>服務期間</th><th>每日時數</th><th>服務天數</th><th>每週時數</th></tr></thead><tbody>{weekly.rows.map(row => <tr key={row.serial_number}>
-      <td>{row.serial_number}</td><td>{row.week_start_date} ～ {row.week_end_date}</td><td>{row.service_hours_per_day}</td><td>{row.weekly_work_days}</td><td>{row.weekly_hours}</td>
+      <td>{row.serial_number}</td><td>{row.week_start_date} ～ {row.week_end_date}{row.special_leave_text && <><br />{row.special_leave_text}</>}</td><td>{row.service_hours_per_day}</td><td>{row.weekly_work_days}</td><td>{row.weekly_hours}</td>
     </tr>)}</tbody></table></div>}
   </>;
 }
