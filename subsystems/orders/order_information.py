@@ -330,6 +330,10 @@ def _candidate_line_sections(
 
 
 def _candidate_field_value(item: OrderInformationFieldView) -> str:
+    if item.field_id in {"f_114_ce", "f_115_cf"} and (
+        item.status in {"absent", "missing"} or _is_missing(item.value)
+    ):
+        return "無"
     if item.status == "absent":
         return "不適用" if item.requiredness == "conditional" else "待確認"
     if item.status in {"missing", "unresolved"} or _is_missing(item.value):

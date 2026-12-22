@@ -73,6 +73,12 @@ function projectedSections(kind: 1 | 2, result: OrderInformation | null): Displa
     fields: configuredFields.map(([id, label]) => {
       const field = result?.fields.find((item) => item.field_id === id);
       const rawValue = field?.status === 'resolved' ? field.value : null;
+      if (result && (id === 'f_114_ce' || id === 'f_115_cf') && (
+        field?.status === 'absent' || field?.status === 'missing' || field?.value == null ||
+        (typeof field.value === 'string' && field.value.trim() === '')
+      )) {
+        return { label, value: '無', missing: false };
+      }
       const value = rawValue == null || rawValue === ''
         ? field?.status === 'absent' && field.requiredness === 'conditional'
           ? '不適用'

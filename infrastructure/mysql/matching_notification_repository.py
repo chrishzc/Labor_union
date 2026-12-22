@@ -939,9 +939,9 @@ def _special_leave_reminders(connection, segments):
     reminders = []
     for day in sorted(custom_dates | set(holidays)):
         if day in holidays and day in custom_dates:
-            text = f"{day.isoformat()} {holidays[day]}：原特殊休假，服務區間內國定假日，是否服務依雙方議定"
+            text = f"{day.isoformat()} {holidays[day]}（原特殊休假）"
         elif day in holidays:
-            text = f"{day.isoformat()} {holidays[day]}：服務區間內國定假日，是否服務依雙方議定"
+            text = f"{day.isoformat()} {holidays[day]}"
         else:
             text = f"{day.isoformat()}：原特殊休假"
         reminders.append((day, text))

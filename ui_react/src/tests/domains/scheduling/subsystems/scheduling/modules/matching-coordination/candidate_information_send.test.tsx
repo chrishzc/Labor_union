@@ -546,6 +546,35 @@ it('shows missing order-information values as non-blocking warnings', async () =
   expect(screen.queryByText('模板或資料投影發生技術錯誤，目前無法完成預覽。')).not.toBeInTheDocument();
 });
 
+it.each([
+  ['absent', null, '無'],
+  ['missing', null, '無'],
+  ['resolved', '', '無'],
+  ['resolved', '已協議', '已協議'],
+] as const)('renders other agreement %s value %s without a missing style', async (status, value, expected) => {
+  vi.mocked(queryOrderInformation).mockResolvedValue({
+    template_id: 'tpl_info_01', case_no: 'CASE-1', assignment_id: 7,
+    fields: [
+      { field_id: 'f_114_ce', label: '特殊休假日', owner: 'orders', source: null, requiredness: 'optional', status, value },
+      { field_id: 'f_115_cf', label: '注意事項', owner: 'clients', source: null, requiredness: 'optional', status, value },
+      { field_id: 'f_108_c8', label: '服務地址', owner: 'orders', source: null, requiredness: 'required', status: 'missing', value: null },
+    ],
+    owner_fingerprints: {}, blockers: [], warnings: [], preview_fingerprint: 'c'.repeat(64), can_render: true,
+  });
+  render(<OrderInformationSheets caseNo="CASE-1" assignments={[{
+    assignment_id: 7, sequence: 1, staff_id: 2,
+    assigned_start_date: '2026-09-01', assigned_end_date: '2026-09-05',
+  }] as never} />);
+
+  await screen.findByText('其他約定');
+  for (const label of ['特殊休假日', '注意事項']) {
+    const row = screen.getByText(label).nextElementSibling;
+    expect(row).toHaveTextContent(expected);
+    expect(row).not.toHaveClass('is-missing');
+  }
+  expect(screen.getByText('預計服務開始日').nextElementSibling).toHaveClass('is-missing');
+});
+
 it('shows the missing information 1 service-hour and cooking fields in the contract excerpt', async () => {
   vi.mocked(queryOrderInformation).mockResolvedValue({
     template_id: 'tpl_info_01', case_no: 'CASE-1', assignment_id: 7,

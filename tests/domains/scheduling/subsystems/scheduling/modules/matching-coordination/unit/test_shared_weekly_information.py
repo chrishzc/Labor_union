@@ -110,7 +110,7 @@ def test_customer_preview_includes_installments_and_special_leave_reminders(monk
             {"holiday_date": date(2026, 10, 6), "holiday_name": "區間假日"},
             {"holiday_date": date(2026, 10, 10), "holiday_name": "國慶日"},
         ),
-        custom_rest_dates='["2026-10-11"]',
+        custom_rest_dates='["2026-10-10","2026-10-11"]',
         installments=installments,
     )
 
@@ -121,8 +121,8 @@ def test_customer_preview_includes_installments_and_special_leave_reminders(monk
     assert preview["estimated_installments"]["deposit_amount_ntd"] - 1000 == 12000
     assert preview["estimated_installments"]["total_amount_ntd"] == 13000 + 45000 + 3000
     assert preview["special_leave_reminders"] == (
-        "2026-10-06 區間假日：服務區間內國定假日，是否服務依雙方議定",
-        "2026-10-10 國慶日：服務區間內國定假日，是否服務依雙方議定",
+        "2026-10-06 區間假日",
+        "2026-10-10 國慶日（原特殊休假）",
         "2026-10-11：原特殊休假",
     )
     assert preview["weekly_service_rows"] == package["weekly_service_rows"]
