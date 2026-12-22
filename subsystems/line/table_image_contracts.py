@@ -30,7 +30,20 @@ class TableDocument:
         return cls(str(value['title']), str(value['reference']), sections)
 
 
-def information_document(title, case_no, items, *, info_type=None):
+CUSTOMER_BANK_SECTION_TITLE = "案件專屬匯款帳號"
+
+
+def customer_confirmation_bank_section(bank_account_info: Mapping[str, str]) -> TableSection:
+    """Case-level payment details for the customer confirmation package only."""
+    bank_code = bank_account_info["bank_code"]
+    return TableSection(CUSTOMER_BANK_SECTION_TITLE, ("項目", "內容"), (
+        ("收款銀行", f'{bank_account_info["bank_name"]}（{bank_code}）'),
+        ("匯款帳號", bank_account_info["virtual_account"]),
+        ("備註", f"※ ATM／網銀轉帳請輸入銀行代碼 {bank_code} 及上方專屬帳號。完成簽約後則可依繳費金額在期限前匯款並通知已匯款。"),
+    ))
+
+
+def information_document(title, case_no, items, *, info_type=None, bank_account_info=None):
     captions = {'預計服務開始日': '預計開始日', '預計服務結束日': '預計結束日',
         '希望服務天數': '服務天數', '飲食習慣(含是否可接受中藥)': '飲食／中藥',
         '若遇無法媒合到葷食服務人員時，請問餐食部分是否可以接受蛋奶素餐食？': '葷食未媒合時\n蛋奶素替代',
@@ -40,6 +53,8 @@ def information_document(title, case_no, items, *, info_type=None):
     sections = []
     for item in items:
         for section in item['line_sections']:
+            if section['title'] == CUSTOMER_BANK_SECTION_TITLE:
+                continue  # Only the explicit customer bank projection may add this section.
             rows = tuple((captions.get(label, label), value) for label, value in section['rows']
                          if not (label.startswith('案件編號') and value == case_no))
             if info_type == 1 and section['title'] == '服務約定':
@@ -59,6 +74,12 @@ def information_document(title, case_no, items, *, info_type=None):
                 sections.append(TableSection(section['title'], ('項目', '金額', '繳款日期'), tuple(payments)))
             else:
                 sections.append(TableSection(section['title'], ('項目', '內容'), rows))
+    if (
+        title == "訂單資訊－1｜客戶費用"
+        and info_type == 1
+        and bank_account_info is not None
+    ):
+        sections.append(customer_confirmation_bank_section(bank_account_info))
     return TableDocument(title, case_no, tuple(sections))
 
 

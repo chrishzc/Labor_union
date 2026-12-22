@@ -107,9 +107,12 @@ class PublicPreviewReader:
                 return ({"text": text, 'line_sections': tuple({'title': section.title, 'rows': section.rows}
                     for section in build_formal_information_sections(number, ORDER_FACTS, {}))},)
             profile = {**asdict(STAFF), "staff_web_url": STAFF_WEB_PREVIEW_URL}
+            # A public example has no assigned bank account and never resolves live data.
+            bank_account_info = {"bank_name": "永豐銀行", "bank_code": "807",
+                                 "virtual_account": "0" * 14, "account_note": "公版範例"}
             payload = customer_confirmation_card(CASE.case_no, (profile,), information(1), information(2),
-                ({key: VALUES[key] for key in WEEKLY},), "preview-only", "")
-            documents = (information_document('訂單資訊－1｜客戶費用', CASE.case_no, information(1), info_type=1),
+                ({key: VALUES[key] for key in WEEKLY},), "preview-only", "", bank_account_info=bank_account_info)
+            documents = (information_document('訂單資訊－1｜客戶費用', CASE.case_no, information(1), info_type=1, bank_account_info=bank_account_info),
                 information_document('訂單資訊－2', CASE.case_no, information(2), info_type=2),
                 weekly_document(CASE.case_no, ({key: VALUES[key] for key in WEEKLY},)))
         else:

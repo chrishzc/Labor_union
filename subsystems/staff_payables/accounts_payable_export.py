@@ -324,18 +324,22 @@ def staff_total_drift_preflight_blocker(
     scheme_conflict: bool,
     scheme_case_total_ntd: int | None,
     staff_obligations_total_ntd: int | None,
+    expected_staff_total_ntd: int | None = None,
 ) -> str | None:
-    """Guard cases where non-cancelled staff obligations disagree with scheme_case_total_ntd."""
+    """Guard staff obligations against staff pricing, falling back only when unknown."""
+    expected_total = (
+        expected_staff_total_ntd if expected_staff_total_ntd is not None else scheme_case_total_ntd
+    )
     if (
         order_status == "訂單取消"
         or scheme_conflict
-        or scheme_case_total_ntd is None
+        or expected_total is None
         or staff_obligations_total_ntd is None
     ):
         return None
-    if staff_obligations_total_ntd != scheme_case_total_ntd:
+    if staff_obligations_total_ntd != expected_total:
         return (
-            f"月嫂應付總額（NT$ {staff_obligations_total_ntd:,}）與案件總額（NT$ {scheme_case_total_ntd:,}）不符，"
+            f"月嫂應付總額（NT$ {staff_obligations_total_ntd:,}）與計價應付總額（NT$ {expected_total:,}）不符，"
             "請先核對案件帳務。"
         )
     return None

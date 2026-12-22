@@ -84,10 +84,12 @@ class PayrollRebuildMySqlUnitOfWork(MySqlUnitOfWork):
 
 class MySqlPayrollRebuildRepository:
     def __init__(self, connection, *, finalize_projected_due_date: bool = False,
-                 checked_detail_correction: bool = False) -> None:
+                 checked_detail_correction: bool = False,
+                 preflight_service_hours: bool = False) -> None:
         self._connection = connection
         self._finalize_projected_due_date = finalize_projected_due_date
         self._checked_detail_correction = checked_detail_correction
+        self._preflight_service_hours = preflight_service_hours
 
     def synchronize_installments(self, case_no, payroll):
         from infrastructure.mysql.payroll_installments import persist_payroll_installments
@@ -95,10 +97,14 @@ class MySqlPayrollRebuildRepository:
             persist_payroll_installments(cursor, case_no, payroll)
 
     def load(self, case_no: str, *, for_update: bool) -> PayrollRebuildFacts:
+        if for_update and self._preflight_service_hours:
+            raise ValueError("payroll_preflight_read_cannot_lock")
         with _cursor(self._connection) as cursor:
             root = _load_root(cursor, case_no, for_update, missing_payroll_ok=self._checked_detail_correction)
             assignments = _load_assignments(cursor, root, for_update)
-            schedules = _load_schedules(cursor, root, assignments, for_update)
+            schedules = _load_schedules(
+                cursor, root, assignments, for_update, include_service_hours=self._preflight_service_hours,
+            )
             rates = _load_rates(cursor, assignments, for_update)
             rates = _apply_explicit_case_rate(
                 cursor,
@@ -466,7 +472,7 @@ def _load_assignments(cursor, root, lock):
     return tuple(cursor.fetchall())
 
 
-def _load_schedules(cursor, root, assignments, lock):
+def _load_schedules(cursor, root, assignments, lock, *, include_service_hours=False):
     generation_id = root["effective_generation_id"]
     if generation_id is None:
         return ()
@@ -474,10 +480,11 @@ def _load_schedules(cursor, root, assignments, lock):
     if is_holiday_pricing_excluded(cursor, {"case_no": root["case_no"], "status": root.get("order_status")}, lock=lock):
         return load_payroll_service_dates(
             cursor, generation_id, assignments, int(root["service_days"]), lock=lock,
+            include_service_hours=include_service_hours,
         )
     return load_holiday_priced_service_dates(
         cursor, generation_id, assignments, int(root["service_days"]),
-        Decimal(str(root["service_hours_per_day"])), lock=lock,
+        Decimal(str(root["service_hours_per_day"])), lock=lock, include_service_hours=include_service_hours,
     )
 
 
@@ -652,6 +659,10 @@ def _service_facts(assignments, schedules):
                 (item["work_date"], offset, hours)
                 for item in schedules[int(row["id"])]
                 for offset, hours in item.get("holiday_hour_segments", ())
+            ),
+            service_hours_overrides=tuple(
+                (item["work_date"], int(item["service_hours_override"]))
+                for item in schedules[int(row["id"])] if item.get("service_hours_override") is not None
             ),
             financial_assignment_identity=next((
                 item["financial_assignment_identity"]

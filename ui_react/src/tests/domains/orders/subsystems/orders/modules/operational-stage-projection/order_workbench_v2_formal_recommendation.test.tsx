@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CandidateInformationDocument } from '../../../../../../../components/OrderInformationSheets';
+import { OrderPreviewSections } from '../../../../../../../components/OrderCandidateInformationPanel';
 import { OrderFormalRecommendationPanel } from '../../../../../../../components/OrderFormalRecommendationPanel';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
@@ -1043,6 +1045,40 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(mocks.sendCustomerConfirmation).not.toHaveBeenCalled();
     expect(screen.queryByText('其他處理')).not.toBeInTheDocument();
     expect(screen.queryByText('更換推薦人選')).not.toBeInTheDocument();
+  });
+
+  it('客戶版訂單資訊一在其他約定下方顯示深藍粗體專屬帳號，資訊二不顯示', async () => {
+    const original = mocks.previewCustomerConfirmation.getMockImplementation()!;
+    const bankSection = { title: '案件專屬匯款帳號', rows: [['收款銀行', '永豐銀行（807）'], ['匯款帳號', '00000000000000']] };
+    mocks.previewCustomerConfirmation.mockImplementation(async (...args) => {
+      const data = await original(...args);
+      return { ...data, order_information_1: [{
+        ...data.order_information_1[0], line_sections: [
+          ...data.order_information_1[0].line_sections,
+          { title: '其他約定', rows: [['注意事項', '無']] }, bankSection,
+        ],
+      }] };
+    });
+    await openExisting();
+    fireEvent.click(await screen.findByRole('button', { name: '查看客戶確認資訊' }));
+    const region = screen.getByRole('region', { name: '客戶確認資訊預覽' });
+    fireEvent.click(await within(region).findByRole('button', { name: '下一頁' }));
+    const headers = within(region).getAllByRole('heading').map(node => node.textContent);
+    expect(headers.indexOf('案件專屬匯款帳號')).toBe(headers.indexOf('其他約定') + 1);
+    expect(within(region).getByText('00000000000000')).toHaveStyle({ color: '#1E3A8A', fontWeight: 'bold' });
+    fireEvent.click(within(region).getByRole('button', { name: '下一頁' }));
+    expect(within(region).queryByText('案件專屬匯款帳號')).not.toBeInTheDocument();
+  });
+
+  it('月嫂預覽即使誤傳客戶專屬帳號區塊仍不顯示', () => {
+    const sections = [
+      { title: '月嫂薪資', rows: [['預估總薪資', 'NT$ 48,000']] as [string, string][] },
+      { title: '案件專屬匯款帳號', rows: [['匯款帳號', '00000000000000']] as [string, string][] },
+    ];
+    render(<><OrderPreviewSections sections={sections} /><CandidateInformationDocument kind={1} sections={sections} /></>);
+    expect(screen.getAllByText('月嫂薪資')).toHaveLength(2);
+    expect(screen.queryByText('案件專屬匯款帳號')).not.toBeInTheDocument();
+    expect(screen.queryByText('00000000000000')).not.toBeInTheDocument();
   });
 
   it('客戶尚未綁定 LINE 時仍可查看訂單資訊，寄送按鈕停用', async () => {

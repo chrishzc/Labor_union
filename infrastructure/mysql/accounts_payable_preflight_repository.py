@@ -28,6 +28,63 @@ from subsystems.staff_payables.accounts_payable_preflight import (
 _logger = logging.getLogger(__name__)
 
 
+def _expected_staff_service_pay_total(connection: Any, case_no: str, order_status: str | None) -> int | None:
+    """Price service pay from its owners, not AccountingWorkspace's booked obligations."""
+    from domains.payroll.calculation import build_case_payroll_candidate
+    from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+    from infrastructure.mysql.pricing_configuration_repository import (
+        is_pricing_input_missing, load_historical_pricing_facts, _person_amounts,
+    )
+    from infrastructure.mysql.payroll_amount_correction_repository import read_confirmed_historical_service_pay_amounts
+    from subsystems.client_finance.pricing_configuration import pricing_impact
+
+    is_historical = order_status in (
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    )
+    manual, other = {}, frozenset()
+    if is_historical:
+        manual, other = read_confirmed_historical_service_pay_amounts(connection, case_no)
+        if manual and not other:
+            return sum(manual.values())
+
+    try:
+        facts = MySqlPayrollRebuildRepository(connection, preflight_service_hours=True).load(case_no, for_update=False)
+        if facts.service_facts:
+            payroll = build_case_payroll_candidate(
+                facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,
+            )
+            if manual:
+                calculated = {item.assignment_identity: item.total_payable.amount for item in payroll.assignments}
+                if other <= calculated.keys():
+                    return sum((calculated | manual).values())
+            else:
+                return payroll.total_payable.amount
+    except ValueError as error:
+        if not is_pricing_input_missing(error):
+            raise
+
+    if is_historical:
+        try:
+            historical = load_historical_pricing_facts(connection, case_no, readback=False)
+            if historical is not None and historical.historical_service_hours is not None:
+                if manual:
+                    calculated = _person_amounts(
+                        historical.terms, historical, use_legacy_person_rates=historical.source == "legacy",
+                    )
+                    if calculated and len(calculated) == len(historical.historical_people) and other <= calculated.keys():
+                        return sum((calculated | manual).values())
+                else:
+                    return pricing_impact(
+                        historical.terms, historical, use_legacy_person_rates=historical.source == "legacy",
+                    ).staff_total_amount
+        except ValueError as error:
+            if not is_pricing_input_missing(error) and str(error) not in {
+                "historical_client_payment_terms_missing", "historical_payroll_rate_policy_missing",
+            }:
+                raise
+    return None
+
+
 def load_export_preflight(connection: Any, target: date) -> AccountsPayablePreflight:
     from domains.payroll.installment_reconciliation import (
         NeedsOverpaymentOrReview,
@@ -353,6 +410,10 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 scheme_conflict=bool(case.scheme_conflict),
                 scheme_case_total_ntd=case.scheme_case_total_ntd,
                 staff_obligations_total_ntd=staff_totals_by_case.get(case_no),
+                expected_staff_total_ntd=(
+                    _expected_staff_service_pay_total(connection, case_no, order_status)
+                    if case_no in staff_totals_by_case and not case.scheme_conflict else None
+                ),
             )
             if staff_reason is not None:
                 blocked.setdefault(case_no, staff_reason)

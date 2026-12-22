@@ -17,7 +17,7 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 BECLASS_CORRECTION_FIELDS = (
     "name", "birth_date", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes",
-    *ORDER_INFORMATION_KEYS, *REFUND_FIELDS, *REGISTRATION_DETAIL_FIELDS,
+    *ORDER_INFORMATION_KEYS, *REFUND_FIELDS, *REGISTRATION_DETAIL_FIELDS, "requires_cooking",
 )
 _MAXIMUMS = {
     "name": 100,
@@ -72,6 +72,11 @@ def normalize_beclass_changes(changes: Mapping[str, object]) -> dict[str, str | 
     for field, raw_value in changes.items():
         if field not in BECLASS_CORRECTION_FIELDS:
             raise BeClassCorrectionError("beclass_field_not_allowed", str(field))
+        if field == "requires_cooking":
+            if raw_value is not None and not isinstance(raw_value, bool):
+                raise BeClassCorrectionError("beclass_cooking_requirement_invalid", field)
+            normalized[field] = raw_value
+            continue
         if field == "birth_date":
             normalized[field] = _normalize_birth_date(raw_value)
             continue

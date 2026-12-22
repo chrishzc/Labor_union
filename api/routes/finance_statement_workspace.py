@@ -32,6 +32,7 @@ from subsystems.finance_import.accounting_workspace import HistoricalAccountingM
 from api.schemas.finance_import import SubsidyPlanPayableView, SubsidyPlanPreviewView
 from subsystems.finance_import.case_list_query import CaseListFilter, OrderStatusFilter
 from subsystems.finance_import.monthly_accounting import MonthlyAccountingUnavailable
+from subsystems.finance_import.monthly_accounting_export import _excel_ntd, build_due_monthly_accounting_workbook
 from subsystems.finance_import.statement_archive import StatementCommandConflict
 
 router = APIRouter()
@@ -187,11 +188,6 @@ def monthly_accounting(start_month: str, end_month: str, category: str = "subsid
         raise _error(error) from None
 
 
-def _excel_ntd(amount):
-    # Excel stores at most 15 significant decimal digits in a numeric cell.
-    return str(amount) if amount is not None and abs(amount) >= 10**15 else amount
-
-
 @router.get("/accounting/monthly/export")
 def export_monthly_accounting(start_month: str, end_month: str, category: str = "subsidy", basis: str = "due",
                               principal=Depends(require_admin), application=Depends(get_monthly_accounting_query)):
@@ -200,17 +196,23 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
         if basis not in {"due", "cash"}:
             raise ValueError("invalid_accounting_basis")
         report = application.query(start_month, end_month, category)
+        if basis == "due":
+            book = build_due_monthly_accounting_workbook(report)
+            content = BytesIO()
+            book.save(content)
+            month_range = report.start_month if report.start_month == report.end_month else f"{report.start_month}_{report.end_month}"
+            return Response(content.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            headers={"Content-Disposition": f'attachment; filename="monthly-accounting-{month_range}.xlsx"', "Cache-Control": "no-store"})
         if basis == "cash" and report.cash_unavailable_reason:
             raise MonthlyAccountingUnavailable(report.cash_unavailable_reason)
         book = Workbook()
         sheet = book.active
         assert isinstance(sheet, Worksheet)
-        sheet.title = "到期款進度" if basis == "due" else "實際收支"
-        sheet.append(["月份", "應收", "已收", "收款其他處理", "待收", "應付", "已付", "付款其他處理", "待付", "應收減應付"] if basis == "due" else ["月份", "實際入款", "實際出款", "收支差額"])
-        totals = [0] * (9 if basis == "due" else 3)
+        sheet.title = "實際收支"
+        sheet.append(["月份", "實際入款", "實際出款", "收支差額"])
+        totals = [0] * 3
         for row in report.rows:
-            values = [row.expected_in_ntd, row.received_ntd, row.other_in_ntd, row.remaining_in_ntd, row.expected_out_ntd,
-                      row.paid_ntd, row.other_out_ntd, row.remaining_out_ntd, row.expected_in_ntd - row.expected_out_ntd] if basis == "due" else [row.cash_in_ntd, row.cash_out_ntd, row.cash_in_ntd - row.cash_out_ntd]
+            values = [row.cash_in_ntd, row.cash_out_ntd, row.cash_in_ntd - row.cash_out_ntd]
             sheet.append([row.month, *map(_excel_ntd, values)])
             totals = [left + right for left, right in zip(totals, values)]
         sheet.append(["合計", *map(_excel_ntd, totals)])
@@ -231,7 +233,7 @@ def export_monthly_accounting(start_month: str, end_month: str, category: str = 
         for row in (("起始月份", report.start_month), ("結束月份", report.end_month),
                     ("案件類別", {"subsidy":"補助案件","non_citizen":"非市民案件","all":"全部案件"}[report.category]),
                     ("資料截至", report.as_of),
-                    ("統計方式", "依正式到期月份統計客戶應收、薪資及客戶退款；政府整期待收由整期帳務另查。" if basis == "due" else "依已正式核銷的銀行收付月份，單筆銀行來源只計一次；代墊回收不重複列收入。"),
+                    ("統計方式", "依已正式核銷的銀行收付月份，單筆銀行來源只計一次；代墊回收不重複列收入。"),
                     ("歷史人工核銷", f"{len(report.excluded_cases)} 案；不計歷史應收及銀行收付，保留正式應付"),
                     ("未定撥款日待付項目", f"{report.undated_item_count} 筆，未分入月份")):
             scope.append(row)

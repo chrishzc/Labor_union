@@ -82,6 +82,12 @@ class StoredCaseImportReceipt:
     receipt: CaseImportReceipt
 
 
+@dataclass(frozen=True, slots=True)
+class ProvisionalCaseIssueResult:
+    event_id: int
+    order_version: int
+
+
 class CaseImportRepository(Protocol):
     def case_exists(self, case_no: str) -> bool: ...
 
@@ -121,7 +127,7 @@ class CaseImportRepository(Protocol):
 
     def consume_provisional_registration(
         self, command: ApplyCaseImport, candidate: CaseImportCandidate, client_id: int, import_event_id: int
-    ) -> int: ...
+    ) -> ProvisionalCaseIssueResult: ...
 
     def save_receipt(
         self,
@@ -234,10 +240,10 @@ class CaseImportWorkflow:
             client_id,
             bootstrap_event_id,
         )
-        provisional_event_id = _consume_provisional_registration(
+        provisional_result = _consume_provisional_registration(
             self._repository, command, candidate, client_id, import_event_id
         )
-        receipt = _receipt(candidate, client_id, import_event_id, bootstrap_event_id, provisional_event_id)
+        receipt = _receipt(candidate, client_id, import_event_id, bootstrap_event_id, provisional_result)
         self._repository.save_receipt(
             command.idempotency_key,
             StoredCaseImportReceipt(command_fingerprint, receipt),
@@ -291,11 +297,11 @@ def _create_bootstrap_if_complete(repository, command, candidate):
     return repository.create_architecture_bootstrap(command, candidate)
 
 
-def _receipt(candidate, client_id, import_event_id, bootstrap_event_id, provisional_event_id):
+def _receipt(candidate, client_id, import_event_id, bootstrap_event_id, provisional_result):
     return CaseImportReceipt(
         candidate.case_no,
         client_id,
-        0,
+        0 if provisional_result is None else provisional_result.order_version,
         0,
         0,
         0,
@@ -305,7 +311,7 @@ def _receipt(candidate, client_id, import_event_id, bootstrap_event_id, provisio
         candidate.source_fingerprint,
         _preview(candidate).fingerprint,
         None if getattr(candidate, "provisional_registration", None) is None else candidate.provisional_registration.registration_id,
-        provisional_event_id,
+        None if provisional_result is None else provisional_result.event_id,
     )
 
 
@@ -404,5 +410,6 @@ __all__ = [
     "CaseImportStorageError",
     "CaseImportWorkflow",
     "CaseImportWorkflowError",
+    "ProvisionalCaseIssueResult",
     "StoredCaseImportReceipt",
 ]

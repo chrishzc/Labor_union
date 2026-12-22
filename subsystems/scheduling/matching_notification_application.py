@@ -185,7 +185,9 @@ class MatchingNotificationApplication:
             order_information_2_ready=bool(raw["order_information_2_ready"]),
             weekly_service_ready=bool(raw["weekly_service_ready"]),
             weekly_service_row_count=int(raw["weekly_service_row_count"]),
-            order_information_1=_customer_information_preview(raw["order_information_1"]),
+            order_information_1=_customer_information_preview(
+                raw["order_information_1"], bank_account_info=raw.get("bank_account_info"),
+            ),
             order_information_2=_customer_information_preview(raw["order_information_2"]),
             weekly_service_rows=tuple(
                 CustomerConfirmationWeeklyServicePreview(
@@ -536,6 +538,7 @@ class MatchingNotificationApplication:
             package["weekly_service_rows"],
             profile_ids,
             command.note,
+            bank_account_info=package.get("bank_account_info"),
         )
         base_key = versioned_delivery_key(
             "matching-customer-confirmation",
@@ -559,7 +562,7 @@ class MatchingNotificationApplication:
         payload_json = customer_confirmation_card(
             command.plan.case_no, profiles, package["order_information_1"],
             package["order_information_2"], package["weekly_service_rows"],
-            token, command.note,
+            token, command.note, bank_account_info=package.get("bank_account_info"),
         )
         snapshot = {
             "package_type": "customer_confirmation",
@@ -567,6 +570,7 @@ class MatchingNotificationApplication:
             "order_information_1": package["order_information_1"],
             "order_information_2": package["order_information_2"],
             "weekly_service_rows": package["weekly_service_rows"],
+            "bank_account_info": package.get("bank_account_info"),
             "staff_web_profile_ids": [profile["id"] for profile in profiles],
             "confirmation_reference": _token_hash(token),
         }
@@ -597,7 +601,8 @@ class MatchingNotificationApplication:
         if snapshot.get('package_type') == 'customer_confirmation':
             from subsystems.line.table_image_contracts import information_document, weekly_document
             from subsystems.line.table_image_messages import with_table_images
-            documents = (information_document('訂單資訊－1｜客戶費用', command.plan.case_no, snapshot['order_information_1'], info_type=1),
+            documents = (information_document('訂單資訊－1｜客戶費用', command.plan.case_no, snapshot['order_information_1'], info_type=1,
+                                             bank_account_info=snapshot.get('bank_account_info')),
                          information_document('訂單資訊－2', command.plan.case_no, snapshot['order_information_2'], info_type=2),
                          weekly_document(command.plan.case_no, snapshot['weekly_service_rows']))
             package_fingerprint = _customer_confirmation_fingerprint(
@@ -606,6 +611,7 @@ class MatchingNotificationApplication:
                 snapshot['weekly_service_rows'],
                 snapshot['staff_web_profile_ids'],
                 snapshot.get('note'),
+                bank_account_info=snapshot.get('bank_account_info'),
             )
             base_key = versioned_delivery_key(
                 'matching-customer-confirmation',
@@ -707,6 +713,9 @@ def _customer_confirmation_content_matches(
     content_keys = ("order_information_1", info_two, "weekly_service_rows")
     sent_content = {key: snapshot[key] for key in content_keys}
     current_content = {key: current[key] for key in content_keys}
+    if snapshot.get("bank_account_info") is not None:
+        sent_content["bank_account_info"] = snapshot["bank_account_info"]
+        current_content["bank_account_info"] = current.get("bank_account_info")
     sent_info_two = sent_content[info_two]
     if (
         sent_info_two
@@ -746,8 +755,8 @@ def _customer_installment_preview(value) -> CustomerConfirmationInstallmentPrevi
     )
 
 
-def _customer_information_preview(items) -> tuple[CustomerConfirmationInformationPreview, ...]:
-    return tuple(
+def _customer_information_preview(items, *, bank_account_info=None) -> tuple[CustomerConfirmationInformationPreview, ...]:
+    result = tuple(
         CustomerConfirmationInformationPreview(
             segment_id=int(item["segment_id"]),
             staff_id=int(item["staff_id"]),
@@ -760,6 +769,15 @@ def _customer_information_preview(items) -> tuple[CustomerConfirmationInformatio
         )
         for item in items
     )
+    if result and bank_account_info is not None:
+        from subsystems.line.table_image_contracts import customer_confirmation_bank_section
+
+        bank = customer_confirmation_bank_section(bank_account_info)
+        last = result[-1]
+        result = (*result[:-1], replace(
+            last, line_sections=(*last.line_sections, CandidateInformationSection(bank.title, bank.rows)),
+        ))
+    return result
 
 
 def _required_state(unit_of_work, case_no, plan_id, lock):
@@ -1040,6 +1058,8 @@ def _customer_confirmation_fingerprint(
     weekly_service_rows: Any,
     staff_web_profile_ids: Sequence[int],
     note: str | None,
+    *,
+    bank_account_info: Mapping[str, str] | None = None,
 ) -> str:
     return fingerprint_payload({
         "order_information_1": order_information_1,
@@ -1047,6 +1067,7 @@ def _customer_confirmation_fingerprint(
         "weekly_service_rows": weekly_service_rows,
         "staff_web_profile_ids": [int(item) for item in staff_web_profile_ids],
         "note": note,
+        **({"bank_account_info": bank_account_info} if bank_account_info is not None else {}),
     })
 
 

@@ -458,7 +458,14 @@ class MySqlMatchingNotificationRepository:
             "order_information_1": info_1,
             "order_information_2": info_2,
             "weekly_service_rows": weekly,
+            "bank_account_info": self._customer_confirmation_bank_account(case_no),
         }
+
+    def _customer_confirmation_bank_account(self, case_no):
+        from subsystems.line.service_start_messages import resolve_case_bank_account_info
+
+        with self._connection.cursor() as cursor:
+            return resolve_case_bank_account_info(cursor, case_no)
 
     def case_weekly_service_preview(self, case_no: str, service_dates: tuple[date, ...] | None = None) -> dict[str, object]:
         from subsystems.scheduling.proposed_weekly_service_projection import project_order_weekly_service
@@ -598,6 +605,7 @@ class MySqlMatchingNotificationRepository:
             "order_information_2": info_2,
             "weekly_service_rows": weekly,
             "caregiver_web_profiles": profiles,
+            "bank_account_info": self._customer_confirmation_bank_account(case_no),
             "blockers": tuple(dict.fromkeys(blockers)),
         }
 

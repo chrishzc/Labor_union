@@ -88,6 +88,39 @@ def _digest(command):
     return sha256(json.dumps({k:getattr(command,k) for k in command.__dataclass_fields__},sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
 
+def read_confirmed_historical_service_pay_amounts(connection, case_no):
+    """Read the original human-confirmed payable event, never its mutable projection."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT o.assignment_id,e.after_amount_ntd AS confirmed_amount_ntd "
+            "FROM staff_obligations o "
+            "LEFT JOIN payroll_amount_controls control ON control.obligation_identity=o.obligation_identity "
+            "LEFT JOIN staff_obligation_events e ON e.id=o.current_event_id "
+            "AND control.obligation_identity IS NULL "
+            "AND e.obligation_identity=o.obligation_identity AND e.case_no=o.case_no "
+            "AND e.assignment_id=o.assignment_id AND e.staff_id=o.staff_id "
+            "AND e.obligation_kind='service_pay' AND e.direction='payable_to_staff' "
+            "AND e.event_type='established' AND e.idempotency_key=e.obligation_identity "
+            "AND e.idempotency_key LIKE 'historical-original-payable:%%' "
+            "WHERE o.case_no=%s AND o.status IN ('open','settled') "
+            "AND o.direction='payable_to_staff' AND o.obligation_kind='service_pay' "
+            "AND o.obligation_identity NOT LIKE 'staff-handover:%%'",
+            (case_no,),
+        )
+        rows = tuple(cursor.fetchall())
+    amounts = {
+        f"assignment:{row['assignment_id']}": int(row["confirmed_amount_ntd"])
+        for row in rows if row["confirmed_amount_ntd"] is not None
+    }
+    other = frozenset(f"assignment:{row['assignment_id']}" for row in rows
+                      if row["confirmed_amount_ntd"] is None)
+    if other.intersection(amounts) or len(amounts) + sum(
+            row["confirmed_amount_ntd"] is None for row in rows) != len(rows):
+        # Ambiguous assignment ownership must not replace a case-wide pricing total.
+        return {}, frozenset(f"assignment:{row['assignment_id']}" for row in rows)
+    return amounts, other
+
+
 def historical_payable_case_has_payment_history(cursor, case_no: str, *, lock: bool = False) -> bool:
     """Guard the first staff payable using staff payout evidence, including reversals."""
     suffix = " FOR UPDATE" if lock else ""

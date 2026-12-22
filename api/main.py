@@ -349,12 +349,12 @@ app.include_router(line_service_help.admin_router)
 app.include_router(line_faq_layout.knowledge_router)
 
 # Existing administration API routers.
+app.include_router(order_terms.router)
 app.include_router(orders.router)
 app.include_router(orders_card_projection.router)
 app.include_router(orders_stage_projection.router)
 app.include_router(orders_core_stage_projection.router)
 app.include_router(case_architecture_bootstrap.router)
-app.include_router(order_terms.router)
 app.include_router(order_contract_completion.router)
 app.include_router(contract_signing.router)
 app.include_router(contract_templates.router)

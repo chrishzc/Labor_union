@@ -28,7 +28,7 @@ class HcmBeClassReconciliationPort(Protocol):
 
     def apply_cooking_terms(
         self, case_no: str, beclass_id: int, requires_cooking: bool
-    ) -> None: ...
+    ) -> int | None: ...
 
 
 class HcmBeClassReconciliationRunnerPort(Protocol):
@@ -63,7 +63,7 @@ def reconcile_hcm_beclass_cooking(
     if facts["hcm_count"] != 1 or facts["beclass_count"] != 1:
         return _unmatched_result(facts)
     try:
-        requires_cooking = normalize_cooking_requirement(_survey_object(facts["survey_details"]))
+        requires_cooking = resolve_survey_cooking_requirement(facts["survey_details"])
     except CookingRequirementDomainError as error:
         port.record_cooking_review(case_no, facts, error.issue.value)
         return HcmBeClassReconciliationResult("cooking_review_required")
@@ -79,13 +79,17 @@ def _unmatched_result(facts):
     return HcmBeClassReconciliationResult("pending_counterpart")
 
 
-def _survey_object(value):
-    parsed = json.loads(value) if isinstance(value, str) else value
-    return parsed if isinstance(parsed, dict) else {}
+def resolve_survey_cooking_requirement(value: object) -> bool:
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except json.JSONDecodeError:
+        parsed = None
+    return normalize_cooking_requirement(parsed if isinstance(parsed, Mapping) else {})
 __all__ = [
     "CaseImportReconciliationApplication",
     "HcmBeClassReconciliationPort",
     "HcmBeClassReconciliationRunnerPort",
     "HcmBeClassReconciliationResult",
     "reconcile_hcm_beclass_cooking",
+    "resolve_survey_cooking_requirement",
 ]

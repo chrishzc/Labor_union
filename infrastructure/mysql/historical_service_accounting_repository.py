@@ -1132,6 +1132,22 @@ def _select_historical_default_payroll_policy(cursor, case_no, lock):
         (case_no,),
     )
     order = cursor.fetchone()
+    if not order or not order.get("identity_status"):
+        from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+        bound_order = select_order(cursor, case_no, lock=lock)
+        terms = load_case_pricing(cursor, bound_order, lock=lock)
+        if terms is None:
+            raise ValueError("historical_payroll_rate_policy_missing")
+        identity = normalize_subsidy_policy_identity(terms.identity_name)
+        kind = payroll_policy_kind_for_case(
+            "補助市民" if identity == "原住民" else identity, order.get("multi_birth_count") if order else None,
+            terms.rule.value,
+        )
+        rate = terms.payroll.covered or terms.payroll.excess
+        return CasePayrollPolicyTerms(
+            f"case-pricing:{bound_order.get('pricing_policy_id')}:{bound_order.get('pricing_override_event_id')}",
+            kind, MoneyNTD(rate),
+        )
     identity = normalize_subsidy_policy_identity(order["identity_status"])
     kind = payroll_policy_kind_for_case(
         "補助市民" if identity == "原住民" else identity,

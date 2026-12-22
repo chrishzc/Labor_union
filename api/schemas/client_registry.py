@@ -136,6 +136,7 @@ class ClientRegistryProfileView(_StrictViewModel):
 
 
 class ClientBeClassValuesView(_StrictViewModel):
+    requires_cooking: bool | None = None
     id_number: str | None = None
     holiday_double_pay: Literal["是", "否"] | None = None
     ingredient_purchase: Literal["需月嫂代購(實報實銷)", "自行準備"] | None = None
@@ -257,6 +258,7 @@ class ClientProfileChangeSet(_StrictModel):
 
 
 class BeClassChangeSet(_StrictModel):
+    requires_cooking: bool | None = None
     id_number: str | None = None
     birth_date: str | None = None
     holiday_double_pay: Literal["是", "否"] | None = None

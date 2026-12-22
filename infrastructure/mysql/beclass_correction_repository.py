@@ -43,7 +43,7 @@ class MySqlBeClassCorrectionRepository:
         suffix = " FOR UPDATE" if for_update else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT case_no,status,"
+                "SELECT case_no,status,requires_cooking,"
                 "EXISTS(SELECT 1 FROM order_service_data_locks l WHERE l.case_no=orders.case_no) "
                 "AS service_data_locked FROM orders WHERE case_no=%s" + suffix,
                 (case_no,),
@@ -68,7 +68,7 @@ class MySqlBeClassCorrectionRepository:
                     "beclass_record_id": None,
                     "case_no": str(order["case_no"]),
                     "aggregate_version": 0,
-                    "original": {field: None for field in (*_SOURCE_FIELDS, *ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
+                    "original": {**{field: None for field in (*_SOURCE_FIELDS, *ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)}, "requires_cooking": _cooking_requirement(order)},
                     "corrections": {},
                     "source_kind": "admin_manual",
                     "birth_count_correction_mode": birth_count_correction_mode,
@@ -89,12 +89,15 @@ class MySqlBeClassCorrectionRepository:
             field: value if field not in order_information.issues else None
             for field, value in order_information.values.items()
         })
+        original["requires_cooking"] = _cooking_requirement(order)
+        corrections = _decode_json((state or {}).get("effective_values_json"), {})
+        corrections.pop("requires_cooking", None)
         return {
             "beclass_record_id": int(source["beclass_record_id"]),
             "case_no": str(source["case_no"]),
             "aggregate_version": int((state or {}).get("aggregate_version") or 0),
             "original": original,
-            "corrections": _decode_json((state or {}).get("effective_values_json"), {}),
+            "corrections": corrections,
             "source_kind": str(source.get("record_origin") or "imported"),
             "birth_count_correction_mode": birth_count_correction_mode,
         }
@@ -182,6 +185,16 @@ class MySqlBeClassCorrectionRepository:
 
     def persist(self, *, snapshot: BeClassCorrectionSnapshot, after: Mapping[str, str | bool | int | float | None], actor: ActorContext, reason: str, key: IdempotencyKey, correlation_id: CorrelationId) -> tuple[int, int, int]:
         resulting_version = snapshot.version + 1
+        if after.get("requires_cooking") is not snapshot.effective.get("requires_cooking"):
+            from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
+            from subsystems.case_import.beclass_correction_workflow import BeClassCorrectionConflict
+
+            owner = MySqlOrderTermsRepository(self._connection)
+            facts = owner.load_cooking_requirement(snapshot.case_no, for_update=True)
+            if facts.requires_cooking is not snapshot.effective.get("requires_cooking") or not owner.edit_cooking_requirement(
+                snapshot.case_no, after.get("requires_cooking"), facts.version,
+            ):
+                raise BeClassCorrectionConflict("beclass_cooking_requirement_stale")
         with self._connection.cursor() as cursor:
             beclass_record_id = snapshot.beclass_record_id
             if beclass_record_id is None:
@@ -206,7 +219,7 @@ class MySqlBeClassCorrectionRepository:
                 (
                     beclass_record_id,
                     resulting_version,
-                    _json(after),
+                    _json({field: value for field, value in after.items() if field != "requires_cooking"}),
                     actor.actor_id,
                 ),
             )
@@ -246,6 +259,11 @@ class MySqlBeClassCorrectionRepository:
                     _json(result),
                 ),
             )
+
+
+def _cooking_requirement(order: Mapping[str, Any]) -> bool | None:
+    value = order.get("requires_cooking")
+    return None if value is None else bool(value)
 
 
 def _json(value: Mapping[str, Any]) -> str:

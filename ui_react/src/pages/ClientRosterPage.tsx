@@ -348,10 +348,11 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       if (detailRequest.current === request) setDetailLoading(false);
     }
   };
-  const openDetail = (caseNo: string) => requestLeave(() => { void readDetail(caseNo); });
+  const [detailFocus, setDetailFocus] = useState(focusField);
+  const openDetail = (caseNo: string, field = '') => requestLeave(() => { setDetailFocus(field); void readDetail(caseNo); });
   useEffect(() => {
-    if (initialCaseNo) void openDetail(initialCaseNo);
-  }, [initialCaseNo]);
+    if (initialCaseNo) void openDetail(initialCaseNo, focusField);
+  }, [initialCaseNo, focusField]);
   useEffect(() => () => { ++detailRequest.current; ++listRequest.current; }, []);
   const refreshDetail = async () => {
     if (!selectedCaseNo) throw new Error('未選取案件。');
@@ -470,7 +471,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
           const cellTitle = typeof content === 'string' && content ? content : typeof content === 'number' ? String(content) : undefined;
           const issues = (listIssues.get(item.case_no)?.issues ?? []).filter(issue => issue.field === col.id && (issue.owner !== 'order_terms' || col.id === 'requires_cooking'));
           const hasCookingIssue = col.id === 'requires_cooking' && issues.length > 0;
-          return <td key={col.id} className={tdProps.className} style={tdProps.style} title={cellTitle} data-source-issue={hasCookingIssue || undefined}>{content}{issues.length > 0 && <small className="source-issue"> {issues.map(issue => issue.message).join('；')}</small>}</td>;
+          return <td key={col.id} className={tdProps.className} style={tdProps.style} title={cellTitle} data-source-issue={hasCookingIssue || undefined} onClick={hasCookingIssue ? event => { event.stopPropagation(); void openDetail(item.case_no, 'requires_cooking'); } : undefined}>{content}{issues.length > 0 && <small className="source-issue"> {issues.map(issue => issue.message).join('；')}</small>}</td>;
         })}
       </tr>)}</tbody>
     </table></div>}
@@ -525,7 +526,7 @@ export const ClientRosterPage: React.FC<ClientRosterPageProps> = ({ embedded = f
       {detailLoading && <p role="status" className="client-roster-message">正在載入完整客戶資料…</p>}
       {detailError && <p role="alert" className="client-roster-message">{detailError} 請關閉明細，再從名冊開啟同一筆案件。</p>}
       <div inert={deletionBusy}>
-      {detail?.case_no === selectedCaseNo && <ClientRegistryDetailEditor key={detail.case_no} detail={detail} focusField={focusField} onRefresh={refreshDetail} onStateChange={setEditState} onOpenServiceArrangement={recalculateDates => {
+      {detail?.case_no === selectedCaseNo && <ClientRegistryDetailEditor key={detail.case_no} detail={detail} focusField={detailFocus} onRefresh={refreshDetail} onStateChange={setEditState} onOpenServiceArrangement={recalculateDates => {
         if (editState.busy) return;
         if (onOpenServiceArrangement) onOpenServiceArrangement(detail.case_no, recalculateDates);
         else window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(detail.case_no)}&work=service&from=clients${recalculateDates ? '&recalculate=1' : ''}`;

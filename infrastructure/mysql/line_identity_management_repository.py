@@ -221,6 +221,13 @@ class MySqlLineIdentityManagementRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError("line_provisional_registration_stale")
 
+        if beclass_record_id:
+            from infrastructure.mysql.hcm_beclass_reconciliation_adapter import MySqlHcmBeClassReconciliationAdapter
+
+            MySqlHcmBeClassReconciliationAdapter(self._connection).fill_provisional_cooking_requirement(
+                case_no, beclass_record_id,
+            )
+
     def backfill_unbound_questionnaire_for_customer(
         self,
         *,

@@ -1,3 +1,5 @@
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -62,3 +64,55 @@ def test_corrupt_settings_never_overwritten(tmp_path, monkeypatch):
         assert client.get(PATH).status_code == 503
         assert client.put(PATH, json={"expected_version": 1, "templates": [AFTERNOON]}).status_code == 503
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("entry", ["main", "management"])
+def test_shared_templates_routes_take_precedence_over_case_detail(entry, tmp_path, monkeypatch):
+    from api.dependencies.order_detail import get_order_detail_application
+    from api.main import app
+    from api.nas_apps import management_app
+    from subsystems.orders.detail_query import OrderDetail, OrderDetailNotFoundError
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("CONTROLLED_FILE_STORAGE_ROOT", str(tmp_path))
+    if entry == "management":
+        # The factory changes the shared app's lifespan; restore it after this test.
+        monkeypatch.setattr(app.router, "lifespan_context", app.router.lifespan_context)
+        app = management_app()
+
+    queried_cases = []
+    case_no = "CASE-ROUTE-001"
+
+    class OrderDetailStub:
+        def query(self, selected_case_no):
+            queried_cases.append(selected_case_no)
+            if selected_case_no != case_no:
+                raise OrderDetailNotFoundError(selected_case_no)
+            return OrderDetail(
+                case_no=case_no, client_id=1, staff_id=None, client_name="Test client",
+                staff_name=None, order_status="draft", identity_status=None,
+                cancel_reason=None, line_group_id=None, contract_identity=None,
+                actual_start_date=None, actual_end_date=None, deposit_date=None,
+                start_date=None, end_date=None, service_days=0, service_hours_per_day=0,
+                deposit_service_days=None, floor_fee=0, custom_rest_dates=None,
+            )
+
+    monkeypatch.setitem(app.dependency_overrides, require_admin, lambda: AdminPrincipal(3, "manager", "管理員", "system_admin"))
+    monkeypatch.setitem(app.dependency_overrides, get_order_detail_application, OrderDetailStub)
+    # Dispatch against the complete registered app without running external-service startup.
+    client = TestClient(app)
+    try:
+        initial = client.get(PATH)
+        assert initial.status_code == 200, initial.text
+        assert initial.json()["data"] == {"can_manage": True, "version": 0, "templates": []}
+        saved = client.put(PATH, json={"expected_version": 0, "templates": [AFTERNOON]})
+        assert saved.status_code == 200, saved.text
+        assert client.get(PATH).json()["data"] == {"can_manage": True, "version": 1, "templates": [AFTERNOON]}
+        assert queried_cases == []
+
+        detail = client.get(f"/api/v1/orders/{case_no}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["data"]["case_no"] == case_no
+        assert queried_cases == [case_no]
+    finally:
+        client.close()

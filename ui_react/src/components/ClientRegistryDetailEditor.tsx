@@ -1,5 +1,5 @@
 import { useUnsavedChanges } from './UnsavedChanges';
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import type { BeClassChanges, ClientProfileChanges, ClientRegistryChangeHistoryItem, ClientRegistryDetail, RegistryMutationPreview } from '../api/client_registry/client_registry_schemas';
 import { ApiHttpError } from '../api/shared/typed_errors';
@@ -16,7 +16,7 @@ import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
 import '../pages/ClientRegistryPage.css';
 
 const profileLabels: Record<string, string> = { identity_status: '補助身分', name: '姓名', gender: '性別', phone: '電話（手機／市話）', email: 'Email', city: '縣市', district: '區域', address: '地址', due_month: '預產期／預計服務開始月份', reject_reason: '不符合原因', residence_type: '住宅型態', delivery_type: '生產方式', notes: '客戶備註（主檔）', admin_notes: '行政註記（客戶主檔）', service_type: '服務方式（排班參考）' };
-const beclassLabels: Record<string, string> = { birth_date: '產婦生日', refund_bank_code: '退款銀行及分行代碼（7碼）', refund_account_no: '退款帳號（文字，保留前導零）', tel: '市話', ext: '分機', zip_code: '郵遞區號', admin_notes: '報名註記', multi_birth_count: '胎數（單胞胎／雙胞胎）', holiday_double_pay: '三節假日雙薪意願', ingredient_purchase: '代購食材' };
+const beclassLabels: Record<string, string> = { requires_cooking: '下廚料理需求', birth_date: '產婦生日', refund_bank_code: '退款銀行及分行代碼（7碼）', refund_account_no: '退款帳號（文字，保留前導零）', tel: '市話', ext: '分機', zip_code: '郵遞區號', admin_notes: '報名註記', multi_birth_count: '胎數（單胞胎／雙胞胎）', holiday_double_pay: '三節假日雙薪意願', ingredient_purchase: '代購食材' };
 const identityLabels: Record<string, string> = { id_number: '身分證字號' };
 const careLabels: Record<string, string> = {
   dietary_habits: '飲食習慣與中藥接受度', vegetarian_preference: '可否接受蛋奶素餐食', alcohol_ratio: '餐飲含酒比例',
@@ -113,7 +113,6 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
   const [confirmedBlankRefunds, setConfirmedBlankRefunds] = useState<RefundField[]>([]);
   const [termsState, setTermsState] = useState<RegistryEditState>({ dirty: false, busy: false });
   const [intakeNeeded, setIntakeNeeded] = useState(true);
-  const cookingIssueId = useId();
   const [intakeState, setIntakeState] = useState<RegistryEditState>({ dirty: false, busy: false });
   const [intakeOpened, setIntakeOpened] = useState(() => focusField === 'intake' || ['order_terms_service_hours_per_day_required', 'order_terms_start_date_required', 'order_terms_service_days_required'].includes(detail.order_terms.code ?? ''));
   const [repairState, setRepairState] = useState<RegistryEditState>({ dirty: false, busy: false });
@@ -158,7 +157,9 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
   }, [detail, views]);
   useEffect(() => {
     if (focusField === 'requires_cooking') {
-      document.getElementById('registry-order-terms')?.focus();
+      const target = document.getElementById('registry-beclass-requires_cooking');
+      target?.scrollIntoView?.({ block: 'center' });
+      target?.focus();
       return;
     }
     if (focusField) (document.getElementById(`registry-profile-${focusField}`) ?? document.getElementById(`registry-identity-${focusField}`) ?? document.getElementById(`registry-beclass-${focusField}`) ?? document.getElementById(`registry-care-${focusField}`))?.focus();
@@ -308,12 +309,12 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           const options = capability?.options;
           const disabled = pending || termsState.busy || capability?.editable === false;
           const id = `registry-${section === 'care' ? 'care' : owner(section)}-${field}`;
-          const issues = (detail.import_field_issues ?? []).filter((issue) => issue.owner === (section === 'profile' ? 'client_profile' : 'client_beclass') && issue.field === field);
+          const issues = (detail.import_field_issues ?? []).filter((issue) => issue.owner === (field === 'requires_cooking' ? 'order_terms' : section === 'profile' ? 'client_profile' : 'client_beclass') && issue.field === field);
           const issueProps = issues.length ? { 'aria-invalid': true as const, 'aria-describedby': `${id}-issue` } : {};
           const refundField = section === 'beclass' && (field === 'refund_bank_code' || field === 'refund_account_no') ? field : null;
           const confirmBlank = refundField !== null && canConfirmRefundBlank(detail, refundField, value);
           const textAgreement = field === 'stair_floor_fee_mode';
-          const control = field === 'ingredient_purchase' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="需月嫂代購(實報實銷)">需月嫂代購(實報實銷)</option><option value="自行準備">自行準備</option></select> : field === 'holiday_double_pay' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="是">是</option><option value="否">否</option></select> : options ? <select {...issueProps} id={id} aria-label={defaultBirth ? label : undefined}
+          const control = field === 'requires_cooking' ? <select {...issueProps} aria-label={label} id={id} disabled={disabled} value={value === true ? 'yes' : value === false ? 'no' : ''} onChange={(event) => update(section, field, event.target.value === '' ? null : event.target.value === 'yes')}><option value="">尚未確認（可先保留）</option><option value="yes">需要下廚</option><option value="no">不需下廚</option></select> : field === 'ingredient_purchase' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="需月嫂代購(實報實銷)">需月嫂代購(實報實銷)</option><option value="自行準備">自行準備</option></select> : field === 'holiday_double_pay' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="是">是</option><option value="否">否</option></select> : options ? <select {...issueProps} id={id} aria-label={defaultBirth ? label : undefined}
             aria-describedby={defaultBirth ? [issueProps['aria-describedby'], `${id}-birth-default`].filter(Boolean).join(' ') : issueProps['aria-describedby']}
             disabled={disabled} value={String(value)} onChange={(event) => update(section, field,
               defaultBirth && event.target.value === '單胞胎' ? formalValue ?? null : event.target.value)}>
@@ -355,7 +356,6 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
   };
   const bootstrapRequired = ['client_finance_bootstrap_required', 'order_terms_start_date_required', 'order_terms_service_days_required'].includes(detail.order_terms.code ?? '') || detail.finance.code === 'client_finance_bootstrap_required';
   const orderTermsIssues = (detail.import_field_issues ?? []).filter((issue) => issue.owner === 'order_terms');
-  const cookingIssue = orderTermsIssues.filter((issue) => issue.field === 'requires_cooking').map((issue) => issue.message).join('；');
   const editableTerms = detail.order_terms.status === 'ready' && !intakeOpened ? detail.order_terms.data : null;
   const refreshRelated = async () => {
     try { await onRefresh(); setRefreshError(''); setProfileReadbackRequired(false); }
@@ -370,14 +370,9 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     {refreshError && <p role="alert">{refreshError}<button type="button" onClick={() => void refreshRelated()}>重新讀取案件資料</button></p>}
     {renderSection('profile')}
     {renderSection('beclass')}{renderSection('care')}
-    <section id="registry-order-terms" className="registry-editor" tabIndex={focusField === 'requires_cooking' ? -1 : undefined}><h3>目前訂單條件</h3><dl className="registry-information-fields">{Object.entries({planned_start_date: '整案預計開始日', planned_end_date: '整案預計結束日', actual_start_date: '整案實際開始日', actual_end_date: '整案實際結束日'}).map(([field, label]) => <div key={field}><dt>{label}</dt><dd>{detail.order_dates?.[field as keyof NonNullable<typeof detail.order_dates>] ?? '尚未登錄'}</dd></div>)}</dl><p>服務方式（排班參考）：{detail.service_type ?? '尚未登錄'}</p>
-      {!editableTerms && cookingIssue && <div className="registry-fields"><div>
-        <label htmlFor={cookingIssueId}>下廚料理需求</label>
-        <input id={cookingIssueId} value="尚未確認" readOnly aria-invalid="true" aria-describedby={`${cookingIssueId}-message`} />
-        <small id={`${cookingIssueId}-message`} className="source-issue">{cookingIssue}</small>
-      </div></div>}
+    <section id="registry-order-terms" className="registry-editor"><h3>目前訂單條件</h3><dl className="registry-information-fields">{Object.entries({planned_start_date: '整案預計開始日', planned_end_date: '整案預計結束日', actual_start_date: '整案實際開始日', actual_end_date: '整案實際結束日'}).map(([field, label]) => <div key={field}><dt>{label}</dt><dd>{detail.order_dates?.[field as keyof NonNullable<typeof detail.order_dates>] ?? '尚未登錄'}</dd></div>)}</dl><p>服務方式（排班參考）：{detail.service_type ?? '尚未登錄'}</p>
       <fieldset disabled={pending && !intakeState.busy} className="registry-terms-fieldset">{intakeOpened ? <OrderIntakeRepairPanel caseNo={detail.case_no} repairServiceTime registry issues={orderTermsIssues} focusMissing={focusField === 'intake'} onChanged={refreshIntake} onEditStateChange={setIntakeState} onNeedsRepair={setIntakeNeeded} /> : editableTerms
-        ? <OrderTermsMutationPanel caseNo={detail.case_no} query={editableTerms} cookingIssue={cookingIssue} fromRegistry onObserved={refreshRelated} onEditStateChange={setTermsState} />
+        ? <OrderTermsMutationPanel caseNo={detail.case_no} query={editableTerms} fromRegistry onObserved={refreshRelated} onEditStateChange={setTermsState} />
         : <OrderTermsUnavailableNote caseNo={detail.case_no} code={detail.order_terms.code} />}
       </fieldset>{bootstrapRequired && (!intakeOpened || !intakeNeeded) && <fieldset disabled={Object.values(actions).some((action) => action.loading || action.applied || action.unknown) || termsState.busy || intakeState.busy || accountState.busy || pricingState.busy} className="registry-terms-fieldset"><CaseArchitectureBootstrapRepairPanel caseNo={detail.case_no} onCompleted={async () => {
         views.invalidateWorkbench();

@@ -11,7 +11,7 @@ import './OrderWorkbenchV2Drawer.css';
  * Description: 訂單條款編輯、排班試算、預覽與套用。
  */
 
-import { useEffect, useId, useRef, useState, type FC } from 'react';
+import { useEffect, useRef, useState, type FC } from 'react';
 import {
   orderTermsMutationClient,
   type OrderTermsPreview,
@@ -25,7 +25,6 @@ import type { OrderTerms } from '../api/orders/order_query_schemas';
 interface OrderTermsMutationPanelProps {
   caseNo: string;
   query: OrderTerms;
-  cookingIssue?: string;
   fromRegistry?: boolean;
   onObserved?: () => void | Promise<void>;
   onEditStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
@@ -35,7 +34,6 @@ interface OrderTermsDraft {
   plannedStartDate: string;
   serviceDays: string;
   serviceHoursPerDay: string;
-  requiresCooking: '' | 'yes' | 'no';
   floorFeeNtd: string;
   startTime: string;
   endTime: string;
@@ -46,7 +44,6 @@ const TERMS_FIELD_LABELS: Record<keyof OrderTermsDraft, string> = {
   plannedStartDate: '開始日期',
   serviceDays: '服務天數',
   serviceHoursPerDay: '每日服務時數',
-  requiresCooking: '需烹飪',
   floorFeeNtd: '樓層費總額',
   startTime: '開始時間',
   endTime: '結束時間',
@@ -161,9 +158,6 @@ function draftFromQuery(query: OrderTerms): OrderTermsDraft {
     plannedStartDate: query.terms.planned_start_date,
     serviceDays: String(query.terms.service_days),
     serviceHoursPerDay: String(query.terms.service_hours_per_day),
-    requiresCooking: query.terms.requires_cooking === null
-      ? ''
-      : query.terms.requires_cooking ? 'yes' : 'no',
     floorFeeNtd: String(query.terms.floor_fee_ntd),
     startTime,
     endTime,
@@ -261,9 +255,8 @@ const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, qu
   </>;
 };
 
-const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, cookingIssue, onObserved, onEditStateChange }) => {
+const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onObserved, onEditStateChange }) => {
   const staffIdentity = useStaffIdentityLabels();
-  const cookingIssueId = useId();
   const [draft, setDraft] = useState<OrderTermsDraft>(() => draftFromQuery(query));
   const [preview, setPreview] = useState<OrderTermsPreview | null>(null);
   const [receipt, setReceipt] = useState<OrderTermsReceipt | null>(null);
@@ -436,9 +429,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
       planned_start_date: draft.plannedStartDate,
       service_days: Number(draft.serviceDays),
       service_hours_per_day: Number(draft.serviceHoursPerDay),
-      requires_cooking: draft.requiresCooking === ''
-        ? null
-        : draft.requiresCooking === 'yes',
+      requires_cooking: currentQuery.terms.requires_cooking,
       floor_fee_ntd: Number(draft.floorFeeNtd),
       service_time: serviceTimeUnchanged ? currentQuery.terms.service_time : {
         start_time: draft.startTime ? timeWithSeconds(draft.startTime) : null,
@@ -471,11 +462,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   const closedService = !historicalTermsCorrection
     && (currentQuery.service_data_locked || currentQuery.floor_fee_correction_available === true);
   const locked = closedService || savingLocked;
-  const cookingOnlyChange = draft.requiresCooking !== ''
-    && draft.requiresCooking !== draftFromQuery(currentQuery).requiresCooking
-    && Object.entries(draft).every(([key, value]) => key === 'requiresCooking'
-      || value === draftFromQuery(currentQuery)[key as keyof OrderTermsDraft]);
-  const submitLocked = savingLocked || (closedService && !cookingOnlyChange);
+  const submitLocked = savingLocked || closedService;
   const lockReason = historicalTermsCorrection ? null : currentQuery.service_quantity_lock_reason;
   const quantityLocked = locked || (lockReason === 'service_started' && !startedServiceUnlocked);
   const replacementLocked = quantityLocked || lockReason === 'service_started_replacement_blocked';
@@ -579,7 +566,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
 
   const applyTerms = async (calculatedPreview = preview, proposedPayload = proposedTermsPayload()) => {
     const preview = calculatedPreview;
-    if (!preview || (closedService && !proposedPayload.floor_fee_correction && !cookingOnlyChange)) return;
+    if (!preview || (closedService && !proposedPayload.floor_fee_correction)) return;
     const recovering = outcomeUnknown && pendingCommand.current !== null;
     setStatus('applying');
     setError(null);
@@ -664,7 +651,6 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
   };
   useUnsavedDraft('訂單條件', termsDraftValues(draft, hasDateDraft),
     { baseline: termsDraftValues(draftFromQuery(currentQuery)), busy: status !== 'idle' });
-  const visibleCookingIssue = currentQuery.terms.requires_cooking === null ? cookingIssue : undefined;
 
   return (
     <section className="order-v2-drawer-section order-terms-editor" aria-labelledby="order-v2-terms-mutation-heading">
@@ -725,14 +711,6 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, coo
             aria-describedby="terms-hours-help"
             onChange={(event) => updateDraft('serviceHoursPerDay', event.target.value)}
           />
-        </label>
-        <label>下廚料理需求
-          <select aria-label="下廚料理需求" aria-invalid={visibleCookingIssue ? true : undefined} aria-describedby={visibleCookingIssue ? cookingIssueId : undefined} value={draft.requiresCooking} disabled={savingLocked || startedServiceUnlocked || floorCorrection} onChange={(event) => updateDraft('requiresCooking', event.target.value as OrderTermsDraft['requiresCooking'])}>
-            <option value="">尚未確認（可先保留）</option>
-            <option value="yes">需要下廚</option>
-            <option value="no">不需下廚</option>
-          </select>
-          {visibleCookingIssue && <small id={cookingIssueId} className="source-issue">{visibleCookingIssue}</small>}
         </label>
         <label>樓層加給（NTD）
           <input aria-label="樓層加給" type="number" min="0" value={draft.floorFeeNtd} disabled={floorCorrection ? savingLocked : locked || startedServiceUnlocked} onChange={(event) => updateDraft('floorFeeNtd', event.target.value)} />
