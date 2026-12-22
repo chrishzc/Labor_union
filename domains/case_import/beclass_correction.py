@@ -14,10 +14,11 @@ from domains.case_import.registration_details import REGISTRATION_DETAIL_FIELDS,
 
 _TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_BIRTH_ORDERS = tuple(str(n) for n in range(1, 10))
 
 BECLASS_CORRECTION_FIELDS = (
     "name", "birth_date", "email", "phone", "tel", "ext", "city", "zip_code", "address", "admin_notes",
-    *ORDER_INFORMATION_KEYS, *REFUND_FIELDS, *REGISTRATION_DETAIL_FIELDS, "requires_cooking",
+    *ORDER_INFORMATION_KEYS, *REFUND_FIELDS, *REGISTRATION_DETAIL_FIELDS, "requires_cooking", "birth_order",
 )
 _MAXIMUMS = {
     "name": 100,
@@ -65,6 +66,20 @@ def _normalize_birth_date(raw_value: object) -> str | None:
     return parsed.isoformat()
 
 
+def _normalize_beclass_birth_order(raw_value: object) -> str | None:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, str):
+        value = raw_value.strip()
+        if not value:
+            return None
+        if value in _VALID_BIRTH_ORDERS:
+            return value
+    elif isinstance(raw_value, int) and not isinstance(raw_value, bool) and 1 <= raw_value <= 9:
+        return str(raw_value)
+    raise BeClassCorrectionError("beclass_birth_order_invalid", "birth_order")
+
+
 def normalize_beclass_changes(changes: Mapping[str, object]) -> dict[str, str | bool | int | float | None]:
     if not isinstance(changes, Mapping) or not changes:
         raise BeClassCorrectionError("beclass_changes_required")
@@ -76,6 +91,9 @@ def normalize_beclass_changes(changes: Mapping[str, object]) -> dict[str, str | 
             if raw_value is not None and not isinstance(raw_value, bool):
                 raise BeClassCorrectionError("beclass_cooking_requirement_invalid", field)
             normalized[field] = raw_value
+            continue
+        if field == "birth_order":
+            normalized[field] = _normalize_beclass_birth_order(raw_value)
             continue
         if field == "birth_date":
             normalized[field] = _normalize_birth_date(raw_value)

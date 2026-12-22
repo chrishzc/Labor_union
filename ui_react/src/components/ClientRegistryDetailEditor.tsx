@@ -16,7 +16,8 @@ import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
 import '../pages/ClientRegistryPage.css';
 
 const profileLabels: Record<string, string> = { identity_status: '補助身分', name: '姓名', gender: '性別', phone: '電話（手機／市話）', email: 'Email', city: '縣市', district: '區域', address: '地址', due_month: '預產期／預計服務開始月份', reject_reason: '不符合原因', residence_type: '住宅型態', delivery_type: '生產方式', notes: '客戶備註（主檔）', admin_notes: '行政註記（客戶主檔）', service_type: '服務方式（排班參考）' };
-const beclassLabels: Record<string, string> = { requires_cooking: '下廚料理需求', birth_date: '產婦生日', refund_bank_code: '退款銀行及分行代碼（7碼）', refund_account_no: '退款帳號（文字，保留前導零）', tel: '市話', ext: '分機', zip_code: '郵遞區號', admin_notes: '報名註記', multi_birth_count: '胎數（單胞胎／雙胞胎）', holiday_double_pay: '三節假日雙薪意願', ingredient_purchase: '代購食材' };
+const beclassLabels: Record<string, string> = { requires_cooking: '下廚料理需求', birth_date: '產婦生日', refund_bank_code: '退款銀行及分行代碼（7碼）', refund_account_no: '退款帳號（文字，保留前導零）', tel: '市話', ext: '分機', zip_code: '郵遞區號', admin_notes: '報名註記', multi_birth_count: '胎數（單胞胎／雙胞胎）', birth_order: '第幾胎', holiday_double_pay: '三節假日雙薪意願', ingredient_purchase: '代購食材' };
+const birthOrderOptions = Array.from({ length: 9 }, (_, index) => String(index + 1));
 const identityLabels: Record<string, string> = { id_number: '身分證字號' };
 const careLabels: Record<string, string> = {
   dietary_habits: '飲食習慣與中藥接受度', vegetarian_preference: '可否接受蛋奶素餐食', alcohol_ratio: '餐飲含酒比例',
@@ -296,7 +297,6 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       {section === 'beclass' && <><p>退款帳戶：{detail.beclass.status !== 'ready' ? '來源待確認' : detail.beclass.values?.refund_account_status === 'complete' ? '已登錄' : '待補齊'}</p><p>缺少銀行或帳號時為待補，儲存不會更動既有退款快照。</p></>}
       {unavailable ? <p>{detail.beclass.status === 'duplicate_binding' ? '同一案件綁定多筆 BeClass，請先處理綁定異常。' : '此案件尚無可編輯的 BeClass 資料。'}</p> : <>
         {section === 'care' && <p className="registry-section-note">樓層費總額請在下方訂單條件登錄。</p>}
-        {section === 'beclass' && <dl className="registry-information-fields"><div><dt>第幾胎</dt><dd>{detail.beclass.values?.birth_order ?? '未提供'}</dd></div></dl>}
         <div className="registry-fields">{Object.entries(labels[section]).map(([field, label]) => {
           const draftValue = drafts[section][field] ?? '';
           const formalValue = detail.beclass.values?.multi_birth_count;
@@ -314,7 +314,11 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           const refundField = section === 'beclass' && (field === 'refund_bank_code' || field === 'refund_account_no') ? field : null;
           const confirmBlank = refundField !== null && canConfirmRefundBlank(detail, refundField, value);
           const textAgreement = field === 'stair_floor_fee_mode';
-          const control = field === 'requires_cooking' ? <select {...issueProps} aria-label={label} id={id} disabled={disabled} value={value === true ? 'yes' : value === false ? 'no' : ''} onChange={(event) => update(section, field, event.target.value === '' ? null : event.target.value === 'yes')}><option value="">尚未確認（可先保留）</option><option value="yes">需要下廚</option><option value="no">不需下廚</option></select> : field === 'ingredient_purchase' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="需月嫂代購(實報實銷)">需月嫂代購(實報實銷)</option><option value="自行準備">自行準備</option></select> : field === 'holiday_double_pay' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="是">是</option><option value="否">否</option></select> : options ? <select {...issueProps} id={id} aria-label={defaultBirth ? label : undefined}
+          const control = field === 'birth_order' ? <select {...issueProps} id={id} aria-label={label} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}>
+            <option value="">未登錄</option>
+            {value && !birthOrderOptions.includes(String(value)) && <option value={String(value)} disabled>{String(value)}（既有值，待修正）</option>}
+            {birthOrderOptions.map((option) => <option key={option} value={option}>{option}</option>)}
+          </select> : field === 'requires_cooking' ? <select {...issueProps} aria-label={label} id={id} disabled={disabled} value={value === true ? 'yes' : value === false ? 'no' : ''} onChange={(event) => update(section, field, event.target.value === '' ? null : event.target.value === 'yes')}><option value="">尚未確認（可先保留）</option><option value="yes">需要下廚</option><option value="no">不需下廚</option></select> : field === 'ingredient_purchase' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="需月嫂代購(實報實銷)">需月嫂代購(實報實銷)</option><option value="自行準備">自行準備</option></select> : field === 'holiday_double_pay' ? <select {...issueProps} id={id} disabled={disabled} value={String(value)} onChange={(event) => update(section, field, event.target.value || null)}><option value="">未登錄</option><option value="是">是</option><option value="否">否</option></select> : options ? <select {...issueProps} id={id} aria-label={defaultBirth ? label : undefined}
             aria-describedby={defaultBirth ? [issueProps['aria-describedby'], `${id}-birth-default`].filter(Boolean).join(' ') : issueProps['aria-describedby']}
             disabled={disabled} value={String(value)} onChange={(event) => update(section, field,
               defaultBirth && event.target.value === '單胞胎' ? formalValue ?? null : event.target.value)}>
