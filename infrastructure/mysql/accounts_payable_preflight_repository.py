@@ -33,28 +33,50 @@ def _expected_staff_service_pay_total(connection: Any, case_no: str, order_statu
     from domains.payroll.calculation import build_case_payroll_candidate
     from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
     from infrastructure.mysql.pricing_configuration_repository import (
-        is_pricing_input_missing, load_historical_pricing_facts,
+        is_pricing_input_missing, load_historical_pricing_facts, _person_amounts,
     )
+    from infrastructure.mysql.payroll_amount_correction_repository import read_confirmed_historical_service_pay_amounts
     from subsystems.client_finance.pricing_configuration import pricing_impact
+
+    is_historical = order_status in (
+        OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED, OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED,
+    )
+    manual, other = {}, frozenset()
+    if is_historical:
+        manual, other = read_confirmed_historical_service_pay_amounts(connection, case_no)
+        if manual and not other:
+            return sum(manual.values())
 
     try:
         facts = MySqlPayrollRebuildRepository(connection, preflight_service_hours=True).load(case_no, for_update=False)
         if facts.service_facts:
-            return build_case_payroll_candidate(
+            payroll = build_case_payroll_candidate(
                 facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,
-            ).total_payable.amount
+            )
+            if manual:
+                calculated = {item.assignment_identity: item.total_payable.amount for item in payroll.assignments}
+                if other <= calculated.keys():
+                    return sum((calculated | manual).values())
+            else:
+                return payroll.total_payable.amount
     except ValueError as error:
         if not is_pricing_input_missing(error):
             raise
 
-    if order_status in (OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED,
-                        OrderLifecycleStatus.HISTORICAL_ACCOUNTING_COMPLETED):
+    if is_historical:
         try:
             historical = load_historical_pricing_facts(connection, case_no, readback=False)
             if historical is not None and historical.historical_service_hours is not None:
-                return pricing_impact(
-                    historical.terms, historical, use_legacy_person_rates=historical.source == "legacy",
-                ).staff_total_amount
+                if manual:
+                    calculated = _person_amounts(
+                        historical.terms, historical, use_legacy_person_rates=historical.source == "legacy",
+                    )
+                    if calculated and len(calculated) == len(historical.historical_people) and other <= calculated.keys():
+                        return sum((calculated | manual).values())
+                else:
+                    return pricing_impact(
+                        historical.terms, historical, use_legacy_person_rates=historical.source == "legacy",
+                    ).staff_total_amount
         except ValueError as error:
             if not is_pricing_input_missing(error) and str(error) not in {
                 "historical_client_payment_terms_missing", "historical_payroll_rate_policy_missing",

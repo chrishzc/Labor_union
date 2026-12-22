@@ -60,18 +60,23 @@ def test_shared_staff_total_drift_guard(case_total, staff_total, obligations, bl
         (26_000, 26_000, 52_000, "一般市民", "advance", True, True),
         (22_800, 22_800, 24_000, "一般市民", "advance", True, True),
         (22_800, 22_800, 22_800, "一般市民", "advance", False, True),
+        (36_000, 12_000, 12_000, "非市民", None, False, True),
+        (36_000, 12_000, 11_000, "非市民", None, True, True),
     ],
     ids=["normal-price-spread", "noncitizen-drift", "citizen-shortened", "legacy-fallback",
          "actual-accounting-normal", "actual-accounting-noncitizen-drift", "actual-accounting-citizen-drift",
-         "actual-accounting-citizen-daily-hours-drift", "actual-accounting-citizen-daily-hours-match"],
+         "actual-accounting-citizen-daily-hours-drift", "actual-accounting-citizen-daily-hours-match",
+         "historical-confirmed-manual-amount", "historical-confirmed-manual-drift"],
 )
 def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_workspace(
     monkeypatch, case_total, staff_total, obligations, identity, scheme, blocked, real_projection,
 ):
     target = date(2026, 12, 15)
     case_no = "SYNTHETIC-STAFF-DRIFT"
+    historical_manual = staff_total == 12_000
     row = {
-        "case_no": case_no, "identity_status": identity, "order_status": "訂單完成",
+        "case_no": case_no, "identity_status": None if historical_manual else identity,
+        "order_status": "歷史訂單－服務完成" if historical_manual else "訂單完成",
         "obligation_identity": "synthetic-staff", "scheme": scheme,
         "scheme_version": 1, "effective_total": obligations,
         "obligation_amount_ntd": obligations, "projection_status": "payable",
@@ -93,6 +98,10 @@ def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_w
         def execute(self, sql, params=()):
             if "WITH candidates AS" in sql:
                 self.rows = [row]
+            elif "historical-original-payable:%%" in sql:
+                assert params == (case_no,)
+                assert "e.id=o.current_event_id" in sql and "e.after_amount_ntd" in sql
+                self.rows = [{"assignment_id": 1, "confirmed_amount_ntd": 12_000}]
             elif "FROM staff_obligation_installments" in sql:
                 self.rows = []
             elif "FROM staff_obligations s" in sql:
@@ -138,7 +147,7 @@ def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_w
     monkeypatch.setattr(full_subsidy_client_cash, "load_full_subsidy_client_cash", lambda *_a: {})
     def load_pricing(self, key, *, for_update):
         assert key == case_no and for_update is False
-        if staff_total is None:
+        if staff_total is None or historical_manual:
             raise ValueError("payroll_case_account_missing")
         citizen = identity != "非市民"
         dates = tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(10))
@@ -197,6 +206,12 @@ def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_w
         )
 
     monkeypatch.setattr(MySqlPayrollRebuildRepository, "load", load_pricing)
+    if historical_manual:
+        def wrong_reprice(*_a, **_kw):
+            raise AttributeError("NoneType has no attribute strip")
+
+        monkeypatch.setattr("infrastructure.mysql.pricing_configuration_repository.load_historical_pricing_facts",
+                            wrong_reprice)
     actual = load_export_preflight(Connection(), target)
 
     assert reads
@@ -244,11 +259,81 @@ def test_historical_legacy_pricing_without_formal_generation(monkeypatch, obliga
         return facts
 
     monkeypatch.setattr(MySqlPayrollRebuildRepository, "load", unavailable)
+    monkeypatch.setattr("infrastructure.mysql.payroll_amount_correction_repository.read_confirmed_historical_service_pay_amounts",
+                        lambda *_a: ({}, frozenset()))
     monkeypatch.setattr(pricing_configuration_repository, "load_historical_pricing_facts", load_history)
     expected = _expected_staff_service_pay_total(object(), case_no, "歷史訂單－服務完成")
     assert expected == 25_600
     reason = staff_total_drift_preflight_blocker(
         order_status="歷史訂單－服務完成", scheme_conflict=False, scheme_case_total_ntd=28_000,
+        expected_staff_total_ntd=expected, staff_obligations_total_ntd=obligations,
+    )
+    assert (reason is not None) is blocked
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_historical_missing_identity_uses_immutable_bound_pricing_or_typed_missing(monkeypatch, bound):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import historical_service_accounting_repository as history
+    from infrastructure.mysql import pricing_configuration_repository as pricing
+
+    class Cursor:
+        def execute(self, sql, params):
+            assert "identity_status" in sql and params == ("SYNTHETIC-HISTORICAL",)
+        def fetchone(self):
+            return {"identity_status": None, "multi_birth_count": None}
+
+    monkeypatch.setattr(history, "select_order", lambda *_a, **_kw: {
+        "case_no": "SYNTHETIC-HISTORICAL", "pricing_override_event_id": 1,
+    })
+    terms = CasePricingTerms(
+        "非市民", IdentityRule.NON_CITIZEN, Decimal(0), HourlyRates(0, 300), HourlyRates(0, 300),
+    )
+    monkeypatch.setattr(pricing, "load_case_pricing", lambda *_a, **_kw: terms if bound else None)
+    if not bound:
+        with pytest.raises(ValueError, match="historical_payroll_rate_policy_missing"):
+            history._select_historical_default_payroll_policy(Cursor(), "SYNTHETIC-HISTORICAL", False)
+        return
+    rate = history._select_historical_default_payroll_policy(Cursor(), "SYNTHETIC-HISTORICAL", False)
+    assert rate.hourly_rate == MoneyNTD(300)
+    assert rate.policy_kind == PayrollPolicyKind.NON_CITIZEN
+
+
+@pytest.mark.parametrize("obligations,blocked", [(37_600, False), (36_000, True)])
+def test_historical_mixed_confirmed_and_automatic_amounts_keep_separate_authorities(monkeypatch, obligations, blocked):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import pricing_configuration_repository
+    from infrastructure.mysql.accounts_payable_preflight_repository import _expected_staff_service_pay_total
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, HistoricalPricingPerson
+    from contextlib import nullcontext
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(self)
+        def execute(self, sql, params):
+            assert "historical-original-payable:%%" in sql
+        def fetchall(self):
+            return [{"assignment_id": 1, "confirmed_amount_ntd": 12_000},
+                    {"assignment_id": 2, "confirmed_amount_ntd": None}]
+
+    case_no = "SYNTHETIC-MIXED"
+    terms = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                            HourlyRates(0, 350), HourlyRates(0, 320))
+    people = tuple(HistoricalPricingPerson(f"assignment:{i}", i, "Synthetic", Decimal(80), 10)
+                   for i in (1, 2))
+    facts = CasePricingFacts(case_no, 1, (), terms, "manual", (), 0,
+                             historical_service_hours=Decimal(160), historical_people=people,
+                             historical=True, formal_staff_amount=obligations)
+    def unavailable(*_a, **_kw):
+        raise ValueError("payroll_scheduling_aggregate_missing")
+
+    monkeypatch.setattr(MySqlPayrollRebuildRepository, "load", unavailable)
+    monkeypatch.setattr(pricing_configuration_repository, "load_historical_pricing_facts",
+                        lambda *_a, **_kw: facts)
+    expected = _expected_staff_service_pay_total(Connection(), case_no, "歷史訂單－服務完成")
+    assert expected == 37_600
+    reason = staff_total_drift_preflight_blocker(
+        order_status="歷史訂單－服務完成", scheme_conflict=False, scheme_case_total_ntd=56_000,
         expected_staff_total_ntd=expected, staff_obligations_total_ntd=obligations,
     )
     assert (reason is not None) is blocked
