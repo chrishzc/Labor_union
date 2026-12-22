@@ -6,6 +6,7 @@ Description: 以同一 MySQL 工作單元提供 HCM／BeClass 配對與 Orders �
 from __future__ import annotations
 
 from domains.case_import.beclass_import_review import BeClassImportSourceKind
+from domains.case_import.cooking_requirement import CookingRequirementDomainError
 from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
 from infrastructure.mysql.beclass_import_review_repository import MySqlBeClassImportReviewRepository
 from shared_kernel.clock import SystemBusinessClock
@@ -20,6 +21,7 @@ from subsystems.case_import.beclass_review_intake import (
 )
 from subsystems.case_import.hcm_beclass_reconciliation import (
     reconcile_hcm_beclass_cooking as reconcile_with_port,
+    resolve_survey_cooking_requirement,
 )
 from subsystems.orders.terms_workflow import (
     OrderCookingRequirementCorrectionRequest,
@@ -82,19 +84,35 @@ class MySqlHcmBeClassReconciliationAdapter:
             repository=MySqlBeClassImportReviewRepository(self._connection),
         )
 
+    def fill_provisional_cooking_requirement(self, case_no: str, beclass_id: int) -> int | None:
+        """Use the exact consumed survey, not another record bound to the case."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT survey_details FROM beclass_records WHERE id=%s AND bound_case_no=%s",
+                (beclass_id, case_no),
+            )
+            record = cursor.fetchone()
+        if record is None:
+            return None
+        try:
+            requires_cooking = resolve_survey_cooking_requirement(record["survey_details"])
+        except CookingRequirementDomainError:
+            return None
+        return self.apply_cooking_terms(case_no, beclass_id, requires_cooking)
+
     def apply_cooking_terms(
         self, case_no: str, beclass_id: int, requires_cooking: bool
-    ) -> None:
+    ) -> int:
         repository = MySqlOrderTermsRepository(self._connection)
         cooking_facts = repository.load_cooking_requirement(case_no, for_update=True)
         if cooking_facts.requires_cooking is not None:
-            return
+            return cooking_facts.version
         workflow = OrderTermsWorkflow(
             repository,
             _nested_uow_forbidden,
             SystemBusinessClock(),
         )
-        workflow.correct_cooking_requirement_in_current_uow(
+        return workflow.correct_cooking_requirement_in_current_uow(
             OrderCookingRequirementCorrectionRequest(
                 case_no, requires_cooking, ExpectedVersion(cooking_facts.version),
                 CorrelationId(f"case-import-cooking:{beclass_id}"),

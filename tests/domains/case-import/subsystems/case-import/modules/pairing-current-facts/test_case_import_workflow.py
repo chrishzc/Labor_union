@@ -74,7 +74,8 @@ class FakeRepository:
 
     def consume_provisional_registration(self, command, candidate, client_id, import_event_id):
         self.consumed = (candidate.provisional_registration.registration_id, client_id, import_event_id)
-        return 78
+        from subsystems.case_import.case_import_workflow import ProvisionalCaseIssueResult
+        return ProvisionalCaseIssueResult(78, 1)
 
     def save_receipt(self, key, stored):
         self.saved = stored
@@ -142,6 +143,8 @@ def test_apply_consumes_selected_provisional_registration(monkeypatch):
     assert repository.consumed == (91, 12, 56)
     assert receipt.provisional_registration_id == 91
     assert receipt.provisional_case_issue_event_id == 78
+    assert receipt.order_version == 1
+    assert repository.saved.receipt.order_version == 1
 
 
 def _candidate(case_no):

@@ -40,6 +40,7 @@ from subsystems.case_import.case_import_workflow import (
     CaseImportClaimState,
     CaseImportReceipt,
     CaseImportStorageError,
+    ProvisionalCaseIssueResult,
     StoredCaseImportReceipt,
 )
 
@@ -174,7 +175,15 @@ class MySqlCaseImportRepository:
                 raise CaseImportStorageError("Provisional registration changed.", retryable=False)
         if event_id <= 0:
             raise CaseImportStorageError("Provisional issue event missing.", retryable=False)
-        return event_id
+        from infrastructure.mysql.hcm_beclass_reconciliation_adapter import MySqlHcmBeClassReconciliationAdapter
+
+        try:
+            version = MySqlHcmBeClassReconciliationAdapter(self._connection).fill_provisional_cooking_requirement(
+                candidate.case_no, registration.beclass_record_id,
+            )
+        except (OperationalError, IntegrityError) as error:
+            _raise_storage_error(error)
+        return ProvisionalCaseIssueResult(event_id, 0 if version is None else version)
 
     def create_architecture_bootstrap(self, command, candidate) -> int:
         if candidate.bootstrap is None:
