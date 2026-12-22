@@ -557,7 +557,7 @@ class _TrialCursor(_Cursor):
         elif "confirmed_service_date_versions" in statement:
             self.rows = [{"service_date": day} for day in self.confirmed_dates]
         elif "FROM holidays" in statement:
-            self.rows = [{"holiday_date": day} for day in self.double_pay_dates]
+            self.rows = [{"holiday_date": day, "holiday_name": "測試節日"} for day in self.double_pay_dates]
 
 
 def test_candidate_trial_uses_confirmed_dates_double_pay_and_floor_fee_without_writes():
