@@ -950,7 +950,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
                       <span>如有配對疑問，請直接在此官方帳號聊天室留言。</span>
                     </div> : (informationSection === 0 ? confirmationPreview.data.order_information_1 : confirmationPreview.data.order_information_2).map(item => <article key={item.segment_id} className="formal-confirmation-preview-segment">
                       <h4>{staffIdentity.label(item.staff_id, item.staff_name)}</h4>
-                      <OrderPreviewSections sections={item.line_sections} />
+                      <OrderPreviewSections sections={item.line_sections} customerConfirmation={informationSection === 0} />
                     </article>)}
                 </OrderPreviewPages>
               </>}

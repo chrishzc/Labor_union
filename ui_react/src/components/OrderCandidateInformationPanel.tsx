@@ -70,11 +70,17 @@ export function OrderCandidateInformationPanel({ caseNo, initialKind = 1, onClos
 type ReplyCard = Pick<CandidateInformationPackagePreview, 'reply_text' | 'reply_actions'>;
 type InformationDocument = Pick<CaseInformationPreview, 'info_type' | 'line_sections'>;
 
-export function OrderPreviewSections({ sections }: { sections: InformationDocument['line_sections'] }) {
-  return sections.map((section, index) => <section key={index}>
-    <h5>{section.title}</h5>
-    <dl>{section.rows.map(([label, value], row) => <div key={row}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-  </section>);
+export function OrderPreviewSections({ sections, customerConfirmation = false }: {
+  sections: InformationDocument['line_sections']; customerConfirmation?: boolean;
+}) {
+  return sections.map((section, index) => {
+    const bank = section.title === '案件專屬匯款帳號';
+    if (bank && !customerConfirmation) return null;
+    return <section key={index}>
+      <h5>{section.title}</h5>
+      <dl>{section.rows.map(([label, value], row) => <div key={row}><dt>{label}</dt><dd style={bank && label === '匯款帳號' ? { color: '#1E3A8A', fontWeight: 'bold' } : undefined}>{value}</dd></div>)}</dl>
+    </section>;
+  });
 }
 
 export function CandidateInformationPages({ documents, reply }: { documents: InformationDocument[]; reply?: ReplyCard }) {

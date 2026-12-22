@@ -4,7 +4,7 @@ from pathlib import Path
 from threading import Lock
 
 from PIL import Image, ImageDraw, ImageFont
-from subsystems.line.table_image_contracts import TableDocument, TableImageUnavailable
+from subsystems.line.table_image_contracts import CUSTOMER_BANK_SECTION_TITLE, TableDocument, TableImageUnavailable
 
 
 _PDF_RENDER_LOCK = Lock()
@@ -84,7 +84,8 @@ def render_table_image(document: TableDocument) -> bytes:
         for row in table_rows:
             lines = [wrap(value, size - 20) for value, size in zip(row, sizes)]
             height = max(len(value) for value in lines) * 37 + 18
-            layout.append(('row', y, (lines, sizes, row is section.columns), height))
+            accent = section.title == CUSTOMER_BANK_SECTION_TITLE and row[0] == '匯款帳號'
+            layout.append(('row', y, (lines, sizes, row is section.columns, accent), height))
             y += height
         y += 14
     if y > 9900:
@@ -98,13 +99,16 @@ def render_table_image(document: TableDocument) -> bytes:
             draw.rectangle((padding, top, width-padding, top+height), fill='#eae8e3')
             draw.text((padding+10, top+6), value, font=normal, fill='#38352e')
         else:
-            lines, sizes, is_header = value
+            lines, sizes, is_header, accent = value
             x = padding
             for column, (text, size) in enumerate(zip(lines, sizes)):
                 label_column = column == 0 or (len(sizes) == 4 and column == 2)
                 draw.rectangle((x, top, x+size, top+height), fill='#f7f6f3' if is_header or label_column else 'white', outline='#d0cec8')
                 for line, content in enumerate(text):
-                    draw.text((x+10, top+9+line*37), content, font=normal, fill='#514a42' if label_column else '#262522')
+                    emphasized = accent and column == 1
+                    color = '#1E3A8A' if emphasized else '#514a42' if label_column else '#262522'
+                    draw.text((x+10, top+9+line*37), content, font=normal, fill=color,
+                              stroke_width=1 if emphasized else 0)
                 x += size
     image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     output = BytesIO()

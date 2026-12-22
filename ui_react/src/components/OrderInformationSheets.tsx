@@ -38,7 +38,7 @@ const MONEY_FIELD_IDS = new Set([
 ]);
 
 function candidateSections(preview: Pick<CandidateInformationPreview, 'line_sections'>): DisplaySection[] {
-  return preview.line_sections.map((section) => ({
+  return preview.line_sections.filter(section => section.title !== '案件專屬匯款帳號').map((section) => ({
     title: section.title,
     fields: section.rows.map(([label, value]) => ({ label, value, missing: value === '待確認' })),
   }));

@@ -110,6 +110,8 @@ def customer_confirmation_card(
     weekly_service_rows: Sequence[Mapping[str, object]],
     interaction_token: str,
     note: str,
+    *,
+    bank_account_info: Mapping[str, str] | None = None,
 ) -> str:
     """Build the confirmation Flex card for the single delivery package."""
     unique_profiles: dict[int, Mapping[str, object]] = {}
@@ -121,7 +123,7 @@ def customer_confirmation_card(
         _text_bubble("訂單資訊－1", _package_text(order_information_1)),
         _text_bubble("訂單資訊－2", _package_text(order_information_2)),
         _text_bubble("每周服務中說明", _weekly_text(weekly_service_rows)),
-        _customer_decision_bubble(case_no, interaction_token, note),
+        _customer_decision_bubble(case_no, interaction_token, note, bank_account_info),
     ))
     if len(bubbles) > 12:
         raise ValueError("customer confirmation package exceeds LINE carousel limit")
@@ -191,13 +193,25 @@ def _weekly_text(rows):
     ) or "目前無法產生每周服務中說明。"
 
 
-def _customer_decision_bubble(case_no, token, note):
+def _customer_decision_bubble(case_no, token, note, bank_account_info=None):
     body = [
         _title("請確認配對方案"),
         _fact_row("案件編號", case_no),
         _notice(note),
     ]
-    return _bubble(body, _customer_actions(token))
+    actions = _customer_actions(token)
+    if bank_account_info is not None:
+        account = bank_account_info["virtual_account"]
+        if account.isascii() and account.isdigit():
+            bank = bank_account_info["bank_name"].replace("商業銀行", "").replace("銀行", "")
+            code = bank_account_info["bank_code"]
+            actions.append({
+                "type": "button", "style": "secondary", "height": "sm",
+                "color": "#1E40AF",
+                "action": {"type": "clipboard", "label": f"📋 複製帳號 ({bank}{code})",
+                           "clipboardText": account},
+            })
+    return _bubble(body, actions)
 
 
 def _bubble_payload(alt_text, body, footer):

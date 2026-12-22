@@ -123,11 +123,12 @@ class MySqlLineMessagePreviewReader:
                 {"id": profile["id"], "name": profile["name"], "staff_web_url": STAFF_WEB_PREVIEW_URL}
                 for profile in repository.customer_profile_facts(int(plan["id"]))
             )
-            documents = (information_document('訂單資訊－1｜客戶費用', case_no, projection['order_information_1'], info_type=1),
+            documents = (information_document('訂單資訊－1｜客戶費用', case_no, projection['order_information_1'], info_type=1,
+                                              bank_account_info=projection.get('bank_account_info')),
                 information_document('訂單資訊－2', case_no, projection['order_information_2'], info_type=2),
                 weekly_document(case_no, projection['weekly_service_rows']))
             return PreviewCardSource(customer_confirmation_card(case_no, profiles, projection["order_information_1"],
-                projection["order_information_2"], projection["weekly_service_rows"], "preview-only", ""),
+                projection["order_information_2"], projection["weekly_service_rows"], "preview-only", "", bank_account_info=projection.get("bank_account_info")),
                 json.dumps([asdict(item) for item in documents], ensure_ascii=False))
 
         entry = self._one(
