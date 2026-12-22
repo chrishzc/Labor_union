@@ -63,10 +63,15 @@ def information_document(title, case_no, items, *, info_type=None):
 
 
 def weekly_document(case_no, rows):
+    def service_period(row):
+        period = f"{row['week_start_date']} ～ {row['week_end_date']}"
+        reminder = row.get("special_leave_text")
+        return f"{period}\n{reminder}" if reminder else period
+
     return TableDocument('每週服務安排', case_no, (TableSection('每週服務時間',
         ('週次', '服務期間', '每日時數', '服務天數', '每週工時'), tuple((
             str(row.get('week_number') or row.get('serial_number') or ''),
-            f"{row['week_start_date']} ～ {row['week_end_date']}",
+            service_period(row),
             str(row['service_hours_per_day']), str(row['weekly_work_days']), str(row['weekly_hours']),
         ) for row in rows)),))
 

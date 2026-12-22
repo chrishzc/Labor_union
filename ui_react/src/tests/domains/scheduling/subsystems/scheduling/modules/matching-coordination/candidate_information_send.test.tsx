@@ -90,7 +90,7 @@ beforeEach(() => {
   vi.mocked(client.previewWeeklyService).mockResolvedValue({ case_no: 'CASE-1', candidate_id: 3,
     required_service_days: 2, projected_service_days: 2, date_basis: 'planned', warnings: [], rows: [{
     serial_number: 1, staff_name: '測試月嫂', week_start_date: '2026-09-28', week_end_date: '2026-10-04',
-    service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16,
+    service_hours_per_day: 8, weekly_work_days: 2, weekly_hours: 16, special_leave_text: "2026-10-01 國定假日",
   }] });
   vi.mocked(client.sendInformation).mockImplementation(async () => {
     sent = true;
@@ -521,6 +521,7 @@ it('previews weekly service in the same earlier information step', async () => {
   fireEvent.click(screen.getByText('每週服務時間說明'));
 
   expect(await screen.findByRole('table')).toHaveTextContent('16 小時');
+  expect(screen.getByText('2026-10-01 國定假日', { exact: false })).toBeInTheDocument();
   expect(client.previewWeeklyService).toHaveBeenCalledWith('CASE-1', 3, expect.objectContaining({ signal: expect.any(AbortSignal) }));
 });
 

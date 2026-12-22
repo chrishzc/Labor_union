@@ -297,6 +297,7 @@ def test_provider_sends_package_in_one_push_with_the_expected_native_images(cand
     weekly = weekly_document('DEMO-001', ({
         'week_number': 1, 'week_start_date': '2026-12-09', 'week_end_date': '2026-12-15',
         'service_hours_per_day': 8, 'weekly_work_days': 5, 'weekly_hours': 40,
+        'special_leave_text': '2026-12-10 區間假日',
     },))
     result = with_table_images(json.loads(card), (document(), document(), weekly), 'delivery:demo', NOW, candidate=candidate)
     request = SimpleNamespace(
@@ -322,7 +323,8 @@ def test_provider_sends_package_in_one_push_with_the_expected_native_images(cand
     assert 'footer' in remaining['contents']['contents'][-1]
     assert DOCUMENTS_KEY not in json.dumps(wire)
     assert '完整長內容' not in json.dumps(wire, ensure_ascii=False)
-    assert DOCUMENTS_KEY in json.loads(request.payload_json)
+    snapshot = json.loads(request.payload_json)[DOCUMENTS_KEY]
+    assert snapshot[2]['document']['sections'][0]['rows'][0][1].splitlines()[1] == '2026-12-10 區間假日'
     from subsystems.line.table_image_messages import admin_picture_payload
     display = admin_picture_payload(request.payload_json)
     assert DOCUMENTS_KEY not in display

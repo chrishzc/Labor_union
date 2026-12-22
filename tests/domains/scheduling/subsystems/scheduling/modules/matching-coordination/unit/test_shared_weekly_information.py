@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from subsystems.line.table_image_contracts import weekly_document
 from subsystems.orders.order_information import bind_weekly_information, build_candidate_information, build_weekly_information
 from subsystems.scheduling import candidate_contact_pool_workflow as candidate_workflow
 from infrastructure.line.messaging_api_adapter import _request_body
@@ -126,6 +127,9 @@ def test_customer_preview_includes_installments_and_special_leave_reminders(monk
         "2026-10-11：原特殊休假",
     )
     assert preview["weekly_service_rows"] == package["weekly_service_rows"]
+    section, = weekly_document("CASE-1", package["weekly_service_rows"]).sections
+    assert section.rows[0][1].splitlines()[1] == "；".join(preview["special_leave_reminders"])
+    assert len(section.rows[1][1].splitlines()) == 1
     assert any(
         "2026-10-10 國慶日" in row["special_leave_text"]
         for row in preview["weekly_service_rows"]
@@ -239,6 +243,8 @@ def package_send(monkeypatch):
         def preview_candidate_information(self, case_no, candidate_id, kind, **_options):
             if kind == 3:
                 data = weekly() if facts["dates_saved"] else {"date_basis": "planned", "warnings": (), "rows": ()}
+                if data["rows"]:
+                    data["rows"] = (dict(data["rows"][0], special_leave_text="2026-10-04 區間假日"), *data["rows"][1:])
                 common = build_weekly_information(case_no, start, data)
                 return bind_weekly_information(common, candidate_id, "月嫂甲", facts["recipient"],
                                                require_saved_dates=_options["require_saved_dates"])
@@ -284,7 +290,10 @@ def test_candidate_information_package_is_one_push_and_one_receipt(package_send)
         package_send.send(preview.preview_fingerprint, "another-key")
 
     (request,) = package_send.queued
-    first_image, second_image, _ = json.loads(request.payload_json)["_table_documents"]
+    first_image, second_image, weekly_image = json.loads(request.payload_json)["_table_documents"]
+    weekly_section, = weekly_image["document"]["sections"]
+    assert weekly_section["rows"][0][1].splitlines()[1] == "2026-10-04 區間假日"
+    assert len(weekly_section["rows"][1][1].splitlines()) == 1
     assert any(row[index:index + 2] == ["服務地址", package_send.facts["address"]]
                for section in first_image["document"]["sections"] for row in section["rows"] for index in (0, 2))
     assert all(package_send.facts["address"] not in row

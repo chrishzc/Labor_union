@@ -464,7 +464,7 @@ class MySqlMatchingNotificationRepository:
         from subsystems.scheduling.proposed_weekly_service_projection import project_order_weekly_service
 
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT service_days,service_hours_per_day FROM orders WHERE case_no=%s", (case_no,))
+            cursor.execute("SELECT service_days,service_hours_per_day,custom_rest_dates FROM orders WHERE case_no=%s", (case_no,))
             order = cursor.fetchone()
             cursor.execute(
                 "SELECT d.service_date FROM confirmed_service_date_versions v "
@@ -479,6 +479,12 @@ class MySqlMatchingNotificationRepository:
         if hours is None or float(hours) <= 0:
             raise ValueError("order_service_hours_invalid")
         rows = project_order_weekly_service(dates, float(hours))
+        if dates:
+            rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, ({
+                "assigned_start_date": min(dates),
+                "assigned_end_date": max(dates),
+                "custom_rest_dates": order.get("custom_rest_dates"),
+            },)))
         warnings = []
         if not dates:
             warnings.append("請先試算並保存預計服務日期，才能寄送每週服務說明。")
@@ -510,6 +516,8 @@ class MySqlMatchingNotificationRepository:
             segment.update(assigned_start_date=min(selected_dates),
                            assigned_end_date=max(selected_dates), service_dates=selected_dates)
         rows = _proposed_weekly_rows((segment,))
+        if rows:
+            rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, (segment,)))
         return {
             "rows": rows, "required_service_days": row.get("service_days"),
             "projected_service_days": sum(item["weekly_work_days"] for item in rows),
