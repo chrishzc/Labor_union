@@ -101,6 +101,18 @@ class MySqlOrderTermsRepository:
             )
             return cursor.rowcount == 1
 
+    def edit_cooking_requirement(
+        self, case_no: str, requires_cooking: bool | None, expected_order_version: int,
+    ) -> bool:
+        """Admin BeClass correction under its existing command/UOW; no pricing/schedule changes."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET requires_cooking=%s,lifecycle_version=lifecycle_version+1 "
+                "WHERE case_no=%s AND lifecycle_version=%s",
+                (requires_cooking, case_no, expected_order_version),
+            )
+            return cursor.rowcount == 1
+
     def load_order_terms(
         self, case_no: str, *, for_update: bool = False
     ):

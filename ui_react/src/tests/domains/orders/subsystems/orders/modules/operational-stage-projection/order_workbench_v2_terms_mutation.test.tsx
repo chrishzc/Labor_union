@@ -451,7 +451,7 @@ describe('名冊沿用訂單條款操作', () => {
     });
     const panel = await openTermsPanel();
 
-    expect(within(panel).getByLabelText('下廚料理需求')).toHaveValue('');
+    expect(within(panel).queryByLabelText('下廚料理需求')).not.toBeInTheDocument();
     fireEvent.change(within(panel).getByLabelText('每日開始時間'), {
       target: { value: '09:00' },
     });

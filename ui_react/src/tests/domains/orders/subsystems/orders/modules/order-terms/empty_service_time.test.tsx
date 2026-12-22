@@ -200,7 +200,7 @@ describe('Issue #337 empty service time', () => {
       planned_start_date: '2026-10-02',
       service_days: 6,
       service_hours_per_day: 7.5,
-      requires_cooking: true,
+      requires_cooking: current.terms.requires_cooking,
       floor_fee_ntd: 1200,
       service_time: { start_time: '22:00:00', end_time: '06:00:00', end_day_offset: 1 },
     };
@@ -229,7 +229,7 @@ describe('Issue #337 empty service time', () => {
     await screen.findByRole('button', { name: '儲存服務條件' });
     expect(screen.queryByRole('button', { name: /更正結案樓層費|解除鎖定/ })).not.toBeInTheDocument();
     for (const [label, value] of Object.entries({
-      約定服務開始日: '2026-10-02', 服務天數: '6', 每日服務時數: '7.5', 下廚料理需求: 'yes',
+      約定服務開始日: '2026-10-02', 服務天數: '6', 每日服務時數: '7.5',
       樓層加給: '1200', 每日開始時間: '22:00', 每日結束時間: '06:00', 結束時間是否跨日: '1',
     })) {
       const field = screen.getByLabelText(label);
@@ -445,15 +445,10 @@ describe('Issue #337 empty service time', () => {
 });
 
 
-it('allows cooking correction on locked service while keeping quantities locked', async () => {
+it('leaves cooking editing to BeClass and keeps locked quantities locked', async () => {
   const query = OrderTermsQuerySchema.parse({ ...queryFixture(), service_data_locked: true });
   render(<OrderTermsMutationPanel caseNo={query.case_no} query={query} />);
-  expect(screen.getByLabelText('下廚料理需求')).toBeEnabled();
+  expect(screen.queryByLabelText('下廚料理需求')).not.toBeInTheDocument();
   expect(screen.getByLabelText('服務天數')).toBeDisabled();
   expect(previewButton()).toBeDisabled();
-  fireEvent.change(screen.getByLabelText('下廚料理需求'), { target: { value: 'yes' } });
-  expect(previewButton()).toBeEnabled();
-  fireEvent.click(previewButton());
-  expect(await submittedTerms()).toEqual({ ...query.terms, requires_cooking: true });
-  await waitFor(() => expect(orderTermsMutationClient.apply).toHaveBeenCalledTimes(1));
 });

@@ -543,7 +543,7 @@ class MySqlClientRegistryQueryRepository:
     def load_detail(self, case_no: str, *, include_refund_account: bool = True) -> Mapping[str, Any] | None:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT c.id AS client_id,o.case_no,o.status AS order_status,c.client_profile_version,"
+                "SELECT c.id AS client_id,o.case_no,o.status AS order_status,o.requires_cooking,c.client_profile_version,"
                 "o.start_date AS planned_start_date,o.end_date AS planned_end_date,o.actual_start_date,o.actual_end_date,"
                 "EXISTS(SELECT 1 FROM order_service_data_locks service_lock "
                 "WHERE service_lock.case_no=o.case_no) AS service_data_locked,"
@@ -601,6 +601,7 @@ class MySqlClientRegistryQueryRepository:
             registration = project_registration_details(raw_survey)
             registration.update({field: effective_values[field] for field in REGISTRATION_DETAIL_FIELDS if field in effective_values})
             beclass_values.update(registration)
+            beclass_values["requires_cooking"] = None if client.get("requires_cooking") is None else bool(client["requires_cooking"])
             birth_order = project_birth_order(raw_survey)
             beclass_values["birth_order"] = str(birth_order) if birth_order is not None else None
             order_information = project_order_information(

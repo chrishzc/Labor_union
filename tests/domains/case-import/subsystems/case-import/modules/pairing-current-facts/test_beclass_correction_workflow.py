@@ -480,7 +480,7 @@ def test_beclass_mysql_correction_exposes_empty_manual_source_for_historical_ord
         "original": {
             "name": None, "email": None, "phone": None, "tel": None,
             "ext": None, "city": None, "zip_code": None, "address": None,
-            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
+            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
         },
         "corrections": {},
         "source_kind": "admin_manual",
@@ -503,7 +503,7 @@ def test_beclass_mysql_correction_exposes_empty_manual_source_for_current_order(
         "original": {
             "name": None, "email": None, "phone": None, "tel": None,
             "ext": None, "city": None, "zip_code": None, "address": None,
-            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
+            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
         },
         "corrections": {},
         "source_kind": "admin_manual",
@@ -599,3 +599,78 @@ def test_beclass_correction_triggers_refund_snapshot_sync_when_account_fields_to
     )
     assert len(financial_sync.snapshot_sync_calls) == 1
     assert financial_sync.snapshot_sync_calls[0] == {"case_no": "CASE-001"}
+
+@pytest.mark.parametrize("before,after", [(None, True), (True, False), (False, None)])
+def test_locked_beclass_cooking_edit_records_history_without_finance_sync(before, after):
+    repository = _Repository()
+    repository.original["requires_cooking"] = before
+    repository.birth_count_correction_mode = BeClassBirthCountCorrectionMode.LOCKED
+    sync = _FinancialSync()
+    workflow = BeClassCorrectionWorkflow(repository, _Uow, sync)
+    changes = {"requires_cooking": after}
+    from api.routes.client_registry import preview_beclass_correction, apply_beclass_correction
+    from api.schemas.client_registry import BeClassCorrectionPreviewRequest, BeClassCorrectionApplyRequest
+    from fastapi import Request
+    from subsystems.access.authentication_session import AdminPrincipal
+
+    principal = AdminPrincipal(9, "admin", "Admin", "system_admin")
+    body = BeClassCorrectionPreviewRequest.model_validate({"changes": changes, "expected_version": 0})
+    response = preview_beclass_correction(Request({"type": "http", "state": {"correlation_id": "cooking-edit"}}),
+        body, "CASE-001", principal, workflow)
+    assert response.data.before == {"requires_cooking": before}
+    assert response.data.after == changes
+    preview = workflow.preview("CASE-001", changes, ExpectedVersion(0))
+    assert preview.before == {"requires_cooking": before}
+    assert preview.after == changes and preview.historical_pricing is None
+    receipt = apply_beclass_correction(BeClassCorrectionApplyRequest.model_validate({"changes": changes, "expected_version": 0, "preview_fingerprint": preview.preview_fingerprint.value}), "CASE-001", "cooking-edit", "cooking-edit", principal, workflow).data
+    assert receipt.readback["requires_cooking"] is after
+    assert sync.calls == [] and sync.snapshot_sync_calls == []
+    assert receipt.changed_fields == ("requires_cooking",)
+
+
+def test_beclass_cooking_projection_ignores_stale_correction_state():
+    connection = _SqlConnection([
+        {"case_no": "CASE-001", "status": "服務中", "requires_cooking": 0},
+        ({"beclass_record_id": 12, "case_no": "CASE-001", "record_origin": "imported"},),
+        {"aggregate_version": 3, "effective_values_json": '{"requires_cooking":true}'},
+    ])
+    snapshot = MySqlBeClassCorrectionRepository(connection).load("CASE-001", for_update=True)
+    assert snapshot["original"]["requires_cooking"] is False
+    assert "requires_cooking" not in snapshot["corrections"]
+
+
+def test_beclass_cooking_mysql_persist_only_updates_order_cooking_and_history():
+    class Cursor:
+        rowcount = 1
+        lastrowid = 44
+        def __init__(self):
+            self.statements = []
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+        def fetchone(self):
+            return {"case_no": "CASE-001", "lifecycle_version": 5, "requires_cooking": 1,
+                    "service_data_locked": True}
+    cursor = Cursor()
+    class Connection:
+        def cursor(self):
+            return cursor
+    repository = MySqlBeClassCorrectionRepository(Connection())
+    snapshot = BeClassCorrectionSnapshot(12, "CASE-001", 3,
+        {"requires_cooking": True}, {"requires_cooking": True},
+        birth_count_correction_mode=BeClassBirthCountCorrectionMode.LOCKED)
+    repository.persist(snapshot=snapshot, after={"requires_cooking": False},
+        actor=ActorContext("tester"), reason="", key=IdempotencyKey("cooking-edit"),
+        correlation_id=CorrelationId("cooking-edit"))
+    updates = [(sql, params) for sql, params in cursor.statements if sql.startswith("UPDATE orders")]
+    assert len(updates) == 1 and updates[0][1] == (False, "CASE-001", 5)
+    assert "requires_cooking=%s,lifecycle_version=lifecycle_version+1" in updates[0][0]
+    state = next(params for sql, params in cursor.statements if "INSERT INTO beclass_record_correction_states" in sql)
+    assert "requires_cooking" not in json.loads(state[2])
+    event = next(params for sql, params in cursor.statements if "INSERT INTO beclass_record_correction_events" in sql)
+    assert json.loads(event[-2])["requires_cooking"] is True
+    assert json.loads(event[-1])["requires_cooking"] is False
+    assert not any("finance" in sql or "payroll" in sql or "scheduling" in sql for sql, _ in cursor.statements)

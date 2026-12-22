@@ -20,7 +20,7 @@ vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQue
   getOrderDetail: linkedOrderQuery,
 } }));
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), filterOptions: vi.fn(), downloadClientRoster: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), query: vi.fn(), history: vi.fn(), filterOptions: vi.fn(), downloadClientRoster: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
 const bootstrapMocks = vi.hoisted(() => ({ status: vi.fn(), preview: vi.fn(), apply: vi.fn() }));
 const intakeMocks = vi.hoisted(() => ({ previewCompletion: vi.fn(), previewTerms: vi.fn(), applyTerms: vi.fn() }));
 const accountMocks = vi.hoisted(() => ({ query: vi.fn(), apply: vi.fn() }));
@@ -156,12 +156,22 @@ describe('ClientRosterPage', () => {
     expect(cooking).toBeEnabled();
     expect(cooking).toHaveAttribute('aria-invalid', 'true');
     expect(cooking).toHaveAccessibleDescription(cookingIssue.message);
-    const serviceDays = screen.getByLabelText('服務天數');
+    const beclass = screen.getByRole('region', { name: '報名問卷資料（BeClass）' });
+    expect(within(beclass).getByRole('combobox', { name: '下廚料理需求' })).toBe(cooking);
+    expect(cooking).toHaveFocus();
+    const serviceDays = await screen.findByLabelText('服務天數');
     expect(serviceDays).toBeDisabled();
     expect(serviceDays).not.toHaveAttribute('aria-invalid');
     fireEvent.change(cooking, { target: { value: 'yes' } });
     expect(cooking).toHaveValue('yes');
     expect(serviceDays).toBeDisabled();
+    const fingerprint = 'a'.repeat(64);
+    mocks.preview.mockResolvedValueOnce({ current_version: 3, before: { requires_cooking: null }, after: { requires_cooking: true }, preview_fingerprint: fingerprint });
+    mocks.apply.mockResolvedValueOnce({ accounting_pending: [] });
+    mocks.query.mockResolvedValue({ ...detail, beclass: { ...detail.beclass, version: 4, values: { ...detail.beclass.values, requires_cooking: true } }, order_terms: { ...detail.order_terms, data: { ...lockedTerms, terms: { ...lockedTerms.terms, requires_cooking: true } } }, import_field_issues: [] });
+    fireEvent.click(within(beclass).getByRole('button', { name: '儲存' }));
+    await waitFor(() => expect(mocks.apply).toHaveBeenCalledWith(item.case_no, 'beclass', { requires_cooking: true }, 3, fingerprint, '', expect.any(String)));
+    expect(mocks.preview).toHaveBeenCalledWith(item.case_no, 'beclass', { requires_cooking: true }, 3);
   });
 
   it('opens the formal cancellation for a non-root operator from the selected roster case', async () => {

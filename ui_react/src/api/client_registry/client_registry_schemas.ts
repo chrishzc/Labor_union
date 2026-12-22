@@ -17,6 +17,7 @@ const profileValues = z.strictObject({
   baby_info: nullableText, notes: nullableText,
 });
 const beclassValues = z.strictObject({
+  requires_cooking: z.boolean().nullable().optional(),
   id_number: nullableText.optional(),
   holiday_double_pay: z.enum(['是', '否']).nullish(),
   ingredient_purchase: z.enum(['需月嫂代購(實報實銷)', '自行準備']).nullish(),

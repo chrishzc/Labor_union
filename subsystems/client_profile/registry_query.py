@@ -78,7 +78,7 @@ class ClientRegistryBeClass:
     record_id: int | None
     source_kind: str | None
     version: int | None
-    values: Mapping[str, str | None] | None
+    values: Mapping[str, str | bool | None] | None
     birth_count_correction_mode: BeClassBirthCountCorrectionMode = BeClassBirthCountCorrectionMode.STANDARD
 
 
@@ -281,7 +281,7 @@ class ClientRegistryQueryApplication:
                 int(row["beclass_record_id"]) if row.get("beclass_record_id") is not None else None,
                 str(beclass_source_kind) if beclass_source_kind is not None else None,
                 int(row.get("beclass_version") or 0) if beclass_status == "ready" else None,
-                ({str(key): _nullable_text(value) for key, value in beclass_values.items()}
+                ({str(key): (_nullable_bool(value, "client_registry_requires_cooking_invalid") if key == "requires_cooking" else _nullable_text(value)) for key, value in beclass_values.items()}
                  if isinstance(beclass_values, Mapping) else None),
                 BeClassBirthCountCorrectionMode(row["beclass_birth_count_correction_mode"]),
             ),
