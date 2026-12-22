@@ -205,7 +205,8 @@ def _formal_days(cursor, generation_id, suffix):
     return tuple(_service_day(row) for row in cursor.fetchall())
 
 
-def load_payroll_service_dates(cursor, generation_id, assignments, service_days, *, lock):
+def load_payroll_service_dates(cursor, generation_id, assignments, service_days, *, lock,
+                               include_service_hours: bool = False):
     """Keep date-only adjustments separate from the assignment's financial basis."""
     original = load_unadjusted_service_dates(
         cursor, generation_id, tuple(int(row["id"]) for row in assignments), service_days, lock=lock,
@@ -214,8 +215,8 @@ def load_payroll_service_dates(cursor, generation_id, assignments, service_days,
         return _cancellation_floor_identities(cursor, generation_id, service_days, original, lock=lock)
     # Financial corrections own a new basis. Do not freeze it across non-neutral rebuilds.
     cursor.execute(
-        "SELECT assignment_id,work_date FROM staff_schedule "
-        "WHERE generation_id=%s AND effective_marker=1 AND is_work_day=1 "
+        "SELECT assignment_id,work_date" + (",service_hours_override" if include_service_hours else "")
+        + " FROM staff_schedule WHERE generation_id=%s AND effective_marker=1 AND is_work_day=1 "
         "ORDER BY assignment_id,work_date" + (" FOR UPDATE" if lock else ""), (generation_id,),
     )
     rows = tuple(cursor.fetchall())
@@ -227,6 +228,7 @@ class HolidayPricedServiceDate(TypedDict):
     assignment_id: int
     work_date: date
     financial_assignment_identity: NotRequired[str]
+    service_hours_override: NotRequired[Literal[4, 8] | None]
     holiday_hours: Decimal
     holiday_hour_segments: tuple[tuple[Decimal, Decimal], ...]
 
@@ -254,10 +256,12 @@ class _AttributedServiceDay:
 
 def load_holiday_priced_service_dates(
     cursor: DictCursor, generation_id: int, assignments: Sequence[Mapping[str, int]],
-    service_days: int, hours_per_day: Decimal, *, lock: bool,
+    service_days: int, hours_per_day: Decimal, *, lock: bool, include_service_hours: bool = False,
 ) -> tuple[HolidayPricedServiceDate, ...]:
     """Replay explicit date receipts without transferring financial ownership."""
-    financial = load_payroll_service_dates(cursor, generation_id, assignments, service_days, lock=lock)
+    financial = load_payroll_service_dates(
+        cursor, generation_id, assignments, service_days, lock=lock, include_service_hours=include_service_hours,
+    )
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT assignment_id,staff_id,work_date,service_hours_override FROM staff_schedule "
@@ -337,9 +341,10 @@ def _holiday_priced_rows(
         occurred_on = _attribution_date(row.get("work_date"))
         if assignment_id not in assignment_staff or occurred_on in ledger:
             raise HolidayServiceAttributionError("unique_financial_date_and_staff")
+        day = ServiceDay(occurred_on, assignment_staff[assignment_id],
+                         _attribution_override(row.get("service_hours_override")))
         ledger[occurred_on] = _AttributedServiceDay(
-            ServiceDay(occurred_on, assignment_staff[assignment_id], None),
-            (_FinancialHourToken(index, Decimal(0), hours_per_day),),
+            day, (_FinancialHourToken(index, Decimal(0), day.hours(hours_per_day)),),
         )
     operations: dict[int, tuple[_AttributedServiceDay, ...]] = {}
     for receipt in receipts:
@@ -404,6 +409,8 @@ def _holiday_priced_rows(
             "holiday_hours": sum((hours for _, hours in parts), Decimal(0)),
             "holiday_hour_segments": parts,
         }
+        if "service_hours_override" in row:
+            result_row["service_hours_override"] = _attribution_override(row["service_hours_override"])
         identity = row.get("financial_assignment_identity")
         if isinstance(identity, str):
             result_row["financial_assignment_identity"] = identity

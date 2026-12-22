@@ -470,3 +470,13 @@ def test_holiday_mapping_rejects_missing_per_source_split_instead_of_guessing():
         )
     assert failure.value.code == "holiday_service_attribution_ambiguous"
     assert failure.value.missing_mapping == ("per_financial_source_to_target_hour_mapping",)
+
+
+def test_holiday_financial_hours_respect_confirmed_daily_override():
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows
+    day = date(2026, 11, 9)
+    financial = ({"assignment_id": 101, "work_date": day, "service_hours_override": 4},)
+    effective = ({"assignment_id": 101, "staff_id": 3, "work_date": day, "service_hours_override": 4},)
+    rows = _holiday_priced_rows(financial, effective, {101: 3}, (), Decimal(8), frozenset((day,)))
+    assert rows[0]["service_hours_override"] == 4
+    assert rows[0]["holiday_hour_segments"] == ((Decimal(0), Decimal(4)),)

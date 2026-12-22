@@ -58,9 +58,12 @@ def test_shared_staff_total_drift_guard(case_total, staff_total, obligations, bl
         (28_000, 25_600, 25_600, "非市民", None, False, True),
         (28_000, 25_600, 24_000, "非市民", None, True, True),
         (26_000, 26_000, 52_000, "一般市民", "advance", True, True),
+        (22_800, 22_800, 24_000, "一般市民", "advance", True, True),
+        (22_800, 22_800, 22_800, "一般市民", "advance", False, True),
     ],
     ids=["normal-price-spread", "noncitizen-drift", "citizen-shortened", "legacy-fallback",
-         "actual-accounting-normal", "actual-accounting-noncitizen-drift", "actual-accounting-citizen-drift"],
+         "actual-accounting-normal", "actual-accounting-noncitizen-drift", "actual-accounting-citizen-drift",
+         "actual-accounting-citizen-daily-hours-drift", "actual-accounting-citizen-daily-hours-match"],
 )
 def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_workspace(
     monkeypatch, case_total, staff_total, obligations, identity, scheme, blocked, real_projection,
@@ -138,6 +141,49 @@ def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_w
         if staff_total is None:
             raise ValueError("payroll_case_account_missing")
         citizen = identity != "非市民"
+        dates = tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(10))
+        if staff_total == 22_800:
+            from infrastructure.mysql import payroll_rebuild_repository as payroll_repo
+            from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
+            from subsystems.scheduling.holiday_calendar_query import HolidayCalendarFacts
+
+            class ScheduleCursor:
+                connection = object()
+                def execute(self, sql, params):
+                    if "service_hours_override IS NULL" in sql:
+                        self.rows = [{"assignment_id": 1, "work_date": d} for d in dates[1:]]
+                    elif "scheduling_rebuild_lineage" in sql:
+                        self.rows = []
+                    elif "FROM staff_schedule" in sql:
+                        self.rows = [
+                            {"assignment_id": 1, "staff_id": 1, "work_date": d,
+                             **({"service_hours_override": 4 if i == 0 else None}
+                                if "service_hours_override" in sql else {})}
+                            for i, d in enumerate(dates)
+                        ]
+                    else:
+                        pytest.fail(f"Unexpected schedule query: {sql}")
+                def fetchall(self):
+                    return self.rows
+
+            monkeypatch.setattr("infrastructure.mysql.order_terms_read_model.is_holiday_pricing_excluded",
+                                lambda *_a, **_kw: False)
+            monkeypatch.setattr(MySqlSchedulingHolidayQuery, "query",
+                                lambda *_a, **_kw: HolidayCalendarFacts("fixture", "empty", ()))
+            assignments = ({"id": 1, "staff_id": 1},)
+            root = {"case_no": case_no, "effective_generation_id": 1,
+                    "service_days": 10, "service_hours_per_day": 8}
+            schedules = payroll_repo._load_schedules(
+                ScheduleCursor(), root, assignments, False,
+                **({"include_service_hours": True} if getattr(self, "_preflight_service_hours", False) else {}),
+            )
+            service = payroll_repo._service_facts(assignments, payroll_repo._schedule_index(assignments, schedules))
+            return PayrollRebuildFacts(
+                key, 1, service,
+                (AssignmentRateSnapshot("assignment:1", "synthetic-price-v1",
+                                        PayrollPolicyKind.CITIZEN, MoneyNTD(300)),),
+                PayrollTerms(10, Decimal(8), MoneyNTD(0)), (), (), target,
+            )
         return PayrollRebuildFacts(
             key, 1,
             (OfficialAssignmentServiceFacts("assignment-1", 1, tuple(

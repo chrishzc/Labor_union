@@ -38,7 +38,7 @@ def _expected_staff_service_pay_total(connection: Any, case_no: str, order_statu
     from subsystems.client_finance.pricing_configuration import pricing_impact
 
     try:
-        facts = MySqlPayrollRebuildRepository(connection).load(case_no, for_update=False)
+        facts = MySqlPayrollRebuildRepository(connection, preflight_service_hours=True).load(case_no, for_update=False)
         if facts.service_facts:
             return build_case_payroll_candidate(
                 facts.service_facts, facts.rate_snapshots, facts.terms, facts.adjustments,

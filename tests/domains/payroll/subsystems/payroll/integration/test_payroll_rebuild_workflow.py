@@ -250,13 +250,15 @@ def payroll_schedule_sql(monkeypatch):
         raw.close()
 
 
-def _schedule_payroll(cursor, generation, assignments, *, days=2, hours=4, tiered=False):
+def _schedule_payroll(cursor, generation, assignments, *, days=2, hours=4, tiered=False,
+                      include_service_hours=False):
     from decimal import Decimal
     from domains.payroll.calculation import AssignmentRateSnapshot, build_case_payroll_candidate
     from domains.payroll.tiered_rates import TieredPayrollRate
 
     schedules = mysql_rebuild._load_schedules(
         cursor, {"case_no": "schedule-fixture", "effective_generation_id": generation, "service_days": days, "service_hours_per_day": hours}, assignments, True,
+        include_service_hours=include_service_hours,
     )
     facts = mysql_rebuild._service_facts(assignments, mysql_rebuild._schedule_index(assignments, schedules))
     rates = tuple(AssignmentRateSnapshot(
@@ -271,15 +273,17 @@ def _schedule_payroll(cursor, generation, assignments, *, days=2, hours=4, tiere
     ("normal", 2, 4), ("merge", 2, 4), ("split", 1, 8), ("restore", 2, 4),
 ])
 @pytest.mark.parametrize("tiered", [False, True])
+@pytest.mark.parametrize("include_service_hours", [False, True])
 def test_date_only_adjustments_preserve_original_payroll_hours_floor_fee_and_tiers(
-    payroll_schedule_sql, operation, days, hours, tiered,
+    payroll_schedule_sql, operation, days, hours, tiered, include_service_hours,
 ):
     raw, cursor = payroll_schedule_sql
     assignments = ({"id": 9, "staff_id": 17},)
     raw.execute("INSERT INTO case_staff_assignments VALUES (9,1,'CASE-1',17)")
     raw.executemany("INSERT INTO staff_schedule(assignment_id,generation_id,work_date,is_work_day,effective_marker,service_hours_override) VALUES (9,1,?,1,1,NULL)",
                     [(f"2026-10-0{ordinal}",) for ordinal in range(1, days + 1)])
-    baseline = _schedule_payroll(cursor, 1, assignments, days=days, hours=hours, tiered=tiered)
+    baseline = _schedule_payroll(cursor, 1, assignments, days=days, hours=hours, tiered=tiered,
+                                 include_service_hours=include_service_hours)
     if operation != "normal":
         raw.execute("UPDATE staff_schedule SET effective_marker=NULL")
         actual = [("2026-10-03", 4), ("2026-10-04", 4)] if operation == "split" else [("2026-10-03", 8)]
@@ -287,7 +291,8 @@ def test_date_only_adjustments_preserve_original_payroll_hours_floor_fee_and_tie
         if operation == "restore":
             raw.execute("UPDATE staff_schedule SET effective_marker=CASE WHEN service_hours_override IS NULL THEN 1 END")
     changes = raw.total_changes
-    assert _schedule_payroll(cursor, 1, assignments, days=days, hours=hours, tiered=tiered) == baseline
+    assert _schedule_payroll(cursor, 1, assignments, days=days, hours=hours, tiered=tiered,
+                             include_service_hours=include_service_hours) == baseline
     assert baseline[1].assignments[0].actual_hours == 8
     assert baseline[1].earned_floor_fee == MoneyNTD(1001)
     assert baseline[1].total_payable == MoneyNTD(4201 if tiered else 3401)
@@ -1105,3 +1110,18 @@ def test_tiered_payroll_uses_case_chronology_and_conserves_funding_across_caregi
         PayrollInstallment("client", 9800, date(2026, 9, 15)),
         PayrollInstallment("subsidy", 9800, date(2026, 10, 15)),
     )
+
+
+def test_preflight_financial_hours_preserve_effective_override_without_changing_writer(payroll_schedule_sql):
+    raw, cursor = payroll_schedule_sql
+    assignments = ({"id": 9, "staff_id": 17},)
+    raw.execute("INSERT INTO case_staff_assignments VALUES (9,1,'CASE-1',17)")
+    raw.executemany("INSERT INTO staff_schedule(assignment_id,generation_id,work_date,is_work_day,effective_marker,service_hours_override) VALUES (9,1,?,1,1,?)",
+                    [("2026-10-01", 4), ("2026-10-02", None)])
+    writer = _schedule_payroll(cursor, 1, assignments, hours=8)
+    preflight = _schedule_payroll(cursor, 1, assignments, hours=8, include_service_hours=True)
+    assert writer[1].assignments[0].actual_hours == 16
+    assert preflight[0][0].service_hours_overrides == ((date(2026, 10, 1), 4),)
+    assert preflight[1].assignments[0].actual_hours == 12
+    assert preflight[1].earned_floor_fee == MoneyNTD(751)
+    assert preflight[1].total_payable == MoneyNTD(4351)
