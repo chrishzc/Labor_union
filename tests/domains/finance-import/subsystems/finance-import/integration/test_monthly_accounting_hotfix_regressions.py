@@ -333,7 +333,9 @@ def test_monthly_reader_forecasts_from_bound_payroll_and_keeps_estimate_out_of_p
             exported = client.get("/accounting/monthly/export", params=params)
             assert exported.status_code == 200
             workbook = load_workbook(BytesIO(exported.content), data_only=True)
-            assert (workbook.active["F2"].value, workbook.active["I2"].value) == (0, 0)
+            assert (workbook["月度摘要"]["F2"].value, workbook["月度摘要"]["I2"].value) == (0, 0)
+            assert workbook["應付明細（出）"].max_row == 2
+            assert workbook["應付明細（出）"]["I2"].value == 0
     else:
         assert row.forecast_items == ()
     if basis == "zero":

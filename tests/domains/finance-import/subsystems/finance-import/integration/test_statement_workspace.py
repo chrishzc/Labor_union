@@ -1032,6 +1032,22 @@ def test_monthly_route_and_export_share_the_same_figures():
         assert report["rows"][1]["sinopac_out_ntd"] == report["rows"][1]["taishin_out_ntd"] == 0
         assert report["undated_payable_ntd"] == 2000
         assert [(item["identity"], item["due_date"]) for item in report["undated_items"]] == [("s2", None)]
+        due = client.get("/accounting/monthly/export?start_month=2026-09&end_month=2026-10&category=subsidy")
+        assert due.status_code == 200
+        book = load_workbook(BytesIO(due.content), data_only=True)
+        assert book.sheetnames == ["應付明細（出）", "應收明細（入）", "月度摘要"]
+        rows = report["rows"]
+        for sheet_name, direction, first_money, keys in (
+            ("應付明細（出）", "payable", 8, ("expected_out_ntd", "paid_ntd", "other_out_ntd", "remaining_out_ntd")),
+            ("應收明細（入）", "receivable", 6, ("expected_in_ntd", "received_ntd", "other_in_ntd", "remaining_in_ntd")),
+        ):
+            exported = list(book[sheet_name].values)
+            expected_items = [item for row in rows for item in row["items"] if item["direction"] == direction]
+            assert len(exported[1:-1]) == len(expected_items)
+            total = tuple(sum(row[key] for row in rows) for key in keys)
+            assert exported[-1][first_money:first_money + 4] == total
+            assert tuple(sum(detail[first_money + index] for detail in exported[1:-1])
+                         for index in range(4)) == total
         download = client.get("/accounting/monthly/export?start_month=2026-09&end_month=2026-10&category=subsidy&basis=cash")
         assert download.status_code == 200
         sheet = load_workbook(BytesIO(download.content), data_only=True).active
@@ -3409,9 +3425,11 @@ def test_monthly_forecasts_in_service_staff_payable_only_when_no_formal_staff_ob
         export = client.get("/accounting/monthly/export", params=params)
         assert export.status_code == 200
         book = load_workbook(BytesIO(export.content), data_only=True)
-        assert book.active["F2"].value == 30000
-        assert book.active["I2"].value == 30000
-        assert any("保留正式應付" in str(cell) for row in book["統計口徑"].values for cell in row)
+        assert book["月度摘要"]["F2"].value == 30000
+        assert book["月度摘要"]["I2"].value == 30000
+        assert book["應付明細（出）"]["I2"].value == 30000
+        assert book["應付明細（出）"].max_row == 3
+        assert any("保留正式應付" in str(cell) for row in book["月度摘要"].values for cell in row)
 
 
 def test_monthly_forecast_source_only_bounds_prior_service_months():
