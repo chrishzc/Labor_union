@@ -1,11 +1,16 @@
 """Payable preflight compares staff obligations with the staff pricing total."""
 
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
+from domains.payroll.calculation import AssignmentRateSnapshot, OfficialAssignmentServiceFacts, PayrollPolicyKind, PayrollTerms
 from infrastructure.mysql import accounting_workspace_repository, full_subsidy_client_cash
+from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository
+from shared_kernel.money import MoneyNTD
+from subsystems.payroll.rebuild_workflow import PayrollRebuildFacts
 from infrastructure.mysql.accounts_payable_preflight_repository import load_export_preflight
 from subsystems.client_finance.case_accounting_query import ClientCasePaymentTerms
 from subsystems.finance_import.accounting_workspace import AccountingWorkspace
@@ -57,7 +62,7 @@ def test_shared_staff_total_drift_guard(case_total, staff_total, obligations, bl
     ids=["normal-price-spread", "noncitizen-drift", "citizen-shortened", "legacy-fallback",
          "actual-accounting-normal", "actual-accounting-noncitizen-drift", "actual-accounting-citizen-drift"],
 )
-def test_export_preflight_uses_staff_receivable_from_accounting_workspace(
+def test_export_preflight_uses_independent_staff_pricing_not_booked_accounting_workspace(
     monkeypatch, case_total, staff_total, obligations, identity, scheme, blocked, real_projection,
 ):
     target = date(2026, 12, 15)
@@ -128,6 +133,24 @@ def test_export_preflight_uses_staff_receivable_from_accounting_workspace(
         lambda *_a, **_kw: SimpleNamespace(query=query),
     )
     monkeypatch.setattr(full_subsidy_client_cash, "load_full_subsidy_client_cash", lambda *_a: {})
+    def load_pricing(self, key, *, for_update):
+        assert key == case_no and for_update is False
+        if staff_total is None:
+            raise ValueError("payroll_case_account_missing")
+        citizen = identity != "非市民"
+        return PayrollRebuildFacts(
+            key, 1,
+            (OfficialAssignmentServiceFacts("assignment-1", 1, tuple(
+                date(2026, 11, 1) + timedelta(days=i) for i in range(10)
+            )),),
+            (AssignmentRateSnapshot("assignment-1", "synthetic-price-v1",
+                 PayrollPolicyKind.CITIZEN if citizen else PayrollPolicyKind.NON_CITIZEN,
+                 MoneyNTD(300 if citizen else 320)),),
+            PayrollTerms(20 if citizen else 10, Decimal(8), MoneyNTD(4000 if citizen else 0)),
+            (), (), target,
+        )
+
+    monkeypatch.setattr(MySqlPayrollRebuildRepository, "load", load_pricing)
     actual = load_export_preflight(Connection(), target)
 
     assert reads
@@ -142,3 +165,44 @@ def test_export_preflight_uses_staff_receivable_from_accounting_workspace(
         assert f"NT$ {obligations:,}" in entry.reason
     else:
         assert actual.blocked_settlement_cases == ()
+
+
+@pytest.mark.parametrize("obligations,blocked", [(25_600, False), (24_000, True)])
+def test_historical_legacy_pricing_without_formal_generation(monkeypatch, obligations, blocked):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import pricing_configuration_repository
+    from infrastructure.mysql.accounts_payable_preflight_repository import _expected_staff_service_pay_total
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, HistoricalPricingPerson
+
+    case_no = "SYNTHETIC-HISTORICAL"
+    terms = CasePricingTerms(
+        "非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 350), HourlyRates(0, 320),
+    )
+    person = HistoricalPricingPerson(
+        "historical-1", 1, "Synthetic", Decimal(80), 10,
+        rate_snapshot=AssignmentRateSnapshot(
+            "historical-1", "synthetic-legacy", PayrollPolicyKind.NON_CITIZEN, MoneyNTD(320),
+        ),
+    )
+    facts = CasePricingFacts(
+        case_no, 1, (), terms, "legacy", (), 0, historical_service_hours=Decimal(80),
+        formal_staff_amount=obligations, historical_people=(person,), historical=True,
+    )
+
+    def unavailable(self, key, *, for_update):
+        raise ValueError("payroll_scheduling_aggregate_missing")
+
+    def load_history(connection, key, *, readback):
+        assert key == case_no and not readback
+        return facts
+
+    monkeypatch.setattr(MySqlPayrollRebuildRepository, "load", unavailable)
+    monkeypatch.setattr(pricing_configuration_repository, "load_historical_pricing_facts", load_history)
+    expected = _expected_staff_service_pay_total(object(), case_no, "歷史訂單－服務完成")
+    assert expected == 25_600
+    reason = staff_total_drift_preflight_blocker(
+        order_status="歷史訂單－服務完成", scheme_conflict=False, scheme_case_total_ntd=28_000,
+        expected_staff_total_ntd=expected, staff_obligations_total_ntd=obligations,
+    )
+    assert (reason is not None) is blocked

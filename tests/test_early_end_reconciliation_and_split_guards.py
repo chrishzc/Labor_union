@@ -881,6 +881,10 @@ def test_split_self_pay_and_staff_total_drift_preflight_guards(monkeypatch):
         },
     )
 
+    def missing_payroll(self, key, *, for_update):
+        raise ValueError("payroll_case_account_missing")
+
+    monkeypatch.setattr("infrastructure.mysql.payroll_rebuild_repository.MySqlPayrollRebuildRepository.load", missing_payroll)
     preflight = load_export_preflight(_MockConn(), target)
     blocked_map = {item.case_no: item.reason for item in preflight.blocked_settlement_cases}
     assert "115000038" in blocked_map and "方案一（split）" in blocked_map["115000038"]
