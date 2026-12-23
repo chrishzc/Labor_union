@@ -361,12 +361,17 @@ it('previews the case documents before any candidate has been added', async () =
 it('blocks shared preview until service dates have been saved while keeping candidate send available', async () => {
   const preview = await client.previewCaseInformation('CASE-1', 3);
   vi.mocked(client.previewCaseInformation).mockResolvedValue({ ...preview, send_allowed: false });
-  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
-  expect(await screen.findByText('請先保存每週服務說明的日期。')).toBeInTheDocument();
+  const onAddCandidates = vi.fn();
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" onAddCandidates={onAddCandidates} />);
+  expect(await screen.findByText('目前尚未具備新增候選月嫂所需的服務日期。未有正式安排時，請先保存每週服務說明；已有正式安排時，請依「服務安排」中的現行日期及月嫂安排核對處理。')).toBeInTheDocument();
+  const add = screen.getByRole('button', { name: '新增候選月嫂' });
+  expect(add).toBeDisabled();
+  fireEvent.click(add);
+  expect(onAddCandidates).not.toHaveBeenCalled();
   expect(await screen.findByRole('button', { name: '寄送通知（測試月嫂）' })).toBeEnabled();
   fireEvent.click(screen.getByRole('button', { name: '展開案件資訊預覽' }));
   const panel = screen.getByRole('region', { name: '預覽案件資訊' });
-  expect(within(panel).getByText('保存每週服務說明後，即可預覽案件資訊。')).toBeInTheDocument();
+  expect(within(panel).getByText('服務日期尚未備妥。未有正式安排時，請先保存每週服務說明；已有正式安排時，請到「服務安排」核對現行服務日期。')).toBeInTheDocument();
   expect(within(panel).queryByRole('button', { name: '訂單資訊一' })).not.toBeInTheDocument();
   expect(client.previewInformationPackage).not.toHaveBeenCalled();
   expect(client.sendInformation).not.toHaveBeenCalled();
