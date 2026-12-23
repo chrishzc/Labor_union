@@ -175,6 +175,8 @@ TEMPLATE_CATALOG_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 def _is_ignored_storage_lock(relative):
     parts = relative.parts
+    if parts == (".shared-shift-templates.lock",):
+        return True
     return (
         len(parts) >= 3
         and parts[-1] == ".catalog.lock"
@@ -237,6 +239,8 @@ def archive_name_is_safe(name):
     if len(path.parts) < 2 or path.parts[0] != "storage":
         return False
     relative = path.parts[1:]
+    if relative == (".shared-shift-templates.json",):
+        return True
     if relative[0] == "_staging":
         return (
             len(relative) == 5 and relative[1] == "objects" and relative[2] == "cf"
