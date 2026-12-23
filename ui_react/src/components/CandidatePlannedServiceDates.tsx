@@ -38,6 +38,8 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
   const draft = orderMutationFlowStore.getServiceDatesDraft(caseNo);
   const unresolved = draft !== undefined && PENDING.has(draft.status);
   const formal = (facts?.terms.assignments?.length ?? 0) > 0 || (facts?.terms.scheduling_generation ?? 0) > 0;
+  // The existing terms projection supplies assignment official_service_dates as service_dates; never use these as planned dates.
+  const formalServiceDates = Array.from(new Set(facts?.terms.assignments?.flatMap(assignment => assignment.service_dates ?? []) ?? [])).sort();
   const unsaved = facts !== null && dates.length > 0 && !sameDates(dates, facts.dates.current_dates);
   useEffect(() => { onEditStateChange?.({ dirty: unsaved, busy: busy !== null || unresolved }); }, [unsaved, busy, unresolved, onEditStateChange]);
   useEffect(() => () => onEditStateChange?.({ dirty: false, busy: false }), [onEditStateChange]);
@@ -143,7 +145,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
 
 
   return <section aria-label="預計服務日期設定">
-    <p>如果是連續服務，請直接點擊「無固定週休」。</p>
+    {facts && !formal && <p>如果是連續服務，請直接點擊「無固定週休」。</p>}
     <p>原始匯入服務方式：<strong aria-label="原始匯入服務方式">{facts?.mode.original_service_type ?? facts?.mode.service_mode ?? '尚未提供'}</strong></p>
     <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal} aria-label="人工選定休假星期">
       <legend>人工選定休假星期</legend>
@@ -170,7 +172,13 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
       <p>個別選擇國定假日是否服務。固定週休仍依上方設定。</p>
     </fieldset>}
     {busy === 'load' && <p role="status">正在讀取預計日期…</p>}
-    {formal && <p role="status">目前已有正式安排，請到服務安排調整日期。</p>}
+    {formal && <p role="status">目前已有正式安排，這裡的預計日期不能修改。請到「服務安排」查看現行服務日期；尚未服務且需要更換已安排的月嫂，請使用「服務前更換月嫂」並確認預覽影響；服務中請核對「多月嫂排班」。若正式安排與月嫂資料不一致，請先核對案件資料，不要重新加入候選月嫂。</p>}
+    {formal && formalServiceDates.length > 0 && <section aria-label="正式服務日期（唯讀）">
+      <h4>已讀到的正式服務日期（唯讀）</h4>
+      <p>共 {formalServiceDates.length} 個日期：{formalServiceDates.join('、')}</p>
+    </section>}
+    {formal && (formalServiceDates.length === 0 || facts?.terms.assignments?.some(assignment => !assignment.service_dates?.length)) &&
+      <p role="status">尚未讀到完整的正式班表日期，請到「服務安排」核對。</p>}
     {busy === 'calculate' && <p role="status">正在重算每週服務時間…</p>}
     {error && <p role="alert">{error}</p>}
     {unresolved && <p role="status">保存結果尚未完成回讀，請先接續原操作。</p>}
