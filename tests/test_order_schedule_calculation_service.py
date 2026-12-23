@@ -176,3 +176,27 @@ def test_schedule_precision_requires_authenticated_admin():
     )
 
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize("weekdays,holiday_selection,expected_work", [
+    ([6], {}, False),
+    ([5], {}, False),
+    ([6], {"custom_holiday_rest_dates": []}, True),
+    ([5], {"custom_holiday_rest_dates": []}, False),
+    ([6], {"custom_holiday_rest_dates": [date(2026, 10, 10)]}, False),
+])
+def test_schedule_route_preserves_explicit_holiday_selection(weekdays, holiday_selection, expected_work):
+    response = calculate_schedule(
+        ScheduleCalculationRequest(
+            actual_start_date=date(2026, 10, 10),
+            target_service_days=14,
+            custom_rest_weekdays=weekdays,
+            monthly_salary_base=60000,
+            **holiday_selection,
+        ),
+        AdminPrincipal(1, "typed-schedule", "Typed Schedule", "system_admin"),
+    )
+    assert response.data.day_by_day[0].is_work_day is expected_work
+    assert response.data.national_holidays_found[0].is_worked is expected_work
+    assert response.data.actual_work_days_count == 14
+    assert response.data.total_estimated_salary == 60000

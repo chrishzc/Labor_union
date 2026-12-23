@@ -947,6 +947,26 @@
 .candidate-weekly-editor fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .candidate-weekly-editor label { display: inline-flex; align-items: center; gap: 5px; }
 .candidate-weekly-editor .candidate-save-planned-dates { display: block; margin-inline-start: auto; }
+.candidate-holiday-settings .candidate-holiday-day {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  flex: 1 0 100%; min-width: 0; gap: 8px 16px; padding: 10px 12px;
+  border: 1px solid var(--md-sys-color-outline-variant, #d9cbbf); border-radius: 8px;
+}
+.candidate-holiday-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.candidate-holiday-choices label { position: relative; cursor: pointer; }
+.candidate-holiday-choices input { position: absolute; opacity: 0; }
+.candidate-holiday-choices label span {
+  display: inline-block; padding: 6px 13px; border-radius: 5px;
+  border: 1px solid var(--md-sys-color-outline, #d9cbbf);
+}
+.candidate-holiday-choices input:checked + span {
+  background: var(--md-sys-color-primary-container, #eaf2ff);
+  color: var(--md-sys-color-on-primary-container, #1d4ed8);
+  border-color: var(--md-sys-color-primary, #2563eb); font-weight: 650;
+}
+.candidate-holiday-choices input:focus-visible + span { outline: 3px solid var(--md-sys-color-primary, #2563eb); outline-offset: 2px; }
+.candidate-holiday-choices input:disabled + span { opacity: .65; cursor: not-allowed; }
+
 .candidate-inquiry-step-heading h3 { margin: 0; }
 .candidate-selection-body > .order-candidate-list-heading { justify-content: flex-end; }
 .candidate-package-history { margin: 10px 0; font-size: .85rem; }
