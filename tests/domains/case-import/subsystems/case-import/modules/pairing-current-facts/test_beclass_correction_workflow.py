@@ -96,6 +96,78 @@ def test_registration_correction_rejects_invalid_values(changes, code):
     assert sync.calls == [] and sync.snapshot_sync_calls == []
 
 
+@pytest.mark.parametrize(("value", "expected"), [
+    *((str(n), str(n)) for n in range(1, 10)),
+    (1, "1"), (9, "9"), (" 3 ", "3"), (None, None), ("", None), ("  ", None),
+])
+def test_birth_order_correction_preserves_original_and_does_not_reprice(value, expected):
+    repository = _Repository()
+    repository.original["birth_order"] = "10"
+    repository.birth_count_correction_mode = BeClassBirthCountCorrectionMode.LOCKED
+    sync = _FinancialSync()
+    workflow = BeClassCorrectionWorkflow(repository, _Uow, sync)
+    changes = {"birth_order": value}
+    preview = workflow.preview("CASE-001", changes, ExpectedVersion(0))
+    assert preview.before == {"birth_order": "10"}
+    assert preview.after == {"birth_order": expected}
+    assert preview.historical_pricing is None
+    receipt = workflow.apply("CASE-001", changes, ExpectedVersion(0), preview.preview_fingerprint,
+        IdempotencyKey("birth-order"), ActorContext("tester"), "", CorrelationId("birth-order"))
+    assert receipt.changed_fields == ("birth_order",)
+    assert receipt.readback.effective["birth_order"] == expected
+    assert repository.corrections["birth_order"] == expected
+    assert workflow.query("CASE-001").effective["birth_order"] == expected
+    assert repository.original["birth_order"] == "10"
+    assert repository.version == 1
+    assert sync.calls == [] and sync.snapshot_sync_calls == []
+
+
+@pytest.mark.parametrize("value", ["0", "10", "abc", True, False, 0, 10, -1, 1.5, 2.0, "1.5", "01", []])
+def test_birth_order_correction_rejects_noncanonical_values(value):
+    repository = _Repository()
+    workflow = BeClassCorrectionWorkflow(repository, _Uow)
+    with pytest.raises(BeClassCorrectionError) as error:
+        workflow.preview("CASE-001", {"birth_order": value}, ExpectedVersion(0))
+    assert error.value.code == "beclass_birth_order_invalid"
+    assert error.value.field == "birth_order"
+    assert repository.version == 0
+    assert not (repository.corrections or repository.claims or repository.receipts)
+
+
+@pytest.mark.parametrize("value", ["1", "9", None])
+def test_birth_order_http_preview_apply_preserves_explicit_null(value):
+    from api.routes.client_registry import preview_beclass_correction, apply_beclass_correction
+    from api.schemas.client_registry import BeClassCorrectionPreviewRequest, BeClassCorrectionApplyRequest
+    from fastapi import Request
+    from subsystems.access.authentication_session import AdminPrincipal
+
+    repository = _Repository()
+    repository.original["birth_order"] = "2"
+    repository.birth_count_correction_mode = BeClassBirthCountCorrectionMode.LOCKED
+    workflow = BeClassCorrectionWorkflow(repository, _Uow, _FinancialSync())
+    principal = AdminPrincipal(9, "admin", "Admin", "system_admin")
+    changes = {"birth_order": value}
+    body = BeClassCorrectionPreviewRequest.model_validate({"changes": changes, "expected_version": 0})
+    preview = preview_beclass_correction(Request({"type": "http", "state": {"correlation_id": "birth-order"}}),
+        body, "CASE-001", principal, workflow).data
+    assert preview.before == {"birth_order": "2"}
+    assert preview.after == changes
+    receipt = apply_beclass_correction(BeClassCorrectionApplyRequest.model_validate({
+        "changes": changes, "expected_version": 0, "preview_fingerprint": preview.preview_fingerprint,
+    }), "CASE-001", "birth-order-http", "birth-order-http", principal, workflow).data
+    assert receipt.changed_fields == ("birth_order",)
+    assert receipt.readback["birth_order"] == value
+
+
+@pytest.mark.parametrize("value", ["0", "10", "abc", True, 1])
+def test_birth_order_http_changeset_rejects_values_outside_literal_contract(value):
+    from api.schemas.client_registry import BeClassChangeSet
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BeClassChangeSet.model_validate({"birth_order": value})
+
+
 class _Repository:
     def __init__(self, *, manual=False):
         self.original = {"name": "原始姓名", "phone": "0911111111"}
@@ -463,6 +535,55 @@ def test_beclass_mysql_correction_locks_unique_bound_case_not_import_query_numbe
     assert snapshot["birth_count_correction_mode"] is BeClassBirthCountCorrectionMode.HISTORICAL_SERVICE_COMPLETED
 
 
+@pytest.mark.parametrize("corrections", [{}, {"birth_order": "9"}, {"birth_order": None}])
+def test_beclass_mysql_correction_loads_birth_order_from_original_survey_and_keeps_effective_correction(corrections):
+    connection = _SqlConnection([
+        {"case_no": "CASE-001", "status": "服務中"},
+        ({"beclass_record_id": 12, "case_no": "CASE-001", "record_origin": "imported",
+          "survey_details": '{"第幾胎":10}'},),
+        {"aggregate_version": 3, "effective_values_json": json.dumps(corrections)},
+    ])
+    repository = MySqlBeClassCorrectionRepository(connection)
+    snapshot = repository.load("CASE-001", for_update=False)
+    assert snapshot["original"]["birth_order"] == "10"
+    assert snapshot["corrections"] == corrections
+
+
+@pytest.mark.parametrize("birth_order", ["9", None])
+def test_beclass_mysql_persist_birth_order_only_in_effective_state_and_history(birth_order):
+    class Cursor:
+        lastrowid = 91
+        def __init__(self):
+            self.statements = []
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def execute(self, statement, parameters):
+            self.statements.append((" ".join(statement.split()), parameters))
+
+    cursor = Cursor()
+    class Connection:
+        def cursor(self):
+            return cursor
+
+    repository = MySqlBeClassCorrectionRepository(Connection())
+    snapshot = BeClassCorrectionSnapshot(
+        12, "CASE-001", 3, {"birth_order": "2"}, {"birth_order": "2"}, "imported",
+    )
+    assert repository.persist(snapshot=snapshot, after={"birth_order": birth_order},
+        actor=ActorContext("tester"), reason="", key=IdempotencyKey("birth-order"),
+        correlation_id=CorrelationId("birth-order")) == (12, 4, 91)
+    assert len(cursor.statements) == 2
+    state_statement, state = cursor.statements[0]
+    event_statement, event = cursor.statements[1]
+    assert "INSERT INTO beclass_record_correction_states" in state_statement
+    assert "INSERT INTO beclass_record_correction_events" in event_statement
+    assert json.loads(state[2])["birth_order"] == birth_order
+    assert json.loads(event[-2])["birth_order"] == "2"
+    assert json.loads(event[-1])["birth_order"] == birth_order
+
+
 def test_beclass_mysql_correction_exposes_empty_manual_source_for_historical_order():
     connection = _SqlConnection([
         {"case_no": "CASE-HISTORY", "status": "歷史訂單－帳務完成"},
@@ -480,7 +601,7 @@ def test_beclass_mysql_correction_exposes_empty_manual_source_for_historical_ord
         "original": {
             "name": None, "email": None, "phone": None, "tel": None,
             "ext": None, "city": None, "zip_code": None, "address": None,
-            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
+            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, "birth_order": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
         },
         "corrections": {},
         "source_kind": "admin_manual",
@@ -503,7 +624,7 @@ def test_beclass_mysql_correction_exposes_empty_manual_source_for_current_order(
         "original": {
             "name": None, "email": None, "phone": None, "tel": None,
             "ext": None, "city": None, "zip_code": None, "address": None,
-            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
+            "birth_date": None, "admin_notes": None, "refund_bank_code": None, "refund_account_no": None, "requires_cooking": None, "birth_order": None, **{field: None for field in (*ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)},
         },
         "corrections": {},
         "source_kind": "admin_manual",

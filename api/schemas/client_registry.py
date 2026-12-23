@@ -275,6 +275,7 @@ class BeClassChangeSet(_StrictModel):
     address: str | None = None
     admin_notes: str | None = None
     multi_birth_count: str | None = None
+    birth_order: Literal["1", "2", "3", "4", "5", "6", "7", "8", "9"] | None = None
     dietary_habits: str | bool | int | float | None = None
     vegetarian_preference: str | bool | int | float | None = None
     alcohol_ratio: str | bool | int | float | None = None

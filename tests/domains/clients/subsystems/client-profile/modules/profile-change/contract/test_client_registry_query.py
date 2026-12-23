@@ -61,7 +61,7 @@ class _Repository:
             },
             "beclass_status": "ready", "beclass_record_id": 12,
             "beclass_source_kind": "imported", "beclass_version": 3,
-            "beclass_values": {"name": "王小明", "phone": "0922222222", "multi_birth_count": "雙胞胎"},
+            "beclass_values": {"name": "王小明", "phone": "0922222222", "multi_birth_count": "雙胞胎", "birth_order": "2"},
             "beclass_birth_count_correction_mode": BeClassBirthCountCorrectionMode.LOCKED,
             "order_information_values": {
                 "multi_birth_count": "雙胞胎", "dietary_habits": "不吃牛肉",
@@ -306,6 +306,9 @@ def test_registry_http_composition_identifies_each_field_owner_and_editability(v
         "owner": "client_profile", "editable": False, "reason": "read_only_source", "options": None,
     }
     assert payload["beclass"]["field_capabilities"]["phone"]["owner"] == "client_beclass"
+    assert payload["beclass"]["field_capabilities"]["birth_order"] == {
+        "owner": "client_beclass", "editable": True, "reason": None, "options": None,
+    }
     assert payload["beclass"]["field_capabilities"]["multi_birth_count"]["options"] == ("單胞胎", "雙胞胎")
     assert payload["beclass"]["birth_count_correction_mode"] == (
         "historical_service_completed" if historical_completed else "locked"
@@ -492,7 +495,12 @@ def test_registration_identity_is_full_only_on_single_detail_and_overlay_null_do
     assert 'id_number' not in type(result.client.values).model_fields
 
 
-def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity():
+@pytest.mark.parametrize(("birth_order_correction", "birth_order_expected"), [
+    ({}, "2"), ({"birth_order": "9"}, "9"), ({"birth_order": None}, None),
+])
+def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(birth_order_correction, birth_order_expected):
+    import json
+
     connection = _SqlConnection([
         {
             "client_id": 7, "case_no": "CASE-001", "order_status": "歷史訂單－服務完成", "client_profile_version": 2,
@@ -501,7 +509,10 @@ def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(
             "baby_info": None, "notes": None,
         },
         ({"beclass_record_id": 12, "record_origin": "imported", "survey_details": '{"特殊計費:胎數":"雙胞胎","餐點喜忌備註":"不吃牛肉","第幾胎":2}', "name": "原始姓名", "email": None, "phone": "0911111111", "tel": None, "ext": None, "city": None, "zip_code": None, "address": None, "admin_notes": None},),
-        {"aggregate_version": 3, "effective_values_json": '{"phone":"0922222222","email":"beclass-effective@example.com","multi_birth_count":"單胞胎"}'},
+        {"aggregate_version": 3, "effective_values_json": json.dumps({
+            "phone": "0922222222", "email": "beclass-effective@example.com",
+            "multi_birth_count": "單胞胎", **birth_order_correction,
+        })},
     ])
 
     detail = MySqlClientRegistryQueryRepository(connection).load_detail("CASE-001")
@@ -519,8 +530,8 @@ def test_mysql_registry_uses_order_client_owner_and_bound_beclass_case_identity(
     assert detail["beclass_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["multi_birth_count"] == "單胞胎"
     assert detail["order_information_values"]["meal_preferences"] == "不吃牛肉"
-    assert ClientBeClassValuesView.model_validate(detail["beclass_values"]).birth_order == "2"
-    assert detail["beclass_values"]["birth_order"] == "2"
+    assert ClientBeClassValuesView.model_validate(detail["beclass_values"]).birth_order == birth_order_expected
+    assert detail["beclass_values"]["birth_order"] == birth_order_expected
     assert "birth_order" not in detail["client_values"]
     assert "birth_order" not in detail["order_information_values"]
 

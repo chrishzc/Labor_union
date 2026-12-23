@@ -573,6 +573,12 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
             if "FROM confirmed_service_date_versions v" in self.sql:
                 assert "v.is_current=1" in self.sql and queries[-1][1] == (case_no,)
                 return [{"service_date": day} for day in saved_dates]
+            if "FROM holidays" in self.sql and "holiday_name" in self.sql:
+                expected_range = ((min(saved_dates), max(saved_dates))
+                                  if saved_dates and not contract_completed
+                                  else (case["planned_start_date"], case["planned_end_date"]))
+                assert queries[-1][1] == expected_range
+                return [{"holiday_date": date(2027, 3, 10), "holiday_name": "測試節日"}]
             pytest.fail(f"Unexpected query {self.sql}")
 
     monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
@@ -607,6 +613,7 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     status = "目前狀態:已簽約已定案" if contract_completed else "目前狀態:未簽約未定案"
     assert status in first and status in second
     assert "訂單資訊－1" in first and "測試服務地址" in first and "NT$ 5,000" in first
+    assert "2027-03-10 測試節日" in first
     if contract_completed:
         assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
     else:
@@ -646,6 +653,7 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     assert "產婦登記資料核對" in json.dumps(customer_bubbles[0], ensure_ascii=False)
     assert "產婦登記資料核對" not in json.dumps(group_bubbles[0], ensure_ascii=False)
     assert group_bubbles[1] == customer_bubbles[1]
+    assert "2027-03-10 測試節日" in json.dumps(group_bubbles[0], ensure_ascii=False)
     assert group_request.recipient.identity.value == "G-case-info"
     assert group_request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     before = len(queries)

@@ -551,17 +551,44 @@ describe('ClientRosterPage', () => {
     expect(birthDateInput).toHaveValue('1993-05-18');
   });
 
-  it.each([['2', '2'], [null, '未提供']])('reads birth order %s without making it editable', async (value, label) => {
+  it.each([['2', '9'], [null, '1'], ['10', null], ['3', null]])('edits birth order %s to %s in the BeClass form', async (value, changed) => {
+    mocks.preview.mockReset();
+    mocks.apply.mockReset();
     const fixture = await mocks.query();
-    mocks.query.mockResolvedValue({
+    const detail = {
       ...fixture,
       beclass: { ...fixture.beclass, values: { ...fixture.beclass.values, birth_order: value } },
-    });
+    };
+    mocks.query.mockResolvedValue(detail);
     render(<ClientRosterPage />);
     fireEvent.click(await screen.findByRole('row', { name: '開啟案件 CASE-001 詳細資料' }));
     const section = await screen.findByRole('region', { name: '報名問卷資料（BeClass）' });
-    expect(within(section).getByText('第幾胎').nextElementSibling).toHaveTextContent(label);
-    expect(within(section).queryByRole('textbox', { name: '第幾胎' })).not.toBeInTheDocument();
+    const control = within(section).getByRole('combobox', { name: '第幾胎' });
+    expect(control).toBeEnabled();
+    expect(control.closest('.registry-fields')).not.toBeNull();
+    expect(section.querySelector('dl.registry-information-fields')).toBeNull();
+    expect(control).toHaveValue(value ?? '');
+    expect(within(control).getByRole('option', { name: '未登錄' })).toHaveValue('');
+    for (let n = 1; n <= 9; n++) {
+      expect(within(control).getByRole('option', { name: String(n) })).toHaveValue(String(n));
+    }
+    if (value === '10') {
+      expect(within(control).getByRole('option', { name: '10（既有值，待修正）' })).toBeDisabled();
+    }
+    fireEvent.change(control, { target: { value: changed ?? '' } });
+    fireEvent.click(within(section).getByRole('button', { name: '取消變更' }));
+    expect(control).toHaveValue(value ?? '');
+    expect(mocks.preview).not.toHaveBeenCalled();
+    fireEvent.change(control, { target: { value: changed ?? '' } });
+    const fingerprint = 'a'.repeat(64);
+    const changes = { birth_order: changed };
+    mocks.preview.mockResolvedValueOnce({ current_version: 3, before: { birth_order: value }, after: changes, preview_fingerprint: fingerprint });
+    mocks.apply.mockResolvedValueOnce({ accounting_pending: [] });
+    mocks.query.mockResolvedValue({ ...detail, beclass: { ...detail.beclass, version: 4, values: { ...detail.beclass.values, birth_order: changed } } });
+    fireEvent.click(within(section).getByRole('button', { name: '儲存' }));
+    await waitFor(() => expect(mocks.apply).toHaveBeenCalledWith(item.case_no, 'beclass', changes, 3, fingerprint, '', expect.any(String)));
+    expect(mocks.preview).toHaveBeenCalledWith(item.case_no, 'beclass', changes, 3);
+    await waitFor(() => expect(control).toHaveValue(changed ?? ''));
   });
 
   it('clears filters through another unfiltered server request and sorts through the server', async () => {

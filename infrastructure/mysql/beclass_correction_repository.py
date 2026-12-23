@@ -8,7 +8,7 @@ from typing import Any
 
 from domains.case_import.order_information import project_order_information
 from domains.case_import.order_information import ORDER_INFORMATION_KEYS
-from domains.case_import.registration_details import REGISTRATION_DETAIL_FIELDS, project_registration_details, mask_beclass_values
+from domains.case_import.registration_details import REGISTRATION_DETAIL_FIELDS, project_registration_details, project_birth_order, mask_beclass_values
 from domains.case_import.refund_account import refund_fields_from_survey, effective_refund_account
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
@@ -68,7 +68,7 @@ class MySqlBeClassCorrectionRepository:
                     "beclass_record_id": None,
                     "case_no": str(order["case_no"]),
                     "aggregate_version": 0,
-                    "original": {**{field: None for field in (*_SOURCE_FIELDS, *ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)}, "requires_cooking": _cooking_requirement(order)},
+                    "original": {**{field: None for field in (*_SOURCE_FIELDS, *ORDER_INFORMATION_KEYS, *REGISTRATION_DETAIL_FIELDS)}, "requires_cooking": _cooking_requirement(order), "birth_order": None},
                     "corrections": {},
                     "source_kind": "admin_manual",
                     "birth_count_correction_mode": birth_count_correction_mode,
@@ -85,6 +85,8 @@ class MySqlBeClassCorrectionRepository:
         order_information = project_order_information(source.get("survey_details"))
         original = {field: (str(source.get(field)) if field == "birth_date" and source.get(field) is not None else source.get(field)) for field in _SOURCE_FIELDS}
         original.update(project_registration_details(source.get("survey_details")))
+        birth_order = project_birth_order(source.get("survey_details"))
+        original["birth_order"] = str(birth_order) if birth_order is not None else None
         original.update({
             field: value if field not in order_information.issues else None
             for field, value in order_information.values.items()

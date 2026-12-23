@@ -602,8 +602,11 @@ class MySqlClientRegistryQueryRepository:
             registration.update({field: effective_values[field] for field in REGISTRATION_DETAIL_FIELDS if field in effective_values})
             beclass_values.update(registration)
             beclass_values["requires_cooking"] = None if client.get("requires_cooking") is None else bool(client["requires_cooking"])
-            birth_order = project_birth_order(raw_survey)
-            beclass_values["birth_order"] = str(birth_order) if birth_order is not None else None
+            if "birth_order" in effective_values:
+                beclass_values["birth_order"] = effective_values["birth_order"]
+            else:
+                birth_order = project_birth_order(raw_survey)
+                beclass_values["birth_order"] = str(birth_order) if birth_order is not None else None
             order_information = project_order_information(
                 beclass_rows[0].get("survey_details") if beclass_rows else None
             )

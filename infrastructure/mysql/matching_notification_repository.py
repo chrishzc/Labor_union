@@ -40,6 +40,7 @@ from subsystems.scheduling.matching_notification_contracts import (
     MatchingSegmentContact,
 )
 from infrastructure.mysql.order_information_repository import MySqlOrderInformationRepository
+from infrastructure.mysql.special_leave_read_model import load_special_leave_reminders
 from subsystems.scheduling.proposed_weekly_service_projection import (
     ProposedServiceSegment,
     matching_service_date_bounds,
@@ -939,29 +940,9 @@ def _special_leave_reminders(connection, segments):
         return ()
     start = min(_date(segment["assigned_start_date"]) for segment in segments)
     end = max(_date(segment["assigned_end_date"]) for segment in segments)
-    custom_dates = {
-        day for day in _json_dates(segments[0].get("custom_rest_dates"))
-        if start <= day <= end
-    }
-    holidays: dict[date, str] = {}
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT holiday_date,holiday_name FROM holidays "
-            "WHERE holiday_date BETWEEN %s AND %s ORDER BY holiday_date",
-            (start, end),
-        )
-        for row in cursor.fetchall() or ():
-            holidays[_date(row["holiday_date"])] = str(row["holiday_name"])
-    reminders = []
-    for day in sorted(custom_dates | set(holidays)):
-        if day in holidays and day in custom_dates:
-            text = f"{day.isoformat()} {holidays[day]}（原特殊休假）"
-        elif day in holidays:
-            text = f"{day.isoformat()} {holidays[day]}"
-        else:
-            text = f"{day.isoformat()}：原特殊休假"
-        reminders.append((day, text))
-    return tuple(reminders)
+    return load_special_leave_reminders(
+        connection, start, end, _json_dates(segments[0].get("custom_rest_dates")),
+    )
 
 
 def _attach_special_leave_text(rows, reminders):

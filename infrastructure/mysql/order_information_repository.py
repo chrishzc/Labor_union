@@ -12,6 +12,7 @@ from domains.case_import.order_information import project_order_information
 from domains.payroll.payment_due_date import calculate_staff_payment_due_date
 from domains.orders.floor_fee import allocate_largest_remainder
 from infrastructure.mysql.order_terms_read_model import load_preview_facts
+from infrastructure.mysql.special_leave_read_model import load_special_leave_reminders
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
@@ -58,7 +59,7 @@ class MySqlOrderInformationRepository:
         selected = _select_assignment(assignments, assignment_id)
         if selected is None:
             return None
-        facts, field_issues = _facts(case, selected)
+        facts, field_issues = _facts(case, selected, self._connection)
         _merge_contract_payment_facts(self._connection, case_no, facts)
         owners = {
             "orders": projection_fingerprint(
@@ -116,7 +117,7 @@ class MySqlOrderInformationRepository:
         staff_name = "、".join(dict.fromkeys(
             str(row["staff_name"]).strip() for row in staff_rows if row.get("staff_name")
         )) or "待指派月嫂"
-        facts, issues = _facts(case, period)
+        facts, issues = _facts(case, period, self._connection)
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         facts["staff_name"] = staff_name
         return CustomerCaseInformation(
@@ -138,7 +139,10 @@ class MySqlOrderInformationRepository:
             service_dates = load_confirmed_service_dates(cursor, case_no)
             if info_type == 1:
                 double_pay_dates = _load_enabled_double_pay_dates(cursor, case, service_dates)
-        facts, issues = _facts(case, _case_preview_assignment(case, service_dates))
+        facts, issues = _facts(
+            case, _case_preview_assignment(case, service_dates),
+            self._connection if info_type == 1 else None,
+        )
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         if info_type == 1:
             _merge_caregiver_estimate(case, facts, service_dates=service_dates,
@@ -192,7 +196,7 @@ class MySqlOrderInformationRepository:
             "assigned_start_date": start_date,
             "assigned_end_date": end_date,
         }
-        facts, issues = _facts(case, candidate)
+        facts, issues = _facts(case, candidate, self._connection if info_type == 1 else None)
         _merge_contract_payment_facts(self._connection, case_no, facts, use_current_order_payments=True)
         if info_type == 1:
             _merge_caregiver_estimate(case, facts, service_dates=service_dates,
@@ -226,7 +230,7 @@ class MySqlOrderInformationRepository:
             raise ValueError("matching_plan_information_not_found")
         result: list[dict[str, object]] = []
         for segment in segments:
-            facts, issues = _facts(case, segment)
+            facts, issues = _facts(case, segment, self._connection if info_type == 1 else None)
             _merge_contract_payment_facts(self._connection, case_no, facts)
             text, blockers = build_order_information_message(
                 info_type, facts, issues,
@@ -361,7 +365,7 @@ def _select_assignment(
 
 
 def _facts(
-    case: Mapping[str, object], assignment: Mapping[str, object]
+    case: Mapping[str, object], assignment: Mapping[str, object], connection: Any = None,
 ) -> tuple[dict[str, object], Mapping[str, str]]:
     # Case Import is the only boundary allowed to parse the source payload.
     # Consumers receive named facts, never the raw survey mapping.
@@ -384,7 +388,7 @@ def _facts(
         "phone": case.get("client_phone"),
         "total_salary": assignment.get("estimated_total_salary"),
         "salary_payment_date": assignment.get("estimated_salary_payment_date"),
-        "special_holidays": _special_holidays_text(case.get("custom_rest_dates")),
+        "special_holidays": _merged_special_holidays_text(connection, case, assignment),
         "notes": case.get("client_notes"),
         "service_time": formal_service_time,
         "service_type": case.get("service_type"),
@@ -917,6 +921,33 @@ def _special_holidays_text(value: object) -> str | None:
         return None
     dates = tuple(str(item).strip() for item in parsed if str(item).strip())
     return "、".join(dates) or None
+
+
+def _merged_special_holidays_text(
+    connection, case: Mapping[str, object], assignment: Mapping[str, object],
+) -> str | None:
+    custom = case.get("custom_rest_dates")
+    start, end = assignment.get("assigned_start_date"), assignment.get("assigned_end_date")
+    if start is None or end is None:
+        start, end = case.get("planned_start_date"), case.get("planned_end_date")
+    if connection is None or start is None or end is None:
+        return _special_holidays_text(custom)
+
+    first, last = _required_date(start), _required_date(end)
+    try:
+        parsed = json.loads(custom) if isinstance(custom, str) else custom
+    except json.JSONDecodeError:
+        parsed = ()
+    custom_dates = []
+    for item in parsed if isinstance(parsed, list) else ():
+        try:
+            custom_dates.append(date.fromisoformat(str(item).strip()))
+        except ValueError:
+            # Only dates are schedule facts when an interval is known.
+            continue
+    reminders = load_special_leave_reminders(connection, first, last, custom_dates)
+    return "；".join(text for _, text in reminders) or None
+
 
 _ASSIGNMENTS_SQL = """
 SELECT a.id AS assignment_id, a.case_no, a.staff_id,
