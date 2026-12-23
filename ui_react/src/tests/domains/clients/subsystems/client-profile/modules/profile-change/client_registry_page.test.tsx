@@ -1456,12 +1456,12 @@ describe('Client registry owner editing', () => {
     fireEvent.change(screen.getByLabelText(/補助身分/), { target: { value: '補助市民' } });
     fireEvent.click(screen.getByRole('button', { name: '預覽身分轉換' }));
     await screen.findByRole('button', { name: '確認補助資格並儲存' });
-    expect(mocks.preview).toHaveBeenCalledWith('CASE-001', 'client_profile', { identity_status: '補助市民' }, 2);
+    expect(mocks.preview).toHaveBeenCalledWith('CASE-001', 'profile', { identity_status: '補助市民' }, 2);
     expect(mocks.apply).not.toHaveBeenCalled();
     expect(screen.getByText('確認補助資格後才儲存')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '確認補助資格並儲存' }));
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
-    expect(mocks.apply).toHaveBeenCalledWith('CASE-001', 'client_profile', { identity_status: '補助市民' }, 2,
+    expect(mocks.apply).toHaveBeenCalledWith('CASE-001', 'profile', { identity_status: '補助市民' }, 2,
       'a'.repeat(64), '管理員已確認補助市民資格', expect.any(String));
   });
 
