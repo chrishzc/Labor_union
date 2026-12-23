@@ -303,7 +303,7 @@ def test_identity_reclassification_rechecks_service_start_and_reprices(identity,
     repository.profile.update(identity_status=identity, order_status="訂單成立", actual_start_date=None)
     calls = []
     monkeypatch.setattr(repository, "prepare_identity_change",
-        lambda case, client_id, *, lock: calls.append(lock) or "pricing", raising=False)
+        lambda case, client_id, *, target, lock: calls.append(lock) or "pricing", raising=False)
     monkeypatch.setattr(repository, "apply_identity_pricing",
         lambda pricing, **kwargs: calls.append(pricing), raising=False)
     application = _application(repository)
@@ -395,3 +395,103 @@ def test_admin_notes_are_optional_without_relaxing_profile_field_limits():
     assert ClientProfileAdminApplyRequest(**body, reason='').reason == ''
     with pytest.raises(ValidationError):
         ClientProfileAdminApplyRequest(**body, reason='字' * 501)
+
+
+def _upgrade_case_pricing(revision=0):
+    from datetime import date, timedelta
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, PricingServiceDay
+
+    rate = HourlyRates(300, 300)
+    social_rate = HourlyRates(350, 300)
+    citizen = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40), rate, rate, 5)
+    social = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120), social_rate, social_rate, 0)
+    days = tuple(PricingServiceDay(date(2027, 1, 1) + timedelta(days=i), Decimal(8)) for i in range(20))
+    return CasePricingFacts("CASE-001", revision, (0, 0, 0, 0), citizen, "policy", days, 0), social
+
+
+def test_general_citizen_upgrade_previews_pricing_then_applies_once(monkeypatch):
+    from api.schemas.client_registry import ClientProfileChangeSet
+    assert ClientProfileChangeSet(identity_status="補助市民").identity_status == "補助市民"
+    repository = _Repository()
+    repository.profile.update(identity_status="一般市民", order_status="訂單成立", actual_start_date=None)
+    calls = []
+    prepared = _upgrade_case_pricing()
+    monkeypatch.setattr(repository, "prepare_identity_change",
+        lambda case, client_id, *, target, lock: calls.append((target, lock)) or prepared, raising=False)
+    monkeypatch.setattr(repository, "apply_identity_pricing",
+        lambda pricing, **kwargs: calls.append(("apply", pricing)), raising=False)
+    application = _application(repository)
+    changes = {"identity_status": "補助市民"}
+    preview = application.preview_admin("CASE-001", changes, ExpectedVersion(0))
+    assert repository.profile["identity_status"] == "一般市民"
+    assert preview.identity_pricing_impact == {
+        "before": {"client_amount": 48000, "staff_total_amount": 48000, "subsidy_amount": 12000},
+        "after": {"client_amount": 12000, "staff_total_amount": 54000, "subsidy_amount": 42000},
+    }
+    args = ("CASE-001", changes, ExpectedVersion(0), ActorContext("admin"), "",
+            preview.preview_fingerprint, IdempotencyKey("upgrade"), CorrelationId("upgrade"))
+    result = application.apply_admin(*args)
+    assert result.readback.values["identity_status"] == "補助市民"
+    assert repository.admin_receipts["upgrade"]["reason"] == "管理員已確認補助市民資格"
+    assert application.apply_admin(*args).replayed
+    assert calls == [("補助市民", False), ("補助市民", True), ("apply", prepared)]
+
+
+@pytest.mark.parametrize("identity,status,start,end", [
+    ("非市民", "洽談中", None, None),
+    ("原住民", "洽談中", None, None),
+    ("補助市民", "洽談中", None, None),
+    ("一般市民", "服務中", None, None),
+    ("一般市民", "訂單完成", None, None),
+    ("一般市民", "歷史訂單－未服務", None, None),
+    ("一般市民", "歷史訂單－帳務完成", None, None),
+    ("一般市民", "訂單成立", "2027-01-01", None),
+    ("一般市民", "訂單成立", None, "2027-01-01"),
+])
+def test_subsidy_upgrade_rejects_ineligible_source_and_service_states(identity, status, start, end):
+    repository = _Repository()
+    repository.profile.update(identity_status=identity, order_status=status, actual_start_date=start, actual_end_date=end)
+    with pytest.raises(ClientProfileRequestConflictError, match="profile_identity_change_unavailable"):
+        _application(repository).preview_admin("CASE-001", {"identity_status": "補助市民"}, ExpectedVersion(0))
+    assert repository.profile["identity_status"] == identity
+
+
+@pytest.mark.parametrize("deny", [
+    "profile_identity_shared_client_conflict",
+    "profile_identity_bound_subsidy_policy_required",
+    "case_pricing_settled_subsidy_correction_required",
+    "profile_identity_settled_financial_history",
+])
+def test_subsidy_upgrade_rechecks_repository_guards_in_apply(deny, monkeypatch):
+    repository = _Repository()
+    repository.profile.update(identity_status="一般市民", order_status="訂單成立", actual_start_date=None)
+    def prepare(case, client_id, *, target, lock):
+        if lock:
+            raise ValueError(deny)
+        return _upgrade_case_pricing()
+    monkeypatch.setattr(repository, "prepare_identity_change", prepare, raising=False)
+    application = _application(repository)
+    changes = {"identity_status": "補助市民"}
+    preview = application.preview_admin("CASE-001", changes, ExpectedVersion(0))
+    with pytest.raises(ValueError, match=deny):
+        application.apply_admin("CASE-001", changes, ExpectedVersion(0), ActorContext("admin"), "",
+            preview.preview_fingerprint, IdempotencyKey("denied-upgrade"), CorrelationId("denied-upgrade"))
+    assert repository.profile["identity_status"] == "一般市民"
+    assert not repository.admin_receipts
+
+
+def test_subsidy_upgrade_rejects_stale_pricing_preview(monkeypatch):
+    repository = _Repository()
+    repository.profile.update(identity_status="一般市民", order_status="訂單成立", actual_start_date=None)
+    monkeypatch.setattr(repository, "prepare_identity_change",
+        lambda case, client_id, *, target, lock: _upgrade_case_pricing(int(lock)), raising=False)
+    application = _application(repository)
+    changes = {"identity_status": "補助市民"}
+    preview = application.preview_admin("CASE-001", changes, ExpectedVersion(0))
+    with pytest.raises(ClientProfileRequestConflictError, match="profile_preview_fingerprint_mismatch"):
+        application.apply_admin("CASE-001", changes, ExpectedVersion(0), ActorContext("admin"), "",
+            preview.preview_fingerprint, IdempotencyKey("stale-pricing"), CorrelationId("stale-pricing"))
+    assert repository.profile["identity_status"] == "一般市民"
+    assert not repository.admin_receipts
