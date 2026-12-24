@@ -207,6 +207,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
   async function settled({ drainVisibleError = false } = {}) {
     await page.getByRole('button', { name: '查詢案件', exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('button.finance-btn-primary')?.disabled, undefined, { timeout: 30000 });
+    await page.getByText(/已載入 .*更新中/).waitFor({ state: 'hidden', timeout: 30000 });
     // A rejected list request can clear loading before its sibling finishes pagination.
     // Drain only untimed error scenarios; successful measurement timing stays unchanged.
     if (drainVisibleError && await page.getByRole('alert').isVisible()) {
@@ -248,7 +249,8 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     const reminderRequests = initialTrace.filter(trace => trace.path.startsWith(reminderPath));
     if (usesList) {
       const nonReminder = initialTrace.filter(trace => !trace.path.startsWith(reminderPath));
-      assert.equal(nonReminder.length, 1);
+      assert.equal(nonReminder.length, Math.max(1, Math.ceil(expected.length / 20)));
+      assert.equal(maxConcurrent, 1);
       assert(nonReminder[0].path.startsWith(listPath));
       assert.equal(reminderRequests.length, 0);
     } else if (usesBatch) {

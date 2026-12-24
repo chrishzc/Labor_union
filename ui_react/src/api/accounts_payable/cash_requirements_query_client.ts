@@ -21,7 +21,7 @@ const ResponseSchema = z.strictObject({ success: z.boolean(), message: z.string(
 export type CashRequirementRow = z.infer<typeof RowSchema>;
 
 export const cashRequirementsQueryClient = {
-  async queryAll(signal?: AbortSignal): Promise<CashRequirementRow[]> {
+  async queryAll(signal?: AbortSignal, publish?: (rows: CashRequirementRow[]) => void | Promise<void>): Promise<CashRequirementRow[]> {
     const token = sessionClient.getToken();
     if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。');
     const rows: CashRequirementRow[] = [];
@@ -40,7 +40,9 @@ export const cashRequirementsQueryClient = {
       }
       const next = response.data.next_cursor;
       if (next && ((cursor && next <= cursor) || response.data.rows.some(row => row.case_no > next))) throw new ApiDecodeError('預估資金需求查詢游標異常。');
+      signal?.throwIfAborted();
       cursor = next;
+      if (cursor !== null && publish) await publish([...rows]);
     } while (cursor);
     signal?.throwIfAborted();
     return rows;
