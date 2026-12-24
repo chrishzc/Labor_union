@@ -239,6 +239,8 @@ def _subsidy_plan_hard_freeze(cursor: DictCursor, case_no: str, *, lock: bool) -
             "SELECT 1 FROM order_terms_apply_receipts "
             "WHERE case_no=%s AND JSON_EXTRACT(result_snapshot,'$.accounting_freeze_reminder') IS NOT NULL "
             "AND NOT JSON_CONTAINS_PATH(result_snapshot,'one','$.split_shortening_coverage_target') "
+            "AND NOT (COALESCE(JSON_TYPE(JSON_EXTRACT(result_snapshot,'$.early_end_accounting_reconciled')),'NULL')='BOOLEAN' "
+            "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(result_snapshot,'$.early_end_accounting_reconciled')),'false')='true') "
             "LIMIT 1",
             lock=lock,
         )

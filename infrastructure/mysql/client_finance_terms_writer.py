@@ -83,7 +83,8 @@ def persist_client_finance_terms_impact(
             version=command.candidate.resulting_account_version,
             formal_end_date=formal_end, require_amount_change=full_subsidy_settlement is None,
             force_zero_client_payable=full_subsidy_settlement is not None,
-            verified_split_self_pay_ntd=split[2] if split is not None else None,
+            verified_split_self_pay_ntd=(split[2] if split is not None else
+                getattr(command.candidate, "early_end_split_self_pay_ntd", None)),
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:

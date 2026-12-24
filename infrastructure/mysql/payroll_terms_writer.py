@@ -59,11 +59,22 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
 
 
 def persist_payroll_terms_impact(cursor, command) -> None:
+    early_end = getattr(command, "early_end_unpaid_only", False)
+    if early_end:
+        from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+        mutability = classify_staff_obligation_mutability(cursor, command.candidate.case_no, lock=True)
+        if mutability.root_closed:
+            raise ValueError("payroll_root_accounting_closed")
+        for action in command.candidate.actions:
+            identity = action.source_obligation_identity or action.obligation_identity
+            if not mutability.decision(identity).mutable:
+                raise ValueError("payroll_early_end_protected_obligation")
     if not command.reuse_existing_assignments:
         persist_payroll_rate_snapshots(cursor, command)
     from infrastructure.mysql.payroll_amount_correction_repository import controlled_payroll_terms,carry_payroll_amount_control
     controlled,carry=controlled_payroll_terms(cursor,command)
-    rebalanced = _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
+    split_amounts = dict(getattr(command.candidate, "early_end_split_amounts", ())) if early_end else {}
+    rebalanced = {} if split_amounts else _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
     from infrastructure.mysql.payroll_installments import carry_rebalanced_installments
     for ordinal, action in enumerate(command.candidate.actions, start=1):
         if (action.source_obligation_identity or action.obligation_identity) in controlled:
@@ -74,6 +85,16 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         _persist_projection(cursor, command, action, event_id)
         if action.obligation_identity in carry:
             carry_payroll_amount_control(cursor,command,action,carry[action.obligation_identity])
+        if action.action is PayrollTermsActionKind.ESTABLISH and action.candidate_assignment_key in split_amounts:
+            from domains.payroll.installments import confirmed_subsidy_installments
+            from infrastructure.mysql.accounting_due_date import select_effective_end_date
+            end = select_effective_end_date(cursor, command.candidate.case_no)
+            if end is None:
+                raise ValueError("payroll_early_end_service_end_missing")
+            installments = confirmed_subsidy_installments(
+                action.amount.amount, split_amounts[action.candidate_assignment_key], action.due_date, end,
+            )
+            carry_rebalanced_installments(cursor, action.obligation_identity, installments)
         if action.obligation_identity in rebalanced:
             installments = rebalanced[action.obligation_identity]
             effective = sum(portion.amount for portion in installments)
@@ -99,6 +120,8 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         # replacement generation changes the amount.
         frozen_assignments = {item.candidate_assignment_key for item in command.candidate.frozen_settlements
                               if item.candidate_assignment_key is not None}
+        if early_end:
+            frozen_assignments.update(command.candidate.early_end_protected_assignment_keys)
         persist_payroll_installments(cursor, command.candidate.case_no, command.candidate.payroll, resolution,
                                      unchanged_paid=frozen_assignments, staff_ids=command.installment_staff_ids)
         projected_due = getattr(command.candidate, "projected_order_due_date", None)

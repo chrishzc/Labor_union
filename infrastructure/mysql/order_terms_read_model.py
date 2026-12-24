@@ -678,6 +678,13 @@ def _assemble_facts(
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
     accounting_frozen = False
+    early_end_candidate = bool(
+        omit_preassignment_downstream and assignment_rows and proposed_terms is not None
+        and order_row.get("status") == OrderLifecycleStatus.IN_SERVICE
+        and proposed_terms.service_days < int(order_row["service_days"])
+    )
+    early_end_allowed = None
+    protected_payroll_ids = frozenset()
     if omit_preassignment_downstream and not assignment_rows:
         client_finance = None
         payroll = None
@@ -711,7 +718,7 @@ def _assemble_facts(
                 cursor, case_no, staff_payment_due_date=order_row.get("staff_payment_due_date"),
                 lock=lock and accounting_frozen,
             )
-            if omit_payroll_details or accounting_frozen
+            if omit_payroll_details or (accounting_frozen and not early_end_candidate)
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
     lifecycle = _load_lifecycle(cursor, order_row, lock)
@@ -725,7 +732,29 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
-    if (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
+    if early_end_candidate and client_finance is not None and not omit_payroll_details:
+        from infrastructure.mysql.accounting_freeze import (
+            classify_staff_obligation_mutability, has_client_manual_override, has_root_accounting_marker,
+        )
+        from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+
+        case_no = client_finance.case_no
+        cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+        early_end_allowed = (
+            not has_root_accounting_marker(cursor, case_no, lock=lock)
+            and not has_client_manual_override(cursor, case_no, lock=lock)
+            and cash is not None and not cash.unsupported_history
+        )
+        if early_end_allowed:
+            client_finance = replace(client_finance, full_subsidy_client_cash=cash)
+            client_finance = load_confirmed_split_cash_for_service_change(
+                cursor, client_finance, lock=lock, early_end=True,
+            )
+            mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
+            protected_payroll_ids = frozenset(
+                identity for identity, decision in mutability.obligations.items() if not decision.mutable
+            )
+    elif (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
             and client_finance is not None and proposed_terms is not None
             and proposed_terms.service_days < int(order_row["service_days"])):
         client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
@@ -743,6 +772,10 @@ def _assemble_facts(
     )
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
         accounting_frozen = _is_accounting_frozen(cursor, str(order_row["case_no"]), lock)
+    if early_end_allowed is not None:
+        return replace(facts, accounting_frozen=accounting_frozen,
+                       early_end_reconciliation_allowed=early_end_allowed,
+                       protected_payroll_obligation_ids=protected_payroll_ids)
     return replace(facts, accounting_frozen=True) if accounting_frozen else facts
 
 
@@ -1051,12 +1084,12 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
 
 
 def load_confirmed_split_cash_for_service_change(
-    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool,
+    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool, early_end: bool = False,
 ) -> ClientFinanceTermsSourceFacts:
     """Only an unfrozen, formally confirmed split can narrow the cash freeze."""
     if (source.pricing is None or source.existing_subsidy_return_count
             or any(item.manual_amount is not None for item in source.existing_obligations)
-            or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):
+            or (not early_end and not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations))):
         return source
     from infrastructure.mysql.accounting_freeze import (
         is_staff_payroll_accounting_frozen, is_subsidy_plan_accounting_frozen,
@@ -1071,6 +1104,11 @@ def load_confirmed_split_cash_for_service_change(
     state = MySqlAccountingWorkspaceState(cursor.connection)
     if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
         return source
+    if early_end:
+        # Cash and root protection were checked under the Terms snapshot. A
+        # protected staff installment does not make the client's history unsafe.
+        subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=lock).amount_ntd
+        return replace(source, confirmed_split_subsidy_ntd=subsidy)
     cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s"
                    + (" FOR UPDATE" if lock else ""), (case_no,))
     if (cursor.fetchone() is not None or is_staff_payroll_accounting_frozen(cursor, case_no, lock=lock)

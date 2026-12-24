@@ -384,6 +384,8 @@ def _receipt_insert_values(command) -> tuple[object, ...]:
     stored_receipt = command.stored_receipt
     receipt = stored_receipt.receipt
     payload = _receipt_payload(receipt)
+    if command.early_end_accounting_reconciled:
+        payload["early_end_accounting_reconciled"] = True
     if command.split_shortening_coverage_target is not None:
         identity, amount, self_pay = command.split_shortening_coverage_target
         payload["split_shortening_coverage_target"] = {
@@ -507,8 +509,10 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     keys = set(payload)
-    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target"}
+    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target", "early_end_accounting_reconciled"}
     if not _RECEIPT_PAYLOAD_KEYS <= keys <= (_RECEIPT_PAYLOAD_KEYS | optional):
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_accounting_reconciled" in keys and payload["early_end_accounting_reconciled"] is not True:
         raise ValueError("order_terms_receipt_integrity_violation")
     if "split_shortening_coverage_target" in keys:
         target = payload["split_shortening_coverage_target"]

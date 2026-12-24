@@ -282,6 +282,8 @@ class ClientFinanceTermsCandidate:
     full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
     split_shortening_refund_ntd: int | None = None
     split_shortening_coverage_target: tuple[str, int, int] | None = None
+    early_end_split_subsidy_ntd: int | None = None
+    early_end_split_self_pay_ntd: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,12 +571,42 @@ def build_client_finance_terms_impact(
     scheduling: SchedulingGenerationCandidate,
     change_identity: str,
     *, settle_full_subsidy: bool = False, settle_split_shortening: bool = False,
+    reconcile_early_end: bool = False,
 ) -> ClientFinanceTermsCandidate:
     source_facts = replace(source_facts, payment_terms=_payment_terms_for_order(
         source_facts.payment_terms, order_terms, source_facts.effective_start_date,
     ))
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
     candidate = build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
+    if reconcile_early_end and source_facts.confirmed_split_subsidy_ntd is not None and not candidate.blockers:
+        # Confirmed split funding is a projection of the earned subsidy, not
+        # an immutable payment. Recalculate only the unpaid allocation.
+        confirmed = source_facts.confirmed_split_subsidy_ntd
+        if facts.pricing is not None:
+            from domains.client_finance.subsidy_coverage import allocate_subsidy_hours
+            from domains.government_subsidy.pricing import subsidy_claim_amount
+            from domains.client_finance.pricing_policy import IdentityRule
+            allocation = allocate_subsidy_hours(
+                facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
+                daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
+            )
+            earned = min(confirmed, subsidy_claim_amount(
+                allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
+            ))
+            total = sum(stage.amount.amount for stage in candidate.stage_plans)
+            # Social pricing already bills only the self-pay volume; citizen
+            # split uses gross stage amounts less the earned subsidy.
+            self_pay = (
+                0 if _full_subsidy(facts) else
+                max(0, total - earned) if facts.pricing.rule is IdentityRule.CITIZEN else total
+            )
+            candidate = replace(
+                candidate, early_end_split_subsidy_ntd=earned,
+                early_end_split_self_pay_ntd=self_pay,
+                fingerprint=fingerprint_payload({
+                    "terms": candidate.fingerprint.value, "early_end_split": (earned, self_pay),
+                }),
+            )
     if not settle_split_shortening or _full_subsidy(facts) or candidate.blockers:
         return candidate
     cash = source_facts.full_subsidy_client_cash

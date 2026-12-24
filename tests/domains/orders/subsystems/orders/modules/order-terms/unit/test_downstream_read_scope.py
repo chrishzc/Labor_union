@@ -191,8 +191,17 @@ def test_historical_terms_protect_formal_workdays_from_clock_and_hours_changes(m
         assert preview.scheduling_replacement_required is False
 
 
-@pytest.mark.parametrize("accounting_frozen", [False, True])
-def test_assigned_early_completion_freezes_accounting_when_intervened(accounting_frozen):
+@pytest.mark.parametrize("accounting_frozen, allowed, staff_protected, before_completion", [
+    (False, None, False, False),
+    (True, False, False, False),
+    (False, False, False, False),  # root/manual/unsafe history independent of ordinary freeze
+    (True, True, False, False),
+    (True, True, True, False),
+    (True, True, False, True),
+])
+def test_assigned_early_completion_preserves_protected_and_recalculates_mutable(
+    accounting_frozen, allowed, staff_protected, before_completion,
+):
     from datetime import datetime, timedelta
     from domains.client_finance.obligation_planning import (
         ClientFinanceTermsSourceFacts,
@@ -266,6 +275,8 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         confirmed_service_date_version=1,
         confirmed_service_dates=original_dates,
         accounting_frozen=accounting_frozen,
+        early_end_reconciliation_allowed=allowed,
+        protected_payroll_obligation_ids=frozenset({"staff-ob"}) if staff_protected else frozenset(),
     )
 
     calls: list[str] = []
@@ -287,10 +298,15 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         def replace_scheduling_generation(self, *_args):
             calls.append("scheduling")
             return SimpleNamespace(scheduling_receipt_id=20, assignment_resolution=object())
-        def persist_client_finance_impact(self, *_args):
+        def persist_client_finance_impact(self, command):
             calls.append("client_finance")
-        def persist_payroll_impact(self, *_args):
+            if allowed is True:
+                assert command.defer_refund_until_completion is before_completion
+                assert command.completion_correction_end_date == (None if before_completion else shortened_dates[-1])
+        def persist_payroll_impact(self, command):
             calls.append("payroll")
+            if allowed is True:
+                assert command.early_end_unpaid_only
         def persist_lifecycle_impact(self, cmd):
             calls.append(f"lifecycle:{cmd.candidate.actual_end_date.isoformat()}")
             return 30
@@ -298,11 +314,12 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
             calls.append(f"order:{cmd.terms.service_days}:{cmd.actual_end_date.isoformat()}")
         def replace_confirmed_service_dates(self, *_args):
             calls.append("confirmed_dates")
-        def save_receipt(self, *_args):
+        def save_receipt(self, command):
             calls.append("save_receipt")
+            assert command.early_end_accounting_reconciled is (allowed is True)
 
     workflow = OrderTermsWorkflow(
-        FakeRepo(), FakeUow, FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)),
+        FakeRepo(), FakeUow, FixedBusinessClock(datetime(2026, 10, 6 if before_completion else 7, 12, tzinfo=TAIPEI_TIME_ZONE)),
     )
     replacement = dict(
         replacement_service_dates=shortened_dates,
@@ -311,21 +328,28 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         allow_started_service_change=True,
     )
     preview = workflow.preview(case_no, proposed, **replacement)
-    if accounting_frozen:
+    if allowed is False:
         assert preview.client_finance_impact is None
         assert preview.payroll_impact is None
         assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
     else:
         assert preview.client_finance_impact is not None
         assert preview.payroll_impact is not None
-        assert preview.accounting_freeze_reminder is None
+        if allowed is True:
+            assert preview.early_end_accounting_reconciled
+            assert sum(stage.amount.amount for stage in preview.client_finance_impact.stage_plans) == 14400
+            assert not preview.payroll_impact.actions if staff_protected else preview.payroll_impact.actions
+            if staff_protected:
+                assert preview.payroll_impact.early_end_protected_assignment_keys
+        else:
+            assert preview.accounting_freeze_reminder is None
 
     receipt = workflow.apply(OrderTermsApplyRequest(
         case_no, proposed, ExpectedVersion(2), ExpectedVersion(3), ExpectedVersion(4), ExpectedVersion(5),
         preview.fingerprint, IdempotencyKey("freeze-unit-test"), ActorContext("tester"),
         "縮短服務天數", CorrelationId("freeze-unit-corr"), **replacement,
     ))
-    if accounting_frozen:
+    if allowed is False:
         assert receipt.client_finance_version == 4
         assert receipt.payroll_version == 5
         assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
@@ -334,6 +358,10 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         assert "scheduling" in calls
         assert "order:6:2026-10-06" in calls
     else:
-        assert receipt.accounting_freeze_reminder is None
         assert "client_finance" in calls
         assert "payroll" in calls
+        if allowed is True:
+            assert calls.index("confirmed_dates") < calls.index("client_finance")
+            assert calls.index("client_finance") < calls.index("payroll")
+        else:
+            assert receipt.accounting_freeze_reminder is None
