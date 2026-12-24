@@ -1653,6 +1653,48 @@ def test_group_helper_case_information_postback_and_text_reply() -> None:
 
 
 @pytest.mark.parametrize(
+    ("signing_date", "expected_signed"),
+    [(None, False), (date(2027, 3, 1), True)],
+)
+def test_group_helper_case_information_uses_manual_signing_date(
+    monkeypatch, signing_date, expected_signed,
+) -> None:
+    from subsystems.line import case_information_query
+    from subsystems.line.case_information_query import CustomerCaseInformation
+
+    account = "12345678901234"
+    bank_queries = []
+    uow = _FakeGroupHelperUoW(order_information_sections=())
+    uow.deposit_notifications = SimpleNamespace(contract_completed=lambda _: False)
+    uow.order_information.load_customer_case_information = lambda _: CustomerCaseInformation(
+        "測試月嫂", "測試客戶", (), (), contract_signing_date=signing_date,
+    )
+    uow._connection = SimpleNamespace(cursor=lambda: nullcontext(object()))
+
+    def resolve(_cursor, case_no):
+        bank_queries.append(case_no)
+        return {"bank_name": "永豐銀行", "bank_code": "807", "virtual_account": account}
+
+    monkeypatch.setattr(case_information_query, "resolve_case_bank_account_info", resolve)
+    assert _make_app().handle_postback(
+        _make_inbox(
+            "evt-case-info-manual-signing",
+            {"type": "postback", "postback": {"data": "group-helper:case-information"}},
+            user_id="U-customer-1",
+        ),
+        uow,
+    )
+    payload = json.loads(uow.delivery_tasks.requests[-1].payload_json)
+    card = json.dumps(payload, ensure_ascii=False)
+    assert ("已簽約已定案" in card) is expected_signed
+    assert ("未簽約未定案" in card) is not expected_signed
+    assert (account in card) is expected_signed
+    assert ("匯款帳號" in payload["altText"]) is expected_signed
+    assert bank_queries == ([uow.order_groups.case_no] if expected_signed else [])
+    _assert_all_reply_only(uow)
+
+
+@pytest.mark.parametrize(
     ("case_no", "imported_accounts", "other_cases", "expected_account"),
     [
         pytest.param("A115001", (), (), "99781699115501", id="historical-non-citizen-formula"),
