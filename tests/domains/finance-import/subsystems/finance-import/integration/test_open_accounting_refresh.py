@@ -156,7 +156,7 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
     database.row_factory = sqlite3.Row
     database.executescript("""
         CREATE TABLE orders(case_no TEXT,status TEXT,staff_payment_due_date DATE,actual_end_date DATE,end_date DATE,service_days INT);
-        CREATE TABLE order_terms_apply_receipts(id INT,case_no TEXT,lifecycle_status TEXT,order_terms_event_id INT,order_version INT);
+        CREATE TABLE order_terms_apply_receipts(id INT,case_no TEXT,lifecycle_status TEXT,order_terms_event_id INT,order_version INT,result_snapshot TEXT);
         CREATE TABLE order_terms_change_events(id INT,case_no TEXT,before_terms TEXT,after_terms TEXT);
         CREATE TABLE client_obligations(case_no TEXT,status TEXT,obligation_type TEXT);
         CREATE TABLE staff_obligations(case_no TEXT,status TEXT,obligation_identity TEXT,obligation_kind TEXT,
@@ -257,13 +257,22 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         database.execute("INSERT INTO client_obligations VALUES('shortened','settled','deposit')")
         database.execute("INSERT INTO order_terms_change_events VALUES(1,'shortened',?,?)",
                          ('{"service_days":20}','{"service_days":10}'))
-        database.execute("INSERT INTO order_terms_apply_receipts VALUES(1,'shortened','服務中',1,3)")
+        database.execute("INSERT INTO order_terms_apply_receipts VALUES(1,'shortened','服務中',1,3,NULL)")
         database.commit()
         assert "shortened" in repository.candidates("",100)
         # A later service-days change supersedes that shortening receipt.
         database.execute("INSERT INTO order_terms_change_events VALUES(2,'shortened',?,?)",
                          ('{"service_days":10}','{"service_days":20}'))
-        database.execute("INSERT INTO order_terms_apply_receipts VALUES(2,'shortened','服務中',2,4)")
+        database.execute("INSERT INTO order_terms_apply_receipts VALUES(2,'shortened','服務中',2,4,NULL)")
+        database.commit()
+        assert "shortened" not in repository.candidates("",100)
+        # Non-shortening deferred receipt is independently discoverable.
+        database.execute("UPDATE order_terms_apply_receipts SET result_snapshot=? WHERE id=2",
+                         ('{"started_service_accounting_reconciled":true,"started_service_refund_deferred":true,'
+                          '"started_service_refund_basis":{"payable_ntd":1000}}',))
+        database.commit()
+        assert "shortened" in repository.candidates("",100)
+        database.execute("UPDATE order_terms_apply_receipts SET result_snapshot=NULL WHERE id=2")
         database.commit()
         assert "shortened" not in repository.candidates("",100)
     finally:

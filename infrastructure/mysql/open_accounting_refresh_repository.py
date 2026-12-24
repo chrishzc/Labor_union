@@ -125,12 +125,23 @@ _COMPLETED_SHORTENING = """
         )
     ))
 """
+# Separate completed, verified started-service changes from genuine shortening.
+# This is a discovery filter only; the shared receipt loader must recheck every
+# current fact before any refund write.
+_COMPLETED_STARTED_SERVICE_REFUND = """
+    (o.status='訂單完成' AND o.actual_end_date IS NOT NULL AND EXISTS (
+        SELECT 1 FROM order_terms_apply_receipts receipt WHERE receipt.case_no=o.case_no
+        AND receipt.id=(SELECT MAX(recent.id) FROM order_terms_apply_receipts recent WHERE recent.case_no=o.case_no)
+        AND JSON_EXTRACT(receipt.result_snapshot,'$.started_service_accounting_reconciled') IS NOT NULL
+        AND JSON_EXTRACT(receipt.result_snapshot,'$.started_service_refund_basis') IS NOT NULL
+    ))
+"""
 _CANDIDATE = f"""
 (
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
     OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
     OR {_MISSING_FORMAL_PAYROLL}
-    OR ({_COMPLETED_SHORTENING} AND EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no
+    OR (({_COMPLETED_SHORTENING} OR {_COMPLETED_STARTED_SERVICE_REFUND}) AND EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no
         AND c.status='settled' AND c.obligation_type IN ('deposit','first','second')))
     OR {_MISSING_ADVANCE}
     OR {_STALE_FUNDING}
@@ -227,7 +238,8 @@ class MySqlOpenAccountingRefreshRepository:
                     f"SELECT o.status AS order_status,{_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
                     f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical,"
                     f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll,"
-                    f"{_OPEN_SUBSIDY_RETURN} AS open_subsidy_return, {_COMPLETED_SHORTENING} AS completed_shortening "
+                    f"{_OPEN_SUBSIDY_RETURN} AS open_subsidy_return, {_COMPLETED_SHORTENING} AS completed_shortening, "
+                    f"{_COMPLETED_STARTED_SERVICE_REFUND} AS completed_started_service_refund "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
@@ -271,6 +283,21 @@ class MySqlOpenAccountingRefreshRepository:
                         staff_review_reasons=staff_review,
                     )
                 repaired_refund = 0
+                if facts.get("completed_started_service_refund") and not facts.get("completed_shortening"):
+                    # Terms already persisted the repriced principal. Recheck
+                    # the exact deferred proof, never reclassify as shortening.
+                    from infrastructure.mysql.split_shortening_coverage_sql import load_current_early_end_split_refund_basis
+                    from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+                    _, basis = load_current_early_end_split_refund_basis(cursor, case_no, started_service=True)
+                    if basis is not None:
+                        terms_key, payable, scheme = basis
+                        kwargs = ({"verified_split_self_pay_ntd": payable} if scheme == "split"
+                                  else {"verified_non_split_payable_ntd": payable})
+                        repaired_refund = int(reconcile_refund_at_service_completion(
+                            cursor, case_no, key=terms_key, actor=actor,
+                            reason="服務中條件變更未結帳務退款補結算", **kwargs,
+                        ))
                 if repair_refund:
                     # Re-run after the owner terms writer corrects effective stage amounts;
                     # it preserves all posted allocations and is a no-op when already balanced.

@@ -42,8 +42,8 @@ def load_current_split_shortening_refund_basis(cursor, case_no: str) -> tuple[st
 
 
 def load_current_early_end_split_refund_basis(
-    cursor, case_no: str,
-) -> tuple[bool, tuple[str, int] | None]:
+    cursor, case_no: str, *, started_service: bool = False,
+) -> tuple[bool, tuple[str, int] | tuple[str, int, str | None] | None]:
     """Resolve the deferred split receipt against the exact current owner facts.
 
     The first result reports that the new-format receipt is present (even if
@@ -80,11 +80,35 @@ def load_current_early_end_split_refund_basis(
         snapshot = json.loads(body) if isinstance(body, (str, bytes)) else body
         if not isinstance(snapshot, Mapping):
             return True, None
-        if "early_end_split_basis" not in snapshot:
+        if started_service:
+            if "started_service_refund_basis" not in snapshot:
+                return False, None
+            if (snapshot.get("started_service_accounting_reconciled") is not True
+                    or snapshot.get("started_service_refund_deferred") is not True):
+                return True, None
+            started_basis = snapshot["started_service_refund_basis"]
+            fields = {"payable_ntd", "subsidy_ntd", "gross_ntd", "formal_end_date", "scheme", "scheme_version",
+                      "official_service_day_count"}
+            if (not isinstance(started_basis, Mapping) or set(started_basis) != fields
+                    or started_basis["scheme"] not in (None, "split", "advance", "direct")
+                    or type(started_basis["official_service_day_count"]) is not int
+                    or started_basis["official_service_day_count"] != snapshot.get("official_service_day_count")
+                    or type(started_basis["scheme_version"]) is not int
+                    or started_basis["scheme_version"] < 0
+                    or (started_basis["scheme"] is None) != (started_basis["scheme_version"] == 0)
+                    or any(type(started_basis[key]) is not int or started_basis[key] < 0
+                           for key in ("gross_ntd", "payable_ntd"))
+                    or not isinstance(started_basis["formal_end_date"], str)
+                    or (started_basis["subsidy_ntd"] is not None and
+                        (type(started_basis["subsidy_ntd"]) is not int or started_basis["subsidy_ntd"] < 0))):
+                return True, None
+            basis = dict(started_basis, self_pay_ntd=started_basis["payable_ntd"])
+        elif "early_end_split_basis" not in snapshot:
             return False, None
-        basis = snapshot["early_end_split_basis"]
+        if not started_service:
+            basis = snapshot["early_end_split_basis"]
         fields = {"self_pay_ntd", "subsidy_ntd", "gross_ntd", "formal_end_date", "scheme_version"}
-        if (snapshot.get("early_end_accounting_reconciled") is not True
+        if not started_service and (snapshot.get("early_end_accounting_reconciled") is not True
                 or not isinstance(basis, Mapping) or set(basis) != fields
                 or any(type(basis[key]) is not int or basis[key] < 0 for key in fields - {"formal_end_date"})
                 or basis["scheme_version"] == 0
@@ -114,10 +138,11 @@ def load_current_early_end_split_refund_basis(
                 or order["service_days"] != snapshot["official_service_day_count"]
                 or _formal_date(order["actual_end_date"]) != formal_end):
             return True, None
-        shortening = find_service_shortening_pricing_basis(cursor, order, lock=True)
-        if (shortening is None or shortening.receipt_id != receipt["id"]
-                or shortening.scheduling_version != receipt["scheduling_version"]):
-            return True, None
+        if not started_service:
+            shortening = find_service_shortening_pricing_basis(cursor, order, lock=True)
+            if (shortening is None or shortening.receipt_id != receipt["id"]
+                    or shortening.scheduling_version != receipt["scheduling_version"]):
+                return True, None
         schedule = select_scheduling_aggregate(cursor, case_no, lock=True)
         generation = _select_generation(cursor, schedule, lock=True)
         if (generation is None or schedule["aggregate_version"] != receipt["scheduling_version"]
@@ -137,13 +162,17 @@ def load_current_early_end_split_refund_basis(
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
         )
         plan = cursor.fetchone()
-        if not plan or plan["scheme"] != "split" or plan["version"] != basis["scheme_version"]:
+        scheme = started_basis["scheme"] if started_service else "split"
+        if scheme is None:
+            if plan is not None:
+                return True, None
+        elif not plan or plan["scheme"] != scheme or plan["version"] != basis["scheme_version"]:
             return True, None
         stages, _ = _stage_snapshot(cursor, case_no)
         if not stages or sum(stages.values()) != basis["gross_ntd"]:
             return True, None
         subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=True).amount_ntd
-        if type(subsidy) is not int or subsidy != basis["subsidy_ntd"]:
+        if subsidy != basis["subsidy_ntd"] or (subsidy is not None and type(subsidy) is not int):
             return True, None
         pricing = load_case_pricing(cursor, order, lock=True)
         if pricing is None:
@@ -151,12 +180,23 @@ def load_current_early_end_split_refund_basis(
         # Social pricing stages already exclude the subsidy, while ordinary
         # citizen split stages are gross. Re-derive the self-pay from the
         # current immutable case policy and verified stage/subsidy facts.
-        expected_self_pay = early_end_split_customer_self_pay_ntd(pricing.rule, basis["gross_ntd"], subsidy)
+        if scheme == "split":
+            if subsidy is None:
+                return True, None
+            expected_self_pay = early_end_split_customer_self_pay_ntd(pricing.rule, basis["gross_ntd"], subsidy)
+        else:
+            expected_self_pay = basis["gross_ntd"]
         if expected_self_pay != basis["self_pay_ntd"]:
             return True, None
         cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
         if cash is None or not cash.can_settle:
             return True, None
+        if started_service:
+            # A reconciled extension/repricing does not prove an early end.
+            # Permit only a real remaining overpayment on the bound amount.
+            if cash.net_received_ntd - cash.net_general_refunded_ntd - cash.open_general_refund_ntd <= expected_self_pay:
+                return True, None
+            return True, (receipt["idempotency_key"], expected_self_pay, scheme)
         return True, (receipt["idempotency_key"], basis["self_pay_ntd"])
     except (KeyError, TypeError, ValueError):
         # Invalid/stale business evidence is not permission to write a refund.

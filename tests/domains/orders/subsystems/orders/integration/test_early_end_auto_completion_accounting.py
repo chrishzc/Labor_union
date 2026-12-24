@@ -42,7 +42,7 @@ def test_intervened_completion_early_end_refund_uses_only_safe_canonical_path(
     monkeypatch.setattr(accounting_freeze, "is_subsidy_plan_accounting_frozen", lambda *a, **k: frozen)
     monkeypatch.setattr(split_shortening_coverage_sql, "load_current_split_shortening_refund_basis", lambda *a: None)
     monkeypatch.setattr(split_shortening_coverage_sql, "load_current_early_end_split_refund_basis",
-                        lambda *a: (False, None))
+                        lambda *a, **k: (False, None))
     # A safe shortening need not be identical to the old estimate. Use only
     # canonical, already-projected obligations for the actual reconciliation.
     monkeypatch.setattr(automatic_client_accounting, "select_order", lambda *a, **k: {"status": "訂單完成"})
@@ -209,7 +209,7 @@ def test_early_completion_refund_persists_once_and_keeps_cash(
                             lambda *a, **k: None)
         monkeypatch.setattr(accounting_freeze, "is_subsidy_plan_accounting_frozen", lambda *a, **k: True)
         monkeypatch.setattr(split_shortening_coverage_sql, "load_current_early_end_split_refund_basis",
-                            lambda *a: (False, None))
+                            lambda *a, **k: (False, None))
         monkeypatch.setattr(client_receipt_reconciliation_repository, "_insert_refund_recipient_snapshot",
                             lambda *a, **k: None)
         adapter = helpers["_SqliteAdapter"](db)
@@ -257,14 +257,16 @@ def test_early_completion_refund_persists_once_and_keeps_cash(
         db.close()
 
 
+@pytest.mark.parametrize("started_service", [False, True])
 @pytest.mark.parametrize("rule, stale", [
     *[("citizen", stale) for stale in [
         None, "receipt", "scheme", "scheme_version", "generation", "schedule_version", "days", "end",
         "gross", "subsidy", "pricing", "root", "manual", "unsupported",
     ]],
     ("social", None),
+    ("citizen", "no_surplus"),
 ])
-def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monkeypatch, rule, stale):
+def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monkeypatch, rule, stale, started_service):
     """Verify the stored receipt and current formal sources before real SQL refund writing."""
     from pathlib import Path
     import json
@@ -307,6 +309,20 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         "lifecycle_status": "服務中", "official_service_day_count": 2,
         "early_end_accounting_reconciled": True, "early_end_split_basis": basis,
     }
+    if started_service:
+        snapshot.pop("early_end_accounting_reconciled")
+        snapshot.pop("early_end_split_basis")
+        snapshot.update(started_service_accounting_reconciled=True, started_service_refund_deferred=True,
+                        started_service_refund_basis={
+                            "payable_ntd": basis["self_pay_ntd"], "gross_ntd": basis["gross_ntd"],
+                            "subsidy_ntd": basis["subsidy_ntd"], "formal_end_date": basis["formal_end_date"],
+                            "scheme": "split", "scheme_version": basis["scheme_version"], "official_service_day_count": 2,
+                        })
+        # The old test's stale duplicate has no distinct authoritative source
+        # other than shortening id. New-format latest receipt must instead
+        # have a coherent version binding; invalidate that in the duplicate.
+        if stale == "receipt":
+            snapshot["order_version"] = 4
     try:
         db.execute(
             "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,service_days,"
@@ -316,7 +332,7 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         db.execute("INSERT INTO clients(case_no,identity_status) VALUES(?,'補助市民')", (case_no,))
         db.execute("INSERT INTO client_finance_accounts VALUES(?,1)", (case_no,))
         helpers["_seed_stage"](db, case_no, "deposit", 6000, 6000)
-        helpers["_seed_stage"](db, case_no, "first", 6000, 4000 if rule == "citizen" else 8000)
+        helpers["_seed_stage"](db, case_no, "first", 6000, 2000 if stale == "no_surplus" else 4000 if rule == "citizen" else 8000)
         db.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme) VALUES(?,1,'split')", (case_no,))
         receipt = db.execute(
             "INSERT INTO order_terms_apply_receipts(case_no,idempotency_key,order_version,scheduling_version,"
@@ -367,7 +383,7 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         # scheme/version, effective schedule, staged gross, ledger, write,
         # version and replay checks run on real SQL rows.
         monkeypatch.setattr(pricing_configuration_repository, "find_service_shortening_pricing_basis",
-                            lambda *a, **k: pricing_configuration_repository.ServiceShorteningPricingBasis(receipt_id, 3))
+                            lambda *a, **k: None if started_service else pricing_configuration_repository.ServiceShorteningPricingBasis(receipt_id, 3))
         monkeypatch.setattr(pricing_configuration_repository, "load_case_pricing", lambda *a, **k: SimpleNamespace(
             rule=IdentityRule.SOCIAL if stale == "pricing" else IdentityRule(rule),
         ))
@@ -391,9 +407,11 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         old_scheme = rows("finance_case_subsidy_plan_events")
         old_stages = rows("client_obligations")
         with adapter.cursor() as cursor:
-            assert split_shortening_coverage_sql.load_current_early_end_split_refund_basis(cursor, case_no) == (
-                True, ("shorten", basis["self_pay_ntd"]) if stale is None else None,
-            )
+            expected_basis = (("shorten", basis["self_pay_ntd"], "split") if started_service
+                              else ("shorten", basis["self_pay_ntd"]))
+            assert split_shortening_coverage_sql.load_current_early_end_split_refund_basis(
+                cursor, case_no, started_service=started_service,
+            ) == (True, expected_basis if stale is None or (stale == "no_surplus" and not started_service) else None)
 
         def complete(key):
             with adapter.cursor() as cursor:

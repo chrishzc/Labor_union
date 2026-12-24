@@ -109,6 +109,22 @@ def synchronize_client_refund_at_completion(
                 if verified_split is None:
                     return False
             else:
+                has_started_basis, started_basis = load_current_early_end_split_refund_basis(
+                    cursor, case_no, started_service=True,
+                )
+                if has_started_basis:
+                    if started_basis is None:
+                        return False
+                    terms_key, payable, scheme = started_basis
+                    if scheme == "split":
+                        return reconcile_refund_at_service_completion(
+                            cursor, case_no, key=terms_key, actor=actor, reason=reason,
+                            verified_split_self_pay_ntd=payable,
+                        )
+                    return reconcile_refund_at_service_completion(
+                        cursor, case_no, key=terms_key, actor=actor, reason=reason,
+                        verified_non_split_payable_ntd=payable,
+                    )
                 if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
                     return False
                 verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
