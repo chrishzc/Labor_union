@@ -123,11 +123,21 @@ def test_completed_shortening_uses_actual_or_formal_receipt(monkeypatch, actual,
     assert automatic_client_accounting.completed_service_shortening(Mock(), "SYNTHETIC") is expected
 
 
-@pytest.mark.parametrize("scheme, protection", [
-    (None, None), ("advance", None),
-    (None, "root"), ("advance", "manual"), ("advance", "unsupported"),
+@pytest.mark.parametrize("scheme, protection, missing_payable, shortened, paid, prior_refunded, expected_refund", [
+    (None, None, False, True, 10000, 0, 4000),
+    ("advance", None, False, True, 10000, 0, 4000),
+    (None, None, True, True, 10000, 0, 4000),
+    ("advance", None, True, True, 10000, 0, 4000),
+    (None, None, True, True, 10000, 1000, 3000),
+    (None, None, True, False, 10000, 0, 0),
+    (None, None, True, True, 6000, 0, 0),
+    (None, "root", True, True, 10000, 0, 0),
+    ("advance", "manual", True, True, 10000, 0, 0),
+    ("advance", "unsupported", True, True, 10000, 0, 0),
 ])
-def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, scheme, protection):
+def test_early_completion_refund_persists_once_and_keeps_cash(
+    monkeypatch, scheme, protection, missing_payable, shortened, paid, prior_refunded, expected_refund,
+):
     """Run the real guarded refund writer on an isolated SQL ledger, not a mocked refund call."""
     from pathlib import Path
     import runpy
@@ -146,7 +156,8 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
     try:
         db.execute(
             "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,service_days,service_hours_per_day) "
-            "VALUES(?, '訂單完成','2026-11-01','2026-11-10','2026-11-20',10,8)", (case_no,),
+            "VALUES(?, '訂單完成','2026-11-01','2026-11-10',?,10,8)",
+            (case_no, "2026-11-20" if shortened else "2026-11-10"),
         )
         db.execute("INSERT INTO clients(case_no,identity_status) VALUES (?,?)",
                    (case_no, "非市民" if scheme is None else "補助市民"))
@@ -154,9 +165,30 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
         if scheme is not None:
             db.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme) VALUES(?,1,?)",
                        (case_no, scheme))
-        helpers["_seed_stage"](db, case_no, "deposit", 6000, 6000)
-        helpers["_seed_stage"](db, case_no, "first", 6000, 10000,
+        deposit = helpers["_seed_stage"](db, case_no, "deposit", 6000, 6000)
+        helpers["_seed_stage"](db, case_no, "first", 6000, paid,
                                amount_mode="manual" if protection == "manual" else None)
+        if prior_refunded:
+            refund_id = "client-correction:prior-refund"
+            event = db.execute(
+                "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,source_obligation_identity,"
+                "expected_account_version,idempotency_key,actor,reason) "
+                "VALUES(?,?,'refund','payable_to_client','established',0,?,'2026-11-15',?,?,0,?,'synthetic','posted')",
+                (refund_id, case_no, prior_refunded, refund_id, deposit, refund_id),
+            )
+            db.execute(
+                "INSERT INTO client_obligations VALUES(?,?,'refund','payable_to_client',?,0,'2026-11-15','settled',?,1)",
+                (refund_id, case_no, deposit, event.lastrowid),
+            )
+            ledger = db.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd) VALUES(?,'refund',?)",
+                (case_no, prior_refunded),
+            )
+            db.execute(
+                "INSERT INTO client_ledger_obligation_allocations(obligation_identity,ledger_entry_id,amount_ntd) VALUES(?,?,?)",
+                (refund_id, ledger.lastrowid, prior_refunded),
+            )
         if protection == "root":
             db.execute("INSERT INTO finance_case_accounting_markers VALUES (?)", (case_no,))
         if protection == "unsupported":
@@ -169,7 +201,9 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
         monkeypatch.setattr(client_payments_query_repository, "query_case_payment_terms",
                             lambda *a: ClientCasePaymentTerms(full_subsidy_eligibility=False))
         monkeypatch.setattr(client_difference_repository, "query_completed_refund_payable",
-                            lambda *a, **k: client_difference_repository.CompletedRefundPayable(12000))
+                            lambda *a, **k: None if missing_payable else client_difference_repository.CompletedRefundPayable(12000))
+        monkeypatch.setattr(pricing_configuration_repository, "find_service_shortening_pricing_basis",
+                            lambda *a, **k: None)
         monkeypatch.setattr(accounting_freeze, "is_subsidy_plan_accounting_frozen", lambda *a, **k: True)
         monkeypatch.setattr(client_receipt_reconciliation_repository, "_insert_refund_recipient_snapshot",
                             lambda *a, **k: None)
@@ -182,6 +216,7 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
         allocation_before = snapshot("client_ledger_obligation_allocations")
         original_obligations = snapshot("client_obligations")
         original_controls = snapshot("client_finance_amount_controls")
+        original_scheme = snapshot("finance_case_subsidy_plan_events")
 
         def complete(key):
             with adapter.cursor() as cursor:
@@ -193,10 +228,11 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
 
         complete("completion")
         refunds = db.execute(
-            "SELECT amount_due_ntd,status FROM client_obligations WHERE case_no=? AND obligation_type='refund'", (case_no,),
+            "SELECT amount_due_ntd,status FROM client_obligations WHERE case_no=? AND obligation_type='refund' AND status='open'",
+            (case_no,),
         ).fetchall()
-        if protection is None:
-            assert [tuple(row) for row in refunds] == [(4000, "open")]
+        if expected_refund:
+            assert [tuple(row) for row in refunds] == [(expected_refund, "open")]
             assert db.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=?", (case_no,)).fetchone()[0] == 2
         else:
             assert not refunds
@@ -204,6 +240,8 @@ def test_early_completion_refund_persists_once_and_keeps_cash(monkeypatch, schem
         assert snapshot("client_ledger_entries") == cash_before
         assert snapshot("client_ledger_obligation_allocations") == allocation_before
         assert snapshot("client_finance_amount_controls") == original_controls
+        assert all(row in snapshot("client_obligations") for row in original_obligations)
+        assert snapshot("finance_case_subsidy_plan_events") == original_scheme
         persisted = tuple(snapshot(table) for table in ("client_obligations", "client_obligation_events",
                                                         "client_finance_accounts", "client_finance_outbox"))
         complete("completion")

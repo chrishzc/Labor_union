@@ -28,39 +28,46 @@ def completed_service_shortening(cursor: DictCursor, case_no: str) -> bool:
     return find_service_shortening_pricing_basis(cursor, order, lock=True) is not None
 
 
-def _supported_completion_refund(cursor: DictCursor, case_no: str) -> bool:
-    """Authorize only a formal self-pay/advance refund with supported receipt history."""
+def _supported_completion_refund(cursor: DictCursor, case_no: str) -> tuple[bool, int | None]:
+    """Return permission and, only for a definite early-end overage, a bounded gross basis."""
     from infrastructure.mysql.client_difference_repository import (
         _stage_snapshot, query_completed_refund_payable,
     )
     from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 
     if select_order(cursor, case_no, lock=True)["status"] != OrderLifecycleStatus.COMPLETED:
-        return False
+        return False, None
     cursor.execute(
         "SELECT scheme FROM finance_case_subsidy_plan_events "
         "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
     )
     plan = cursor.fetchone()
     if plan is not None and plan["scheme"] not in {"advance", "direct"}:
-        return False
+        return False, None
     cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
     if (cash is None or cash.unsupported_history or cash.net_received_ntd <= 0
             or not 0 <= cash.net_general_refunded_ntd <= cash.net_received_ntd):
-        return False
-    # An accepted shortening may defer its general refund until completion.
-    # Without that evidence we require a positive, still-unreconciled overage
-    # against current canonical service obligations (not the stale UI estimate).
-    if completed_service_shortening(cursor, case_no):
-        return True
+        return False, None
     stages, _ = _stage_snapshot(cursor, case_no)
     if not stages:
-        return False
-    payable = query_completed_refund_payable(cursor, case_no, sum(stages.values()), lock=True)
-    return bool(
-        payable is not None and not payable.uses_split_self_pay
-        and cash.net_received_ntd - cash.net_general_refunded_ntd
-        - cash.open_general_refund_ntd > payable.amount_ntd
+        return False, None
+    gross = sum(stages.values())
+    unrefunded_cash = cash.net_received_ntd - cash.net_general_refunded_ntd - cash.open_general_refund_ntd
+    payable = query_completed_refund_payable(cursor, case_no, gross, lock=True)
+    if completed_service_shortening(cursor, case_no):
+        # Under a missing or conflicted scheme, the gross service receivable
+        # is the conservative upper bound on the client's service charge.
+        # Only a still-unrefunded surplus above that bound may be reconciled.
+        # This does not select a subsidy scheme or touch subsidy-return/funding
+        # rows; ordinary late receipts must still resolve their canonical scheme.
+        if payable is None and unrefunded_cash > gross:
+            return True, gross
+        return True, None
+    # Without a formal shortening, retain the verified canonical payable
+    # as the basis; a missing or ambiguous subsidy scheme is still unresolved.
+    return (
+        payable is not None and not payable.uses_split_self_pay and unrefunded_cash > payable.amount_ntd,
+        None,
     )
 
 
@@ -78,6 +85,7 @@ def synchronize_client_refund_at_completion(
     terms = query_case_payment_terms(cursor.connection, case_no)
     full_subsidy = terms.full_subsidy_eligibility is True
     verified_split: tuple[str, int] | None = None
+    verified_gross: int | None = None
     if full_subsidy:
         cash = terms.full_subsidy_client_cash
         if cash is None or not cash.can_settle:
@@ -89,7 +97,8 @@ def synchronize_client_refund_at_completion(
         from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
         from infrastructure.mysql.split_shortening_coverage_sql import load_current_split_shortening_refund_basis
 
-        if not _supported_completion_refund(cursor, case_no):
+        supported, verified_gross = _supported_completion_refund(cursor, case_no)
+        if not supported:
             # Preserve the separate, previously verified split coverage path.
             if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
                 return False
@@ -102,11 +111,15 @@ def synchronize_client_refund_at_completion(
             cursor, case_no, key=terms_key, actor=actor, reason=reason,
             verified_split_self_pay_ntd=self_pay,
         )
-    else:
+    if verified_gross is not None:
         return reconcile_refund_at_service_completion(
             cursor, case_no, key=key, actor=actor, reason=reason,
-            force_zero_client_payable=full_subsidy,
+            verified_non_split_payable_ntd=verified_gross,
         )
+    return reconcile_refund_at_service_completion(
+        cursor, case_no, key=key, actor=actor, reason=reason,
+        force_zero_client_payable=full_subsidy,
+    )
 
 
 def ensure_default_advance_subsidy_plan(cursor: DictCursor, case_no: str, *, facts) -> bool:
