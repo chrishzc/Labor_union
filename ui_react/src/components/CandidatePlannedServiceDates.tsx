@@ -37,9 +37,10 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
   currentIdentity.current = identity;
   const draft = orderMutationFlowStore.getServiceDatesDraft(caseNo);
   const unresolved = draft !== undefined && PENDING.has(draft.status);
-  const formal = (facts?.terms.assignments?.length ?? 0) > 0 || (facts?.terms.scheduling_generation ?? 0) > 0;
   // The existing terms projection supplies assignment official_service_dates as service_dates; never use these as planned dates.
   const formalServiceDates = Array.from(new Set(facts?.terms.assignments?.flatMap(assignment => assignment.service_dates ?? []) ?? [])).sort();
+  // A scheduling generation can exist before any staff assignment or official dates.
+  const formal = (facts?.terms.assignments?.length ?? 0) > 0 || formalServiceDates.length > 0;
   const unsaved = facts !== null && dates.length > 0 && !sameDates(dates, facts.dates.current_dates);
   useEffect(() => { onEditStateChange?.({ dirty: unsaved, busy: busy !== null || unresolved }); }, [unsaved, busy, unresolved, onEditStateChange]);
   useEffect(() => () => onEditStateChange?.({ dirty: false, busy: false }), [onEditStateChange]);

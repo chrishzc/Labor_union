@@ -207,7 +207,7 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
 
   it.each([
     { generation: 1, assignments: [{ staff_id: 8892, service_dates: ['2026-09-03', '2026-09-01'] }, { staff_id: 8893, service_dates: ['2026-09-03'] }], expectedOfficialDates: '2026-09-01、2026-09-03' },
-    { generation: 1, assignments: [], expectedOfficialDates: null },
+    { generation: 1, assignments: [{ staff_id: 8892, service_dates: [] }], expectedOfficialDates: null },
     { generation: 0, assignments: [{ staff_id: 8892 }], expectedOfficialDates: null },
   ])('正式安排未備妥候選日期時保留原守門及核對指引 (%j)', async ({ generation, assignments, expectedOfficialDates }) => {
     const caseNo = 'CASE-FORMAL-GUIDANCE';
@@ -249,25 +249,27 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
     expect(mocks.addCandidates).not.toHaveBeenCalled();
   });
 
-  it('無正式安排且日期未確認時仍可選休假星期，新增候選仍禁用', async () => {
+  it.each([0, 1])('無正式指派（generation=%i）且日期未確認時仍可選休假星期，新增候選仍禁用', async generation => {
     const caseNo = 'CASE-NORMAL-GUIDANCE';
     const versions = { case_no: caseNo, order_version: 1, scheduling_version: 1 };
     mocks.query.mockResolvedValue({ pool_id: 1, case_no: caseNo, candidates: [] });
     mocks.previewCaseInformation.mockResolvedValue({ send_allowed: false, start_date: '2026-09-01' });
     mocks.previewCaseWeeklyService.mockResolvedValue(null);
-    mocks.getOrderTerms.mockResolvedValue({ ...versions, assignments: [], scheduling_generation: 0 });
+    mocks.getOrderTerms.mockResolvedValue({ ...versions, assignments: [], scheduling_generation: generation });
     mocks.getOrderCalendarDetail.mockResolvedValue({ case_no: caseNo, service_mode: '人工排休' });
     mocks.getServiceDates.mockResolvedValue({ ...versions, current_dates: [], contracted_service_days: 5 });
     render(<OrderCandidateContactStatusPanel caseNo={caseNo} presentation="workbench" onAddCandidates={vi.fn()} />);
     expect(await screen.findByText(/如果是連續服務/)).toBeVisible();
     expect(screen.queryByText(/目前已有正式安排，這裡的預計日期不能修改/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/尚未讀到完整的正式班表日期/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '無固定週休' })).toBeEnabled();
     expect(screen.getByRole('group', { name: '人工選定休假星期' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存預計日期' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新增候選月嫂' })).toBeDisabled();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
   });
 
-  it('無正式安排時經實際候選日期入口確認保存並重新讀取 owner 日期', async () => {
+  it.each([0, 1])('無正式指派（generation=%i）時經實際候選日期入口確認保存並重新讀取 owner 日期', async generation => {
     // Synthetic owner state: actual adapter/store path, not a database integration test.
     const caseNo = 'CASE-NORMAL-SAVE-READBACK';
     const versions = { case_no: caseNo, order_version: 1, scheduling_version: 1 };
@@ -277,7 +279,7 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
     mocks.query.mockResolvedValue({ pool_id: 1, case_no: caseNo, candidates: [] });
     mocks.previewCaseInformation.mockImplementation(async () => ({ send_allowed: confirmedVersion !== null, start_date: planned[0] }));
     mocks.previewCaseWeeklyService.mockResolvedValue(null);
-    mocks.getOrderTerms.mockResolvedValue({ ...versions, assignments: [], scheduling_generation: 0 });
+    mocks.getOrderTerms.mockResolvedValue({ ...versions, assignments: [], scheduling_generation: generation });
     mocks.getOrderCalendarDetail.mockResolvedValue({ case_no: caseNo, service_mode: '人工排休' });
     mocks.getServiceDates.mockImplementation(async () => ({
       ...versions, contracted_service_days: 2, current_dates: [...stored], current_version: confirmedVersion,
