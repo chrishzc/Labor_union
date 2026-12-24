@@ -240,7 +240,7 @@ class ClientRegistryDetailView(_StrictViewModel):
 
 
 class ClientProfileChangeSet(_StrictModel):
-    identity_status: Literal["一般市民"] | None = None
+    identity_status: Literal["一般市民", "補助市民"] | None = None
     admin_notes: str | None = None
     email: str | None = None
     service_type: str | None = None
@@ -311,6 +311,17 @@ class BeClassCorrectionApplyRequest(BeClassCorrectionPreviewRequest):
     reason: str = Field(default="", max_length=500)
 
 
+class IdentityPricingAmountsView(_StrictViewModel):
+    client_amount: int | None
+    staff_total_amount: int | None
+    subsidy_amount: int | None
+
+
+class IdentityPricingImpactView(_StrictViewModel):
+    before: IdentityPricingAmountsView
+    after: IdentityPricingAmountsView
+
+
 class RegistryMutationPreviewView(_StrictViewModel):
     owner: Literal["client_profile", "client_beclass"]
     aggregate_identity: str
@@ -319,6 +330,7 @@ class RegistryMutationPreviewView(_StrictViewModel):
     after: dict[str, str | bool | int | float | None]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     historical_impact: HistoricalRepricingPlanView | None = None
+    identity_pricing_impact: IdentityPricingImpactView | None = None
 
 
 class RegistryMutationReceiptView(_StrictViewModel):

@@ -242,6 +242,7 @@ class ScheduleCalculationRequest(BaseModel):
     actual_start_date: date = Field(..., description="實際服務開始日")
     target_service_days: int = Field(20, ge=1, description="目標服務天數")
     service_mode: str = Field("休周日", description="排休模式: 休周六/休周日/週休2日/連續服務")
+    custom_holiday_rest_dates: Optional[List[date]] = Field(None, description="當次試算選定放假的國定假日；省略則全部放假，空列表則不因國定假日放假")
     custom_leave_dates: Optional[List[date]] = Field(None, description="自訂請假日期列表")
     custom_work_dates: Optional[List[date]] = Field(None, description="覆蓋固定週休的人工服務日期列表")
     custom_rest_weekdays: Optional[List[Annotated[StrictInt, Field(ge=0, le=6)]]] = Field(

@@ -584,21 +584,50 @@ def payroll_tiers(terms):
         terms.rule is IdentityRule.SOCIAL, terms.daily_subsidy_hours)
 
 
-def citizen_reclassification_terms(cursor, order_row, *, lock=False):
+def identity_reclassification_terms(cursor, order_row, target, *, lock=False):
     from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, derive_subsidy_coverage
 
-    citizen = "一般市民"
     terms = load_case_pricing(
         cursor,
-        {**order_row, "client_identity_status": citizen, "pricing_override_event_id": None},
+        {**order_row, "client_identity_status": target, "pricing_override_event_id": None},
         lock=lock,
     )
+    if target == "補助市民":
+        # A legacy policy's identical label means general citizen (CITIZEN).
+        # Upgrade strictly requires the case-bound social policy, never a fallback.
+        if terms is None or terms.rule is not IdentityRule.SOCIAL or terms.identity_name != target:
+            raise ValueError("profile_identity_bound_subsidy_policy_required")
+        return terms
+    citizen = "一般市民"
+    if target != citizen:
+        raise ValueError("profile_identity_status_invalid")
     if terms is not None:
         return replace(terms, identity_name=citizen)
     coverage = derive_subsidy_coverage(citizen, Decimal(0), Decimal(0))
     hourly = 450 if _is_twins(cursor, order_row["case_no"], lock) else int(coverage.subsidy_claim_hourly_rate)
     rates = HourlyRates(hourly, hourly)
     return CasePricingTerms(citizen, IdentityRule.CITIZEN, default_subsidy_hour_cap(citizen), rates, rates, 5)
+
+
+def citizen_reclassification_terms(cursor, order_row, *, lock=False):
+    return identity_reclassification_terms(cursor, order_row, "一般市民", lock=lock)
+
+
+def require_unsettled_case_subsidy(cursor, case_no, *, lock=False):
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT m.receipt_id,m.amount_ntd AS member_amount_ntd,e.amount_ntd,e.paid_on FROM government_subsidy_period_members m "
+        "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
+        "WHERE m.case_no=%s AND e.reversal_of_id IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id) LIMIT 1" + suffix, (case_no,))
+    if cursor.fetchone() is not None:
+        raise PricingConflict("case_pricing_settled_subsidy_correction_required")
+    cursor.execute("SELECT i.id FROM subsidy_claim_batch_items i WHERE i.case_no=%s AND ("
+        "COALESCE((SELECT SUM(CASE WHEN a.allocation_type='receipt' THEN a.allocated_amount "
+        "WHEN a.allocation_type='reversal' THEN -a.allocated_amount ELSE 0 END) "
+        "FROM government_subsidy_allocations a WHERE a.claim_item_id=i.id),0)>0 "
+        "OR EXISTS(SELECT 1 FROM government_subsidy_overpayment_offsets x WHERE x.claim_item_id=i.id)) LIMIT 1" + suffix, (case_no,))
+    if cursor.fetchone() is not None:
+        raise PricingConflict("case_pricing_settled_subsidy_correction_required")
 
 
 def load_historical_pricing_facts(connection, case_no, *, lock=False, order=None, readback=False,
@@ -1764,20 +1793,9 @@ class MySqlPricingConfigurationRepository:
         from subsystems.orders.terms_workflow import ClientFinanceImpactPersistenceCommand
         before, after = pricing_impact(facts.terms, facts), pricing_impact(terms, facts)
         with self.connection.cursor() as cursor:
-            if not identity_reclassification and not facts.historical and before.subsidy_amount != after.subsidy_amount:
-                cursor.execute("SELECT m.receipt_id,m.amount_ntd AS member_amount_ntd,e.amount_ntd,e.paid_on FROM government_subsidy_period_members m "
-                    "JOIN government_subsidy_period_entries e ON e.id=m.receipt_id "
-                    "WHERE m.case_no=%s AND e.reversal_of_id IS NULL AND NOT EXISTS "
-                    "(SELECT 1 FROM government_subsidy_period_entries r WHERE r.reversal_of_id=e.id) LIMIT 1 FOR UPDATE", (facts.case_no,))
-                if cursor.fetchone() is not None:
-                    raise PricingConflict("case_pricing_settled_subsidy_correction_required")
-                cursor.execute("SELECT i.id FROM subsidy_claim_batch_items i WHERE i.case_no=%s AND ("
-                    "COALESCE((SELECT SUM(CASE WHEN a.allocation_type='receipt' THEN a.allocated_amount "
-                    "WHEN a.allocation_type='reversal' THEN -a.allocated_amount ELSE 0 END) "
-                    "FROM government_subsidy_allocations a WHERE a.claim_item_id=i.id),0)>0 "
-                    "OR EXISTS(SELECT 1 FROM government_subsidy_overpayment_offsets x WHERE x.claim_item_id=i.id)) LIMIT 1 FOR UPDATE", (facts.case_no,))
-                if cursor.fetchone() is not None:
-                    raise PricingConflict("case_pricing_settled_subsidy_correction_required")
+            upgrade = identity_reclassification and terms.identity_name == "補助市民"
+            if upgrade or (not identity_reclassification and not facts.historical and before.subsidy_amount != after.subsidy_amount):
+                require_unsettled_case_subsidy(cursor, facts.case_no, lock=True)
             plan = facts.historical_plan
             if facts.historical and plan is None:
                 plan = historical_repricing_plan(self.connection, facts, terms, lock=True)
@@ -1803,7 +1821,9 @@ class MySqlPricingConfigurationRepository:
             if finance is None:
                 raise ValueError("case_pricing_service_facts_required")
             if identity_reclassification:
-                deposit_days = terms.deposit_service_days if terms.deposit_service_days is not None else 5
+                deposit_days = terms.deposit_service_days if terms.deposit_service_days is not None else (
+                    0 if terms.rule is IdentityRule.SOCIAL else 5
+                )
                 finance = replace(finance, payment_terms=replace(
                     finance.payment_terms, deposit_service_days=min(deposit_days, len(finance.charge_days)),
                 ))

@@ -62,3 +62,40 @@ def test_shared_staff_weekly_preview_carries_the_same_holiday_text_through_its_r
         "2026-11-06 區間假日；2026-11-07 另一假日（原特殊休假）；2026-11-08：原特殊休假"
     )
     assert response.rows[1].special_leave_text == ""
+
+
+def test_shared_weekly_preview_retains_zero_day_start_week_and_line_reminder():
+    from subsystems.orders.order_information import build_weekly_information
+
+    start = date(2027, 5, 1)
+    service_dates = (date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5))
+    class MayCursor(Cursor):
+        def execute(self, sql, params):
+            super().execute(sql, params)
+            if self.holidays:
+                assert params == (start, service_dates[-1])
+
+        def fetchone(self):
+            return {"service_start_date": start, "service_days": 3,
+                    "service_hours_per_day": 8, "custom_rest_dates": []}
+
+        def fetchall(self):
+            if self.holidays:
+                return [{"holiday_date": start, "holiday_name": "勞動節"}]
+            return [{"service_date": value} for value in service_dates]
+
+    class MayConnection:
+        def cursor(self):
+            return MayCursor()
+
+    repository = MySqlMatchingNotificationRepository(MayConnection())
+    for selection in (None, service_dates):
+        payload = repository.case_weekly_service_preview("CASE-PLAN", selection)
+        response = CaseWeeklyServicePreviewView.model_validate(payload)
+        assert [(row.weekly_work_days, row.weekly_hours) for row in response.rows] == [(0, 0), (3, 24)]
+        assert response.rows[0].week_start_date == date(2027, 4, 26)
+        assert response.rows[0].special_leave_text == "2027-05-01 勞動節"
+        if selection is None:
+            common = build_weekly_information("CASE-PLAN", start, payload)
+            assert common.send_allowed
+            assert "2027-05-01 勞動節" in common.line_sections[0].rows[0][1]

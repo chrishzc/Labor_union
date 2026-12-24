@@ -47,15 +47,23 @@ def derive_citizen_district(city: object, address: object, *, identity_status: o
             if marker in combined:
                 return label
     return None
-RECLASSIFIABLE_CLIENT_IDENTITIES = frozenset({"補助市民", "原住民"})
+IDENTITY_RECLASSIFICATION_TARGETS = {
+    "補助市民": "一般市民",
+    "原住民": "一般市民",
+    "一般市民": "補助市民",
+}
+RECLASSIFIABLE_CLIENT_IDENTITIES = frozenset(IDENTITY_RECLASSIFICATION_TARGETS)
 _SERVICE_STARTED_STATES = frozenset({
     "服務中", "訂單完成", "歷史訂單－服務中", "歷史訂單－服務完成", "歷史訂單－帳務完成",
 })
 
 
-def can_reclassify_client(identity, status, actual_start_date, actual_end_date) -> bool:
+def can_reclassify_client(identity, status, actual_start_date, actual_end_date, target=None) -> bool:
+    allowed_target = IDENTITY_RECLASSIFICATION_TARGETS.get(identity)
     return (
-        identity in RECLASSIFIABLE_CLIENT_IDENTITIES
+        allowed_target is not None
+        and (target is None or target == allowed_target)
+        and (identity != "一般市民" or status in {"待補件", "洽談中", "訂單成立", "成立後未服務"})
         and status is not None
         and status not in _SERVICE_STARTED_STATES
         and actual_start_date is None
@@ -114,7 +122,7 @@ def validate_changes(changes: Mapping[str, object]) -> dict[str, str]:
             raise ClientProfileValidationError("profile_value_too_long", field)
         if field == "district" and value and value not in VALID_CITIZEN_DISTRICTS:
             raise ClientProfileValidationError("profile_district_invalid", field)
-        if field == "identity_status" and value != "一般市民":
+        if field == "identity_status" and value not in {"一般市民", "補助市民"}:
             raise ClientProfileValidationError("profile_identity_status_invalid", field)
         if field == "gender" and value not in VALID_GENDERS:
             raise ClientProfileValidationError("profile_gender_invalid", field)

@@ -41,10 +41,10 @@ class MySqlClientProfileRepository:
             )
             return cursor.fetchone()
 
-    def prepare_identity_change(self, case_no: str, client_id: int, *, lock: bool):
-        from infrastructure.mysql.order_terms_read_model import select_order
+    def prepare_identity_change(self, case_no: str, client_id: int, *, target: str, lock: bool):
+        from infrastructure.mysql.order_terms_read_model import select_order, load_calculable_client_finance_facts
         from infrastructure.mysql.pricing_configuration_repository import (
-            MySqlPricingConfigurationRepository, citizen_reclassification_terms,
+            MySqlPricingConfigurationRepository, identity_reclassification_terms, require_unsettled_case_subsidy,
         )
 
         with self._connection.cursor() as cursor:
@@ -55,13 +55,38 @@ class MySqlClientProfileRepository:
             if len(cursor.fetchall()) != 1:
                 raise ValueError("profile_identity_shared_client_conflict")
             order = select_order(cursor, case_no, lock=lock)
+            if target == "補助市民":
+                from infrastructure.mysql.payroll_rebuild_repository import _load_obligations
+                require_unsettled_case_subsidy(cursor, case_no, lock=lock)
+                staff_obligations = _load_obligations(cursor, case_no, lock)
+                if any(row["payout_history_exists"] for row in staff_obligations):
+                    raise ValueError("profile_identity_settled_financial_history")
+                terms = identity_reclassification_terms(cursor, order, target, lock=lock)
             cursor.execute(
                 "SELECT case_no FROM client_payment_terms WHERE case_no=%s"
                 + (" FOR UPDATE" if lock else ""), (case_no,),
             )
             if cursor.fetchone() is None and order["pricing_override_event_id"] is None:
+                if target == "補助市民":
+                    # An uninitialized case may adopt its bound policy; orphaned financial
+                    # facts must not be silently left with the old identity.
+                    cursor.execute("SELECT obligation_identity FROM client_obligations WHERE case_no=%s LIMIT 1"
+                                   + (" FOR UPDATE" if lock else ""), (case_no,))
+                    if cursor.fetchone() is not None or staff_obligations:
+                        raise ValueError("case_pricing_service_facts_required")
+                    return None, terms
                 return None
-            terms = citizen_reclassification_terms(cursor, order, lock=lock)
+            if target == "補助市民":
+                finance, _ = load_calculable_client_finance_facts(cursor, order, lock=lock)
+                if finance is None:
+                    raise ValueError("case_pricing_service_facts_required")
+                if finance.existing_subsidy_return_count or any(
+                    item.net_settled_amount.amount > 0 or item.formal_history_exists
+                    for item in finance.existing_obligations
+                ):
+                    raise ValueError("profile_identity_settled_financial_history")
+            else:
+                terms = identity_reclassification_terms(cursor, order, target, lock=lock)
         pricing = MySqlPricingConfigurationRepository(self._connection)
         return pricing.case(case_no, lock=lock), terms
 
@@ -70,6 +95,8 @@ class MySqlClientProfileRepository:
 
         if prepared is not None:
             facts, terms = prepared
+            if facts is None:
+                return
             MySqlPricingConfigurationRepository(self._connection).save_case(
                 facts, terms, actor_id, reason, key, identity_reclassification=True,
             )
