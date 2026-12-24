@@ -296,6 +296,8 @@ def test_union_number_unique_race_and_deadlock_return_typed_conflicts(database_e
         _raise_staff_error(captured.value, correlation.value, '儲存失敗')
     assert http_error.value.status_code == 409
     assert http_error.value.detail['error']['code'] == code
+    if code == 'staff_union_no_collision':
+        assert http_error.value.detail['error']['message'] == '此工會編號已被使用，請輸入其他編號。'
 
 
 def test_staff_bank_preview_never_exposes_full_account_and_collision_fails_closed():
@@ -445,3 +447,116 @@ def test_profile_and_bank_api_notes_can_be_omitted_with_length_limits():
     assert StaffBankAccountApplyRequest.model_validate(bank).reason == ""
     with pytest.raises(ValidationError):
         StaffBankAccountApplyRequest.model_validate({**bank, "reason": "x" * 501})
+
+
+@pytest.mark.parametrize(("error_type", "code", "status", "expected"), [
+    (StaffBankAccountConflict, "staff_bank_account_collision", 409, "此帳號已存在於系統"),
+    (StaffBankAccountConflict, "staff_bank_account_limit", 409, "20 筆"),
+    (StaffBankAccountConflict, "staff_bank_primary_successor_required", 409, "接替"),
+    (StaffBankAccountConflict, "staff_bank_stale_version", 409, "重新查詢"),
+    (StaffBankAccountConflict, "staff_bank_inactive_cannot_be_primary", 409, "已停用"),
+])
+def test_staff_bank_business_error_message_is_specific(error_type, code, status, expected):
+    with pytest.raises(HTTPException) as captured:
+        _raise_staff_error(error_type(code), "synthetic-correlation", "銀行帳戶變更無法預覽。")
+    assert captured.value.status_code == status
+    error = captured.value.detail["error"]
+    assert error["code"] == code
+    assert expected in error["message"]
+
+
+@pytest.mark.parametrize(("code", "expected"), [
+    ("staff_bank_code_invalid", "3 碼"),
+    ("staff_bank_branch_code_invalid", "4 碼"),
+    ("staff_bank_account_no_invalid", "6～20 碼"),
+    ("staff_bank_account_fields_required", "必填"),
+])
+def test_staff_bank_validation_error_message_is_specific(code, expected):
+    from domains.staff.bank_account import StaffBankAccountValidationError
+    with pytest.raises(HTTPException) as captured:
+        _raise_staff_error(StaffBankAccountValidationError(code), "synthetic-correlation", "銀行帳戶變更無法預覽。")
+    assert captured.value.status_code == 422
+    error = captured.value.detail["error"]
+    assert error["code"] == code
+    assert expected in error["message"]
+
+
+def test_bank_preview_collision_reports_reason_without_revealing_account_or_writing():
+    from api.routes.staff_registry_mutation import preview_staff_bank_account
+    from api.schemas.staff_registry_mutation import StaffBankAccountPreviewRequest
+    repository = _BankRepository()
+    workflow = StaffBankAccountWorkflow(repository, _Uow)
+    number = "999999999999"
+    body = StaffBankAccountPreviewRequest.model_validate({
+        "command": {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": number},
+        "expected_version": 0,
+    })
+    with pytest.raises(HTTPException) as captured:
+        preview_staff_bank_account(body, staff_id=7, principal=None, workflow=workflow)
+    assert captured.value.status_code == 409
+    error = captured.value.detail["error"]
+    assert error["code"] == "staff_bank_account_collision"
+    assert "此帳號已存在於系統" in error["message"]
+    assert "已停用" in error["message"]
+    assert number not in str(captured.value.detail)
+    assert repository.persist_count == 0
+
+
+def test_bank_deactivation_preview_reports_missing_successor_without_writing():
+    from api.routes.staff_registry_mutation import preview_staff_bank_account
+    from api.schemas.staff_registry_mutation import StaffBankAccountPreviewRequest
+    repository = _BankRepository()
+    workflow = StaffBankAccountWorkflow(repository, _Uow)
+    body = StaffBankAccountPreviewRequest.model_validate({
+        "command": {"operation": "deactivate", "account_id": 3},
+        "expected_version": 0,
+    })
+    with pytest.raises(HTTPException) as captured:
+        preview_staff_bank_account(body, staff_id=7, principal=None, workflow=workflow)
+    assert captured.value.status_code == 409
+    assert captured.value.detail["error"]["code"] == "staff_bank_primary_successor_required"
+    assert "接替" in captured.value.detail["error"]["message"]
+    assert repository.persist_count == 0
+
+
+@pytest.mark.parametrize(("initial_flags", "command", "expected_primary", "expected_active"), [
+    ((1, 0, 0), {"operation": "deactivate", "account_id": 5}, 3, {3, 6}),
+    ((1, 0, 0), {"operation": "deactivate", "account_id": 5, "successor_account_id": 6}, 6, {3, 6}),
+    ((0, 0, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777"}, 4, {3, 4, 5, 6}),
+    ((1, 1, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777", "is_primary": True}, 4, {3, 4, 5, 6}),
+    ((1, 0, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777"}, 3, {3, 4, 5, 6}),
+])
+def test_bank_primary_state_preview_apply_readback(initial_flags, command, expected_primary, expected_active):
+    repository = _BankRepository()
+    repository.row["accounts"] = tuple(
+        {"id": account_id, "bank_code": "004", "branch_code": "0001",
+         "account_no": str(account_id) * 12, "is_primary": primary, "is_active": 1}
+        for account_id, primary in zip((3, 5, 6), initial_flags)
+    )
+    workflow = StaffBankAccountWorkflow(repository, _Uow)
+    preview = workflow.preview(7, command, ExpectedVersion(0))
+    actor, correlation = _identity()
+    receipt = workflow.apply(7, command, ExpectedVersion(0), preview.preview_fingerprint,
+                             IdempotencyKey("synthetic-primary-state"), actor, "", correlation)
+    assert receipt.resulting_version == 1
+    assert {x.account_id for x in receipt.readback.accounts if x.is_active} == expected_active
+    assert [x.account_id for x in receipt.readback.accounts if x.is_primary] == [expected_primary]
+
+@pytest.mark.parametrize("explicit", [None, False])
+def test_add_does_not_silently_choose_primary_when_legacy_has_two(explicit):
+    repository = _BankRepository()
+    repository.row["accounts"] = tuple(
+        {"id": account_id, "bank_code": "004", "branch_code": "0001",
+         "account_no": str(account_id) * 12, "is_primary": 1, "is_active": 1}
+        for account_id in (3, 5)
+    )
+    before = deepcopy(repository.row)
+    command = {"operation": "add", "bank_code": "004", "branch_code": "0001",
+               "account_no": "777777777777"}
+    if explicit is not None:
+        command["is_primary"] = explicit
+    workflow = StaffBankAccountWorkflow(repository, _Uow)
+    with pytest.raises(StaffBankAccountConflict, match="staff_bank_single_primary_required"):
+        workflow.preview(7, command, ExpectedVersion(0))
+    assert repository.row == before
+    assert repository.persist_count == 0

@@ -194,7 +194,7 @@ class StaffBankAccountWorkflow:
         if command.operation == "add":
             if len(accounts) >= _MAX_ACCOUNTS:
                 raise StaffBankAccountConflict("staff_bank_account_limit")
-            primary = bool(command.is_primary) or not any(item.is_active for item in accounts)
+            primary = bool(command.is_primary) or not any(item.is_active and item.is_primary for item in accounts)
             if primary:
                 accounts = [_replace_flags(item, primary=False) for item in accounts]
             after = StaffBankAccountFact(
@@ -243,7 +243,7 @@ class StaffBankAccountWorkflow:
             accounts = [
                 _replace_flags(
                     item,
-                    primary=(successor is not None and item.account_id == successor.account_id),
+                    primary=None if successor is None else item.account_id == successor.account_id,
                     active=False if item.account_id == target.account_id else None,
                 )
                 for item in accounts

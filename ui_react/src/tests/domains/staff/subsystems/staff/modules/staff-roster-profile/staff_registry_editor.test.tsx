@@ -38,7 +38,7 @@ describe('Staff registry owner editing', () => {
       }} /><LeaveProbe leave={leave} /></>;
     }
     render(<UnsavedChangesProvider><Harness /></UnsavedChangesProvider>);
-    fireEvent.change(screen.getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.change(screen.getByLabelText('工會編號'), { target: { value: 'Ab0007' } });
     fireEvent.click(screen.getByRole('button', { name: '離開名冊' }));
     const warning = screen.getByRole('dialog', { name: '尚有未儲存的變更' });
     const save = within(warning).getByRole('button', { name: '儲存變更並離開' });
@@ -50,7 +50,7 @@ describe('Staff registry owner editing', () => {
     expect(leave).not.toHaveBeenCalled();
     await act(async () => { finishReadback(); await readback; });
     await waitFor(() => expect(leave).toHaveBeenCalledOnce());
-    expect(screen.getByLabelText('公會編號')).toHaveValue('Ab0007');
+    expect(screen.getByLabelText('工會編號')).toHaveValue('Ab0007');
   });
 
   it.each(['', '   ', '設定公會編號'])('saves the profile in one click with optional notes %j', async (note) => {
@@ -61,7 +61,7 @@ describe('Staff registry owner editing', () => {
     const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
     const save = within(section).getByRole('button', { name: '儲存' });
     expect(save).toBeDisabled();
-    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.change(within(section).getByLabelText('工會編號'), { target: { value: 'Ab0007' } });
     const notes = within(section).getByLabelText('個人資料備註（選填）');
     expect(notes).not.toHaveAttribute('aria-required');
     fireEvent.change(notes, { target: { value: note } });
@@ -92,13 +92,13 @@ describe('Staff registry owner editing', () => {
     render(<Harness />);
     const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
     const save = within(section).getByRole('button', { name: '儲存' });
-    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.change(within(section).getByLabelText('工會編號'), { target: { value: 'Ab0007' } });
     fireEvent.click(save);
     await within(section).findByText(/草稿已保留/);
     await waitFor(() => {
       expect(onUpdated).toHaveBeenCalledOnce();
       expect(mocks.applyProfile).toHaveBeenCalledTimes(1);
-      expect(within(section).getByLabelText('公會編號')).toHaveValue('Ab0007');
+      expect(within(section).getByLabelText('工會編號')).toHaveValue('Ab0007');
       expect(within(section).getByLabelText('手機')).toHaveValue('0900000000');
     });
     fireEvent.click(save);
@@ -115,7 +115,7 @@ describe('Staff registry owner editing', () => {
     render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={onUpdated} />);
     const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
     const save = within(section).getByRole('button', { name: '儲存' });
-    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'Ab0007' } });
+    fireEvent.change(within(section).getByLabelText('工會編號'), { target: { value: 'Ab0007' } });
     fireEvent.click(save);
     expect(await within(section).findByRole('alert')).toHaveTextContent('連線逾時');
     expect(onUpdated).not.toHaveBeenCalled();
@@ -126,13 +126,13 @@ describe('Staff registry owner editing', () => {
   });
 
   it('keeps the draft and prevents apply when the union number is duplicated', async () => {
-    mocks.previewProfile.mockRejectedValue(new Error('此公會編號已被使用，請輸入其他編號。'));
+    mocks.previewProfile.mockRejectedValue(new Error('此工會編號已被使用，請輸入其他編號。'));
     render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={vi.fn()} />);
     const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
-    fireEvent.change(within(section).getByLabelText('公會編號'), { target: { value: 'B002' } });
+    fireEvent.change(within(section).getByLabelText('工會編號'), { target: { value: 'B002' } });
     fireEvent.click(within(section).getByRole('button', { name: '儲存' }));
-    await within(section).findByText('此公會編號已被使用，請輸入其他編號。');
-    expect(within(section).getByLabelText('公會編號')).toHaveValue('B002');
+    await within(section).findByText('此工會編號已被使用，請輸入其他編號。');
+    expect(within(section).getByLabelText('工會編號')).toHaveValue('B002');
     expect(within(section).getByRole('button', { name: '儲存' })).toBeEnabled();
     expect(mocks.applyProfile).not.toHaveBeenCalled();
   });
@@ -194,7 +194,7 @@ describe('Staff registry owner editing', () => {
       })} />;
     }
     render(<Harness />);
-    fireEvent.change(screen.getByLabelText('公會編號'), { target: { value: 'A-draft' } });
+    fireEvent.change(screen.getByLabelText('工會編號'), { target: { value: 'A-draft' } });
     const bank = screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!;
     fireEvent.change(within(bank).getByLabelText('銀行代碼'), { target: { value: '812' } });
     fireEvent.change(within(bank).getByLabelText('分行代碼'), { target: { value: '0012' } });
@@ -202,7 +202,115 @@ describe('Staff registry owner editing', () => {
     fireEvent.click(within(bank).getByRole('button', { name: '儲存' }));
     await within(bank).findByText(/完整帳號已/);
     expect(within(bank).getByLabelText('完整新帳號')).toHaveValue('');
-    await waitFor(() => expect(screen.getByLabelText('公會編號')).toHaveValue('A-draft'));
+    await waitFor(() => expect(screen.getByLabelText('工會編號')).toHaveValue('A-draft'));
+  });
+
+  it('shows the specific bank preview conflict without applying or retaining the full account input', async () => {
+    const message = '此帳號已存在於系統（包含已停用帳戶），請核對銀行帳戶後選擇更換或其他帳號。';
+    mocks.previewBank.mockRejectedValueOnce(new ApiHttpError(409, 'staff_bank_account_collision', message));
+    const updated = vi.fn().mockResolvedValue(undefined);
+    render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={updated} />);
+    const bank = screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!;
+    fireEvent.change(within(bank).getByLabelText('銀行代碼'), { target: { value: '812' } });
+    fireEvent.change(within(bank).getByLabelText('分行代碼'), { target: { value: '0012' } });
+    fireEvent.change(within(bank).getByLabelText('完整新帳號'), { target: { value: '1234567890' } });
+    fireEvent.click(within(bank).getByRole('button', { name: '儲存' }));
+    expect(await within(bank).findByRole('alert')).toHaveTextContent(message);
+    expect(within(bank).getByLabelText('完整新帳號')).toHaveValue('');
+    expect(mocks.applyBank).not.toHaveBeenCalled();
+    expect(updated).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [3, false, true],
+    [4, false, false],
+    [4, true, true],
+  ])('sends the selected account primary flag when replacing %s (toggle=%s)', async (id, toggle, expectedPrimary) => {
+    mocks.applyBank.mockResolvedValue({});
+    render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={vi.fn()} />);
+    const bank = within(screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!);
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'replace' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: String(id) } });
+    const checkbox = bank.getByRole('checkbox');
+    if (id === 3) expect(checkbox).toBeChecked();
+    else expect(checkbox).not.toBeChecked();
+    if (toggle) fireEvent.click(checkbox);
+    fireEvent.change(bank.getByLabelText('銀行代碼'), { target: { value: '812' } });
+    fireEvent.change(bank.getByLabelText('分行代碼'), { target: { value: '0012' } });
+    fireEvent.change(bank.getByLabelText('完整新帳號'), { target: { value: '1234567890' } });
+    fireEvent.click(bank.getByRole('button', { name: '儲存' }));
+    const command = { operation: 'replace', account_id: id, bank_code: '812', branch_code: '0012', account_no: '1234567890', is_primary: expectedPrimary };
+    expect(mocks.previewBank).toHaveBeenCalledWith(STAFF_PROFILE.staff_id, command, STAFF_PROFILE.bank_accounts_version);
+    await bank.findByText(/銀行帳戶已儲存/);
+    expect(mocks.applyBank).toHaveBeenCalledWith(STAFF_PROFILE.staff_id, command, STAFF_PROFILE.bank_accounts_version, 'b'.repeat(64), '', expect.any(String));
+  });
+
+  it('clears a pending successor when switching the deactivate target before saving', async () => {
+    mocks.applyBank.mockResolvedValue({});
+    const profile = { ...STAFF_PROFILE, bank_accounts: STAFF_PROFILE.bank_accounts.map(account => ({ ...account, is_active: true })) };
+    render(<StaffRegistryEditor profile={profile} onUpdated={vi.fn()} />);
+    const bank = within(screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!);
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'deactivate' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: '3' } });
+    const successor = bank.getByLabelText('主要帳戶接替者（需要時）');
+    fireEvent.change(successor, { target: { value: '4' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: '4' } });
+    expect(successor).toHaveValue('');
+    fireEvent.click(bank.getByRole('button', { name: '儲存' }));
+    const command = { operation: 'deactivate', account_id: 4 };
+    await bank.findByText(/銀行帳戶已儲存/);
+    expect(mocks.previewBank).toHaveBeenCalledWith(profile.staff_id, command, profile.bank_accounts_version);
+    expect(mocks.applyBank).toHaveBeenCalledWith(profile.staff_id, command, profile.bank_accounts_version, 'b'.repeat(64), '', expect.any(String));
+  });
+
+  it('clears target and successor after a successful deactivation and disables repeated save', async () => {
+    mocks.applyBank.mockResolvedValue({});
+    const profile = { ...STAFF_PROFILE, bank_accounts: STAFF_PROFILE.bank_accounts.map(account => ({ ...account, is_active: true })) };
+    render(<StaffRegistryEditor profile={profile} onUpdated={vi.fn()} />);
+    const bank = within(screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!);
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'deactivate' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: '3' } });
+    fireEvent.change(bank.getByLabelText('主要帳戶接替者（需要時）'), { target: { value: '4' } });
+    const save = bank.getByRole('button', { name: '儲存' });
+    fireEvent.click(save);
+    await bank.findByText(/銀行帳戶已儲存/);
+    expect(mocks.applyBank).toHaveBeenCalledOnce();
+    expect(bank.getByLabelText('帳戶')).toHaveValue('');
+    expect(bank.getByLabelText('主要帳戶接替者（需要時）')).toHaveValue('');
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(mocks.applyBank).toHaveBeenCalledOnce();
+  });
+
+  it('retains same-staff bank and personal drafts but resets bank data when changing staff', () => {
+    const onUpdated = vi.fn();
+    const { rerender } = render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={onUpdated} />);
+    const bank = within(screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!);
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'replace' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: '3' } });
+    fireEvent.change(bank.getByLabelText('銀行代碼'), { target: { value: '812' } });
+    fireEvent.change(bank.getByLabelText('分行代碼'), { target: { value: '0012' } });
+    fireEvent.change(bank.getByLabelText('完整新帳號'), { target: { value: '1234567890' } });
+    fireEvent.change(bank.getByLabelText('備註（選填）'), { target: { value: '本次更換' } });
+    fireEvent.change(screen.getByLabelText('工會編號'), { target: { value: 'A-draft' } });
+    rerender(<StaffRegistryEditor profile={{ ...STAFF_PROFILE }} onUpdated={onUpdated} />);
+    expect(bank.getByLabelText('動作')).toHaveValue('replace');
+    expect(bank.getByLabelText('帳戶')).toHaveValue('3');
+    expect(bank.getByLabelText('完整新帳號')).toHaveValue('1234567890');
+    expect(screen.getByLabelText('工會編號')).toHaveValue('A-draft');
+    rerender(<StaffRegistryEditor profile={{ ...STAFF_PROFILE, staff_id: 12, union_no: 'B002' }} onUpdated={onUpdated} />);
+    expect(bank.getByLabelText('動作')).toHaveValue('add');
+    expect(bank.getByLabelText('銀行代碼')).toHaveValue('');
+    expect(bank.getByLabelText('分行代碼')).toHaveValue('');
+    expect(bank.getByLabelText('完整新帳號')).toHaveValue('');
+    expect(bank.getByLabelText('備註（選填）')).toHaveValue('');
+    expect(bank.getByRole('checkbox')).not.toBeChecked();
+    expect(bank.getByRole('button', { name: '儲存' })).toBeDisabled();
+    expect(screen.getByLabelText('工會編號')).toHaveValue('B002');
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'deactivate' } });
+    expect(bank.getByLabelText('帳戶')).toHaveValue('');
+    expect(bank.getByLabelText('主要帳戶接替者（需要時）')).toHaveValue('');
+    expect(mocks.previewBank).not.toHaveBeenCalled();
   });
 
   it('does not surface the retired resume section or its upload and download controls', () => {

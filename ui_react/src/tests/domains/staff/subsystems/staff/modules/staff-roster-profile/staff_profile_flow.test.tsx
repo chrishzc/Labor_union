@@ -97,7 +97,7 @@ describe('Staff roster profile flow', () => {
     render(<UnsavedChangesProvider><StaffPage /></UnsavedChangesProvider>);
     for (const [round, editAndRestore] of [false, false, true].entries()) {
       fireEvent.click(await screen.findByRole('button', { name: `查看 ${round === 0 ? '去敏人員甲' : STAFF_PROFILE.name} 的詳情` }));
-      const number = await screen.findByLabelText('公會編號');
+      const number = await screen.findByLabelText('工會編號');
       expect(await screen.findByLabelText('最多照顧寶寶數')).toHaveValue(2);
       await screen.findByRole('combobox', { name: '可承接區域值1' });
       if (editAndRestore) {
@@ -119,7 +119,7 @@ describe('Staff roster profile flow', () => {
     else vi.mocked(staffCasePreferenceManualClient.query).mockReturnValue(new Promise(() => {}));
     render(<UnsavedChangesProvider><StaffPage /></UnsavedChangesProvider>);
     fireEvent.click(await screen.findByRole('button', { name: /查看 去敏人員甲 的詳情/ }));
-    await screen.findByLabelText('公會編號');
+    await screen.findByLabelText('工會編號');
     if (pendingQuery === 'qualification') expect(screen.getByText('正在載入交通與照顧人數…')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '關閉' }));
     expect(screen.queryByRole('dialog', { name: '尚有未儲存的變更' })).not.toBeInTheDocument();
@@ -139,7 +139,7 @@ describe('Staff roster profile flow', () => {
     });
     render(<UnsavedChangesProvider><StaffPage /></UnsavedChangesProvider>);
     fireEvent.click(await screen.findByRole('button', { name: /查看 去敏人員甲 的詳情/ }));
-    const number = await screen.findByLabelText('公會編號');
+    const number = await screen.findByLabelText('工會編號');
     fireEvent.change(number, { target: { value: 'Ab0007' } });
     fireEvent.click(screen.getByRole('button', { name: '關閉' }));
     const warning = () => screen.getByRole('dialog', { name: '尚有未儲存的變更' });

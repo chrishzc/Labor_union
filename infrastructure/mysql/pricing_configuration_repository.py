@@ -1824,8 +1824,10 @@ class MySqlPricingConfigurationRepository:
                 deposit_days = terms.deposit_service_days if terms.deposit_service_days is not None else (
                     0 if terms.rule is IdentityRule.SOCIAL else 5
                 )
+                effective_hourly_rate = terms.client.covered if terms.client.covered > 0 else terms.client.excess
                 finance = replace(finance, payment_terms=replace(
-                    finance.payment_terms, deposit_service_days=min(deposit_days, len(finance.charge_days)),
+                    finance.payment_terms, client_hourly_rate=MoneyNTD(effective_hourly_rate),
+                    deposit_service_days=min(deposit_days, len(finance.charge_days)),
                 ))
             candidate = build_client_finance_terms_candidate(
                 finance, f"case-pricing:{event_id}", settle_full_subsidy=not identity_reclassification,
