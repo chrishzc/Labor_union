@@ -349,12 +349,15 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const actualStart = currentQuery.actual_start_date;
   const targetDays = Number(draft.serviceDays);
   const startedDateRangeReady = !!actualStart && Number.isInteger(targetDays) && targetDays > 0;
-  const lastSelectableDate = startedDateRangeReady
-    ? new Date(Math.min(Date.parse('9999-12-31'), Date.parse(actualStart) + (targetDays + 29) * 86_400_000))
-      .toISOString().slice(0, 10)
-    : '';
   const currentAssignmentDates = assignments.flatMap(assignment => assignment.service_dates ?? []).sort();
   const currentServiceDates = currentAssignmentDates.length ? currentAssignmentDates : currentQuery.confirmed_service_dates ?? [];
+  const latestCurrentServiceDate = currentServiceDates.reduce((latest, date) => date > latest ? date : latest, '');
+  const lastSelectableDate = startedDateRangeReady
+    ? new Date(Math.min(Date.parse('9999-12-31'), Math.max(
+      Date.parse(actualStart) + (targetDays * 4 + 30) * 86_400_000,
+      Date.parse(latestCurrentServiceDate || actualStart),
+    ))).toISOString().slice(0, 10)
+    : '';
   const replacementDates = editedReplacementDates ?? (startedServiceUnlocked && needsReplacement && startedDateRangeReady
     ? Array.from(new Set([actualStart, ...currentServiceDates.filter(date => date >= actualStart && date <= lastSelectableDate)]))
       .slice(0, targetDays)

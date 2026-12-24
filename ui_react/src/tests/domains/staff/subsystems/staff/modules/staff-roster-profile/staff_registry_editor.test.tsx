@@ -351,3 +351,58 @@ describe('Staff registry owner editing', () => {
   });
 
 });
+
+describe('staff mutation scope isolation', () => {
+  beforeEach(() => Object.values(mocks).forEach(mock => mock.mockReset()));
+  it.each(['profile', 'bank'])('synchronously coalesces two %s save clicks before render', async kind => {
+    mocks.previewProfile.mockResolvedValue({ staff_id: 11, current_version: 2, before: {}, after: {}, preview_fingerprint: 'a'.repeat(64) });
+    mocks.previewBank.mockResolvedValue({ staff_id: 11, current_version: 2, preview_fingerprint: 'b'.repeat(64) });
+    mocks.applyProfile.mockResolvedValue({});
+    mocks.applyBank.mockResolvedValue({});
+    render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={vi.fn()} />);
+    const section = within(screen.getByRole('heading', {name:kind === 'profile' ? /編輯個人與聯絡資料/ : /管理銀行帳戶/}).closest('section')!);
+    if (kind === 'profile') fireEvent.change(section.getByLabelText('工會編號'), {target:{value:'A007'}});
+    else for (const [label,value] of [['銀行代碼','812'],['分行代碼','0012'],['完整新帳號','123456']]) fireEvent.change(section.getByLabelText(label),{target:{value}});
+    const save = section.getByRole('button',{name:'儲存'});
+    await act(async () => {
+      save.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      save.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+    });
+    expect(kind === 'profile' ? mocks.previewProfile : mocks.previewBank).toHaveBeenCalledOnce();
+    expect(kind === 'profile' ? mocks.applyProfile : mocks.applyBank).toHaveBeenCalledOnce();
+  });
+  it('clears previous staff notes/errors and ignores old profile preview after staff changes', async () => {
+    let resolve!: (value: unknown) => void;
+    mocks.previewProfile.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const updated = vi.fn();
+    const { rerender } = render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={updated} />);
+    const section = within(screen.getByRole('heading', {name: /編輯個人與聯絡資料/}).closest('section')!);
+    fireEvent.change(section.getByLabelText('工會編號'), { target: { value: 'old-draft' } });
+    fireEvent.change(section.getByLabelText('個人資料備註（選填）'), { target: {value:'old-note'} });
+    fireEvent.click(section.getByRole('button', {name:'儲存'}));
+    rerender(<StaffRegistryEditor profile={{...STAFF_PROFILE, staff_id: 12, union_no:'B012'}} onUpdated={updated} />);
+    expect(section.getByLabelText('工會編號')).toHaveValue('B012');
+    expect(section.getByLabelText('個人資料備註（選填）')).toHaveValue('');
+    await act(async () => resolve({staff_id:11,current_version:2,before:{},after:{},preview_fingerprint:'a'.repeat(64)}));
+    expect(mocks.applyProfile).not.toHaveBeenCalled();
+    expect(updated).not.toHaveBeenCalled();
+    expect(section.queryByText('個人資料已儲存。')).not.toBeInTheDocument();
+  });
+  it('ignores old bank apply receipt without altering new staff inputs', async () => {
+    mocks.previewBank.mockResolvedValue({staff_id:11,current_version:2,preview_fingerprint:'b'.repeat(64)});
+    let resolve!: (value: unknown) => void;
+    mocks.applyBank.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const updated = vi.fn();
+    const { rerender } = render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={updated} />);
+    const bank = within(screen.getByRole('heading',{name:/管理銀行帳戶/}).closest('section')!);
+    for (const [label,value] of [['銀行代碼','812'],['分行代碼','0012'],['完整新帳號','123456']]) fireEvent.change(bank.getByLabelText(label),{target:{value}});
+    fireEvent.click(bank.getByRole('button',{name:'儲存'}));
+    await waitFor(()=>expect(mocks.applyBank).toHaveBeenCalledOnce());
+    rerender(<StaffRegistryEditor profile={{...STAFF_PROFILE,staff_id:12}} onUpdated={updated} />);
+    fireEvent.change(bank.getByLabelText('完整新帳號'),{target:{value:'987654'}});
+    await act(async()=>resolve({}));
+    expect(updated).not.toHaveBeenCalled();
+    expect(bank.getByLabelText('完整新帳號')).toHaveValue('987654');
+    expect(bank.queryByText(/銀行帳戶已儲存/)).not.toBeInTheDocument();
+  });
+});
