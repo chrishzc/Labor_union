@@ -791,7 +791,7 @@ def case_information_card(
     }
 
     # A stored signing date is an authorized display-only alternative for
-    # the customer entry point; it does not create a contract completion event.
+    # opted-in case-information entry points; it does not create a completion event.
     display_contract_completed = True if manual_signing_date is not None else contract_completed
     bank_box_added = False
     bank_box = (None if display_contract_completed is False

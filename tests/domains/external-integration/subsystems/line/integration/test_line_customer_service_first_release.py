@@ -619,8 +619,9 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     monkeypatch.setattr(order_information_repository, "_merge_contract_payment_facts",
                         lambda _, __, facts, **_kwargs: facts.update(
                             deposit_amount=5000, deposit_due_date=date(2027, 3, 3)))
+    bank_reads = []
     monkeypatch.setattr(virtual_account_resolution, "resolve_case_virtual_account",
-                        lambda _, value: {"virtual_account": account} if value == case_no else {})
+                        lambda _, value: bank_reads.append(value) or ({"virtual_account": account} if value == case_no else {}))
 
     connection = SimpleNamespace(cursor=lambda: nullcontext(Cursor()))
     uow = SimpleNamespace(
@@ -695,19 +696,18 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     assert len(customer_bubbles) == len(group_bubbles) == 2
     assert "產婦登記資料核對" in json.dumps(customer_bubbles[0], ensure_ascii=False)
     assert "產婦登記資料核對" not in json.dumps(group_bubbles[0], ensure_ascii=False)
-    if display_signed == contract_completed:
-        assert group_bubbles[1] == customer_bubbles[1]
+    assert group_bubbles[1] == customer_bubbles[1]
     group_first, group_second = (json.dumps(bubble, ensure_ascii=False) for bubble in group_bubbles)
-    group_status = signed_status if contract_completed else unsigned_status
+    group_status = signed_status if display_signed else unsigned_status
     assert group_status in group_first and group_status in group_second
-    assert (unsigned_status if contract_completed else signed_status) not in group_first + group_second
-    assert ("匯款帳號" in json.loads(group_request.payload_json)["altText"]) == contract_completed
+    assert (unsigned_status if display_signed else signed_status) not in group_first + group_second
+    assert ("匯款帳號" in json.loads(group_request.payload_json)["altText"]) == display_signed
     assert '"text": "預計訂金繳款日"' in group_first
-    assert ('"text": "2027-03-03"' in group_first) == contract_completed
-    assert ('"text": "未簽約"' in group_first) != contract_completed
+    assert ('"text": "2027-03-03"' in group_first) == display_signed
+    assert ('"text": "未簽約"' in group_first) != display_signed
     assert "2027-03-10 測試節日" in group_first
     assert account not in group_second
-    if contract_completed:
+    if display_signed:
         assert "案件專屬匯款帳號" in group_first
         assert account in group_first
         assert '"type": "clipboard"' in group_first
@@ -721,6 +721,7 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     assert group_app.handle_postback(group_inbox("G-unbound"), uow)
     assert uow.delivery_tasks.requests == [request, group_request]
     assert len(queries) == before
+    assert bank_reads == ([case_no, case_no] if display_signed else [])
 
 
 def test_case_bank_account_resolution_by_year_rules():
@@ -927,6 +928,14 @@ def test_case_information_hides_bank_account_and_masks_deposit_due_date_before_s
     assert '"text": "預計訂金繳款日"' in unsigned_json
     assert '"text": "未簽約"' in unsigned_json
     assert "2026-12-18" not in unsigned_json
+
+    # Default callers still do not opt in even if the stored manual date exists.
+    unsigned_uow.order_information.load_customer_case_information = lambda _case_no: CustomerCaseInformation(
+        "林月嫂", "王小姐", sections_one, sections_two, contract_signing_date=date(2026, 12, 1),
+    )
+    unopted_card = load_case_information_card(unsigned_uow, "115000214")
+    assert unopted_card == unsigned_card
+    assert bank_calls == []
 
     # 2. 即使直接呼叫 customer_case_information_card 誤傳 bank_account_info，contract_completed=False 仍強制隱藏
     forced_unsigned = customer_case_information_card(

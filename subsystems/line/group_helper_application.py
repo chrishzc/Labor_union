@@ -1070,7 +1070,9 @@ class LineGroupHelperApplication:
         self._reply_flex(inbox, unit_of_work, group_id, card, "service-schedule")
 
     def _handle_case_information(self, inbox: Any, unit_of_work: Any, group_id: str, ctx: dict[str, Any]) -> None:
-        card = load_case_information_card(unit_of_work, ctx["case_no"])
+        card = load_case_information_card(
+            unit_of_work, ctx["case_no"], allow_manual_signing_date=True,
+        )
         if card is not None:
             self._reply_flex(inbox, unit_of_work, group_id, card, "case-information")
 
