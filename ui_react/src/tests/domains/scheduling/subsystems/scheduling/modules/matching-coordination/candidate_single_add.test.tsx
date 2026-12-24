@@ -51,7 +51,7 @@ it.each(['workbench', 'legacy'] as const)('shows the waiting-deposit advisory wi
     ] });
   await search(vi.fn(), presentation);
   expect(screen.queryByText(/空閒/)).not.toBeInTheDocument();
-  expect(screen.queryByText('有檔期衝突，待公會協調')).not.toBeInTheDocument();
+  expect(screen.queryByText('有檔期衝突，待工會協調')).not.toBeInTheDocument();
   if (presentation === 'workbench') {
     const warningGroup = screen.getByRole('region', { name: '有日期警示' });
     expect(warningGroup).toBeVisible();

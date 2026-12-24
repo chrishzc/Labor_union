@@ -3,7 +3,7 @@ import { useUnsavedDraft } from './UnsavedChanges';
  * File: ClientOverRefundRecoveryWorkbench.tsx
  * Description: 客戶退款超額追償的 bounded owner workbench；只以 Query／Preview／Apply 與 root readback 決定畫面。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   clientOverRefundRecoveryClient,
   type ClientOverRefundRecoveryClient,
@@ -58,7 +58,11 @@ function recoveryStatusLabel(status: ClientOverRefundRecoveryQuery['status']): s
   return labels[status];
 }
 
-export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecoveryWorkbenchProps> = ({
+export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecoveryWorkbenchProps> = (props) => (
+  <RecoveryScope key={JSON.stringify([props.caseNo, props.recoveryIdentity])} {...props} />
+);
+
+const RecoveryScope: React.FC<ClientOverRefundRecoveryWorkbenchProps> = ({
   caseNo,
   recoveryIdentity,
   initialFinanceImportRowId,
@@ -83,22 +87,28 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const requestSequence = useRef(0);
+  const active = useRef(true);
   const onCommittedRef = useRef(onCommitted);
   const applyCommand = useRef<{ previewFingerprint: string; idempotencyKey: string; correlationId: string } | null>(null);
 
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; requestSequence.current += 1; };
+  }, []);
   useEffect(() => { onCommittedRef.current = onCommitted; }, [onCommitted]);
 
   const readOwner = useCallback(async (): Promise<ClientOverRefundRecoveryQuery | null> => {
+    if (!active.current) return null;
     const sequence = ++requestSequence.current;
     setLoading(true); setQueryError(null);
     try {
       const next = await client.query(caseNo, recoveryIdentity);
-      if (sequence !== requestSequence.current) return null;
+      if (!active.current || sequence !== requestSequence.current) return null;
       setQuery(next); onCommittedRef.current?.(next); return next;
     } catch (caught) {
-      if (sequence === requestSequence.current) setQueryError(displayError(caught));
+      if (active.current && sequence === requestSequence.current) setQueryError(displayError(caught));
       return null;
-    } finally { if (sequence === requestSequence.current) setLoading(false); }
+    } finally { if (active.current && sequence === requestSequence.current) setLoading(false); }
   }, [caseNo, client, recoveryIdentity]);
 
   useEffect(() => { void readOwner(); return () => { requestSequence.current += 1; }; }, [readOwner]);
@@ -114,6 +124,9 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
     if (first) {
       setMatchingIdentity(first.matching_identity);
       setMatchingVersion(String(first.matching_version));
+    } else {
+      setMatchingIdentity('');
+      setMatchingVersion('');
     }
   }, [query]);
 
@@ -126,7 +139,7 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
   const canPreview = !busy && applyCommand.current === null && !!query && !terminal(query) && !!evidence.trim() && (action === 'adjustment' ? validAmount : validRow) && (action !== 'collection' || (!!matchingIdentity.trim() && Number.isInteger(Number(matchingVersion)) && Number(matchingVersion) > 0));
 
   const previewAction = async () => {
-    if (!canPreview || !query) return;
+    if (!active.current || !canPreview || !query) return;
     setBusy(true); setError(null); setNotice(null); setPreview(null); setPreviewKey(null);
     try {
       let next: Preview;
@@ -139,15 +152,16 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
       } else {
         next = await client.previewAdjustment(caseNo, { recovery_identity: recoveryIdentity, adjustment_amount_ntd: amountNumber, evidence_reference: evidence.trim() });
       }
+      if (!active.current) return;
       setPreview(next); setPreviewKey(key);
       await applyAction(next);
-    } catch (caught) { setError(displayError(caught)); }
-    finally { setBusy(false); }
+    } catch (caught) { if (active.current) setError(displayError(caught)); }
+    finally { if (active.current) setBusy(false); }
   };
 
   const applyAction = async (checked: Preview | null = preview) => {
     const preview = checked;
-    if (!preview || !query) return;
+    if (!active.current || !preview || !query) return;
     setBusy(true); setError(null); setNotice(null);
     const fingerprint = (preview as { preview_fingerprint: string }).preview_fingerprint;
     if (applyCommand.current?.previewFingerprint !== fingerprint) {
@@ -166,21 +180,25 @@ export const ClientOverRefundRecoveryWorkbench: React.FC<ClientOverRefundRecover
         const p = preview as ClientOverRefundRecoveryAdjustmentPreview;
         receipt = await client.applyAdjustment(caseNo, { recovery_identity: recoveryIdentity, adjustment_amount_ntd: amountNumber, evidence_reference: evidence.trim(), expected_recovery_version: p.recovery_version, expected_account_version: p.account_version, preview_fingerprint: p.preview_fingerprint, reason: reason.trim() }, options);
       }
+      if (!active.current) return;
       const fresh = await readOwner();
+      if (!active.current) return;
       if (fresh && terminal(fresh)) setNotice('已重新確認追償餘額歸零且完成處理，異常可解除。');
       else if (fresh) setNotice(action === 'matching' ? '配對已記錄；配對本身不解除異常，請再完成收款或授權調整。' : `處理已記錄；目前仍有 ${fresh.remaining_amount_ntd.toLocaleString()} 元待處理。`);
       void receipt;
       setPreview(null); setPreviewKey(null);
       applyCommand.current = null;
     } catch (caught) {
+      if (!active.current) return;
       const typed = mapClientOverRefundRecoveryError(caught);
       if (typed.status !== undefined && typed.status >= 400 && typed.status < 500 && typed.status !== 408 && typed.status !== 429) {
         applyCommand.current = null; setPreview(null); setPreviewKey(null);
       }
       const fresh = await readOwner();
+      if (!active.current) return;
       if (fresh && terminal(fresh)) setNotice('結果已由最新追償資料確認完成，異常可解除。');
       else setError(displayError(caught));
-    } finally { setBusy(false); }
+    } finally { if (active.current) setBusy(false); }
   };
 
   const invalidate = (setter: (value: string) => void) => (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => { setter(event.target.value); setPreview(null); setPreviewKey(null); applyCommand.current = null; setNotice(null); };

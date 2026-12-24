@@ -3,7 +3,7 @@ import { taipeiDate } from '../shared/taipeiTime';
  * File: CaseManualSupplementWorkbench.tsx
  * Description: 案件抽屜手動補登款項工作台，提供操作銀行（永豐、台新）、交易方向、沖銷對象選擇，自動標準化並完成銷帳。
  */
-import { useState, useId } from 'react';
+import { useState, useId, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   financeAccountingClient,
   type AccountingItem,
@@ -37,9 +37,16 @@ export function CaseManualSupplementWorkbench({
   const bankGroupId = useId();
   const dirGroupId = useId();
 
+  const initialDirection = initialStaffObligation ? 'staff_salary' : 'client_receipt';
+  const initialTarget = initialStaffObligation
+    ? staffItems.find(item => item.direction === 'payable' && item.identity === initialStaffObligation)
+    : clientItems.find(item => item.direction === 'receivable' && item.payment_stage);
+  const initialTargetItem = initialTarget?.identity ?? '';
+  const initialAmount = String((initialTarget?.remaining_ntd ?? initialTarget?.expected_ntd) || '');
+
   const [bank, setBank] = useState<'sinopac' | 'taishin'>('sinopac');
   const [direction, setDirection] = useState<'client_receipt' | 'staff_salary' | 'client_refund' | 'government_subsidy'>(
-    initialStaffObligation ? 'staff_salary' : 'client_receipt',
+    initialDirection,
   );
 
   // 計算候選期款項目
@@ -80,11 +87,8 @@ export function CaseManualSupplementWorkbench({
     ];
   }
 
-  const initialTarget = initialStaffObligation
-    ? candidateItems.find(item => item.identity === initialStaffObligation)
-    : candidateItems[0];
-  const [targetItem, setTargetItem] = useState<string>(initialTarget?.identity ?? '');
-  const [amount, setAmount] = useState<string>(String(initialTarget?.remaining || ''));
+  const [targetItem, setTargetItem] = useState<string>(initialTargetItem);
+  const [amount, setAmount] = useState<string>(initialAmount);
   const [transactionDate, setTransactionDate] = useState<string>(
     taipeiDate()
   );
@@ -93,6 +97,28 @@ export function CaseManualSupplementWorkbench({
   const [error, setError] = useState<string>('');
   const [settlementMode, setSettlementMode] = useState<'exact' | 'partial' | 'overage'>('exact');
   const [pending, setPending] = useState<{command: CaseManualSupplementCommand; key: string} | null>(null);
+  const previousCaseNo = useRef(caseNo);
+  const activeScope = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    activeScope.current = {};
+    return () => { activeScope.current = null; };
+  }, [caseNo]);
+
+  useEffect(() => {
+    if (previousCaseNo.current === caseNo) return;
+    previousCaseNo.current = caseNo;
+    setBank('sinopac');
+    setDirection(initialDirection);
+    setTargetItem(initialTargetItem);
+    setAmount(initialAmount);
+    setTransactionDate(taipeiDate());
+    setReason('');
+    setBusy(false);
+    setError('');
+    setSettlementMode('exact');
+    setPending(null);
+  }, [caseNo, initialDirection, initialTargetItem, initialAmount]);
+
   const locked = busy || pending !== null;
   useUnsavedChanges('人工補登款項', [], {busy: locked});
 
@@ -184,22 +210,25 @@ export function CaseManualSupplementWorkbench({
       settlement_mode: settlementMode,
     };
 
+    const scope = activeScope.current;
     const operation = pending ?? {command, key: `manual-supp-${caseNo}-${crypto.randomUUID()}`};
     setPending(operation);
 
     try {
       const updated = await financeAccountingClient.manualSupplement(caseNo, operation.command, operation.key);
+      if (activeScope.current !== scope) return;
       if (updated.case_no !== caseNo) throw new Error('補登回執與目前案件不一致，請使用原操作查回結果。');
       setPending(null);
       onSuccess(updated);
       onClose();
     } catch (err: unknown) {
+      if (activeScope.current !== scope) return;
       const message = err instanceof Error ? err.message : '補登失敗，請確認資料後重試。';
       setError(message);
       // A timeout/network/decode/server failure may have committed. Keep the original command.
       if (err instanceof ApiHttpError && err.status < 500 && err.status !== 408) setPending(null);
     } finally {
-      setBusy(false);
+      if (activeScope.current === scope) setBusy(false);
     }
   }
 

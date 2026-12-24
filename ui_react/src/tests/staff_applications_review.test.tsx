@@ -65,10 +65,10 @@ describe('new caregiver application review', () => {
     expect(screen.getByText('00000123456')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '隱藏完整帳號' }));
     expect(screen.queryByText('00000123456')).not.toBeInTheDocument();
-    const unionNo = screen.getByLabelText('公會編號');
+    const unionNo = screen.getByLabelText('工會編號');
     expect(unionNo).toHaveValue('T010');
     fireEvent.change(unionNo, { target: { value: 'T001' } });
-    expect(await screen.findByRole('alert')).toHaveTextContent('此公會編號已使用');
+    expect(await screen.findByRole('alert')).toHaveTextContent('此工會編號已使用');
     expect(availability).toHaveBeenCalledWith('T001', expect.any(AbortSignal));
     expect(screen.getByRole('button', { name: '核准申請' })).toBeDisabled();
   });
@@ -81,7 +81,7 @@ describe('new caregiver application review', () => {
     const dialog = screen.getByRole('dialog', { name: '確認核准申請' });
     query.mockResolvedValue({ ...detail, status: 'approved', version: 2, approved_union_no: 'T010', application: null });
     fireEvent.click(within(dialog).getByRole('button', { name: '確認送出' }));
-    expect(await screen.findByText('核准公會編號：T010')).toBeInTheDocument();
+    expect(await screen.findByText('核准工會編號：T010')).toBeInTheDocument();
     expect(decide).toHaveBeenCalledTimes(1);
     expect(decide).toHaveBeenCalledWith('1042', { type: 'approve', expected_version: 1, union_no: 'T010' });
     expect(onApproved).toHaveBeenCalledTimes(1);
@@ -120,7 +120,7 @@ describe('new caregiver application review', () => {
       .getByRole('button', { name: '確認送出' }));
     const retry = await screen.findByRole('button', { name: '核對並續辦原核准' });
     expect(decide).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText('原核准公會編號')).toHaveValue('T010');
+    expect(screen.getByLabelText('原核准工會編號')).toHaveValue('T010');
     expect(screen.queryByRole('button', { name: '拒絕申請' })).not.toBeInTheDocument();
     // A persisted number may already exist; the owner's idempotent approval checks recovery.
     availability.mockResolvedValue({ union_no: 'T010', available: false });
@@ -128,7 +128,7 @@ describe('new caregiver application review', () => {
     query.mockResolvedValue({ ...detail, status: 'approved', version: 3, approved_union_no: 'T010', application: null });
     fireEvent.click(within(screen.getByRole('dialog', { name: '確認核准申請' }))
       .getByRole('button', { name: '確認送出' }));
-    expect(await screen.findByText('核准公會編號：T010')).toBeInTheDocument();
+    expect(await screen.findByText('核准工會編號：T010')).toBeInTheDocument();
     expect(decide).toHaveBeenCalledTimes(2);
     expect(decide).toHaveBeenNthCalledWith(2, '1042', { type: 'approve', expected_version: 2, union_no: 'T010' });
   });

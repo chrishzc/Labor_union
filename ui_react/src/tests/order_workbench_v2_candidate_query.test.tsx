@@ -312,11 +312,11 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     await screen.findByRole('checkbox', { name: '選擇正式候選 正式合格月嫂' });
     mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [partial], conflicts: [{ segment_index: 0, staff_id: partial.staff_id, work_date: '2026-09-01', reason_code: 'staff_unavailability' }] }));
     act(() => publishStaffAvailabilityChange(partial.staff_id));
-    await screen.findByText(/有檔期衝突，待公會協調/);
+    await screen.findByText(/有檔期衝突，待工會協調/);
     mocks.searchInquiryCandidates.mockResolvedValue(availability({ candidate_options: [eligible], conflicts: [] }));
     act(() => publishStaffAvailabilityChange(eligible.staff_id));
     await screen.findByRole('checkbox', { name: '選擇正式候選 正式合格月嫂' });
-    expect(screen.queryByText(/有檔期衝突，待公會協調/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/有檔期衝突，待工會協調/)).not.toBeInTheDocument();
     expect(mocks.searchInquiryCandidates).toHaveBeenCalledTimes(3);
   });
 
@@ -403,7 +403,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     for (const name of ['正式合格月嫂', '部分可用月嫂']) expect(screen.getByRole('button', { name: `加入候選池（${name}）` })).toBeEnabled();
   });
 
-  it('保留衝突候選並提示公會協調', async () => {
+  it('保留衝突候選並提示工會協調', async () => {
     mocks.searchInquiryCandidates.mockResolvedValue(availability({
       complete_combinations: [],
       conflicts: [
@@ -425,7 +425,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     expect(screen.getByText('未設定 部分可用月嫂')).toBeInTheDocument();
     expect(screen.getByText(/空閒 5\/5 天/)).toBeInTheDocument();
     expect(screen.getByText(/空閒 0\/5 天/)).toBeInTheDocument();
-    expect(screen.getByText(/有檔期衝突，待公會協調/)).toBeInTheDocument();
+    expect(screen.getByText(/有檔期衝突，待工會協調/)).toBeInTheDocument();
     expect(screen.getByText('七天緩衝期重疊，僅提醒')).toBeVisible();
     expect(screen.getByText('其他案件等待訂金保留，僅提醒。')).toBeVisible();
     expect(screen.getByText('服務期間：2026-09-01 ～ 2026-09-05')).toBeInTheDocument();
@@ -444,7 +444,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
 
 
     expect(await screen.findByText('可詢問 1 位')).toBeInTheDocument();
-    expect(screen.getByText(/有檔期衝突，待公會協調/)).toBeInTheDocument();
+    expect(screen.getByText(/有檔期衝突，待工會協調/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('checkbox', { name: '選擇正式候選 部分可用月嫂' }));
     expect(screen.getByRole('button', { name: '加入候選池（1）' })).toBeEnabled();
   });

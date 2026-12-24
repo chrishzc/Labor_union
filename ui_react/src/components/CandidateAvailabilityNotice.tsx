@@ -93,7 +93,7 @@ export function CandidateAvailabilityNotice({ availability, staffId, showAdvisor
   const datesByReason = conflictDatesByReason(conflicts, option);
 
   return <>
-    {hasConflict && <p className="order-case-review-note candidate-date-badge conflict" role="status">有檔期衝突，待公會協調</p>}
+    {hasConflict && <p className="order-case-review-note candidate-date-badge conflict" role="status">有檔期衝突，待工會協調</p>}
     {status === 'unverified' && <p className="order-case-review-note" role="status">檔期待核對</p>}
     {!showAdvisories && (status === 'clear' || status === 'advisory') && <p className={`candidate-date-badge ${status}`} role="status">
       {status === 'clear' ? '無日期衝突' : '有日期警示'}

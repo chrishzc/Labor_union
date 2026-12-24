@@ -69,7 +69,7 @@ it('帶入同案及月嫂，同步後重新查核清冊', async () => {
 
   render(<Workspace />);
   fireEvent.click(screen.getByText('查未列入原因'));
-  fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或公會編號'), { target: { value: '合成月嫂甲' } });
+  fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或工會編號'), { target: { value: '合成月嫂甲' } });
   fireEvent.click(screen.getByRole('button', { name: '查核歷史月嫂款' }));
   fireEvent.click(await screen.findByRole('button', { name: '查看本案帳務' }));
   expect(screen.getByRole('heading', { name: '合成月嫂甲 · 應付清冊查核' })).toBeInTheDocument();
@@ -476,7 +476,7 @@ it('DS-02 回清冊改選同案同名的乙，沿用同一次未知同步且查�
     render(<FinancePage />);
 
     fireEvent.click(screen.getByText('查未列入原因'));
-    fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或公會編號'), {
+    fireEvent.change(screen.getByLabelText('案號、月嫂完整姓名或工會編號'), {
       target: { value: pending.recipient_name },
     });
     fireEvent.click(screen.getByRole('button', { name: '查核歷史月嫂款' }));

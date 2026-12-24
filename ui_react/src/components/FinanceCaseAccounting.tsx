@@ -1010,7 +1010,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
   <div className="finance-case-block-body" hidden={!showAdvancedTools}>
    {(!bankReconciliation||showFullCase)&&<button type="button" className="finance-btn-secondary" aria-expanded={showSupplement} onClick={()=>showSupplement?requestLeave(()=>setShowSupplement(false)):setShowSupplement(true)}>{showSupplement?'收合補登':'手動補登款項'}</button>}
    {showSupplement && (
-   <CaseManualSupplementWorkbench
+   <CaseManualSupplementWorkbench key={initialCase}
      caseNo={initialCase}
      clientItems={data.client_items}
      staffItems={data.staff_items}
@@ -1450,7 +1450,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
     const located=recovery.has_source_cash_evidence&&recovery.source_obligation_identities?.some(identity=>staffItems.some(item=>item.identity===identity));
     return <div key={recovery.identity}><span>{staffLabel(recovery)} · 正式未解除追償 {money(recovery.remaining_ntd)}</span>{located?<button type="button" className="finance-btn-secondary" onClick={()=>setRecoveryTarget({staffId:recovery.staff_id,identity:recovery.identity})}>核對追償</button>:<span>差額待查</span>}</div>;
   }):recoveryError?<p>差額待查</p>:null}
-  {recoveryTarget&&<StaffOverpaymentRecoveryActions staffId={recoveryTarget.staffId} recoveryIdentity={recoveryTarget.identity} onCommitted={refreshAfterAccountingChange}/>}
+  {recoveryTarget&&<StaffOverpaymentRecoveryActions key={`${recoveryTarget.staffId}:${recoveryTarget.identity}`} staffId={recoveryTarget.staffId} recoveryIdentity={recoveryTarget.identity} onCommitted={refreshAfterAccountingChange}/>}
  </div></details>
 
 
