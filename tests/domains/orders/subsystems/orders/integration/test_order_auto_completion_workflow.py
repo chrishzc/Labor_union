@@ -296,6 +296,8 @@ class _SqlConnection:
 
 
 def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(monkeypatch):
+    monkeypatch.setattr("infrastructure.mysql.accounting_freeze.has_root_accounting_marker", lambda *a, **k: False)
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.completed_service_shortening", lambda *a: False)
     connection = _SqlConnection()
     request = _request()
     facts = _facts()
@@ -372,6 +374,8 @@ def test_formal_completion_forms_baseline_payment_date_without_a_subsidy_plan(mo
 
 
 def test_formal_completion_repairs_only_payroll_gaps_when_case_intervened(monkeypatch):
+    monkeypatch.setattr("infrastructure.mysql.accounting_freeze.has_root_accounting_marker", lambda *a, **k: False)
+    monkeypatch.setattr("infrastructure.mysql.automatic_client_accounting.completed_service_shortening", lambda *a: False)
     from subsystems.payroll.rebuild_workflow import CompletedPayrollBackfillResult
 
     connection = _SqlConnection()

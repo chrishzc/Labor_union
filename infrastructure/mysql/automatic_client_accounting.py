@@ -13,13 +13,68 @@ from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.orders.terms_workflow import ClientFinanceImpactPersistenceCommand
 
 
+
+def completed_service_shortening(cursor: DictCursor, case_no: str) -> bool:
+    """Use the formal completion date or the last accepted shortening receipt."""
+    from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis
+
+    order = select_order(cursor, case_no, lock=True)
+    if order["status"] != OrderLifecycleStatus.COMPLETED:
+        return False
+    actual = order.get("actual_end_date")
+    planned = order.get("end_date")
+    if actual is not None and planned is not None and actual < planned:
+        return True
+    return find_service_shortening_pricing_basis(cursor, order, lock=True) is not None
+
+
+def _supported_completion_refund(cursor: DictCursor, case_no: str) -> bool:
+    """Authorize only a formal self-pay/advance refund with supported receipt history."""
+    from infrastructure.mysql.client_difference_repository import (
+        _stage_snapshot, query_completed_refund_payable,
+    )
+    from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+
+    if select_order(cursor, case_no, lock=True)["status"] != OrderLifecycleStatus.COMPLETED:
+        return False
+    cursor.execute(
+        "SELECT scheme FROM finance_case_subsidy_plan_events "
+        "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    plan = cursor.fetchone()
+    if plan is not None and plan["scheme"] not in {"advance", "direct"}:
+        return False
+    cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+    if (cash is None or cash.unsupported_history or cash.net_received_ntd <= 0
+            or not 0 <= cash.net_general_refunded_ntd <= cash.net_received_ntd):
+        return False
+    # An accepted shortening may defer its general refund until completion.
+    # Without that evidence we require a positive, still-unreconciled overage
+    # against current canonical service obligations (not the stale UI estimate).
+    if completed_service_shortening(cursor, case_no):
+        return True
+    stages, _ = _stage_snapshot(cursor, case_no)
+    if not stages:
+        return False
+    payable = query_completed_refund_payable(cursor, case_no, sum(stages.values()), lock=True)
+    return bool(
+        payable is not None and not payable.uses_split_self_pay
+        and cash.net_received_ntd - cash.net_general_refunded_ntd
+        - cash.open_general_refund_ntd > payable.amount_ntd
+    )
+
+
 def synchronize_client_refund_at_completion(
     cursor: DictCursor, case_no: str, *, key: str, actor: str, reason: str,
     accounting_intervened: bool = False,
 ) -> None:
+    from infrastructure.mysql.accounting_freeze import has_client_manual_override, has_root_accounting_marker
     from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
 
+    if (has_root_accounting_marker(cursor, case_no, lock=True)
+            or has_client_manual_override(cursor, case_no, lock=True)):
+        return
     terms = query_case_payment_terms(cursor.connection, case_no)
     full_subsidy = terms.full_subsidy_eligibility is True
     verified_split: tuple[str, int] | None = None
@@ -34,11 +89,13 @@ def synchronize_client_refund_at_completion(
         from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
         from infrastructure.mysql.split_shortening_coverage_sql import load_current_split_shortening_refund_basis
 
-        if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
-            return
-        verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
-        if verified_split is None:
-            return
+        if not _supported_completion_refund(cursor, case_no):
+            # Preserve the separate, previously verified split coverage path.
+            if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
+                return
+            verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
+            if verified_split is None:
+                return
     if verified_split is not None:
         terms_key, self_pay = verified_split
         reconcile_refund_at_service_completion(

@@ -216,6 +216,7 @@ def test_auto_completion_worker_creates_one_formal_payable_without_bank_rematch(
 
 @pytest.mark.parametrize("scenario", [
     "first", "missing-date", "client-portion", "prefilled-portion", "dated", "paid", "manual", "root", "missing-rate", "unknown-funding",
+    "shortened",
 ])
 def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
     from infrastructure.mysql.case_manual_supplement_repository import MySqlCaseManualSupplementRepository
@@ -240,6 +241,20 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             if scenario not in {"missing-date", "client-portion", "manual"}:
                 identity = "一般市民" if scenario == "unknown-funding" else "非市民"
                 cursor.execute("UPDATE clients SET identity_status=%s WHERE case_no=%s", (identity, case_no))
+            if scenario == "shortened":
+                # Establish a two-day payable first through the formal payroll writer.
+                cursor.execute(
+                    "UPDATE orders SET service_days=2,end_date='2026-08-05' WHERE case_no=%s", (case_no,),
+                )
+                cursor.execute(
+                    "UPDATE case_staff_assignments SET assigned_start_date='2026-08-03' WHERE case_no=%s", (case_no,),
+                )
+                cursor.execute(
+                    "INSERT INTO staff_schedule(case_no,staff_id,assignment_id,generation_id,work_date,is_work_day,"
+                    "is_double_pay,effective_marker) SELECT case_no,staff_id,assignment_id,generation_id,"
+                    "'2026-08-03',1,0,1 FROM staff_schedule WHERE case_no=%s AND work_date='2026-08-04'",
+                    (case_no,),
+                )
             cursor.execute(
                 "INSERT INTO client_obligation_events"
                 "(obligation_identity,case_no,obligation_type,direction,event_type,before_amount_ntd,after_amount_ntd,"
@@ -254,7 +269,7 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 "VALUES(%s,%s,'deposit','receivable_from_client',600,'2026-08-01','open',%s,0)",
                 (deposit, case_no, cursor.lastrowid),
             )
-        if scenario in {"missing-date", "client-portion", "prefilled-portion", "dated", "paid", "manual"}:
+        if scenario in {"missing-date", "client-portion", "prefilled-portion", "dated", "paid", "manual", "shortened"}:
             payroll = PayrollRebuildWorkflow(
                 MySqlPayrollRebuildRepository(connection), lambda: MySqlUnitOfWork(connection),
             )
@@ -263,6 +278,17 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
                 correlation_id=request.correlation_id,
             )
         with connection.cursor() as cursor:
+            if scenario == "shortened":
+                # Reproduce a persisted legacy shortening with stale unpaid payroll.
+                cursor.execute(
+                    "SELECT amount_due_ntd FROM staff_obligations WHERE case_no=%s", (case_no,),
+                )
+                assert cursor.fetchone()["amount_due_ntd"] == 4800
+                cursor.execute("DELETE FROM staff_schedule WHERE case_no=%s AND work_date='2026-08-03'", (case_no,))
+                cursor.execute(
+                    "UPDATE case_staff_assignments SET assigned_start_date='2026-08-04' WHERE case_no=%s", (case_no,),
+                )
+                cursor.execute("UPDATE orders SET service_days=1 WHERE case_no=%s", (case_no,))
             if scenario in {"missing-date", "client-portion", "manual"}:
                 # Reproduce a persisted legacy gap: today's rebuild already projects these dates.
                 cursor.execute("UPDATE orders SET staff_payment_due_date=NULL WHERE case_no=%s", (case_no,))
@@ -326,6 +352,9 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             )
             payout_events = cursor.fetchall()
             assert bool(payout_events) == (scenario == "paid")
+            if scenario == "shortened":
+                cursor.execute("SELECT amount_due_ntd FROM staff_obligations WHERE case_no=%s", (case_no,))
+                assert cursor.fetchone()["amount_due_ntd"] == 4800
             cursor.execute("SELECT status,payout_history_exists FROM staff_obligations WHERE case_no=%s", (case_no,))
             original_state = cursor.fetchone()
         connection.commit()
@@ -372,8 +401,8 @@ def test_completion_after_client_receipt_only_fills_payroll_gaps(scenario):
             "WHERE case_no=%s AND obligation_kind='service_pay'", (case_no,),
         )
         payables = cursor.fetchall()
-        # Payroll §3.2.1: a completion fills blanks; it does not change an
-        # established principal/funding date or write a date for protected-only pay.
+        # Ordinary completion fills blanks; verified early shortening also
+        # corrects an unpaid principal to the final service facts.
         expected_due = (
             None if scenario in {"manual", "root", "missing-rate"}
             else original_date if scenario in {"paid", "prefilled-portion"} else date(2026, 9, 15)

@@ -173,7 +173,9 @@ class MySqlOrderAutoCompletionRepository:
             cursor.execute(_OUTBOX_INSERT_SQL, (request.case_no, lifecycle_event_id, _child_identity(request, "orders-outbox"), "lifecycle_projection_changed", _json(payload)))
 
     def synchronize_completion_accounting(self, request, lifecycle_event_id):
+        from infrastructure.mysql.accounting_freeze import has_root_accounting_marker
         from infrastructure.mysql.automatic_client_accounting import (
+            completed_service_shortening,
             synchronize_client_refund_at_completion,
             synchronize_terminal_subsidy_outcomes,
         )
@@ -182,8 +184,30 @@ class MySqlOrderAutoCompletionRepository:
         )
         from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
         with self._connection.cursor() as cursor:
+            if has_root_accounting_marker(cursor, request.case_no, lock=True):
+                # The service lifecycle can complete without mutating a closed accounting root.
+                return
             intervened = _is_accounting_intervened(cursor, request.case_no)
-            if not intervened:
+            shortened = completed_service_shortening(cursor, request.case_no)
+            if shortened:
+                # The unpaid-detail writer classifies every obligation under
+                # lock and preserves settled, manually controlled and posted
+                # funding components; never run a broad frozen-payroll rebuild
+                # on an early termination.
+                from infrastructure.mysql.open_staff_payable_refresh import SettlementReviewRequired
+                from infrastructure.mysql.unsettled_accounting_adjustment import MySqlUnsettledAccountingAdjustment
+
+                review_reasons: list[str] = []
+                try:
+                    MySqlUnsettledAccountingAdjustment(self._connection).refresh_in_transaction(
+                        cursor, request.case_no, actor=request.actor.actor_id,
+                        refresh_client=False, payroll_only=True, staff_review_reasons=review_reasons,
+                    )
+                except SettlementReviewRequired as error:
+                    review_reasons.append(str(error))
+                if review_reasons:
+                    _logger.info("Completion payroll review for %s: %s", request.case_no, review_reasons)
+            if not intervened and not shortened:
                 payroll = PayrollRebuildWorkflow(
                     MySqlPayrollRebuildRepository(self._connection, finalize_projected_due_date=True),
                     lambda: MySqlUnitOfWork(self._connection),
@@ -219,7 +243,7 @@ class MySqlOrderAutoCompletionRepository:
                                  result.action, request.case_no, result.reason)
             synchronize_client_refund_at_completion(
                 cursor, request.case_no, key=request.idempotency_key.value,
-                actor=request.actor.actor_id, reason=request.reason, accounting_intervened=intervened,
+                actor=request.actor.actor_id, reason=request.reason, accounting_intervened=intervened or shortened,
             )
             synchronize_terminal_subsidy_outcomes(
                 cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
