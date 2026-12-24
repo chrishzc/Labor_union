@@ -13,6 +13,10 @@ from typing import Any
 from domains.payroll.payment_due_date import calculate_staff_payment_due_date
 from domains.government_subsidy.claim_schedule import project_claim_schedule
 from domains.client_finance.subsidy_coverage import (
+    AgreedVolume,
+    HistoricalAggregateVolume,
+    allocate_subsidy_hours,
+    default_daily_subsidy_hour_cap,
     derive_subsidy_coverage,
     normalize_subsidy_policy_identity,
 )
@@ -76,6 +80,8 @@ def _collection_stages(
     service_days: Decimal,
     hours_per_day: Decimal,
     identity_status: str,
+    subsidy_hours: Decimal,
+    daily_subsidy_limit: Decimal | None,
     standard_client_rate: Decimal,
     subsidized_excess_hourly_rate: Decimal,
     client_floor_fee: Decimal,
@@ -99,20 +105,21 @@ def _collection_stages(
         raise ValueError("deposit_due_date is required")
     remaining_subsidy_hours = None
     if identity_status == "補助市民":
-        remaining_subsidy_hours = Decimal("120")
+        remaining_subsidy_hours = subsidy_hours
     stages = []
     for stage, days, floor_fee in (
         ("deposit", deposit_days, client_floor_fee),
         ("first_payment", first_days, MONEY_ZERO),
         ("second_payment", second_days, MONEY_ZERO),
     ):
-        service_hours = days * hours_per_day
         service_receivable, remaining_subsidy_hours = _stage_service_receivable(
             identity_status,
-            service_hours,
+            days,
+            hours_per_day,
             standard_client_rate,
             subsidized_excess_hourly_rate,
             remaining_subsidy_hours,
+            daily_subsidy_limit,
         )
         receivable = service_receivable + floor_fee
         stages.append({
@@ -128,20 +135,31 @@ def _collection_stages(
 
 def _stage_service_receivable(
     identity_status: str,
-    service_hours: Decimal,
+    days: Decimal,
+    hours_per_day: Decimal,
     standard_client_rate: Decimal,
     subsidized_excess_hourly_rate: Decimal,
     remaining_subsidy_hours: Decimal | None,
+    daily_subsidy_limit: Decimal | None,
 ) -> tuple[Decimal, Decimal | None]:
+    service_hours = days * hours_per_day
     if identity_status != "補助市民":
         return service_hours * standard_client_rate, remaining_subsidy_hours
     if remaining_subsidy_hours is None:
         raise ValueError("subsidy coverage state is missing")
-    covered_hours = min(service_hours, remaining_subsidy_hours)
-    excess_hours = service_hours - covered_hours
+    volume = (
+        AgreedVolume(int(days), hours_per_day)
+        if daily_subsidy_limit is not None
+        else HistoricalAggregateVolume(service_hours)
+    )
+    allocation = allocate_subsidy_hours(
+        volume,
+        subsidy_limit=remaining_subsidy_hours,
+        daily_subsidy_limit=daily_subsidy_limit,
+    )
     return (
-        excess_hours * subsidized_excess_hourly_rate,
-        remaining_subsidy_hours - covered_hours,
+        allocation.excess_hours * subsidized_excess_hourly_rate,
+        remaining_subsidy_hours - allocation.covered_hours,
     )
 
 
@@ -246,13 +264,26 @@ def calculate_order_amounts(
         raise ValueError("service_start_date is required")
 
     total_hours = service_days * hours_per_day
-    coverage = derive_subsidy_coverage(identity_status, total_hours, client_floor_fee)
+    has_daily_volume = (
+        service_days > MONEY_ZERO
+        and service_days == service_days.to_integral_value()
+        and hours_per_day > MONEY_ZERO
+    )
+    coverage = derive_subsidy_coverage(
+        identity_status,
+        total_hours,
+        client_floor_fee,
+        service_days=int(service_days) if has_daily_volume else None,
+        daily_service_hours=hours_per_day if has_daily_volume else None,
+    )
     subsidy_hours = coverage.subsidy_hours
 
     stages = _collection_stages(
         service_days=service_days,
         hours_per_day=hours_per_day,
         identity_status=policy_identity_status,
+        subsidy_hours=subsidy_hours,
+        daily_subsidy_limit=default_daily_subsidy_hour_cap(identity_status) if has_daily_volume else None,
         standard_client_rate=standard_client_rate,
         subsidized_excess_hourly_rate=SUBSIDIZED_EXCESS_CLIENT_HOURLY_RATE,
         client_floor_fee=client_floor_fee,
