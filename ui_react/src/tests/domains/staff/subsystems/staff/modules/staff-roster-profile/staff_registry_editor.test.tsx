@@ -205,6 +205,22 @@ describe('Staff registry owner editing', () => {
     await waitFor(() => expect(screen.getByLabelText('公會編號')).toHaveValue('A-draft'));
   });
 
+  it('shows the specific bank preview conflict without applying or retaining the full account input', async () => {
+    const message = '此帳號已存在於系統（包含已停用帳戶），請核對銀行帳戶後選擇更換或其他帳號。';
+    mocks.previewBank.mockRejectedValueOnce(new ApiHttpError(409, 'staff_bank_account_collision', message));
+    const updated = vi.fn().mockResolvedValue(undefined);
+    render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={updated} />);
+    const bank = screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!;
+    fireEvent.change(within(bank).getByLabelText('銀行代碼'), { target: { value: '812' } });
+    fireEvent.change(within(bank).getByLabelText('分行代碼'), { target: { value: '0012' } });
+    fireEvent.change(within(bank).getByLabelText('完整新帳號'), { target: { value: '1234567890' } });
+    fireEvent.click(within(bank).getByRole('button', { name: '儲存' }));
+    expect(await within(bank).findByRole('alert')).toHaveTextContent(message);
+    expect(within(bank).getByLabelText('完整新帳號')).toHaveValue('');
+    expect(mocks.applyBank).not.toHaveBeenCalled();
+    expect(updated).toHaveBeenCalledOnce();
+  });
+
   it('does not surface the retired resume section or its upload and download controls', () => {
     render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={vi.fn()} />);
     expect(screen.queryByRole('heading', { name: '月嫂履歷 PDF' })).not.toBeInTheDocument();

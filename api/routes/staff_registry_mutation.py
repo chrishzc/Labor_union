@@ -172,8 +172,41 @@ def apply_staff_bank_account(
         _raise_staff_error(error, correlation_id, "銀行帳戶更新失敗。")
 
 
+_BANK_ERROR_MESSAGES = {
+    "staff_bank_account_collision": "此帳號已存在於系統（包含已停用帳戶），請核對銀行帳戶後選擇更換或其他帳號。",
+    "staff_bank_stale_version": "銀行帳戶資料已變更，請重新查詢後再試。",
+    "staff_bank_stale_preview": "銀行帳戶變更預覽已失效，請重新查詢後再試。",
+    "staff_bank_account_not_found": "找不到選取的銀行帳戶，請重新查詢。",
+    "staff_bank_account_limit": "銀行帳戶已達 20 筆上限（含已停用帳戶），無法新增。",
+    "staff_bank_inactive_cannot_be_primary": "已停用帳戶不能設定為主要帳戶。",
+    "staff_bank_account_already_inactive": "此銀行帳戶已停用，不需再次停用。",
+    "staff_bank_successor_invalid": "接替帳戶不存在或已停用，請選擇有效帳戶。",
+    "staff_bank_primary_successor_required": "停用主要帳戶前，請指定另一個啟用帳戶接替。",
+    "staff_bank_active_account_required": "至少需保留一個啟用帳戶，無法停用最後一個帳戶。",
+    "staff_bank_single_primary_required": "變更後無法維持唯一啟用的主要帳戶，請核對主要帳戶設定。",
+    "staff_bank_inactive_primary_invalid": "已停用帳戶不能是主要帳戶，請核對設定。",
+    "staff_bank_command_invalid": "銀行帳戶變更資料格式不正確。",
+    "staff_bank_command_field_not_allowed": "銀行帳戶變更包含不支援的欄位。",
+    "staff_bank_operation_invalid": "請選擇有效的銀行帳戶異動動作。",
+    "staff_bank_account_id_invalid": "選取的帳戶識別不正確，請重新選擇。",
+    "staff_bank_successor_account_id_invalid": "接替帳戶識別不正確，請重新選擇。",
+    "staff_bank_code_invalid": "銀行代碼須為 3 碼數字。",
+    "staff_bank_branch_code_invalid": "分行代碼須為 4 碼數字。",
+    "staff_bank_account_no_invalid": "銀行帳號須為 6～20 碼純數字。",
+    "staff_bank_primary_invalid": "主要帳戶設定格式不正確，請重新選擇。",
+    "staff_bank_account_fields_required": "銀行代碼、分行代碼及完整帳號為必填欄位。",
+    "staff_bank_add_account_id_forbidden": "新增帳戶不應指定既有帳戶，請確認異動動作。",
+    "staff_bank_account_id_required": "請先選擇要異動的銀行帳戶。",
+    "staff_bank_account_fields_not_allowed": "此異動動作不接受銀行代碼、分行代碼、帳號或主要帳戶欄位。",
+    "staff_bank_successor_not_allowed": "只有停用帳戶時可指定接替帳戶。",
+    "staff_bank_successor_must_differ": "接替帳戶不能與停用帳戶相同。",
+}
+
+
 def _raise_staff_error(error: Exception, correlation: str, message: str) -> None:
     code = str(error) or "staff_registry_mutation_failed"
+    if isinstance(error, (StaffBankAccountConflict, StaffBankAccountNotFound, StaffBankAccountValidationError)):
+        message = _BANK_ERROR_MESSAGES.get(code, message)
     if code == "staff_union_no_collision":
         message = "此公會編號已被使用，請輸入其他編號。"
     elif code == "staff_profile_concurrent_conflict":
