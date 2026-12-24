@@ -3,7 +3,7 @@
 from dataclasses import asdict, dataclass, is_dataclass, replace
 import json
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable, ContextManager, Literal, Protocol
 
 from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, calculate_holiday_premium_amounts, whole_ntd
@@ -425,7 +425,7 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
             staff_covered_amount=None, staff_excess_amount=None,
             case_total_amount=total, subsidy_amount=subsidy,
             union_income_amount=total - staff_total + facts.payroll_adjustment if total is not None else None)
-    staff_covered_premium = whole_ntd(staff_covered)
+    staff_covered_premium = int(staff_covered.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     return replace(base, client_amount=base.client_amount + (0 if full_subsidy else client_premium) if base.client_amount is not None else None,
         staff_covered_amount=base.staff_covered_amount + staff_covered_premium if base.staff_covered_amount is not None else None,
         staff_excess_amount=base.staff_excess_amount + staff_premium - staff_covered_premium if base.staff_excess_amount is not None else None,

@@ -997,6 +997,53 @@ def test_holiday_staff_premium_uses_daily_and_cumulative_subsidy_limits(
     assert actual.staff_total_amount - baseline.staff_total_amount == covered_premium + excess_premium
 
 
+def _half_hour_subsidy_boundary_facts() -> CasePricingFacts:
+    from datetime import timedelta
+
+    # An even customer rate keeps its whole-NTD validation independent of the
+    # odd payroll rate. The final half-hour makes the base payroll tiers whole.
+    pricing_terms = CasePricingTerms(
+        "補助市民", IdentityRule.SOCIAL, Decimal(120),
+        HourlyRates(300, 300), HourlyRates(275, 275),
+        daily_subsidy_hours=Decimal(8),
+    )
+    hours = (Decimal(8),) * 14 + (Decimal("7.5"), Decimal(8), Decimal("0.5"))
+    days = tuple(
+        PricingServiceDay(date(2027, 1, 1) + timedelta(days=i), service_hours)
+        for i, service_hours in enumerate(hours)
+    )
+    return CasePricingFacts("synthetic-holiday-boundary", 0, (1,), pricing_terms, "policy", days, 100, 25)
+
+
+def test_holiday_staff_premium_rounds_half_hour_subsidy_boundary_without_changing_total():
+    regular = _half_hour_subsidy_boundary_facts()
+    holiday = replace(regular, days=(
+        *regular.days[:-2], replace(regular.days[-2], holiday_hours=Decimal(8)), regular.days[-1],
+    ))
+    baseline = pricing_impact(regular.terms, regular)
+    actual = pricing_impact(holiday.terms, holiday)
+
+    assert (actual.covered_hours, actual.excess_hours) == (Decimal(120), Decimal(8))
+    # 119.5h already consumed: 0.5h covered and 7.5h excess holiday premium.
+    assert actual.staff_covered_amount - baseline.staff_covered_amount == 138
+    assert actual.staff_excess_amount - baseline.staff_excess_amount == 2062
+    assert actual.staff_total_amount - baseline.staff_total_amount == 2200
+    assert actual.staff_total_amount == 37400 + regular.floor_fee + regular.payroll_adjustment
+    assert actual.staff_covered_amount + actual.staff_excess_amount == (
+        actual.staff_total_amount - regular.floor_fee - regular.payroll_adjustment
+    )
+
+
+def test_holiday_staff_premium_still_rejects_non_whole_total():
+    regular = _half_hour_subsidy_boundary_facts()
+    holiday = replace(regular, days=(
+        *regular.days[:-2], replace(regular.days[-2], holiday_hours=Decimal("0.5")), regular.days[-1],
+    ))
+    # One half-hour premium is 137.5 NTD, not a whole amount to allocate.
+    with pytest.raises(ValueError, match="^pricing_amount_must_be_whole_ntd$"):
+        pricing_impact(holiday.terms, holiday)
+
+
 @pytest.mark.parametrize("has_bound_terms", [True, False])
 def test_pricing_query_preserves_bound_terms_without_guessing_unavailable_totals(monkeypatch, has_bound_terms):
     from contextlib import nullcontext

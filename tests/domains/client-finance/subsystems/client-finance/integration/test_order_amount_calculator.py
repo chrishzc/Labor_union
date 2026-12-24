@@ -152,15 +152,63 @@ def test_incomplete_assignment_hours_do_not_create_a_full_subsidy_claim():
     assert result["subsidy_plan"]["staff_allocations"] == []
 
 
-def test_subsidy_hours_are_capped_by_total_service_hours():
+def test_general_citizen_subsidy_hours_are_capped_by_daily_and_total_hours():
     result = calculate_order_amounts(
         _terms("115000008", "一般市民", service_days=3, hours_per_day=9),
         [{"assignment_id": 8, "staff_id": 10, "actual_hours": 27, "hourly_rate": 350}],
         {"deposit_service_days": 1, "deposit_due_date": "2026-04-01"},
     )
 
-    assert result["subsidy_plan"]["subsidy_hours"] == 27
-    assert result["subsidy_plan"]["subsidy_claim_amount"] == 8100
+    assert result["subsidy_plan"]["subsidy_hours"] == 12
+    assert result["subsidy_plan"]["subsidy_claim_amount"] == 3600
+    assert result["subsidy_coverage"]["self_pay_service_hours"] == 15
+    assert result["client_ledger_plan"]["client_prepaid_subsidy_amount"] == 3600
+    assert result["client_ledger_plan"]["amount_receivable"] == 8100
+    assert result["client_ledger_plan"]["amount_receivable"] - result["client_ledger_plan"]["subsidy_return_amount"] == 4500
+
+
+@pytest.mark.parametrize(
+    ("service_days", "expected_covered", "expected_excess", "stage_receivables"),
+    [
+        (8, 64, 16, [3500, 2100, 0]),
+        (21, 120, 90, [3500, 24500, 3500]),
+    ],
+)
+def test_subsidized_daily_cap_and_total_cap_balance_all_collection_stages(
+    service_days, expected_covered, expected_excess, stage_receivables,
+):
+    result = calculate_order_amounts(
+        _terms("SYNTHETIC_DAILY_CAP", "社福", service_days=service_days, hours_per_day=10),
+        [{"assignment_id": 1, "staff_id": 1, "actual_hours": service_days * 10, "hourly_rate": 350}],
+        SCHEDULE,
+    )
+
+    coverage = result["subsidy_coverage"]
+    subsidy = result["subsidy_plan"]
+    client = result["client_ledger_plan"]
+    assert coverage["subsidy_hours"] == subsidy["subsidy_hours"] == expected_covered
+    assert coverage["self_pay_service_hours"] == expected_excess
+    assert coverage["is_full_subsidy_order"] is False
+    assert expected_covered + expected_excess == result["total_service_hours"]
+    assert subsidy["subsidy_claim_amount"] == expected_covered * 350
+    assert client["client_prepaid_subsidy_amount"] == client["subsidy_return_amount"] == 0
+    assert [stage["receivable"] for stage in client["stages"]] == stage_receivables
+    assert client["amount_receivable"] == sum(stage_receivables) == expected_excess * 350
+    assert subsidy["subsidy_claim_amount"] + client["amount_receivable"] == result["staff_payment_plans"][0]["total_payable"]
+    assert result["staff_payment_plans"][0]["due_date"] == "2026-06-15"
+
+
+def test_fractional_agreed_service_days_keep_aggregate_volume_fallback():
+    result = calculate_order_amounts(
+        _terms("SYNTHETIC_AGGREGATE", "補助市民", service_days=8.5, hours_per_day=10),
+        [{"assignment_id": 1, "staff_id": 1, "actual_hours": 85, "hourly_rate": 350}],
+        SCHEDULE,
+    )
+
+    assert result["subsidy_coverage"]["subsidy_hours"] == 85
+    assert result["subsidy_coverage"]["self_pay_service_hours"] == 0
+    assert result["subsidy_plan"]["subsidy_claim_amount"] == 85 * 350
+    assert result["client_ledger_plan"]["amount_receivable"] == 0
 
 
 def test_rejects_unknown_identity_status_and_missing_deposit_date():
