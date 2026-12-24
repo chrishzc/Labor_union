@@ -1164,3 +1164,19 @@ def test_late_receipt_writer_persists_original_credit_and_linked_refund(monkeypa
         writer.apply_client_service_end_receipt(connection, expected=invalid, key=IdempotencyKey("stale"),
                                                actor=ActorContext("finance"), reason="stale")
     assert writes == []
+
+
+def test_fully_covered_shortened_terms_still_advance_client_projection_for_government_sync():
+    from decimal import Decimal
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    facts = replace(
+        _rate_correction_facts(4),
+        floor_fee=MoneyNTD(0),
+        pricing=CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+            HourlyRates(300, 300), HourlyRates(300, 300), daily_subsidy_hours=Decimal(8)),
+    )
+    candidate = build_client_finance_terms_candidate(facts, "early-end-fully-covered")
+    assert sum(plan.amount.amount for plan in candidate.stage_plans) == 0
+    assert candidate.resulting_account_version == candidate.expected_account_version + 1
+    assert not candidate.blockers

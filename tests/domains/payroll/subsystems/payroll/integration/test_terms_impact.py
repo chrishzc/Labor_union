@@ -220,3 +220,24 @@ def test_rate_correction_still_rebuilds_unpaid_root():
     assert not ret.frozen_settlements
     assert [a.action for a in ret.actions] == [PayrollTermsActionKind.CLOSE_UNPAID, PayrollTermsActionKind.ESTABLISH]
     assert ret.actions[-1].amount == MoneyNTD(5800)
+
+
+@pytest.mark.parametrize("protected_share,expected_delta", [(3000, -1000), (1000, 1000)])
+def test_early_end_protected_split_difference_requires_review(protected_share, expected_delta):
+    from subsystems.payroll.terms_impact import build_payroll_early_end_impact
+
+    source = _source_facts((ExistingStaffObligationTermsFact(
+        "paid-root", 1, 7, StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(6000),
+        MoneyNTD(0), MoneyNTD(6000), True, date(2026, 1, 31),
+        confirmed_subsidy_installment_ntd=protected_share,
+    ),))
+    candidate = build_payroll_early_end_impact(
+        source, _scheduling(), _terms(), "protected-subsidy",
+        protected_obligation_ids=frozenset({"paid-root"}), split_subsidy_ntd=2000,
+    )
+    assert not candidate.actions
+    assert candidate.early_end_protected_assignment_keys
+    assert candidate.early_end_split_amounts == ()
+    assert candidate.early_end_funding_review_required
+    assert candidate.early_end_unallocated_subsidy_ntd == expected_delta

@@ -570,6 +570,17 @@ def precontract_deposit_terms_impact(
     )
 
 
+def early_end_split_customer_self_pay_ntd(pricing_rule, gross_ntd: int, subsidy_ntd: int) -> int:
+    """Gross stage charge includes citizen subsidy but social already excludes it."""
+    from domains.client_finance.pricing_policy import IdentityRule
+
+    if pricing_rule is IdentityRule.CITIZEN:
+        return max(0, gross_ntd - subsidy_ntd)
+    if pricing_rule is IdentityRule.SOCIAL:
+        return gross_ntd
+    raise ValueError("early_end_split_requires_subsidy_identity")
+
+
 def build_client_finance_terms_impact(
     source_facts: ClientFinanceTermsSourceFacts,
     order_terms: OrderTerms,
@@ -606,7 +617,6 @@ def build_client_finance_terms_impact(
         if facts.pricing is not None:
             from domains.client_finance.subsidy_coverage import allocate_subsidy_hours
             from domains.government_subsidy.pricing import subsidy_claim_amount
-            from domains.client_finance.pricing_policy import IdentityRule
             allocation = allocate_subsidy_hours(
                 facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
                 daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
@@ -621,7 +631,7 @@ def build_client_finance_terms_impact(
             # split uses gross stage amounts less the earned subsidy.
             self_pay = (
                 0 if _full_subsidy(facts) else
-                max(0, total - earned) if facts.pricing.rule is IdentityRule.CITIZEN else total
+                early_end_split_customer_self_pay_ntd(facts.pricing.rule, total, earned)
             )
             candidate = replace(
                 candidate, early_end_split_subsidy_ntd=earned,

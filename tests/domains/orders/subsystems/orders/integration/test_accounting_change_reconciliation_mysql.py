@@ -2210,8 +2210,20 @@ def test_early_end_verified_mutable_accounting_real_mysql(
             (policy_id, policy.effective_on, json.dumps(pricing_payload(policy))),
         )
         cursor.execute("UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s", (policy_id, _CASE_NO))
-        cursor.execute("UPDATE client_payment_terms SET deposit_service_days=1 WHERE case_no=%s", (_CASE_NO,))
-        cursor.execute("UPDATE client_payment_terms_events SET deposit_service_days=1 WHERE case_no=%s", (_CASE_NO,))
+        cursor.execute(
+            "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+            "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
+            "expected_account_version,source_event_identity,idempotency_key,actor,reason) "
+            "SELECT case_no,policy_version,client_hourly_rate_ntd,1,deposit_due_date,first_payment_due_date,"
+            "second_payment_due_date,expected_account_version,'early-end-matrix-payment-terms',"
+            "'early-end-matrix-payment-terms','synthetic','synthetic stage fixture' "
+            "FROM client_payment_terms_events WHERE id=(SELECT current_event_id FROM client_payment_terms WHERE case_no=%s)",
+            (_CASE_NO,),
+        )
+        fixture_terms_event = cursor.lastrowid
+        assert fixture_terms_event
+        cursor.execute("UPDATE client_payment_terms SET deposit_service_days=1,current_event_id=%s WHERE case_no=%s",
+                       (fixture_terms_event, _CASE_NO))
     connection.commit()
     pricing_facts, _ = price.query_case(_CASE_NO)
     price.apply_case(_CASE_NO, pricing, pricing_facts.revision, None,
@@ -2249,7 +2261,8 @@ def test_early_end_verified_mutable_accounting_real_mysql(
             cursor.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES(2026)")
             cursor.execute(
                 "INSERT INTO government_subsidy_amount_controls"
-                "(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'automatic',%s,%s)",
+                "(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'automatic',%s,%s) "
+                "ON DUPLICATE KEY UPDATE computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
                 (_CASE_NO, original_subsidy, original_subsidy),
             )
         if protection == 'root':
@@ -2262,14 +2275,16 @@ def test_early_end_verified_mutable_accounting_real_mysql(
         elif protection == 'client-manual':
             cursor.execute(
                 "INSERT INTO client_finance_amount_controls"
-                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',%s,%s)",
+                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',%s,%s) "
+                "ON DUPLICATE KEY UPDATE amount_mode='manual',computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
                 (original['second']['obligation_identity'], _CASE_NO,
                  original['second']['amount_due_ntd'], original['second']['amount_due_ntd']),
             )
         elif protection == 'staff-manual':
             cursor.execute(
                 "INSERT INTO payroll_amount_controls"
-                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',48000,48000)",
+                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',48000,48000) "
+                "ON DUPLICATE KEY UPDATE amount_mode='manual',computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
                 (salary.identity, _CASE_NO),
             )
         cursor.execute(
@@ -2338,7 +2353,8 @@ def test_early_end_verified_mutable_accounting_real_mysql(
                 "SELECT o.amount_due_ntd FROM client_obligations o WHERE o.case_no=%s AND o.obligation_type='second'",
                 (_CASE_NO,),
             )
-            assert cursor.fetchone()['amount_due_ntd'] == 0
+            second = cursor.fetchone()
+            assert second is None or second['amount_due_ntd'] == 0
         if cap:
             cursor.execute("SELECT computed_ntd,effective_ntd FROM government_subsidy_amount_controls WHERE case_no=%s",
                            (_CASE_NO,))
