@@ -243,8 +243,10 @@ def test_early_end_protected_split_difference_requires_review(protected_share, e
     assert candidate.early_end_unallocated_subsidy_ntd == expected_delta
 
 
-@pytest.mark.parametrize("established_subsidy,deferred", [(0, True), (3000, False)])
-def test_early_end_full_subsidy_preserves_only_established_funding(established_subsidy, deferred):
+@pytest.mark.parametrize("established_subsidy,split_subsidy,deferred", [
+    (0, 4800, True), (3000, 4800, False), (0, None, False),
+])
+def test_early_end_full_subsidy_preserves_only_established_funding(established_subsidy, split_subsidy, deferred):
     from subsystems.payroll.terms_impact import build_payroll_early_end_impact
 
     source = _source_facts((ExistingStaffObligationTermsFact(
@@ -255,11 +257,11 @@ def test_early_end_full_subsidy_preserves_only_established_funding(established_s
     ),))
     candidate = build_payroll_early_end_impact(
         source, _scheduling(), _terms(), "full-subsidy-owner",
-        split_subsidy_ntd=4800, full_subsidy=True,
+        split_subsidy_ntd=split_subsidy, full_subsidy=True,
     )
     assert [action.action for action in candidate.actions] == [
         PayrollTermsActionKind.CLOSE_UNPAID, PayrollTermsActionKind.ESTABLISH,
     ]
     assert candidate.actions[1].amount.amount == 5800
     assert candidate.early_end_funding_deferred is deferred
-    assert candidate.early_end_split_amounts == (() if deferred else (("CASE-1:g2:a1", 4800),))
+    assert candidate.early_end_split_amounts == (() if deferred or split_subsidy is None else (("CASE-1:g2:a1", split_subsidy),))

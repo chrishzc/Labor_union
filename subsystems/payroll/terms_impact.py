@@ -278,7 +278,8 @@ def build_payroll_early_end_impact(
     existing = facts.existing_obligations
     from domains.payroll.installments import defer_unestablished_full_subsidy_funding
     funding_deferred = defer_unestablished_full_subsidy_funding(
-        full_subsidy, (item.confirmed_subsidy_installment_ntd for item in existing),
+        full_subsidy and split_subsidy_ntd is not None,
+        (item.confirmed_subsidy_installment_ntd for item in existing),
     )
     if funding_deferred:
         split_subsidy_ntd = None
