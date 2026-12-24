@@ -461,13 +461,15 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
       if (await load() && applyInFlightRef.current === flight) { setStatus('服務偏好已儲存。'); await onUpdated?.(); }
     } catch (error) {
       if (epoch === loadEpoch.current) {
-        if (error instanceof ApiHttpError && !error.retryable
+        const rejected = error instanceof ApiHttpError && !error.retryable
           && [400, 401, 403, 404, 409, 422].includes(error.status)
-          && (!error.typedError || isBusinessRejection(error.status, error.typedError.category))) {
+          && (!error.typedError || isBusinessRejection(error.status, error.typedError.category));
+        if (rejected) {
           applyIntentRef.current = null;
           setPreview(null);
         }
-        setPhase('editing');
+        const stale = rejected && ['staff_case_preference_stale_snapshot', 'staff_case_preference_stale_preview'].includes(error.code);
+        setPhase(stale ? 'error' : 'editing');
         setStatusError(true);
         setStatus(error instanceof Error ? error.message : '儲存結果尚未確認，請重新查詢。');
       }
