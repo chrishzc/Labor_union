@@ -241,6 +241,8 @@ def _subsidy_plan_hard_freeze(cursor: DictCursor, case_no: str, *, lock: bool) -
             "AND NOT JSON_CONTAINS_PATH(terms.result_snapshot,'one','$.split_shortening_coverage_target') "
             "AND NOT (COALESCE(JSON_TYPE(JSON_EXTRACT(terms.result_snapshot,'$.early_end_accounting_reconciled')),'NULL')='BOOLEAN' "
             "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(terms.result_snapshot,'$.early_end_accounting_reconciled')),'false')='true') "
+            "AND NOT (COALESCE(JSON_TYPE(JSON_EXTRACT(terms.result_snapshot,'$.started_service_accounting_reconciled')),'NULL')='BOOLEAN' "
+            "AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(terms.result_snapshot,'$.started_service_accounting_reconciled')),'false')='true') "
             "AND NOT EXISTS(SELECT 1 FROM admin_command_receipts repair "
             "WHERE repair.command_family='unsettled-accounting-adjustment/v1' "
             "AND JSON_UNQUOTE(JSON_EXTRACT(repair.result_snapshot,'$.early_end_reconciliation.case_no'))=terms.case_no "

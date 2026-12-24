@@ -86,7 +86,7 @@ def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowF
 
 
 def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
-                             floor_fee_correction: bool = False) -> TermsWorkflowFacts:
+                             floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
     """Load only downstream facts that an Orders Terms preview can affect."""
 
     order_row = select_order(cursor, case_no, lock=False)
@@ -99,6 +99,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
+        allow_started_service_change=allow_started_service_change,
     )
 
 
@@ -500,6 +501,7 @@ def load_terms_locked_facts(
     after_staff_lock: Callable[[Any], None] | None = None,
     proposed_terms: OrderTerms | None = None,
     floor_fee_correction: bool = False,
+    allow_started_service_change: bool = False,
 ) -> TermsWorkflowFacts:
     """Lock the current Terms impact set without requiring unrelated roots."""
 
@@ -516,6 +518,7 @@ def load_terms_locked_facts(
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
+        allow_started_service_change=allow_started_service_change,
     )
 
 
@@ -610,6 +613,7 @@ def _assemble_facts(
     proposed_terms: OrderTerms | None = None,
     office_first_schedule: bool = False,
     floor_fee_correction: bool = False,
+    allow_started_service_change: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
     if (proposed_terms is not None and current_order is not None
@@ -678,10 +682,10 @@ def _assemble_facts(
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
     accounting_frozen = False
-    early_end_candidate = bool(
+    started_volume_candidate = bool(
         omit_preassignment_downstream and assignment_rows and proposed_terms is not None
         and order_row.get("status") == OrderLifecycleStatus.IN_SERVICE
-        and proposed_terms.service_days < int(order_row["service_days"])
+        and (allow_started_service_change or proposed_terms.service_days < int(order_row["service_days"]))
     )
     early_end_allowed = None
     protected_payroll_ids = frozenset()
@@ -718,7 +722,7 @@ def _assemble_facts(
                 cursor, case_no, staff_payment_due_date=order_row.get("staff_payment_due_date"),
                 lock=lock and accounting_frozen,
             )
-            if omit_payroll_details or (accounting_frozen and not early_end_candidate)
+            if omit_payroll_details or (accounting_frozen and not started_volume_candidate)
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
     lifecycle = _load_lifecycle(cursor, order_row, lock)
@@ -732,7 +736,7 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
-    if early_end_candidate and client_finance is not None and not omit_payroll_details:
+    if started_volume_candidate and client_finance is not None and not omit_payroll_details:
         from infrastructure.mysql.accounting_freeze import (
             classify_staff_obligation_mutability, has_client_manual_override, has_root_accounting_marker,
         )

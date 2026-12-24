@@ -504,7 +504,7 @@ def reconcile_completed_case_refund(
     cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version,
     formal_end_date, require_amount_change=False, force_zero_client_payable: bool = False,
     verified_split_self_pay_ntd: int | None = None,
-    verified_non_split_payable_ntd: int | None = None,
+    verified_non_split_payable_ntd: int | None = None, defer_new_refunds: bool = False,
 ):
     """Once-per-case general refund reconciliation for completed cases.
 
@@ -629,6 +629,11 @@ def reconcile_completed_case_refund(
         f"{overage_exclusion} ORDER BY o.obligation_identity FOR UPDATE", (case_no, *stage_ids))
     waived = sum(int(row['waived_ntd']) for row in cursor.fetchall())
     desired_pending = current_pending if refund_balance is None else max(0, -refund_balance - refunded - waived)
+    # A verified revised schedule may still be running. Reconcile collectible
+    # differences now, and reduce any obsolete unpaid refund, but do not create
+    # or increase a customer payout before the revised final shift has ended.
+    if defer_new_refunds:
+        desired_pending = min(current_pending, desired_pending)
     reconciled = False
     if desired_pending > current_pending and (zero_client_payable or split_refund):
         candidate = pending_rows[0] if len(pending_rows) == 1 else None

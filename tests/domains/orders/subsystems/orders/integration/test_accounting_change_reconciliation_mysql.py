@@ -2154,31 +2154,41 @@ def test_refresh_open_recalculates_stale_principal_using_current_case_price(conn
 
 @pytest.mark.parametrize('connection', (20,), indirect=True)
 @pytest.mark.parametrize(
-    ('scenario', 'scheme', 'cap', 'daily_cap', 'days', 'pay_first', 'protection', 'identity'),
+    ('scenario', 'scheme', 'cap', 'daily_cap', 'days', 'pay_first', 'protection', 'identity', 'new_hours'),
     [
-        ('A-self-pay', None, 0, 4, 10, True, None, '一般市民'),
-        ('A-self-pay-deferred', None, 0, 4, 10, True, None, '一般市民'),
-        ('B-advance', 'advance', 100, 4, 15, True, None, '一般市民'),
-        ('B-advance-deferred', 'advance', 100, 4, 15, True, None, '一般市民'),
-        ('C-split-subsidy-reduced', 'split', 100, 8, 10, True, None, '一般市民'),
-        ('C-split-subsidy-reduced-deferred', 'split', 100, 8, 10, True, None, '一般市民'),
-        ('D-split-deposit-only', 'split', 80, 4, 15, False, None, '一般市民'),
-        ('F-root-marker', None, 0, 4, 10, True, 'root', '一般市民'),
-        ('F-client-manual', None, 0, 4, 10, True, 'client-manual', '一般市民'),
-        ('F-staff-manual', None, 0, 4, 10, True, 'staff-manual', '一般市民'),
-        ('A-noncitizen', None, 0, 0, 10, True, None, '非市民'),
-        ('B-social-advance', 'advance', 100, 4, 15, True, None, '補助市民'),
-        ('C-social-split', 'split', 100, 8, 10, True, None, '補助市民'),
-        ('D-social-split', 'split', 8, 8, 15, False, None, '補助市民'),
-        ('B-indigenous-advance', 'advance', 80, 4, 15, True, None, '原住民'),
+        ('A-self-pay', None, 0, 4, 10, True, None, '一般市民', 8),
+        ('A-self-pay-deferred', None, 0, 4, 10, True, None, '一般市民', 8),
+        ('B-advance', 'advance', 100, 4, 15, True, None, '一般市民', 8),
+        ('B-advance-deferred', 'advance', 100, 4, 15, True, None, '一般市民', 8),
+        ('C-split-subsidy-reduced', 'split', 100, 8, 10, True, None, '一般市民', 8),
+        ('C-split-subsidy-reduced-deferred', 'split', 100, 8, 10, True, None, '一般市民', 8),
+        ('D-split-deposit-only', 'split', 80, 4, 15, False, None, '一般市民', 8),
+        ('F-root-marker', None, 0, 4, 10, True, 'root', '一般市民', 8),
+        ('F-client-manual', None, 0, 4, 10, True, 'client-manual', '一般市民', 8),
+        ('F-staff-manual', None, 0, 4, 10, True, 'staff-manual', '一般市民', 8),
+        ('A-noncitizen', None, 0, 0, 10, True, None, '非市民', 8),
+        ('B-social-advance', 'advance', 100, 4, 15, True, None, '補助市民', 8),
+        ('C-social-split', 'split', 100, 8, 10, True, None, '補助市民', 8),
+        ('D-social-split', 'split', 8, 8, 15, False, None, '補助市民', 8),
+        ('B-indigenous-advance', 'advance', 80, 4, 15, True, None, '原住民', 8),
+        ('C-split-subsidy-reduced-below', 'split', 80, 8, 8, True, None, '一般市民', 8),
+        ('2F-noncitizen-extension', None, 0, 0, 25, True, None, '非市民', 8),
+        ('2G-social-split-extension', 'split', 100, 4, 25, True, None, '補助市民', 8),
+        ('2H-noncitizen-hours', None, 0, 0, 20, True, None, '非市民', 9),
+        ('2H-social-split-hours', 'split', 100, 4, 20, True, None, '補助市民', 9),
+        ('2F-root-extension', None, 0, 0, 25, True, 'root', '非市民', 8),
+        ('2H-client-manual-hours', None, 0, 0, 20, True, 'client-manual', '非市民', 9),
+        ('2F-staff-manual-extension', None, 0, 0, 25, True, 'staff-manual', '非市民', 8),
     ],
     ids=['A-self-pay', 'A-self-pay-deferred', 'B-advance', 'B-advance-deferred',
          'C-split-subsidy-reduced', 'C-split-subsidy-reduced-deferred', 'D-split-deposit-only',
          'F-root-marker', 'F-client-manual', 'F-staff-manual', 'A-noncitizen', 'B-social-advance',
-         'C-social-split', 'D-social-split', 'B-indigenous-advance'],
+         'C-social-split', 'D-social-split', 'B-indigenous-advance', 'C-split-subsidy-reduced-below',
+         '2F-noncitizen-extension', '2G-social-split-extension', '2H-noncitizen-hours', '2H-social-split-hours',
+         '2F-root-extension', '2H-client-manual-hours', '2F-staff-manual-extension'],
 )
 def test_early_end_verified_mutable_accounting_real_mysql(
-    connection, monkeypatch, scenario, scheme, cap, daily_cap, days, pay_first, protection, identity,
+    connection, monkeypatch, scenario, scheme, cap, daily_cap, days, pay_first, protection, identity, new_hours,
 ):
     """Actual owner Apply, immutable cash, persisted automatic subsidy and payroll.
 
@@ -2186,6 +2196,8 @@ def test_early_end_verified_mutable_accounting_real_mysql(
     E and the paid-principal peer of the manual protection cases here.
     """
     from decimal import Decimal
+    from datetime import time
+    from domains.orders.terms import ServiceTimeTerms
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
     from domains.payroll.installments import confirmed_subsidy_installments
     from infrastructure.mysql.accounting_freeze import _subsidy_plan_hard_freeze
@@ -2242,7 +2254,7 @@ def test_early_end_verified_mutable_accounting_real_mysql(
                      'synthetic-accounting', '合成提前結束定價', 'early-end-matrix-price')
     original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
     original_subsidy = min(cap, 20 * daily_cap) * 300
-    new_subsidy = min(cap, days * daily_cap) * 300
+    new_subsidy = min(cap, days * min(daily_cap, new_hours)) * 300
     social = rule is IdentityRule.SOCIAL
     assert sum(item['amount_due_ntd'] for item in original.values()) == 48000 - (original_subsidy if social else 0)
     if scenario.startswith(('A-', 'D-', 'F-')) or not social:
@@ -2327,7 +2339,8 @@ def test_early_end_verified_mutable_accounting_real_mysql(
 
     repository = MySqlOrderTermsRepository(connection)
     original_terms = repository.load_for_query(_CASE_NO).registry.order.terms
-    proposed = replace(original_terms, service_days=days)
+    proposed = replace(original_terms, service_days=days, service_hours_per_day=new_hours,
+                       service_time=ServiceTimeTerms(time(9), time(9 + new_hours), 0))
     dates = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(days))
     replacement = _ServiceReplacement(
         replacement_service_dates=dates, replacement_allocations=((assignment_id, days),),
@@ -2335,11 +2348,14 @@ def test_early_end_verified_mutable_accounting_real_mysql(
     )
     deferred = scenario.endswith('-deferred')
     workflow = terms_workflow(connection, now=datetime(
-        2026, 10, days if deferred else 21, 12 if deferred else 18, tzinfo=TAIPEI_TIME_ZONE,
+        2026, 10, days if deferred else 10 if days >= 20 else 21,
+        12 if deferred or days >= 20 else 18, tzinfo=TAIPEI_TIME_ZONE,
     ))
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
     blocked = protection in {'root', 'client-manual'}
-    assert preview.early_end_accounting_reconciled is (not blocked)
+    shortening = days < 20
+    assert preview.early_end_accounting_reconciled is (shortening and not blocked)
+    assert preview.started_service_accounting_reconciled is (not blocked)
     assert (preview.client_finance_impact is None) is blocked
     assert (preview.payroll_impact is None) is blocked
     if protection == 'staff-manual':
@@ -2355,27 +2371,31 @@ def test_early_end_verified_mutable_accounting_real_mysql(
     assert workflow.apply(request) == receipt
     assert cash_snapshot(connection) == cash_before
     after = build_accounting_workspace(connection).query(_CASE_NO)
-    expected_gross = days * 8 * 300
+    expected_gross = days * new_hours * 300
     staff_after = [item for item in after.staff_items if item.direction == 'payable' and item.summary_included]
     assert sum(item.expected_ntd for item in staff_after) == (
         48000 if blocked or protection == 'staff-manual' else expected_gross
     )
     with connection.cursor() as cursor:
-        cursor.execute('SELECT service_days,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
-        assert cursor.fetchone() == {'service_days': days, 'actual_end_date': dates[-1]}
+        cursor.execute('SELECT service_days,service_hours_per_day,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
+        result = cursor.fetchone()
+        assert (result['service_days'], int(result['service_hours_per_day']), result['actual_end_date']) == (days, new_hours, dates[-1])
         cursor.execute(
             "SELECT result_snapshot FROM order_terms_apply_receipts WHERE case_no=%s ORDER BY id DESC LIMIT 1",
             (_CASE_NO,),
         )
         snap = json.loads(cursor.fetchone()['result_snapshot'])
-        assert snap.get('early_end_accounting_reconciled', False) is (not blocked)
+        assert snap.get('early_end_accounting_reconciled', False) is (shortening and not blocked)
+        assert snap.get('started_service_accounting_reconciled', False) is (not shortening and not blocked)
+        if not shortening and not blocked:
+            assert snap['started_service_refund_deferred'] is True
         if blocked or protection == 'staff-manual':
             # Genuine/manual freeze remains even after another unprotected part
             # of the case is shortened, and original protected amounts survive.
             assert snap['accounting_freeze_reminder']
         else:
             assert not _subsidy_plan_hard_freeze(cursor, _CASE_NO, lock=False)
-        if not blocked:
+        if not blocked and shortening:
             cursor.execute(
                 "SELECT o.amount_due_ntd FROM client_obligations o WHERE o.case_no=%s AND o.obligation_type='second'",
                 (_CASE_NO,),
@@ -2387,10 +2407,17 @@ def test_early_end_verified_mutable_accounting_real_mysql(
                            (_CASE_NO,))
             assert cursor.fetchone() == {'computed_ntd': new_subsidy, 'effective_ntd': new_subsidy}
         if scheme == 'split':
-            assert snap['early_end_split_basis'] == {
-                'self_pay_ntd': expected_gross - new_subsidy, 'subsidy_ntd': new_subsidy,
-                'gross_ntd': expected_gross - (new_subsidy if social else 0), 'formal_end_date': dates[-1].isoformat(), 'scheme_version': 1,
-            }
+            if shortening:
+                assert snap['early_end_split_basis'] == {
+                    'self_pay_ntd': expected_gross - new_subsidy, 'subsidy_ntd': new_subsidy,
+                    'gross_ntd': expected_gross - (new_subsidy if social else 0), 'formal_end_date': dates[-1].isoformat(), 'scheme_version': 1,
+                }
+            else:
+                assert snap['started_service_refund_basis'] == {
+                    'payable_ntd': expected_gross - new_subsidy, 'subsidy_ntd': new_subsidy,
+                    'gross_ntd': expected_gross - (new_subsidy if social else 0), 'formal_end_date': dates[-1].isoformat(),
+                    'scheme_version': 1, 'scheme': 'split', 'official_service_day_count': days,
+                }
             new_salary, = staff_after
             cursor.execute(
                 'SELECT funding_kind,amount_ntd FROM staff_obligation_installments WHERE obligation_identity=%s',
@@ -2404,6 +2431,14 @@ def test_early_end_verified_mutable_accounting_real_mysql(
         payable = expected_gross - new_subsidy if scheme == 'split' or social else expected_gross
         refund = sum(item.remaining_ntd for item in after.client_items if item.obligation_type == 'refund')
         expected_refund = max(0, received_ntd - payable)
+        if not shortening:
+            from infrastructure.mysql.client_difference_repository import _stage_snapshot
+            with connection.cursor() as cursor:
+                stage_amounts, _ = _stage_snapshot(cursor, _CASE_NO)
+                assert sum(stage_amounts.values()) == expected_gross - (new_subsidy if social else 0)
+            remaining_customer = sum(item.remaining_ntd for item in after.client_items
+                                     if item.direction == 'receivable')
+            assert remaining_customer == payable - received_ntd
         if deferred:
             assert refund == 0
             _finish_service_via_durable_worker(connection, monkeypatch, dates[-1])

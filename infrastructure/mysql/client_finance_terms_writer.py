@@ -28,7 +28,10 @@ def persist_client_finance_terms_impact(
         _stage_snapshot, persist_controlled_client_amount, reconcile_completed_case_refund,
     )
     cancellation = getattr(command.candidate, "cancellation_settlement", None)
-    formal_end = None if cancellation else getattr(command, "completion_correction_end_date", None)
+    completed_end = None if cancellation else getattr(command, "completion_correction_end_date", None)
+    projected_end = None if cancellation else getattr(command, "projected_recalculation_end_date", None)
+    formal_end = completed_end or projected_end
+    defer_new_refunds = completed_end is None and projected_end is not None
     full_subsidy_settlement = getattr(command.candidate, "full_subsidy_cash_settlement", None)
     defer_refund = formal_end is not None or (
         not cancellation and (full_subsidy_settlement is not None
@@ -89,6 +92,7 @@ def persist_client_finance_terms_impact(
             force_zero_client_payable=full_subsidy_settlement is not None,
             verified_split_self_pay_ntd=split_self_pay,
             **({"verified_non_split_payable_ntd": non_split} if non_split is not None else {}),
+            **({"defer_new_refunds": True} if defer_new_refunds else {}),
         )
     changed = False
     if getattr(command.candidate, "subsidy_return_plan", None) is not None:

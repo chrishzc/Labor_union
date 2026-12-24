@@ -290,6 +290,8 @@ class ClientFinanceTermsCandidate:
     early_end_non_split_payable_ntd: int | None = None
     early_end_split_scheme_version: int | None = None
     early_end_full_subsidy: bool = False
+    started_service_scheme: str | None = None
+    started_service_scheme_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,14 +591,23 @@ def build_client_finance_terms_impact(
     change_identity: str,
     *, settle_full_subsidy: bool = False, settle_split_shortening: bool = False,
     reconcile_early_end: bool = False,
+    reconcile_started_service_change: bool = False,
 ) -> ClientFinanceTermsCandidate:
     source_facts = replace(source_facts, payment_terms=_payment_terms_for_order(
         source_facts.payment_terms, order_terms, source_facts.effective_start_date,
     ))
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
     candidate = build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
-    if reconcile_early_end and not candidate.blockers:
-        candidate = replace(candidate, early_end_full_subsidy=_full_subsidy(facts))
+    reconcile_verified_change = reconcile_early_end or reconcile_started_service_change
+    if reconcile_verified_change and not candidate.blockers:
+        candidate = replace(candidate, early_end_full_subsidy=_full_subsidy(facts),
+                            started_service_scheme=source_facts.early_end_scheme,
+                            started_service_scheme_version=source_facts.early_end_scheme_version,
+                            fingerprint=fingerprint_payload({
+                                "terms": candidate.fingerprint.value,
+                                "verified_started_scheme": (source_facts.early_end_scheme,
+                                                            source_facts.early_end_scheme_version),
+                            }))
         total = sum(stage.amount.amount for stage in candidate.stage_plans)
         cash = source_facts.full_subsidy_client_cash
         # Even before scheme selection, confirmed cash beyond the entire
@@ -612,7 +623,7 @@ def build_client_finance_terms_impact(
             candidate = replace(candidate, early_end_non_split_payable_ntd=total, fingerprint=fingerprint_payload({
                 "terms": candidate.fingerprint.value, "early_end_non_split": total,
             }))
-    if reconcile_early_end and source_facts.confirmed_split_subsidy_ntd is not None and not candidate.blockers:
+    if reconcile_verified_change and source_facts.confirmed_split_subsidy_ntd is not None and not candidate.blockers:
         # Confirmed split funding is a projection of the earned subsidy, not
         # an immutable payment. Recalculate only the unpaid allocation.
         confirmed = source_facts.confirmed_split_subsidy_ntd
@@ -623,10 +634,12 @@ def build_client_finance_terms_impact(
                 facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
                 daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
             )
-            earned = confirmed if source_facts.early_end_subsidy_manually_controlled else min(
-                confirmed, subsidy_claim_amount(
-                    allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
-                ),
+            calculated_subsidy = subsidy_claim_amount(
+                allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
+            )
+            earned = (
+                confirmed if source_facts.early_end_subsidy_manually_controlled else
+                calculated_subsidy if reconcile_started_service_change else min(confirmed, calculated_subsidy)
             )
             total = sum(stage.amount.amount for stage in candidate.stage_plans)
             # Social pricing already bills only the self-pay volume; citizen
