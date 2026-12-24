@@ -67,24 +67,24 @@ def _supported_completion_refund(cursor: DictCursor, case_no: str) -> bool:
 def synchronize_client_refund_at_completion(
     cursor: DictCursor, case_no: str, *, key: str, actor: str, reason: str,
     accounting_intervened: bool = False,
-) -> None:
+) -> bool:
     from infrastructure.mysql.accounting_freeze import has_client_manual_override, has_root_accounting_marker
     from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
     from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
 
     if (has_root_accounting_marker(cursor, case_no, lock=True)
             or has_client_manual_override(cursor, case_no, lock=True)):
-        return
+        return False
     terms = query_case_payment_terms(cursor.connection, case_no)
     full_subsidy = terms.full_subsidy_eligibility is True
     verified_split: tuple[str, int] | None = None
     if full_subsidy:
         cash = terms.full_subsidy_client_cash
         if cash is None or not cash.can_settle:
-            return
+            return False
         settlement = cash.settlement
         if settlement.after_open_general_refund_ntd == settlement.before_open_general_refund_ntd:
-            return
+            return False
     elif accounting_intervened:
         from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
         from infrastructure.mysql.split_shortening_coverage_sql import load_current_split_shortening_refund_basis
@@ -92,18 +92,18 @@ def synchronize_client_refund_at_completion(
         if not _supported_completion_refund(cursor, case_no):
             # Preserve the separate, previously verified split coverage path.
             if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
-                return
+                return False
             verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
             if verified_split is None:
-                return
+                return False
     if verified_split is not None:
         terms_key, self_pay = verified_split
-        reconcile_refund_at_service_completion(
+        return reconcile_refund_at_service_completion(
             cursor, case_no, key=terms_key, actor=actor, reason=reason,
             verified_split_self_pay_ntd=self_pay,
         )
     else:
-        reconcile_refund_at_service_completion(
+        return reconcile_refund_at_service_completion(
             cursor, case_no, key=key, actor=actor, reason=reason,
             force_zero_client_payable=full_subsidy,
         )
