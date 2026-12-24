@@ -5041,8 +5041,11 @@ def test_general_citizen_identity_upgrade_real_registry_apply_persists_accountin
             profile_events = cursor.fetchone()["n"]
             cursor.execute("SELECT COUNT(*) AS n FROM case_pricing_events WHERE case_no=%s", (case_no,))
             pricing_events = cursor.fetchone()["n"]
-            cursor.execute("SELECT deposit_service_days,client_hourly_rate_ntd,current_event_id "
-                           "FROM client_payment_terms WHERE case_no=%s", (case_no,))
+            cursor.execute("SELECT t.deposit_service_days,t.client_hourly_rate_ntd,t.current_event_id,"
+                           "e.id AS latest_event_id,e.client_hourly_rate_ntd AS latest_event_rate_ntd "
+                           "FROM client_payment_terms t JOIN client_payment_terms_events e "
+                           "ON e.case_no=t.case_no AND e.id=(SELECT MAX(id) FROM client_payment_terms_events "
+                           "WHERE case_no=t.case_no) WHERE t.case_no=%s", (case_no,))
             payment_terms = cursor.fetchone()
             cursor.execute("SELECT o.obligation_identity,o.current_event_id,e.after_amount_ntd "
                            "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
@@ -5086,9 +5089,36 @@ def test_general_citizen_identity_upgrade_real_registry_apply_persists_accountin
         pricing = client.get(f"/api/v1/accounting-pricing/cases/{case_no}").json()["data"]
         assert pricing["terms"]["identity_name"] == "補助市民"
         assert pricing["terms"]["rule"] == "social"
+        target_rates = pricing["terms"]["client"]
+        expected_rate = target_rates["covered"] if target_rates["covered"] > 0 else target_rates["excess"]
+        assert expected_rate > 0
+        assert before[3]["client_hourly_rate_ntd"] != expected_rate
+        assert after[3]["client_hourly_rate_ntd"] == after[3]["latest_event_rate_ntd"] == expected_rate
+        assert after[3]["current_event_id"] == after[3]["latest_event_id"] != before[3]["current_event_id"]
         assert pricing["impact"]["subsidy_amount"] == amounts["subsidy_amount"]
         assert post(registry, path + "/apply", apply_body, case_no + ":apply")["replayed"]
         assert snapshot(case_no) == after
+
+        # Exercise the existing reverse conversion through the same real registry
+        # endpoint, with a different covered rate and an immutable event readback.
+        reverse_body = {"changes": {"identity_status": "一般市民"},
+                        "expected_version": after[0]["client_profile_version"]}
+        reverse_preview = post(registry, path + "/preview", reverse_body, case_no + ":reverse-preview")
+        assert snapshot(case_no) == after
+        reverse_apply = {**reverse_body, "preview_fingerprint": reverse_preview["preview_fingerprint"],
+                         "reason": "Synthetic manager confirms general citizen eligibility"}
+        reverse_receipt = post(registry, path + "/apply", reverse_apply, case_no + ":reverse-apply")
+        assert reverse_receipt["readback"]["identity_status"] == "一般市民"
+        reversed_state = snapshot(case_no)
+        reverse_pricing = client.get(f"/api/v1/accounting-pricing/cases/{case_no}").json()["data"]
+        reverse_rates = reverse_pricing["terms"]["client"]
+        reverse_rate = reverse_rates["covered"] if reverse_rates["covered"] > 0 else reverse_rates["excess"]
+        assert reverse_rate > 0 and reverse_rate != expected_rate
+        assert reversed_state[3]["client_hourly_rate_ntd"] == reversed_state[3]["latest_event_rate_ntd"] == reverse_rate
+        assert reversed_state[3]["current_event_id"] == reversed_state[3]["latest_event_id"] != after[3]["current_event_id"]
+        assert reversed_state[3]["deposit_service_days"] == 5
+        assert post(registry, path + "/apply", reverse_apply, case_no + ":reverse-apply")["replayed"]
+        assert snapshot(case_no) == reversed_state
 
         for blocker in ("settled", "historical"):
             case_no = prefix + "-" + blocker

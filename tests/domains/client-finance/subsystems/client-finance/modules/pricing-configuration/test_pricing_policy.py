@@ -1039,3 +1039,46 @@ def test_pricing_query_preserves_bound_terms_without_guessing_unavailable_totals
     assert (result.terms, result.revision, result.source) == (bound_terms, 4, "manual")
     assert result.case_total_amount is None
     assert result.accounting_pending == ("payroll_rate_policy_not_found",)
+
+
+@pytest.mark.parametrize("target,cap,covered,excess,expected", [
+    ("補助市民", 120, 350, 300, 350),
+    ("一般市民", 40, 320, 340, 320),
+    ("補助市民", 0, 0, 380, 380),
+])
+def test_identity_reclassification_passes_positive_target_rate_to_payment_writer(
+    monkeypatch, target, cap, covered, excess, expected,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from domains.client_finance.obligation_planning import ClientChargeDay
+    from infrastructure.mysql import client_finance_terms_writer, order_terms_read_model
+    from infrastructure.mysql import pricing_configuration_repository as adapter
+    from shared_kernel.money import MoneyNTD
+
+    rule = IdentityRule.SOCIAL if target == "補助市民" else IdentityRule.CITIZEN
+    rates = HourlyRates(covered, excess)
+    target_terms = CasePricingTerms(target, rule, Decimal(cap), rates, rates)
+    prior = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40),
+                             HourlyRates(300, 300), HourlyRates(300, 300))
+    facts = CasePricingFacts("test", 0, (1,), prior, "policy", (), 0)
+    finance = _current_charge_facts(target_terms, (ClientChargeDay(date(2027, 1, 2), False),))
+    cursor = SimpleNamespace(execute=lambda *args: None, rowcount=1, lastrowid=8)
+    repository = adapter.MySqlPricingConfigurationRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)))
+    monkeypatch.setattr(adapter, "require_unsettled_case_subsidy", lambda *args, **kwargs: None)
+    monkeypatch.setattr(order_terms_read_model, "select_order", lambda *args, **kwargs: {"status": "洽談中"})
+    monkeypatch.setattr(order_terms_read_model, "load_calculable_client_finance_facts",
+                        lambda *args, **kwargs: (finance, None))
+    monkeypatch.setattr(repository, "_synchronize_payroll", lambda *args: None)
+    writes = []
+    monkeypatch.setattr(client_finance_terms_writer, "persist_client_finance_terms_impact",
+                        lambda cursor, command: writes.append(command))
+    repository.save_case(facts, target_terms, "synthetic", "identity change", "test-change",
+                         identity_reclassification=True)
+    assert len(writes) == 1
+    persisted = writes[0].candidate.payment_terms
+    assert persisted is not None
+    assert persisted.client_hourly_rate == MoneyNTD(expected)
+    second = next(stage for stage in writes[0].candidate.stage_plans if stage.payment_stage.value == "second")
+    assert persisted.second_payment_due_date == second.due_date
+    assert persisted.deposit_service_days == (0 if rule is IdentityRule.SOCIAL else 1)
