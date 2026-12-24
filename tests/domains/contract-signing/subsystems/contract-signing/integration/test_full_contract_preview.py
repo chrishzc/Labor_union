@@ -215,8 +215,8 @@ def test_formal_staff_obligation_does_not_hide_committed_contract_dates(monkeypa
     [
         ("一般市民", 20, 0, 0, True, (12000, 45000, 3000, 60000), "連續服務", date(2026, 10, 20)),
         ("一般市民", 20, 1000, 0, True, (13000, 45000, 3000, 61000), "連續服務", date(2026, 10, 20)),
-        ("低收入戶", 12, 0, 0, True, (0, 0, 0, 0), "連續服務", date(2026, 10, 20)),
-        ("低收入戶", 20, 0, 0, True, (12000, 45000, 3000, 60000), "連續服務", date(2026, 10, 20)),
+        ("低收入戶", 12, 0, 0, True, (2400, 4800, 0, 7200), "連續服務", date(2026, 10, 20)),
+        ("低收入戶", 20, 0, 0, True, (2400, 18600, 3000, 24000), "連續服務", date(2026, 10, 20)),
         ("一般市民", 20, 0, 22, True, (12000, 45000, 3000, 60000), "連續服務", date(2026, 10, 20)),
         ("一般市民", 20, 0, 0, False, None, "連續服務", date(2026, 10, 20)),
         ("一般市民", 20, 0, 0, True, (12000, 45000, 3000, 60000), "無休", date(2026, 10, 20)),
@@ -279,7 +279,7 @@ def test_candidate_payment_preview_without_plan_or_payroll(
                   for day in range(1, persisted_days + 1)),
             ClientPaymentTerms(5 if identity == "非市民" else 4, MoneyNTD(320 if identity == "非市民" else 300), date(2026, 9, 20),
                                date(2026, 10, 1), stored_second_due), (),
-            client_service_charge_waived=identity == "低收入戶",
+            client_service_charge_waived=identity == "低收入戶", identity_status=identity,
         ))
 
     def unavailable_payroll(*_args):
@@ -1075,6 +1075,125 @@ def test_contract_templates_print_one_page_wide_without_horizontal_fragment_page
     assert worksheet.page_setup.fitToHeight == 0
     assert worksheet.page_setup.scale is None
     assert worksheet.sheet_properties.pageSetUpPr.fitToPage is True
+
+
+@pytest.mark.parametrize(
+    "identity,rule,service_days,daily_hours,total_cap,daily_cap,expected_covered,expected_amount",
+    [
+        ("社福", "social", 8, 10, 120, 8, 64, 16000),
+        ("一般市民", "citizen", 6, 9, 40, 4, 24, 6000),
+    ],
+)
+def test_contract_pricing_projects_daily_subsidy_cap(
+    identity, rule, service_days, daily_hours, total_cap, daily_cap,
+    expected_covered, expected_amount,
+):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    pricing = CasePricingTerms(
+        identity, IdentityRule(rule), Decimal(total_cap), HourlyRates(250, 250),
+        HourlyRates(250, 250), daily_subsidy_hours=Decimal(daily_cap),
+    )
+    total_hours = service_days * daily_hours
+    facts = {
+        "identity_status": identity, "total_hours": total_hours,
+        "service_days": service_days, "service_hours_per_day": daily_hours, "floor_fee": 0,
+    }
+    owners = {"client_finance": "a" * 64}
+    _project_subsidy_coverage(facts, owners, pricing)
+    assert facts["subsidy_hours"] == expected_covered
+    assert facts["projected_subsidy_amount"] == expected_amount
+    assert facts["client_finance_self_pay_days"] == Decimal(total_hours - expected_covered) / daily_hours
+    assert owners["client_finance"] != "a" * 64
+
+
+@pytest.mark.parametrize(
+    "identity,rule,total_cap,daily_cap,default_rate",
+    [("社福", "social", 120, 8, 350), ("一般市民", "citizen", 40, 4, 300)],
+)
+def test_contract_default_and_bound_pricing_coverage_agree_with_equal_rates(
+    identity, rule, total_cap, daily_cap, default_rate,
+):
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    pricing = CasePricingTerms(
+        identity, IdentityRule(rule), Decimal(total_cap),
+        HourlyRates(default_rate, default_rate), HourlyRates(default_rate, default_rate),
+        daily_subsidy_hours=Decimal(daily_cap),
+    )
+    facts = {
+        "identity_status": identity, "total_hours": 63, "service_days": 7,
+        "service_hours_per_day": 9, "floor_fee": 0,
+    }
+    bound, fallback = dict(facts), dict(facts)
+    _project_subsidy_coverage(bound, {}, pricing)
+    _project_subsidy_coverage(fallback, {})
+    assert bound["subsidy_hours"] == fallback["subsidy_hours"] == min(total_cap, 7 * daily_cap)
+    for field in ("projected_subsidy_amount", "client_finance_self_pay_days"):
+        assert bound[field] == fallback[field]
+
+
+def test_contract_pricing_without_daily_facts_keeps_aggregate_fallback():
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    pricing = CasePricingTerms(
+        "社福", IdentityRule.SOCIAL, Decimal(120), HourlyRates(250, 250),
+        HourlyRates(250, 250), daily_subsidy_hours=Decimal(8),
+    )
+    facts = {"identity_status": "社福", "total_hours": 80, "service_hours_per_day": 10}
+    _project_subsidy_coverage(facts, {}, pricing)
+    assert facts["subsidy_hours"] == 80
+    assert facts["projected_subsidy_amount"] == 20000
+    assert facts["client_finance_self_pay_days"] == 0
+
+
+@pytest.mark.parametrize("pricing_bound", [True, False])
+@pytest.mark.parametrize("daily_hours,service_days,daily_overrides,expected_covered,expected_excess", [
+    (8, 2, (3, 13), 11, 5),
+    (10, 8, (), 64, 16),
+])
+def test_contract_projection_daily_cap_matches_client_stage_amounts(
+    monkeypatch, daily_hours, service_days, daily_overrides, expected_covered, expected_excess, pricing_bound,
+):
+    from contextlib import nullcontext
+    from infrastructure.mysql import contract_full_preview_repository as adapter
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms,
+    )
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from shared_kernel.money import MoneyNTD
+
+    case = {"case_no": "CASE-DAILY-CAP", "service_days": service_days, "service_hours_per_day": daily_hours,
+            "client_identity_status": "社福", "floor_fee": 0}
+    assignment = {"assignment_id": 18, "staff_id": 1, "status": "planned",
+                  "planned_hours": Decimal(service_days * daily_hours)}
+    finance = ClientFinanceTermsFacts(
+        "CASE-DAILY-CAP", 1, daily_hours, MoneyNTD(0),
+        tuple(ClientChargeDay(date(2026, 12, 1) + timedelta(days=i), False,
+                              service_hours=Decimal(daily_overrides[i]) if daily_overrides else None)
+              for i in range(service_days)),
+        ClientPaymentTerms(1, MoneyNTD(250), date(2026, 11, 1), date(2026, 12, 1), None), (),
+        identity_status="社福", client_service_charge_waived=not pricing_bound,
+        pricing=CasePricingTerms(
+            "社福", IdentityRule.SOCIAL, Decimal(120), HourlyRates(250, 250),
+            HourlyRates(250, 250), daily_subsidy_hours=Decimal(8),
+        ) if pricing_bound else None,
+    )
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_case_facts", lambda *_: case)
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_assignments", lambda *_: (assignment,))
+    monkeypatch.setattr(adapter, "_client_virtual_account", lambda *_: None)
+    monkeypatch.setattr(adapter, "select_order", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(adapter, "load_contract_client_finance_facts", lambda *_args, **_kwargs: finance)
+    for name in ("_load_client_email", "_load_approved_subsidy_claim"):
+        monkeypatch.setattr(adapter, name, lambda *_: None)
+    monkeypatch.setattr(adapter, "load_preview_facts", lambda *_: (_ for _ in ()).throw(ValueError("payroll_bootstrap_required")))
+
+    repo = adapter.MySqlFullContractProjectionRepository(SimpleNamespace(cursor=lambda: nullcontext(None)))
+    projection = repo.load_client_projection("CASE-DAILY-CAP")
+    assert projection.facts["subsidy_hours"] == expected_covered
+    assert projection.facts["projected_subsidy_amount"] == expected_covered * (250 if pricing_bound else 350)
+    assert projection.facts["client_finance_self_pay_days"] == Decimal(expected_excess) / daily_hours
+    assert projection.facts["total_employer_self_pay_payable"] == expected_excess * 250
 
 
 def test_client_finance_coverage_projection_caps_citizen_subsidy_at_current_limit():

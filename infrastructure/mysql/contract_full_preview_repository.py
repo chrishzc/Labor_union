@@ -13,7 +13,12 @@ from typing import Any
 from domains.case_import.order_information import project_order_information
 from domains.orders.actual_start import calculate_service_dates
 from domains.orders.terms import canonical_service_mode
-from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
+from domains.client_finance.subsidy_coverage import (
+    AgreedVolume,
+    DailyScheduleVolume,
+    allocate_subsidy_hours,
+    derive_subsidy_coverage,
+)
 from domains.payroll.calculation import (
     AssignmentRateSnapshot,
     OfficialAssignmentServiceFacts,
@@ -308,7 +313,10 @@ def _extend_precontract_facts(connection, case_no, facts, owners, plan):
         total_hours = Decimal(len(dates)) * Decimal(
             str(finance.service_hours_per_day)
         )
-        coverage = _derive_contract_subsidy_coverage(facts, total_hours) if finance.pricing is None else None
+        coverage = _derive_contract_subsidy_coverage(
+            facts, total_hours,
+            volume=AgreedVolume(len(dates), Decimal(str(finance.service_hours_per_day))),
+        ) if finance.pricing is None else None
         finance = replace(
             finance,
             charge_days=tuple(ClientChargeDay(day, False) for day in dates),
@@ -332,7 +340,7 @@ def _extend_precontract_facts(connection, case_no, facts, owners, plan):
             "client_virtual_account": facts.get("client_virtual_account"),
         }
     )
-    _project_subsidy_coverage(facts, owners, finance.pricing)
+    _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
 
 
 def _extend_precontract_staff_payroll(
@@ -645,7 +653,10 @@ def _extend_owner_facts(
             total_hours = Decimal(len(expected_service_dates)) * Decimal(
                 str(finance.service_hours_per_day)
             )
-            coverage = _derive_contract_subsidy_coverage(facts, total_hours) if finance.pricing is None else None
+            coverage = _derive_contract_subsidy_coverage(
+                facts, total_hours,
+                volume=AgreedVolume(len(expected_service_dates), Decimal(str(finance.service_hours_per_day))),
+            ) if finance.pricing is None else None
             finance = replace(
                 finance,
                 charge_days=tuple(ClientChargeDay(day, False) for day in expected_service_dates),
@@ -655,9 +666,7 @@ def _extend_owner_facts(
             )
             facts["total_hours"] = total_hours
         if use_case_service_hours and facts.get("total_hours") is None and finance.charge_days:
-            facts["total_hours"] = Decimal(len(finance.charge_days)) * Decimal(
-                str(finance.service_hours_per_day)
-            )
+            facts["total_hours"] = finance.total_charge_hours
         payment = finance.payment_terms
         facts.update(
             {
@@ -698,7 +707,7 @@ def _extend_owner_facts(
                 "client_virtual_account": facts.get("client_virtual_account"),
             }
         )
-        _project_subsidy_coverage(facts, owners, finance.pricing)
+        _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
         if subsidy_claim is not None:
             facts["subsidy_hours"] = subsidy_claim["claimed_hours"]
             facts["subsidy_salary"] = subsidy_claim["approved_amount"]
@@ -983,8 +992,25 @@ def _special_holiday_dates(value: object) -> tuple[date, ...] | None:
     return tuple(sorted(set(dates)))
 
 
+def _contract_subsidy_volume(
+    facts: dict[str, object], volume: DailyScheduleVolume | AgreedVolume | None = None,
+) -> DailyScheduleVolume | AgreedVolume | None:
+    if isinstance(volume, AgreedVolume) or (isinstance(volume, DailyScheduleVolume) and volume.days):
+        return volume
+    if facts.get("service_days") is None or facts.get("service_hours_per_day") is None:
+        return None
+    days = Decimal(str(facts["service_days"]))
+    hours = Decimal(str(facts["service_hours_per_day"]))
+    if not days.is_finite() or days < 0 or days != days.to_integral_value():
+        raise ValueError("pricing_service_days_invalid")
+    if not hours.is_finite() or hours < 0:
+        raise ValueError("pricing_service_hours_invalid")
+    return AgreedVolume(int(days), hours)
+
+
 def _project_subsidy_coverage(
-    facts: dict[str, object], owners: dict[str, str], pricing=None
+    facts: dict[str, object], owners: dict[str, str], pricing=None, *,
+    volume: DailyScheduleVolume | AgreedVolume | None = None,
 ) -> None:
     """Expose the existing Client Finance typed coverage result by name."""
     identity = facts.get("identity_status")
@@ -993,16 +1019,30 @@ def _project_subsidy_coverage(
         return
     if pricing is not None:
         from domains.government_subsidy.pricing import subsidy_claim_amount
-        covered, excess = pricing.split_hours(Decimal(str(total_hours)))
-        facts['subsidy_hours'] = covered
-        facts['projected_subsidy_amount'] = subsidy_claim_amount(Decimal(str(total_hours)), pricing.subsidy_hours, pricing.payroll.covered)
-        hours = Decimal(str(facts.get('service_hours_per_day') or 0))
+
+        coverage_volume = _contract_subsidy_volume(facts, volume)
+        if coverage_volume is None:
+            covered, excess = pricing.split_hours(Decimal(str(total_hours)))
+        else:
+            allocation = allocate_subsidy_hours(
+                coverage_volume,
+                subsidy_limit=pricing.subsidy_hours,
+                daily_subsidy_limit=pricing.daily_subsidy_hours,
+            )
+            covered, excess = allocation.covered_hours, allocation.excess_hours
+        facts["subsidy_hours"] = covered
+        facts["projected_subsidy_amount"] = subsidy_claim_amount(
+            covered, pricing.subsidy_hours, pricing.payroll.covered,
+        )
+        hours = Decimal(str(facts.get("service_hours_per_day") or 0))
         if hours > 0:
-            facts['client_finance_self_pay_days'] = excess / hours
-        owners['client_finance'] = projection_fingerprint({'client_finance':owners.get('client_finance'),'subsidy_hours':covered,'rate':pricing.payroll.covered})
+            facts["client_finance_self_pay_days"] = excess / hours
+        owners["client_finance"] = projection_fingerprint(
+            {"client_finance": owners.get("client_finance"), "subsidy_hours": covered, "rate": pricing.payroll.covered}
+        )
         return
     coverage = _derive_contract_subsidy_coverage(
-        facts, Decimal(str(total_hours))
+        facts, Decimal(str(total_hours)), volume=volume,
     )
     if coverage is None:
         return
@@ -1036,16 +1076,29 @@ def _project_subsidy_coverage(
 
 
 def _derive_contract_subsidy_coverage(
-    facts: dict[str, object], total_hours: Decimal
+    facts: dict[str, object], total_hours: Decimal, *,
+    volume: DailyScheduleVolume | AgreedVolume | None = None,
 ):
     identity = facts.get("identity_status")
     if not isinstance(identity, str):
         return None
     try:
+        coverage_volume = _contract_subsidy_volume(facts, volume)
+        coverage_args = {}
+        if isinstance(coverage_volume, DailyScheduleVolume):
+            hours_sequence = tuple(hours for hours, _ in coverage_volume.days)
+            total_hours = sum(hours_sequence, Decimal(0))
+            coverage_args["daily_hours_sequence"] = hours_sequence
+        elif isinstance(coverage_volume, AgreedVolume):
+            total_hours = coverage_volume.service_days * coverage_volume.daily_hours
+            coverage_args.update(
+                service_days=coverage_volume.service_days, daily_service_hours=coverage_volume.daily_hours,
+            )
         return derive_subsidy_coverage(
             identity,
             total_hours,
             Decimal(str(facts.get("floor_fee") or 0)),
+            **coverage_args,
         )
     except (TypeError, ValueError, ArithmeticError):
         return None
