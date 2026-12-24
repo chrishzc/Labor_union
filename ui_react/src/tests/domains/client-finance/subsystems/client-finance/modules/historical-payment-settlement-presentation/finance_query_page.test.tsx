@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
  * File: finance_query_page.test.tsx
  * Description: 驗證FinancePage active-tab query budget、server資料與正常單次操作匯入邊界。
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
 import { FinanceWorkbookSnapshot, financeImportMutationClient, type FinanceImportBatchPreview, type FinanceImportBatchOutcome } from '../../../../../../../api/finance_import/finance_import_mutation_client';
@@ -188,30 +188,57 @@ describe('FinancePage query and guarded import presentation', () => {
     );
   });
 
-  it('loads the next server page only when requested and preserves the first page on back', async () => {
+  it('shows the first server page while loading the next, appends it, and cancels the old scope', async () => {
     const items = Array.from({ length: 20 }, (_, index) => (
       caseListPage(`CASE-FIN-${String(index + 1).padStart(3, '0')}`, '去敏客戶').items[0]
     ));
-    vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => (
-      request.after_case_no === 'CASE-FIN-020'
-        ? caseListPage('CASE-FIN-021', '第二頁客戶', null, 21)
-        : { ...caseListPage('CASE-FIN-001', '去敏客戶', 'CASE-FIN-020', 21), items }
-    ));
+    const first = { ...caseListPage('CASE-FIN-001', '去敏客戶', 'CASE-FIN-020', 21), items };
+    let resolveNext!: (page: FinanceCaseListPage) => void;
+    let resolveLate!: (page: FinanceCaseListPage) => void;
+    const next = new Promise<FinanceCaseListPage>(resolve => { resolveNext = resolve; });
+    const late = new Promise<FinanceCaseListPage>(resolve => { resolveLate = resolve; });
+    let secondPageCalls = 0;
+    const read = vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => {
+      if (request.sub_tab === 'ongoing') return caseListPage('CASE-OTHER-SCOPE', '新範圍客戶');
+      if (request.after_case_no === 'CASE-FIN-020') return ++secondPageCalls === 1 ? next : late;
+      return first;
+    });
     render(<FinancePage />);
     expect(await screen.findByText('CASE-FIN-001')).toBeVisible();
+    expect(screen.getByText('CASE-FIN-020')).toBeVisible();
     expect(screen.queryByText('CASE-FIN-021')).not.toBeInTheDocument();
-    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
-    expect(await screen.findByText('CASE-FIN-021')).toBeVisible();
-    expect(screen.getByText('第二頁客戶')).toBeVisible();
-    expect(financeAccountingClient.queryCaseList).toHaveBeenLastCalledWith(
+    expect(screen.getByText(/已載入 20 \/ 21 案/)).toBeVisible();
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(read).toHaveBeenNthCalledWith(1, { sub_tab: 'all', timing: 'all', page_size: 20 }, expect.any(AbortSignal));
+    expect(read).toHaveBeenNthCalledWith(2,
       { sub_tab: 'all', timing: 'all', page_size: 20, after_case_no: 'CASE-FIN-020' },
       expect.any(AbortSignal),
     );
-    fireEvent.click(screen.getByRole('button', { name: '上一頁' }));
-    expect(await screen.findByText('CASE-FIN-001')).toBeVisible();
-    expect(financeAccountingClient.queryCaseList).toHaveBeenCalledTimes(2);
+    await act(async () => resolveNext(caseListPage('CASE-FIN-021', '第二頁客戶', null, 21)));
+    expect(screen.getByText('CASE-FIN-021')).toBeVisible();
+    expect(screen.getByText('第二頁客戶')).toBeVisible();
+    expect(screen.getByText('CASE-FIN-001')).toBeVisible();
+    expect(screen.queryByText(/已載入 21 \/ 21 案/)).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('button', {name: '查詢案件'}));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(4));
+    const oldScopeSignal = read.mock.calls[3][1]!;
+    expect(screen.getByText('CASE-FIN-001')).toBeVisible();
+    fireEvent.click(screen.getByRole('tab', {name: '進行中案件'}));
+    expect(await screen.findByText('CASE-OTHER-SCOPE')).toBeVisible();
+    expect(oldScopeSignal.aborted).toBe(true);
+    expect(read).toHaveBeenLastCalledWith(
+      { sub_tab: 'ongoing', timing: 'all', page_size: 20 }, expect.any(AbortSignal),
+    );
+    await act(async () => resolveLate(caseListPage('CASE-FIN-021', '過期第二頁客戶', null, 21)));
+    expect(screen.queryByText('CASE-FIN-001')).not.toBeInTheDocument();
+    expect(screen.queryByText('CASE-FIN-021')).not.toBeInTheDocument();
+    expect(screen.queryByText('過期第二頁客戶')).not.toBeInTheDocument();
+    expect(screen.getByText('CASE-OTHER-SCOPE')).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(ordersQueryClient.getOrderSummaries).not.toHaveBeenCalled();
+    expect(orderCoreStageProjectionClient.getCoreStageTimelines).not.toHaveBeenCalled();
   });
 });
 
