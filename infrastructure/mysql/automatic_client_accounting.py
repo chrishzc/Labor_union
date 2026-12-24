@@ -95,16 +95,25 @@ def synchronize_client_refund_at_completion(
             return False
     elif accounting_intervened:
         from infrastructure.mysql.accounting_freeze import is_subsidy_plan_accounting_frozen
-        from infrastructure.mysql.split_shortening_coverage_sql import load_current_split_shortening_refund_basis
+        from infrastructure.mysql.split_shortening_coverage_sql import (
+            load_current_early_end_split_refund_basis, load_current_split_shortening_refund_basis,
+        )
 
         supported, verified_gross = _supported_completion_refund(cursor, case_no)
         if not supported:
-            # Preserve the separate, previously verified split coverage path.
-            if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
-                return False
-            verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
-            if verified_split is None:
-                return False
+            has_current_basis, verified_split = load_current_early_end_split_refund_basis(cursor, case_no)
+            if has_current_basis:
+                # A verified current split receipt owns the deferred refund,
+                # independent of the broad historical freeze on protected payroll.
+                # A stale new-format receipt must not fall through to legacy proof.
+                if verified_split is None:
+                    return False
+            else:
+                if is_subsidy_plan_accounting_frozen(cursor, case_no, lock=True):
+                    return False
+                verified_split = load_current_split_shortening_refund_basis(cursor, case_no)
+                if verified_split is None:
+                    return False
     if verified_split is not None:
         terms_key, self_pay = verified_split
         return reconcile_refund_at_service_completion(
