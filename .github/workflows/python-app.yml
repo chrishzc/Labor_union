@@ -157,6 +157,7 @@ jobs:
           python -m pytest -vv --junitxml=passbook-contracts.xml
           tests/domains/external-integration/subsystems/line/modules/registration-presentation/contract/test_line_registration_presentation.py
           tests/domains/case-import/subsystems/case-import/modules/provisional-registration/test_registration_intake.py
+          tests/subsystems/case_import/test_manual_non_citizen_case.py
       - name: Initialize credentials for this disposable MySQL service
         run: |
           python - <<'PY'
@@ -181,6 +182,7 @@ jobs:
         run: >-
           python -m pytest -vv --junitxml=passbook-mysql.xml
           tests/domains/case-import/subsystems/case-import/integration/test_registration_staged_approval_mysql.py::test_no_passbook_non_citizen_approval_completes_and_replays_original_case
+          tests/domains/case-import/subsystems/case-import/integration/test_non_citizen_registration_mysql.py::test_manual_non_citizen_idempotency_concurrent_real_database
           tests/domains/staff/subsystems/staff/integration/test_staff_onboarding_approval_mysql.py
       - name: Verify original receipt retry and persistence with isolated Redis
         if: ${{ !cancelled() && steps.registration-dependencies.outcome == 'success' }}
@@ -683,6 +685,8 @@ jobs:
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/regression/test_candidate_inquiry_planning_window.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
+          tests/test_segmented_availability_query_port.py
+          tests/domains/orders/subsystems/orders/modules/order-terms/unit/test_replacement_selectable_range.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_formal_plan_willing_candidate.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_candidate_information_current_period.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-schedule-confirmation/unit/test_actual_start_occupancy.py

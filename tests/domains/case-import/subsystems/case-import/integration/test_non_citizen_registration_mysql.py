@@ -400,3 +400,52 @@ def test_counter_preserve_upgrade_dump_restore_and_exact_replay(tmp_path, nc_dat
                 for database in (candidate, source):
                     assert database.startswith("lu_test_nc_preserve_")
                     cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+def test_manual_non_citizen_idempotency_concurrent_real_database(nc_database):
+    from subsystems.case_import.non_citizen_registration_application import (
+        create_manual_non_citizen_case, ManualNonCitizenIdempotencyConflict,
+    )
+
+    payload = {
+        "name": "合成冪等測試客戶", "phone": "0900000000", "baby_info": "單胞胎",
+        "email": "synthetic@example.test", "refund_bank_code": "0000001",
+        "refund_account_no": "000000000001", "service_start_date": "2026-11-02",
+        "service_days": 10, "service_time": "08:30-16:30 (8小時)",
+        "idempotency_key": uuid4().hex,
+    }
+    now = datetime.now(timezone.utc)
+    from infrastructure.mysql.non_citizen_case_number_repository import preview_non_citizen_case_number
+    with pymysql.connect(**nc_database) as connection:
+        expected = preview_non_citizen_case_number(connection, now)
+    gate = Barrier(2)
+
+    def post():
+        with pymysql.connect(**nc_database) as connection:
+            gate.wait(timeout=10)
+            return create_manual_non_citizen_case(connection, payload, "synthetic-admin")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = tuple(executor.map(lambda _: post(), range(2)))
+    assert first == second
+    assert (first["case_no"], first["virtual_account"]) == expected
+    with pymysql.connect(**nc_database) as connection:
+        assert create_manual_non_citizen_case(connection, payload, "synthetic-admin") == first
+        with pytest.raises(ManualNonCitizenIdempotencyConflict):
+            create_manual_non_citizen_case(connection, {**payload, "service_days": 11}, "synthetic-admin")
+        with pytest.raises(ManualNonCitizenIdempotencyConflict):
+            create_manual_non_citizen_case(connection, payload, "other-synthetic-admin")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS count FROM clients WHERE case_no=%s", (first["case_no"],))
+            assert cursor.fetchone()["count"] == 1
+            cursor.execute("SELECT COUNT(*) AS count FROM beclass_records WHERE bound_case_no=%s", (first["case_no"],))
+            assert cursor.fetchone()["count"] == 1
+            cursor.execute("SELECT COUNT(*) AS count FROM clients WHERE name=%s", (payload["name"],))
+            assert cursor.fetchone()["count"] == 1
+            cursor.execute("SELECT COUNT(*) AS count FROM orders WHERE case_no=%s", (first["case_no"],))
+            assert cursor.fetchone()["count"] == 1
+            cursor.execute(
+                "SELECT next_sequence FROM non_citizen_case_sequences WHERE roc_year=%s",
+                (int(first["case_no"][1:4]),),
+            )
+            assert cursor.fetchone()["next_sequence"] == int(first["case_no"][-3:]) + 1

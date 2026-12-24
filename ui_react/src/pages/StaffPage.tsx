@@ -29,6 +29,7 @@ import {
   staffDirectoryClient,
 } from '../api/staff_directory/staff_directory_client';
 import { StaffDirectoryAbortedError } from '../api/staff_directory/staff_directory_errors';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import { staffCasePreferenceManualClient } from '../api/staff_case_preferences/staff_case_preferences_client';
 import type { StaffCasePreferenceManualSnapshot, StaffCasePreferenceRelations, StaffCasePreferenceOptions } from '../api/staff_case_preferences/staff_case_preferences_schemas';
 import { staffAvailabilityClient } from '../api/staff_availability/staff_availability_client';
@@ -378,6 +379,8 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
   const [phase, setPhase] = useState<'loading' | 'ready' | 'editing' | 'previewing' | 'preview_ready' | 'applying' | 'error'>('loading');
   const [applying, setApplying] = useState(false);
   const loadEpoch = useRef(0);
+  const applyInFlightRef = useRef<symbol | null>(null);
+  const applyIntentRef = useRef<{ identity: string; key: string } | null>(null);
   const requestControllerRef = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     const epoch = ++loadEpoch.current;
@@ -411,16 +414,30 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
     }
   }, [staffId, directEditing]);
   useEffect(() => {
+    applyIntentRef.current = null;
+    applyInFlightRef.current = null;
+    setApplying(false);
     void load();
     return () => {
+      applyInFlightRef.current = null;
+      applyIntentRef.current = null;
       loadEpoch.current += 1;
       requestControllerRef.current?.abort();
       requestControllerRef.current = null;
     };
   }, [load]);
   const doApply = async () => {
-    if (!snapshot || !['editing', 'preview_ready'].includes(phase)) return;
+    if (applyInFlightRef.current || !snapshot || !['editing', 'preview_ready'].includes(phase)) return;
     if (PREFERENCE_RELATION_KEYS.some(key => draft[key].some(item => !item.value.trim()))) { setStatusError(true); setStatus('請選擇新增條件，或移除尚未選擇的項目。'); return; }
+    const flight = Symbol();
+    applyInFlightRef.current = flight;
+    const relations = requestRelations(draft);
+    const trimmedReason = reason.trim();
+    const identity = JSON.stringify([staffId, snapshot.snapshot_fingerprint, relations, trimmedReason]);
+    const intent = applyIntentRef.current?.identity === identity
+      ? applyIntentRef.current
+      : { identity, key: nextIntentKey('staff-case-preference-manual') };
+    applyIntentRef.current = intent;
     setStatusError(false);
     const epoch = loadEpoch.current;
     requestControllerRef.current?.abort();
@@ -430,29 +447,40 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
     setApplying(true);
     setStatus('');
     try {
-      const approved = preview ?? await staffCasePreferenceManualClient.preview(staffId, requestRelations(draft), { signal: controller.signal });
+      const approved = preview ?? await staffCasePreferenceManualClient.preview(staffId, relations, { signal: controller.signal });
       if (epoch !== loadEpoch.current) return;
+      setPreview(approved);
       await staffCasePreferenceManualClient.apply(staffId, {
-        ...requestRelations(draft),
+        ...relations,
         expected_snapshot_fingerprint: snapshot.snapshot_fingerprint,
         preview_fingerprint: approved.preview_fingerprint!,
-        reason: reason.trim(),
-      }, { idempotencyKey: nextIntentKey('staff-case-preference-manual'), signal: controller.signal });
+        reason: trimmedReason,
+      }, { idempotencyKey: intent.key, signal: controller.signal });
       if (epoch !== loadEpoch.current) return;
-      if (await load()) { setStatus('服務偏好已儲存。'); await onUpdated?.(); }
+      applyIntentRef.current = null;
+      if (await load() && applyInFlightRef.current === flight) { setStatus('服務偏好已儲存。'); await onUpdated?.(); }
     } catch (error) {
       if (epoch === loadEpoch.current) {
-        setPhase('error');
+        const rejected = error instanceof ApiHttpError && !error.retryable
+          && [400, 401, 403, 404, 409, 422].includes(error.status)
+          && (!error.typedError || isBusinessRejection(error.status, error.typedError.category));
+        if (rejected) {
+          applyIntentRef.current = null;
+          setPreview(null);
+        }
+        const stale = rejected && ['staff_case_preference_stale_snapshot', 'staff_case_preference_stale_preview'].includes(error.code);
+        setPhase(stale ? 'error' : 'editing');
         setStatusError(true);
         setStatus(error instanceof Error ? error.message : '儲存結果尚未確認，請重新查詢。');
       }
     } finally {
-      setApplying(false);
+      if (applyInFlightRef.current === flight) { applyInFlightRef.current = null; setApplying(false); }
     }
   };
   const editing = ['editing', 'previewing', 'preview_ready', 'applying'].includes(phase);
   const locked = phase === 'loading' || phase === 'previewing' || applying;
   const editRow = (key: ManualRelationKey, index: number, field: 'value' | 'detail', value: string) => {
+    applyIntentRef.current = null;
     setPreview(null); setStatus(''); setPhase('editing');
     setDraft(current => { const next = updateManualDraftRow(current, key, index, field, value); if (field === 'value' && value !== current[key][index].value) next[key][index].detail = null; return next; });
   };
@@ -506,18 +534,18 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
                   {item.value && !options[key].includes(item.value) && <option value={item.value}>既有值：{item.value}</option>}
                   {options[key].map(value => <option key={value} value={value} disabled={draft[key].some((row, rowIndex) => rowIndex !== index && row.value === value)}>{value}</option>)}
                 </select>
-                <button type="button" className="staff-secondary-btn" disabled={locked} aria-label={`移除${MANUAL_RELATION_LABELS[key]}第${index + 1}項`} onClick={() => { setPreview(null); setStatus(''); setPhase('editing'); setDraft(current => ({ ...current, [key]: current[key].filter((_, rowIndex) => rowIndex !== index) })); }}>移除</button>
+                <button type="button" className="staff-secondary-btn" disabled={locked} aria-label={`移除${MANUAL_RELATION_LABELS[key]}第${index + 1}項`} onClick={() => { applyIntentRef.current = null; setPreview(null); setStatus(''); setPhase('editing'); setDraft(current => ({ ...current, [key]: current[key].filter((_, rowIndex) => rowIndex !== index) })); }}>移除</button>
               </div>
               {item.detail && <small className="staff-source-note">來源資料：{item.detail}</small>}
             </div>)}
-            <button type="button" className="staff-secondary-btn" aria-label={`新增${MANUAL_RELATION_LABELS[key]}條件`} disabled={locked || draft[key].some(item => !item.value) || options[key].every(value => draft[key].some(item => item.value === value))} onClick={() => { setPreview(null); setStatus(''); setPhase('editing'); setDraft(current => appendManualDraftRow(current, key)); }}>＋ 新增條件</button>
+            <button type="button" className="staff-secondary-btn" aria-label={`新增${MANUAL_RELATION_LABELS[key]}條件`} disabled={locked || draft[key].some(item => !item.value) || options[key].every(value => draft[key].some(item => item.value === value))} onClick={() => { applyIntentRef.current = null; setPreview(null); setStatus(''); setPhase('editing'); setDraft(current => appendManualDraftRow(current, key)); }}>＋ 新增條件</button>
           </>}
         </div>)}
       </div>}
-      {editing && <label className="staff-op-field">備註（選填）<input aria-label="接案條件備註（選填）" placeholder="有需要補充的內容再填寫" disabled={locked} value={reason} onChange={event => { setReason(event.target.value); if (statusError) { setStatusError(false); setStatus(''); } }} /></label>}
+      {editing && <label className="staff-op-field">備註（選填）<input aria-label="接案條件備註（選填）" placeholder="有需要補充的內容再填寫" disabled={locked} value={reason} onChange={event => { if (event.target.value.trim() !== reason.trim()) applyIntentRef.current = null; setReason(event.target.value); if (statusError) { setStatusError(false); setStatus(''); } }} /></label>}
       {editing && <p id={saveGuidanceId} className="staff-op-hint">{locked ? '正在處理，請稍候。' : '可直接儲存；備註可留白。'}</p>}
       <div className="staff-op-actions">
-        {editing && <button type="button" className="staff-secondary-btn" disabled={locked} onClick={() => { if (snapshot) setDraft(snapshot.after); setPreview(null); setReason(''); setStatus('已取消變更。'); setStatusError(false); setPhase(directEditing ? 'editing' : 'ready'); }}>取消變更</button>}
+        {editing && <button type="button" className="staff-secondary-btn" disabled={locked} onClick={() => { applyIntentRef.current = null; if (snapshot) setDraft(snapshot.after); setPreview(null); setReason(''); setStatus('已取消變更。'); setStatusError(false); setPhase(directEditing ? 'editing' : 'ready'); }}>取消變更</button>}
         {editing && <button type="button" className="staff-primary-btn" aria-describedby={saveGuidanceId} disabled={locked} onClick={() => void doApply()}>儲存服務偏好</button>}
         {phase === 'error' && <button type="button" className="staff-secondary-btn" onClick={() => void load()}>重新查詢</button>}
       </div>
@@ -1660,13 +1688,14 @@ const StaffRosterPage: React.FC = () => {
                 )}
                 {profile.status === 'ready' && (
                   <div data-surface-id="staff.profile-detail" data-testid="staff-profile-detail">
-                    <StaffRegistryEditor profile={profile.data} onUpdated={() => refreshProfile(profile.data.staff_id, sliceGenerationRef.current, sliceControllerRef.current?.signal)} />
+                    <StaffRegistryEditor key={profile.data.staff_id} profile={profile.data} onUpdated={() => refreshProfile(profile.data.staff_id, sliceGenerationRef.current, sliceControllerRef.current?.signal)} />
                   </div>
                 )}
 
                 <section data-surface-id="staff.qualification.preferences">
                   {selectedStaffId !== null && <>
                     <StaffCasePreferenceManualEditor
+                      key={selectedStaffId}
                       staffId={selectedStaffId}
                       directEditing
                       surfaceId="staff.qualification.case-preference-manual"

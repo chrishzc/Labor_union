@@ -36,6 +36,7 @@ export function ContractTemplatesPage() {
   const [search, setSearch] = useState(''), [zoom, setZoom] = useState(1), [busy, setBusy] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState('');
   const [pending, setPending] = useState<Pending | null>(initialPending), [showVersions, setShowVersions] = useState(false), [activateConfirmation, setActivateConfirmation] = useState(false);
   const input = useRef<HTMLInputElement>(null), recoveryInput = useRef<HTMLInputElement>(null), versionsDialog = useRef<HTMLDialogElement>(null), activationDialog = useRef<HTMLDialogElement>(null), viewport = useRef<HTMLDivElement>(null);
+  const mutationInFlightRef = useRef(false);
   const { requestLeave } = useUnsavedNavigation();
   const fields = useMemo(() => new Map(catalog?.fields.map(field => [field.key, field]) ?? []), [catalog]);
   const field = fields.get(fieldKey);
@@ -126,7 +127,8 @@ export function ContractTemplatesPage() {
     } else setMessage(result.catalog.active_version_id === result.version_id ? '指定模板已啟用，後續產製使用此版本；既有契約保留原版本。' : '原啟用操作已完成；目前啟用版本已再變更，請查看版本清單。');
   }
   async function runMutation(operation: Pending) {
-    if (catalogStale) return;
+    if (catalogStale || mutationInFlightRef.current) return;
+    mutationInFlightRef.current = true;
     persistPending(operation); setPending(operation); setBusy(true); setError(''); setActivateConfirmation(false);
     let mutationReturned = false;
     try {
@@ -147,7 +149,7 @@ export function ContractTemplatesPage() {
       }
       if (reason instanceof ApiHttpError && reason.code !== 'contract_template_idempotency_mismatch' && [400, 401, 403, 404, 409, 422].includes(reason.status)) { persistPending(null); setPending(null); }
       setError(errorText(reason));
-    } finally { setBusy(false); }
+    } finally { mutationInFlightRef.current = false; setBusy(false); }
   }
   async function save() {
     if (!catalog || catalogStale || !preview || locked || unavailableMappings.length) return;
@@ -229,7 +231,7 @@ export function ContractTemplatesPage() {
       </aside></div>}
     <div className="ctm-bottom"><div><ShieldCheck /><span>目前啟用：{activeVersion ? activeVersion.number === 0 ? '內建模板' : `版本 ${activeVersion.number}` : '讀取中'}<small>新模板另存版本，既有契約保持原版本。</small></span></div><div className="ctm-bottom-actions"><button className="ctm-btn" disabled={locked || !catalog} onClick={() => setShowVersions(true)}><List />版本清單</button><button className="ctm-btn" disabled={locked || catalogStale || !dirty || !preview || missing.length > 0 || unavailableMappings.length > 0} onClick={save}><Save />保存版本</button><button className="ctm-btn primary" disabled={locked || catalogStale || dirty || !sourceVersionId || sourceVersionId === catalog?.active_version_id} onClick={() => setActivateConfirmation(true)}>啟用此版本<ArrowRight /></button></div></div>
     <dialog ref={versionsDialog} aria-labelledby="ctm-versions-title" className="ctm-dialog" onCancel={() => setShowVersions(false)}><div className="ctm-dialog-head"><h2 id="ctm-versions-title">模板版本清單</h2><button aria-label="關閉版本清單" onClick={() => setShowVersions(false)}><X /></button></div><p className="ctm-dialog-note">{templateName(key)} · 保存不會自動啟用，歷史版本持續保留。</p>{catalog?.versions.slice().reverse().map(version => <div className="ctm-version-row" key={version.version_id}><div><strong>{version.number === 0 ? '內建模板' : `版本 ${version.number}`} {version.version_id === catalog.active_version_id && <span>使用中</span>}</strong><p>{version.filename}</p><small>{version.created_at ? new Date(version.created_at).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' }) : '系統隨附'} · {actorLabel(version.created_by)}</small></div><button className="ctm-btn" onClick={() => { setShowVersions(false); requestLeave(() => void openVersion(version.version_id)); }}>查看</button></div>)}</dialog>
-    <dialog ref={activationDialog} aria-labelledby="ctm-activate-title" className="ctm-dialog" onCancel={() => setActivateConfirmation(false)}><div className="ctm-dialog-head"><h2 id="ctm-activate-title">啟用此模板版本？</h2><button aria-label="關閉啟用確認" onClick={() => setActivateConfirmation(false)}><X /></button></div><p className="ctm-dialog-note">{currentVersion?.filename} · 版本 {currentVersion?.number ?? ''}</p><p className="ctm-dialog-copy">啟用後，新產製的契約會使用這版模板與欄位對應。已儲存的契約、PDF 及簽回文件保留原版本。</p><div className="ctm-dialog-actions"><button className="ctm-btn" onClick={() => setActivateConfirmation(false)}><ArrowLeft />繼續檢查</button><button className="ctm-btn primary" onClick={() => { if (catalog && sourceVersionId) void runMutation({ key, id: crypto.randomUUID(), action: 'activate', versionId: sourceVersionId, expectedVersion: catalog.catalog_version }); }}>確認啟用</button></div></dialog>
+    <dialog ref={activationDialog} aria-labelledby="ctm-activate-title" className="ctm-dialog" onCancel={() => setActivateConfirmation(false)}><div className="ctm-dialog-head"><h2 id="ctm-activate-title">啟用此模板版本？</h2><button aria-label="關閉啟用確認" onClick={() => setActivateConfirmation(false)}><X /></button></div><p className="ctm-dialog-note">{currentVersion?.filename} · 版本 {currentVersion?.number ?? ''}</p><p className="ctm-dialog-copy">啟用後，新產製的契約會使用這版模板與欄位對應。已儲存的契約、PDF 及簽回文件保留原版本。</p><div className="ctm-dialog-actions"><button className="ctm-btn" onClick={() => setActivateConfirmation(false)}><ArrowLeft />繼續檢查</button><button className="ctm-btn primary" disabled={locked || busy} onClick={() => { if (catalog && sourceVersionId) void runMutation({ key, id: crypto.randomUUID(), action: 'activate', versionId: sourceVersionId, expectedVersion: catalog.catalog_version }); }}>確認啟用</button></div></dialog>
     </div>
   </section>;
 }

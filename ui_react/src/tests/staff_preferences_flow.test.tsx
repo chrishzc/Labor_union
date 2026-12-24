@@ -1,6 +1,7 @@
 /** Current Staff six-relation preference integration through the #staff page. */
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiHttpError } from '../api/shared/typed_errors';
 import { staffCasePreferenceManualClient } from '../api/staff_case_preferences/staff_case_preferences_client';
 import type { StaffCasePreferenceManualSnapshot, StaffCasePreferenceRelations } from '../api/staff_case_preferences/staff_case_preferences_schemas';
 import { staffDirectoryClient } from '../api/staff_directory/staff_directory_client';
@@ -117,13 +118,17 @@ describe('Staff current six-relation preference flow', () => {
   });
 
   it('fails closed on stale Apply and requires a fresh Query', async () => {
-    vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(new Error('stale_snapshot'));
+    vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(new ApiHttpError(409, 'staff_case_preference_stale_snapshot', 'stale_snapshot'));
     await openPreferences();
     fireEvent.change(screen.getByLabelText('接案條件備註（選填）'), { target: { value: '測試 stale' } });
     fireEvent.click(preferenceEditor().getByRole('button', { name: '儲存服務偏好' }));
     expect(preferenceEditor().queryByRole('button', { name: '確認儲存' })).not.toBeInTheDocument();
     expect(await screen.findByText('stale_snapshot')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '重新查詢' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '儲存服務偏好' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
+    expect(await screen.findByRole('combobox', { name: '可承接區域值1' })).toBeEnabled();
+    expect(staffCasePreferenceManualClient.query).toHaveBeenCalledTimes(2);
     expect(screen.queryByText('服務偏好已儲存。')).not.toBeInTheDocument();
   });
 });

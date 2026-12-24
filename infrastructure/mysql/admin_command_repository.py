@@ -20,6 +20,26 @@ class AdminCommandRepository:
             cursor.execute(statement + suffix, (value,))
             return cursor.fetchone()
 
+    def claim_receipt(self, family, key, request_fingerprint):
+        """Serialize same-key commands before any business writes."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT IGNORE INTO application_command_claims "
+                "(idempotency_key,command_family,aggregate_identity,command_fingerprint,correlation_id) "
+                "VALUES (%s,%s,%s,%s,%s)",
+                (key, family, request_fingerprint, request_fingerprint, key),
+            )
+            if cursor.rowcount == 1:
+                return "created"
+            cursor.execute(
+                "SELECT command_family,command_fingerprint FROM application_command_claims "
+                "WHERE idempotency_key=%s FOR SHARE", (key,),
+            )
+            row = cursor.fetchone()
+        if row and row["command_family"] == family and row["command_fingerprint"] == request_fingerprint:
+            return "replay"
+        return "conflict"
+
     def load_receipt(self, family, key):
         with self._connection.cursor() as cursor:
             cursor.execute("SELECT request_fingerprint, result_snapshot FROM admin_command_receipts WHERE command_family = %s AND idempotency_key = %s FOR UPDATE", (family, key))

@@ -344,3 +344,67 @@ def test_manual_case_rejects_unowned_fields_and_invalid_preference_before_writin
     assert not conn.began
     assert not conn.committed
     assert not conn._cursor.executed_queries
+
+
+def test_manual_creation_request_replays_original_receipt_and_rejects_changed_payload(
+    monkeypatch, manual_case_client
+):
+    class ReceiptCursor(_FakeCursor):
+        def __init__(self):
+            super().__init__(fetchone_results=[{"next_sequence": 1}])
+            self.claims = {}
+            self.receipts = {}
+            self.selected = None
+            self.read_selected = False
+            self.rowcount = 0
+
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            if sql.startswith("INSERT IGNORE INTO application_command_claims"):
+                key, family, _, fingerprint, _ = params
+                self.rowcount = int(key not in self.claims)
+                if self.rowcount:
+                    self.claims[key] = {"command_family": family, "command_fingerprint": fingerprint}
+            elif sql.startswith("SELECT command_family,command_fingerprint FROM application_command_claims"):
+                self.selected = self.claims.get(params[0])
+                self.read_selected = True
+            elif sql.startswith("INSERT INTO admin_command_receipts"):
+                family, key, request_fingerprint, _, _, _, snapshot = params
+                self.receipts[(family, key)] = {
+                    "request_fingerprint": request_fingerprint, "result_snapshot": snapshot,
+                }
+            elif sql.startswith("SELECT request_fingerprint, result_snapshot FROM admin_command_receipts"):
+                self.selected = self.receipts.get(params)
+                self.read_selected = True
+
+        def fetchone(self):
+            if self.read_selected:
+                self.read_selected = False
+                return self.selected
+            return super().fetchone()
+
+    cursor = ReceiptCursor()
+    connection = _FakeConnection(cursor)
+    workflow = Mock()
+    workflow.preview.return_value.import_version = 0
+    workflow.apply_in_current_uow.return_value.client_id = 101
+    monkeypatch.setattr(non_citizen_registration_application, "CaseImportWorkflow", Mock(return_value=workflow))
+    monkeypatch.setattr("infrastructure.mysql.mysql_adapter.get_connection", lambda: connection)
+    url = "/api/v1/admin/registration-applications/manual-non-citizen"
+    payload = {
+        **_REQUIRED_DETAILS, "name": "合成測試", "phone": "0900000000",
+        "service_start_date": "2026-12-01", "service_days": 10,
+        "service_time": "08:30-16:30 (8小時)", "idempotency_key": "synthetic-key",
+    }
+    first = manual_case_client.post(url, json=payload)
+    second = manual_case_client.post(url, json=payload)
+    conflict = manual_case_client.post(url, json={**payload, "service_days": 11})
+    assert first.status_code == second.status_code == 200
+    assert first.json()["data"] == second.json()["data"]
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["error"]["category"] == "idempotency_mismatch"
+    assert workflow.apply_in_current_uow.call_count == 1
+    assert sum(sql.startswith("UPDATE non_citizen_case_sequences") for sql, _ in cursor.executed_queries) == 1
+    assert sum(sql.startswith("INSERT INTO beclass_records") for sql, _ in cursor.executed_queries) == 1
+    assert len(cursor.receipts) == 1
+    assert set(json.loads(next(iter(cursor.receipts.values()))["result_snapshot"])) == {"case_no", "virtual_account", "client_id"}

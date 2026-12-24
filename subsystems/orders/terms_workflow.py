@@ -910,11 +910,19 @@ def _replacement_facts(facts, terms, dates, allocations, *, actual_start_date=No
     anchor_date = actual_start_date or terms.planned_start_date
     if actual_start_date is not None and dates[0] != actual_start_date:
         raise ValueError("replacement_actual_start_conflict")
-    if any(d < anchor_date or
-           d >= anchor_date + timedelta(days=terms.service_days + 30)
-           for d in dates):
-        raise ValueError("replacement_service_date_outside_selectable_range")
     segments = facts.scheduling.segments
+    maximum_offset = terms.service_days + 29
+    if actual_start_date is not None:
+        # Match the started-service replacement calendar, including saved dates
+        # beyond the default horizon. Work with offsets to avoid date overflow.
+        assigned_dates = tuple(day for segment in segments for day in segment.official_service_dates)
+        current_dates = assigned_dates or facts.confirmed_service_dates
+        maximum_offset = max(
+            terms.service_days * 4 + 30,
+            (max(current_dates, default=anchor_date) - anchor_date).days,
+        )
+    if any(not 0 <= (d - anchor_date).days <= maximum_offset for d in dates):
+        raise ValueError("replacement_service_date_outside_selectable_range")
     if segments:
         counts = dict(allocations)
         if (len(counts) != len(allocations)
