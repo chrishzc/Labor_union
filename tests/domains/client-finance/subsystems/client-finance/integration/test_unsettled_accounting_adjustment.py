@@ -973,3 +973,38 @@ def test_legacy_marker_is_not_written_when_completed_refund_remains_unresolved(s
     service.apply(CASE, preview.preview_fingerprint, "verified partial correction", "admin", "legacy-key")
     receipt, = conn.receipts.values()
     assert "early_end_reconciliation" not in json.loads(receipt["result_snapshot"])
+
+
+@pytest.mark.parametrize("covered_stage,subsidy,allowed", [
+    ("deposit", 8000, True),      # unchanged covered stage, other stage repriced
+    ("first", 8000, False),       # affected covered principal cannot be rewritten
+    ("deposit", 1000, False),     # corrected government entitlement can't support posted coverage
+])
+def test_verified_split_preserves_existing_coverage_without_forcing_unpaid_review(situation, covered_stage, subsidy, allowed):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.split_subsidy_ntd = subsidy
+    conn.cash_evidence = FullSubsidyClientCash(22000,12000,0,0,False)
+    deposit, first = conn.finance.existing_obligations
+    conn.finance = replace(conn.finance, existing_obligations=(
+        replace(deposit, net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000)),
+        first,
+    ))
+    conn.items_extra[covered_stage] = {"subsidy_covered_ntd": 2000}
+    conn.client_protection[covered_stage] = "posted_subsidy_coverage"
+    preview = service.query(CASE)
+    assert preview.status == ("ready" if allowed else "blocked")
+    if not allowed:
+        assert preview.reason_code == "protected_principal_requires_review"
+        assert not conn.changed
+        return
+    covered = next(row for row in preview.client_rows if row.payment_stage == "deposit")
+    assert (covered.before_ntd,covered.after_ntd,covered.remaining_before_ntd,covered.remaining_after_ntd) == (
+        12000,12000,0,0)
+    service.apply(CASE, preview.preview_fingerprint, "preserve paid coverage", "admin", "covered-key")
+    _, cmd, _ = next(item for item in conn.changed if item[0] == "client")
+    assert [stage.payment_stage.value for stage in cmd.candidate.stage_plans] == ["first"]
+    assert [item.payment_stage.value for item in cmd.candidate.actions] == ["first"]
+    assert conn.items_extra[covered_stage]["subsidy_covered_ntd"] == 2000

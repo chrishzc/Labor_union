@@ -428,6 +428,16 @@ class MySqlUnsettledAccountingAdjustment:
                 if cash is not None:
                     finance = replace(finance, full_subsidy_client_cash=cash)
                     client_mutability = classify_client_obligation_mutability(cursor, case_no, lock=lock)
+                    coverage = sum(item.subsidy_covered_ntd for item in stage_items.values())
+                    if coverage:
+                        from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+                        # Confirmed scheme and current entitlement must still
+                        # support any already-posted coverage. Never shift or
+                        # reverse its source to force a new amount.
+                        subsidy = (query_case_subsidy_amount(self.connection, case_no, lock=lock).amount_ntd
+                                   if scheme and scheme["scheme"] == "split" else None)
+                        if subsidy is None or not 0 <= coverage <= subsidy:
+                            return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
                     basis = f"shortening:{actual_shortening.receipt_id}"
                     client, view = _verified_shortening_client_plan(
                         finance, basis, stage_map, stage_items, ledger, view, client_mutability,
@@ -810,13 +820,13 @@ def _verified_shortening_client_plan(finance, basis, stage_map, stage_items, led
             or any(tx.item_identity == "unallocated" for tx in ledger)):
         return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
     if any(
-        (item.subsidy_covered_ntd or item.recognized_ntd or item.root_settled_ntd
+        (item.recognized_ntd or item.root_settled_ntd
          or item.actual_ntd < 0 or source.net_receipt_amount is None
          or item.actual_ntd != source.net_receipt_amount.amount
          or item.actual_ntd != source.net_settled_amount.amount
          or source.obligation_identity not in mutability.reasons
          or mutability.reasons.get(source.obligation_identity) not in
-         (None, "detail_not_open", "posted_cash_history", "separate_correction"))
+         (None, "detail_not_open", "posted_cash_history", "separate_correction", "posted_subsidy_coverage"))
         for source in stage_map.values()
         if (item := stage_items.get(source.obligation_identity)) is not None
     ) or any(source.obligation_identity not in stage_items and not (
@@ -837,6 +847,16 @@ def _verified_shortening_client_plan(finance, basis, stage_map, stage_items, led
 
     changes = {stage.payment_stage for stage in client.stage_plans
                if stage.amount.amount != effective_before(stage_map.get(stage.payment_stage))}
+    if any(
+        source.payment_stage in changes and (
+            item.subsidy_covered_ntd or mutability.reasons.get(source.obligation_identity) == "posted_subsidy_coverage"
+        ) for source in stage_map.values()
+        if (item := stage_items.get(source.obligation_identity)) is not None
+    ):
+        # The canonical controlled-amount writer rejects repricing a covered
+        # stage. An unchanged stage needs no write (nor a compensating
+        # coverage reversal); other still-unpaid stages may safely change.
+        return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
     rows = []
     for stage, action in zip(client.stage_plans, client.actions, strict=True):
         source = stage_map.get(stage.payment_stage)
@@ -846,8 +866,9 @@ def _verified_shortening_client_plan(finance, basis, stage_map, stage_items, led
         after = stage.amount.amount
         paid = item.actual_ntd if item is not None else 0
         if before or after or paid:
-            rows.append(ClientAdjustmentRow(identity, before, after, paid,
-                        item.remaining_ntd if item is not None else None, max(0, after-paid),
+            remaining = item.remaining_ntd if item is not None else None
+            rows.append(ClientAdjustmentRow(identity, before, after, paid, remaining,
+                        max(0, after-paid) if stage.payment_stage in changes else remaining,
                         stage.payment_stage.value,
                         "adjust_unpaid" if stage.payment_stage in changes else "unchanged"))
     view = replace(view, client_before_ntd=sum(row.before_ntd for row in rows),
