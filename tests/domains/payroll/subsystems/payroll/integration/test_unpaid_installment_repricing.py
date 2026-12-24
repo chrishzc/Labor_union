@@ -38,3 +38,17 @@ def test_repricing_rejects_stale_previous_total():
         rebalance_unpaid_installments(
             (PayrollInstallment("client", 12_000, CLIENT_DUE),), 24_000, 25_500,
         )
+
+
+def test_early_end_missing_basis_requires_review_instead_of_capping_historical_subsidy():
+    from domains.payroll.installments import rebalance_early_end_unpaid_installments
+
+    portions = (
+        PayrollInstallment("client", 6000, CLIENT_DUE),
+        PayrollInstallment("subsidy", 24_000, SUBSIDY_DUE),
+    )
+    with pytest.raises(ValueError, match="^staff_funding_review_required$"):
+        rebalance_early_end_unpaid_installments(portions, 30_000, 20_000)
+    assert rebalance_early_end_unpaid_installments(portions, 30_000, 26_000) == (
+        PayrollInstallment("client", 2000, CLIENT_DUE), portions[1],
+    )

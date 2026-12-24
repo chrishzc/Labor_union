@@ -135,6 +135,7 @@ def test_terms_workflow_sets_carry_existing_payroll_rates_when_payroll_impact_do
         scheduling=SimpleNamespace(assignments=(SimpleNamespace(candidate_key="CASE-121:g2:a1", staff_id=7),)),
         actual_start_date=None,
         accounting_freeze_reminder=None,
+        early_end_accounting_reconciled=False,
         client_finance_impact=None,
         payroll_impact=None,
         planned_end_date=None,

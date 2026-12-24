@@ -126,6 +126,10 @@ class MySqlOrderInformationRepository:
             information_one=build_formal_information_sections(1, facts, issues),
             information_two=build_formal_information_sections(2, facts, issues),
             client_verification=_client_verification_profile(case),
+            contract_signing_date=(
+                _required_date(case["contract_signing_date"])
+                if case.get("contract_signing_date") is not None else None
+            ),
         )
 
     def preview_case_information(self, case_no: str, info_type: int, *, for_update: bool = False):
@@ -855,6 +859,7 @@ _CASE_IMPORT_FACT_KEYS = (
 
 _CASE_SQL = """
 SELECT o.case_no, o.service_days, o.service_hours_per_day, o.requires_cooking,
+       o.contract_signing_date,
        o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,
        o.start_date AS planned_start_date,o.end_date AS planned_end_date,
        o.service_start_time, o.service_end_time, o.service_end_day_offset,

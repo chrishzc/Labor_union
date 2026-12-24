@@ -563,6 +563,8 @@ def test_full_subsidy_completion_reconciles_only_changed_supported_cash(
     reconcile = Mock()
     cursor = Mock()
     monkeypatch.setattr(client_payments_query_repository, 'query_case_payment_terms', Mock(return_value=terms))
+    monkeypatch.setattr("infrastructure.mysql.accounting_freeze.has_root_accounting_marker", lambda *a, **k: False)
+    monkeypatch.setattr("infrastructure.mysql.accounting_freeze.has_client_manual_override", lambda *a, **k: False)
     monkeypatch.setattr(client_difference_repository, 'reconcile_refund_at_service_completion', reconcile)
 
     synchronize_client_refund_at_completion(

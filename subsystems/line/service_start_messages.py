@@ -779,6 +779,7 @@ def case_information_card(
     title: str = '服務條件與費用約定',
     contract_completed: bool | None = None,
     client_verification: Any = None,
+    manual_signing_date: date | None = None,
 ) -> dict[str, Any]:
     """生成案件資訊（服務條件與費用約定）LINE Flex Bubble 卡片。"""
     body_contents: list[dict[str, Any]] = _build_client_verification_blocks(client_verification)
@@ -789,8 +790,12 @@ def case_information_card(
         '其他約定': '📝',
     }
 
+    # A stored signing date is an authorized display-only alternative for
+    # opted-in case-information entry points; it does not create a completion event.
+    display_contract_completed = True if manual_signing_date is not None else contract_completed
     bank_box_added = False
-    bank_box = None if contract_completed is False else _build_bank_account_box(bank_account_info)
+    bank_box = (None if display_contract_completed is False
+                else _build_bank_account_box(bank_account_info))
 
     if not sections:
         body_contents.append({
@@ -802,7 +807,7 @@ def case_information_card(
             'borderColor': '#E2E8F0',
             'paddingAll': '16px',
             'contents': [
-                {'type': 'text', 'text': '目前無此案件資料。' if contract_completed is not None else '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
+                {'type': 'text', 'text': '目前無此案件資料。' if display_contract_completed is not None else '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
             ],
         })
         if bank_box:
@@ -837,7 +842,7 @@ def case_information_card(
                     label, val = str(r), ''
 
                 if (
-                    contract_completed is False
+                    display_contract_completed is False
                     and sec_title == '客戶付款約定'
                     and str(label) == '預計訂金繳款日'
                 ):
@@ -890,9 +895,9 @@ def case_information_card(
     badge = '服務案件小幫手'
     status = ('方案約定', '#10B981', '#FFFFFF')
     footer = '本約定為確認月嫂時之正式方案 · 實際服務日程以「服務排程」為準'
-    if contract_completed is not None:
+    if display_contract_completed is not None:
         badge = '案件資訊'
-        if contract_completed:
+        if display_contract_completed:
             status = ('目前狀態:已簽約已定案', '#065F46', '#FFFFFF')
             footer = '實際服務日程以工會確認的服務安排為準。'
         else:
@@ -945,12 +950,14 @@ def customer_case_information_card(
     bank_account_info: Any,
     contract_completed: bool | None = None,
     client_verification: Any = None,
+    manual_signing_date: date | None = None,
 ) -> dict[str, Any]:
     """Present current customer data as two cards without image URLs."""
-    effective_bank_account = None if contract_completed is False else bank_account_info
+    show_bank_account = contract_completed is not False or manual_signing_date is not None
+    effective_bank_account = bank_account_info if show_bank_account else None
     alt_text = (
         f'案件 {case_no} 的訂單資訊'
-        if contract_completed is False
+        if not show_bank_account
         else f'案件 {case_no} 的訂單資訊與匯款帳號'
     )
     return {
@@ -962,11 +969,13 @@ def customer_case_information_card(
                 client_name=client_name, bank_account_info=effective_bank_account,
                 title='訂單資訊－1｜服務條件與費用', contract_completed=contract_completed,
                 client_verification=client_verification,
+                manual_signing_date=manual_signing_date,
             )['contents'],
             case_information_card(
                 case_no, staff_name, information_two,
                 client_name=client_name,
                 title='訂單資訊－2｜飲食與照護需求', contract_completed=contract_completed,
+                manual_signing_date=manual_signing_date,
             )['contents'],
         ]},
     }

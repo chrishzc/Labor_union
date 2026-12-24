@@ -239,3 +239,100 @@ def test_preserved_funding_mismatch_stays_unknown_for_original_confirmation(monk
     ]
     assert all(p.settled_ntd is None and p.remaining_ntd is None for p in portions)
     assert all(statement.startswith("SELECT ") for statement, _ in cursor.calls)
+
+
+def test_early_end_payroll_keeps_snapshot_already_carried_by_scheduling(monkeypatch):
+    from dataclasses import replace
+    from infrastructure.mysql import accounting_freeze, payroll_installments
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    writer, calls = _isolate_terms_side_effects(monkeypatch)
+    monkeypatch.setattr(writer, "persist_payroll_rate_snapshots", lambda *_: pytest.fail("overwriting carried snapshot"))
+    monkeypatch.setattr(accounting_freeze, "classify_staff_obligation_mutability",
+                        lambda *_a, **_kw: SimpleNamespace(root_closed=False))
+    monkeypatch.setattr(payroll_installments, "persist_payroll_installments", lambda *_a, **_kw: None)
+    cursor = InstallmentCursor()
+    cursor.connection = object()
+    writer.persist_payroll_terms_impact(cursor, command)
+    assert calls == ["version", "outbox"]
+
+
+@pytest.mark.parametrize("split_pairs,expected_code", [
+    ((("tiered:g2:a1", 5800),), None),
+    ((("tiered:g2:a1", 5801),), "staff_subsidy_split_amount_conflict"),
+    ((("wrong-assignment", 5800),), "staff_funding_review_required"),
+    ((("tiered:g2:a1", 5800), ("tiered:g2:a1", 5800)), "staff_funding_review_required"),
+])
+def test_early_end_verified_split_is_validated_before_any_principal_write(
+    monkeypatch, split_pairs, expected_code,
+):
+    from dataclasses import replace
+    from infrastructure.mysql import accounting_freeze, payroll_installments, accounting_due_date
+    from subsystems.payroll.terms_impact import PayrollTermsAction, StaffObligationKind, StaffObligationDirection
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    action = PayrollTermsAction(
+        PayrollTermsActionKind.ESTABLISH, "new-unpaid-root", None, 200, "tiered:g2:a1", 7,
+        StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5800), date(2026, 11, 15),
+    )
+    command = replace(command, candidate=replace(
+        command.candidate, actions=(action,), early_end_split_amounts=split_pairs,
+    ))
+    writer, calls = _isolate_terms_side_effects(monkeypatch)
+    monkeypatch.setattr(accounting_freeze, "classify_staff_obligation_mutability",
+                        lambda *_a, **_kw: SimpleNamespace(root_closed=False,
+                            decision=lambda _: SimpleNamespace(mutable=True)))
+    monkeypatch.setattr(accounting_due_date, "select_effective_end_date", lambda *_: date(2026, 10, 2))
+    monkeypatch.setattr(writer, "_append_obligation_event", lambda *_: calls.append("event") or 1)
+    monkeypatch.setattr(writer, "_persist_projection", lambda *_: calls.append("principal"))
+    monkeypatch.setattr(payroll_installments, "persist_payroll_installments", lambda *_a, **_kw: None)
+    cursor = InstallmentCursor()
+    if expected_code:
+        with pytest.raises(ValueError, match=f"^{expected_code}$"):
+            writer.persist_payroll_terms_impact(cursor, command)
+        assert calls == [] and cursor.calls == []
+        return
+
+    writer.persist_payroll_terms_impact(cursor, command)
+    inserts = [params for sql, params in cursor.calls
+               if sql.startswith("INSERT INTO staff_obligation_installments")]
+    assert inserts == [
+        ("new-unpaid-root", "client", 0, date(2026, 11, 15)),
+        ("new-unpaid-root", "subsidy", 5800, date(2026, 12, 15)),
+    ]
+    assert calls == ["event", "principal", "version", "outbox"]
+
+
+def test_early_end_funding_review_candidate_cannot_be_applied_by_writer_directly():
+    from dataclasses import replace
+    from infrastructure.mysql import payroll_terms_writer
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    command = replace(command, candidate=replace(command.candidate, blockers=("staff_funding_review_required",)))
+    cursor = InstallmentCursor()
+    with pytest.raises(ValueError, match="^staff_funding_review_required$"):
+        payroll_terms_writer.persist_payroll_terms_impact(cursor, command)
+    assert cursor.calls == []
+
+
+@pytest.mark.parametrize("scheme_version,order_version,schedule_version,expected", [
+    (4,7,3,True), (5,7,3,False), (4,8,3,False), (4,7,4,False), (True,7,3,False),
+])
+def test_unestablished_split_hold_matches_current_receipt_and_plan_version(
+        scheme_version,order_version,schedule_version,expected):
+    from unittest.mock import Mock
+    from infrastructure.mysql.payroll_installments import unestablished_split_funding_deferred
+    cursor = Mock()
+    cursor.fetchone.return_value = {"order_version": 7, "scheduling_version": 3, "lifecycle_status": "服務中", "result_snapshot": {
+        "early_end_accounting_reconciled": True,
+        "early_end_split_basis": {"scheme_version": 4},
+        "unestablished_split_funding_deferred": {"scheme_version":4},
+    }}
+    assert unestablished_split_funding_deferred(
+        cursor,"CASE-1",scheme_version,order_version=order_version,scheduling_version=schedule_version,lock=True,
+    ) is expected
+    if type(scheme_version) is int:
+        query, args = cursor.execute.call_args.args
+        assert "ORDER BY id DESC LIMIT 1 FOR UPDATE" in query
+        assert args == ("CASE-1",)

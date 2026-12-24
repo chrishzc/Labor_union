@@ -74,6 +74,9 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/contract/test_historical_service_accounting_router.py
           tests/domains/orders/subsystems/orders/integration/test_order_auto_completion_workflow.py
+          tests/domains/orders/subsystems/orders/integration/test_early_end_auto_completion_accounting.py
+          tests/test_early_end_reconciliation_and_split_guards.py
+          tests/domains/orders/subsystems/orders/modules/order-terms/unit/test_downstream_read_scope.py
           tests/domains/orders/subsystems/orders/modules/historical-completion/test_historical_completion_writer.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_cross_domain_chain.py
           tests/domains/orders/subsystems/orders/integration/test_order_cancellation_read_model.py
@@ -422,7 +425,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/orders/subsystems/orders/integration/test_accounting_change_reconciliation_mysql.py
-          -k 'test_early_end_creates_refund_only_for_formally_received_surplus or test_early_end_settles_paid_deposit_on_full_subsidy'
+          -k 'test_early_end_creates_refund_only_for_formally_received_surplus or test_early_end_settles_paid_deposit_on_full_subsidy or test_early_end_verified_mutable_accounting_real_mysql or test_early_service_end_replaces_bank_candidates_and_receives_original_source'
       - name: Verify unpaid date repair against real MySQL
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:

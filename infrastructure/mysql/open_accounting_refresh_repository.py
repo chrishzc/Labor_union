@@ -107,11 +107,42 @@ _MISSING_FORMAL_PAYROLL = f"""
                           AND s.direction='payable_to_staff' AND {selectable_staff_obligation("s")})
     ))
 """
+_COMPLETED_SHORTENING = """
+    (o.status='訂單完成' AND o.actual_end_date IS NOT NULL AND (
+        o.actual_end_date<o.end_date OR EXISTS (
+            SELECT 1 FROM order_terms_apply_receipts receipt JOIN order_terms_change_events event
+            ON event.id=receipt.order_terms_event_id AND event.case_no=receipt.case_no
+            WHERE receipt.case_no=o.case_no AND receipt.lifecycle_status IN ('服務中','訂單完成')
+            AND CAST(JSON_EXTRACT(event.before_terms,'$.service_days') AS UNSIGNED)>o.service_days
+            AND CAST(JSON_EXTRACT(event.after_terms,'$.service_days') AS UNSIGNED)=o.service_days
+            AND NOT EXISTS (
+                SELECT 1 FROM order_terms_apply_receipts newer JOIN order_terms_change_events newer_event
+                ON newer_event.id=newer.order_terms_event_id AND newer_event.case_no=newer.case_no
+                WHERE newer.case_no=receipt.case_no AND newer.order_version>receipt.order_version
+                AND CAST(JSON_EXTRACT(newer_event.before_terms,'$.service_days') AS UNSIGNED)
+                    <>CAST(JSON_EXTRACT(newer_event.after_terms,'$.service_days') AS UNSIGNED)
+            )
+        )
+    ))
+"""
+# Separate completed, verified started-service changes from genuine shortening.
+# This is a discovery filter only; the shared receipt loader must recheck every
+# current fact before any refund write.
+_COMPLETED_STARTED_SERVICE_REFUND = """
+    (o.status='訂單完成' AND o.actual_end_date IS NOT NULL AND EXISTS (
+        SELECT 1 FROM order_terms_apply_receipts receipt WHERE receipt.case_no=o.case_no
+        AND receipt.id=(SELECT MAX(recent.id) FROM order_terms_apply_receipts recent WHERE recent.case_no=o.case_no)
+        AND JSON_EXTRACT(receipt.result_snapshot,'$.started_service_accounting_reconciled') IS NOT NULL
+        AND JSON_EXTRACT(receipt.result_snapshot,'$.started_service_refund_basis') IS NOT NULL
+    ))
+"""
 _CANDIDATE = f"""
 (
     EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no AND c.status='open')
     OR EXISTS (SELECT 1 FROM staff_obligations s WHERE s.case_no=o.case_no AND s.status='open')
     OR {_MISSING_FORMAL_PAYROLL}
+    OR (({_COMPLETED_SHORTENING} OR {_COMPLETED_STARTED_SERVICE_REFUND}) AND EXISTS (SELECT 1 FROM client_obligations c WHERE c.case_no=o.case_no
+        AND c.status='settled' AND c.obligation_type IN ('deposit','first','second')))
     OR {_MISSING_ADVANCE}
     OR {_STALE_FUNDING}
     OR (
@@ -207,7 +238,8 @@ class MySqlOpenAccountingRefreshRepository:
                     f"SELECT o.status AS order_status,{_OPEN_CLIENT_PRINCIPAL} AS client_open,{_OPEN_STAFF_PRINCIPAL} AS staff_open,"
                     f"{_STALE_FUNDING} AS stale_at_start,{_HISTORICAL_ROSTER} AS formal_historical,"
                     f"{_LAST_SCHEME} AS saved_scheme,{_MISSING_FORMAL_PAYROLL} AS missing_formal_payroll,"
-                    f"{_OPEN_SUBSIDY_RETURN} AS open_subsidy_return "
+                    f"{_OPEN_SUBSIDY_RETURN} AS open_subsidy_return, {_COMPLETED_SHORTENING} AS completed_shortening, "
+                    f"{_COMPLETED_STARTED_SERVICE_REFUND} AS completed_started_service_refund "
                     f"FROM orders o WHERE o.case_no=%s AND {_CANDIDATE}", (case_no,),
                 )
                 facts = cursor.fetchone()
@@ -222,12 +254,17 @@ class MySqlOpenAccountingRefreshRepository:
                 recomputed = False
                 formal_historical = bool(facts.get("formal_historical"))
                 client_review = False
+                repair_refund = False
                 try:
                     _require_early_end_refund_covered(self.connection, cursor, case_no)
-                except SettlementReviewRequired:
-                    if not formal_historical:
+                except SettlementReviewRequired as error:
+                    if (str(error) == "client_early_end_refund_missing" and facts.get("completed_shortening")
+                            and _can_repair_completed_shortening_refund(cursor, case_no)):
+                        repair_refund = True
+                    elif formal_historical:
+                        client_review = True
+                    else:
                         raise
-                    client_review = True
                 coverage_eligible = (
                     not client_review and facts.get("saved_scheme") == "split"
                     and lock_subsidy_coverage_account(cursor, case_no)
@@ -235,14 +272,45 @@ class MySqlOpenAccountingRefreshRepository:
                 staff_review: list[str] = []
                 # Coverage can settle the receivable without repricing its principal.
                 # A formal historical roster still has its independent payroll work.
-                if formal_historical or facts.get("missing_formal_payroll") or ((facts["client_open"] or facts["staff_open"]) and not (
+                if (formal_historical or repair_refund or facts.get("completed_shortening")
+                        or facts.get("missing_formal_payroll") or ((facts["client_open"] or facts["staff_open"]) and not (
                     coverage_eligible and subsidy_coverage_is_ready(self.connection, case_no=case_no)
-                )):
+                ))):
                     recomputed = MySqlUnsettledAccountingAdjustment(self.connection).refresh_in_transaction(
                         cursor, case_no, actor=actor,
-                        refresh_client=bool(facts["client_open"]) and not formal_historical and not client_review,
+                        refresh_client=bool(facts["client_open"] or repair_refund or facts.get("completed_shortening"))
+                        and not formal_historical and not client_review,
                         staff_review_reasons=staff_review,
                     )
+                repaired_refund = 0
+                if facts.get("completed_started_service_refund") and not facts.get("completed_shortening"):
+                    # Terms already persisted the repriced principal. Recheck
+                    # the exact deferred proof, never reclassify as shortening.
+                    from infrastructure.mysql.split_shortening_coverage_sql import load_current_early_end_split_refund_basis
+                    from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+
+                    _, basis = load_current_early_end_split_refund_basis(cursor, case_no, started_service=True)
+                    if basis is not None:
+                        terms_key, payable, scheme = basis
+                        kwargs = ({"verified_split_self_pay_ntd": payable} if scheme == "split"
+                                  else {"verified_non_split_payable_ntd": payable})
+                        repaired_refund = int(reconcile_refund_at_service_completion(
+                            cursor, case_no, key=terms_key, actor=actor,
+                            reason="服務中條件變更未結帳務退款補結算", **kwargs,
+                        ))
+                if repair_refund:
+                    # Re-run after the owner terms writer corrects effective stage amounts;
+                    # it preserves all posted allocations and is a no-op when already balanced.
+                    cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
+                                   (case_no,))
+                    account = cursor.fetchone()
+                    if account is None:
+                        raise SettlementReviewRequired("client_early_end_terms_unconfirmed")
+                    key = f"open-accounting-early-end:{case_no}:{account['aggregate_version']}"
+                    repaired_refund = int(_reconcile_verified_shortening_refund(
+                        cursor, case_no, key=key, actor=actor, reason="提前結束服務未結帳務退款補結算",
+                    ))
+                    _require_early_end_refund_covered(self.connection, cursor, case_no)
                 funding = (
                     _FundingRefresh() if client_review else _sync_confirmed_subsidy_plan(
                         self.connection, cursor, case_no, actor=actor, split_already_planned=formal_historical,
@@ -270,7 +338,7 @@ class MySqlOpenAccountingRefreshRepository:
                 )
                 result = CaseRefreshResult(
                     orders=change.orders, staff_obligations=change.staff_obligations,
-                    installments=change.installments, refunds=change.refunds + synced_subsidy_refunds,
+                    installments=change.installments, refunds=change.refunds + synced_subsidy_refunds + repaired_refund,
                     rebalanced_installments=funding.added_installments + change.rebalanced_installments,
                     synced_projections=change.synced_projections, recomputed_principal=int(recomputed),
                     created_subsidy_refunds=funding.created_refunds,
@@ -406,6 +474,49 @@ def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: st
             created += len(item.portions)
     return created
 
+def _reconcile_verified_shortening_refund(cursor: Any, case_no: str, *, key: str, actor: str, reason: str) -> bool:
+    """The caller independently verified the same completed shortening and cash history."""
+    from infrastructure.mysql.automatic_client_accounting import synchronize_client_refund_at_completion
+
+    cursor.execute(
+        "SELECT scheme FROM finance_case_subsidy_plan_events "
+        "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    selected = cursor.fetchone()
+    if selected is not None and selected["scheme"] == "split":
+        # Legacy split may predate the exact receipt marker consumed by the
+        # automatic route. Its current confirmed scheme/amount are checked by
+        # the canonical resolver, not inferred from a generic cash balance.
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+        from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+        terms = query_case_payment_terms(cursor.connection, case_no)
+        return reconcile_refund_at_service_completion(
+            cursor, case_no, key=key, actor=actor, reason=reason,
+            force_zero_client_payable=terms.full_subsidy_eligibility is True,
+        )
+    return synchronize_client_refund_at_completion(
+        cursor, case_no, key=key, actor=actor, reason=reason, accounting_intervened=True,
+    )
+
+
+def _can_repair_completed_shortening_refund(cursor: Any, case_no: str) -> bool:
+    from infrastructure.mysql.accounting_freeze import has_client_manual_override
+    from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+
+    cursor.execute(
+        f"SELECT 1 FROM orders o WHERE o.case_no=%s AND {_COMPLETED_SHORTENING} "
+        "AND NOT EXISTS (SELECT 1 FROM order_cancellation_events e WHERE e.case_no=o.case_no) "
+        f"AND NOT {root_accounting_marker_exists_sql('o')}",
+        (case_no,),
+    )
+    if cursor.fetchone() is None or has_client_manual_override(cursor, case_no, lock=True):
+        return False
+    cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+    return (cash is not None and not cash.unsupported_history
+            and 0 <= cash.net_general_refunded_ntd <= cash.net_received_ntd)
+
+
 def _require_early_end_refund_covered(connection: Any, cursor: Any, case_no: str) -> None:
     from infrastructure.mysql.accounting_workspace_repository import (
         build_accounting_workspace,
@@ -415,7 +526,8 @@ def _require_early_end_refund_covered(connection: Any, cursor: Any, case_no: str
     )
 
     cursor.execute(
-        "SELECT 1 FROM orders o WHERE o.case_no=%s AND (o.actual_end_date<o.end_date "
+        f"SELECT 1 FROM orders o WHERE o.case_no=%s AND ({_COMPLETED_SHORTENING} "
+        "OR (o.actual_end_date<o.end_date AND o.status<>'服務中') "
         "OR EXISTS (SELECT 1 FROM order_cancellation_events e WHERE e.case_no=o.case_no))", (case_no,),
     )
     if cursor.fetchone() is None:
@@ -438,7 +550,9 @@ def _require_early_end_refund_covered(connection: Any, cursor: Any, case_no: str
         raise SettlementReviewRequired("client_early_end_terms_unconfirmed")
     total = case.scheme_case_total_ntd
     selected = case.subsidy_plan.selected_scheme if case.subsidy_plan is not None else None
-    if selected in {"split", "direct"}:
+    if case.full_subsidy:
+        total = 0
+    elif selected in {"split", "direct"}:
         subsidy = case.subsidy_ntd
         if subsidy is None or not 0 <= subsidy <= total:
             raise SettlementReviewRequired("client_early_end_terms_unconfirmed")

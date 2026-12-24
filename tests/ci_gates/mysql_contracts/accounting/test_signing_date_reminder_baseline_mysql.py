@@ -1,0 +1,180 @@
+"""Full-schema MySQL signing-date save + notification queue, all synthetic, provider never called."""
+
+from argparse import Namespace
+from contextlib import closing
+from datetime import date, datetime, timezone
+import json
+import os
+from uuid import uuid4
+
+import pymysql
+import pytest
+
+from infrastructure.mysql import mysql_adapter
+from infrastructure.mysql.contract_signing_date_repository import MySqlContractSigningDateRepository
+from infrastructure.mysql.line_unit_of_work import LineMySqlUnitOfWork
+from infrastructure.mysql.overdue_payment_query_repository import MySqlOverduePaymentQueryRepository
+from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+from scripts.bootstrap_disposable_mysql_schema import bootstrap
+from shared_kernel.identities import ActorContext, CorrelationId
+from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
+from subsystems.line.deposit_notifications import DepositNotificationApplication
+from subsystems.line.payment_reminder_notifications import INITIAL, FOLLOWUP, PaymentReminderNotificationWorker
+
+
+@pytest.fixture()
+def signing_database(monkeypatch):
+    config = mysql_adapter._database_config_from_environment()
+    assert os.environ.get("APP_ENV") == "test"
+    assert config["host"] in {"127.0.0.1", "localhost"}
+    assert config["database"].startswith("lu_test_")
+    server = {key: config[key] for key in ("host", "port", "user", "password")}
+    database = f"lu_test_signing_reminder_{uuid4().hex[:12]}"
+    bootstrap(Namespace(**server, database=database, confirm_database=database))
+    owned = {**config, "database": database, "cursorclass": pymysql.cursors.DictCursor, "autocommit": False}
+    # The card bank-account helper can open a separate read-only connection;
+    # that too must stay inside this disposable schema.
+    monkeypatch.setattr(mysql_adapter, "get_connection", lambda: pymysql.connect(**owned))
+    try:
+        with closing(pymysql.connect(**owned)) as conn:
+            yield conn, owned
+    finally:
+        with closing(pymysql.connect(**server, autocommit=True)) as admin, admin.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+
+
+def _seed(conn, case_no, identity, user):
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO clients(case_no,name,identity_status,created_at,line_user_id) "
+            "VALUES(%s,'Synthetic signing customer','一般市民','2026-12-01',%s)", (case_no, user),
+        )
+        client_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO orders(case_no,client_id,status,start_date,end_date,contract_identity,contract_signing_date,"
+            "service_days,service_hours_per_day) VALUES(%s,%s,'訂單成立','2026-12-26','2027-01-10',"
+            "'synthetic-contract','2026-12-15',15,8)", (case_no, client_id),
+        )
+        cursor.execute(
+            "INSERT INTO order_contract_flow_events(case_no,contract_identity,event_type,actor,reason,idempotency_key) "
+            "VALUES(%s,'synthetic-contract','contract_completed','synthetic','signed fixture','synthetic-contract-complete')", (case_no,),
+        )
+        cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
+        cursor.execute(
+            "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
+            "deposit_due_date,first_payment_due_date,second_payment_due_date,expected_account_version,source_event_identity,"
+            "idempotency_key,actor,reason) VALUES(%s,'synthetic',300,3,'2026-12-17','2026-12-26','2027-01-10',"
+            "0,'synthetic-terms','synthetic-terms','synthetic','seed expected dates')", (case_no,),
+        )
+        event_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
+            "deposit_due_date,first_payment_due_date,second_payment_due_date,current_event_id) "
+            "VALUES(%s,'synthetic',300,3,'2026-12-17','2026-12-26','2027-01-10',%s)", (case_no, event_id),
+        )
+        cursor.execute(
+            "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+            "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+            "idempotency_key,actor,reason) VALUES(%s,%s,'deposit','receivable_from_client','established',0,12000,"
+            "'2026-12-17','synthetic-deposit',0,'synthetic-deposit','synthetic','seed obligation')", (identity, case_no),
+        )
+        cursor.execute(
+            "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+            "due_date,status,current_event_id,projection_version) VALUES(%s,%s,'deposit','receivable_from_client',"
+            "12000,'2026-12-17','open',%s,1)", (identity, case_no, cursor.lastrowid),
+        )
+        cursor.execute("INSERT INTO line_platform_users(line_user_id,friend_status) VALUES(%s,'active')", (user,))
+        cursor.execute(
+            "INSERT INTO line_identity_role_bindings(line_user_id,subject_type,subject_reference,binding_status) "
+            "VALUES(%s,'customer',%s,'bound')", (user, str(client_id)),
+        )
+    conn.commit()
+
+
+def test_signing_date_save_requeues_initial_then_replaces_only_never_attempted_followup(signing_database):
+    conn, owned = signing_database
+    case_no = "126000123"
+    identity = case_no + ":deposit"
+    user = "U" + uuid4().hex
+    _seed(conn, case_no, identity, user)
+    clock = [datetime(2026, 12, 17, 1, tzinfo=timezone.utc)]
+    def units():
+        return LineMySqlUnitOfWork(conn)
+
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
+    deposit = DepositNotificationApplication(units, lambda: clock[0], liff_id="synthetic-liff", bank_code="807")
+    worker = PaymentReminderNotificationWorker(units, lambda: clock[0], deposit)
+
+    def save(value):
+        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=True,
+                               actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-date"))
+
+    def tasks(source):
+        # Fresh connections prove the queue and dates were committed, not just
+        # the writer's own uncommitted view.
+        with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+            cursor.execute("SELECT * FROM line_delivery_tasks WHERE source_aggregate_type=%s ORDER BY id", (source,))
+            return tuple(cursor.fetchall())
+
+    def read_dates():
+        with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+            cursor.execute(
+                "SELECT o.contract_signing_date,t.deposit_due_date,d.due_date,d.projection_version "
+                "FROM orders o JOIN client_payment_terms t ON t.case_no=o.case_no "
+                "JOIN client_obligations d ON d.case_no=o.case_no AND d.obligation_type='deposit' WHERE o.case_no=%s", (case_no,),
+            )
+            return cursor.fetchone()
+
+    def card_has_date(task, expected):
+        assert expected in json.dumps(json.loads(task["payload_snapshot"]), ensure_ascii=False)
+        assert task["recipient_type"] == "user" and task["recipient_identity"] == user
+
+    assert worker._queue(identity) == 1
+    initial, = tasks(INITIAL)
+    card_has_date(initial, "2026-12-17")
+    changed = save(date(2026, 12, 21))
+    assert changed.deposit_due_date_updated and changed.cancelled_line_reminder_count == 1
+    assert read_dates() == {"contract_signing_date": date(2026, 12, 21), "deposit_due_date": date(2026, 12, 23),
+                           "due_date": date(2026, 12, 23), "projection_version": 2}
+    assert worker._queue(identity) == 1 and worker._queue(identity) == 0
+    cancelled, new = tasks(INITIAL)
+    assert cancelled["processing_status"] == "cancelled" and cancelled["error_code"] == "superseded_by_signing_date"
+    card_has_date(new, "2026-12-23")
+    # Synthetic original-send fact only; no real provider, message or credential.
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "UPDATE line_delivery_tasks SET processing_status='sent',completed_attempts=1,sent_at_utc='2026-12-17 01:30:00' "
+            "WHERE id=%s", (new["id"],),
+        )
+    conn.commit()
+    clock[0] = datetime(2026, 12, 24, 2, tzinfo=timezone.utc)
+    assert worker._queue(identity) == 1
+    old_followup, = tasks(FOLLOWUP)
+    card_has_date(old_followup, "2026-12-23")
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "UPDATE line_delivery_tasks SET processing_status='retryable_failed',next_attempt_at_utc='2026-12-24 03:00:00' "
+            "WHERE id=%s", (old_followup["id"],),
+        )
+    conn.commit()
+    changed = save(date(2026, 12, 25))
+    assert changed.deposit_due_date_updated and changed.cancelled_line_reminder_count == 1
+    assert read_dates() == {"contract_signing_date": date(2026, 12, 25), "deposit_due_date": date(2026, 12, 26),
+                           "due_date": date(2026, 12, 26), "projection_version": 3}
+    stale, = tasks(FOLLOWUP)
+    assert stale["processing_status"] == "cancelled" and stale["error_code"] == "superseded_by_signing_date"
+    assert stale["completed_attempts"] == 0 and stale["next_attempt_at_utc"] is None
+    with closing(pymysql.connect(**owned)) as reader:
+        query = MySqlOverduePaymentQueryRepository(reader)
+        assert query.list(date(2026, 12, 26), 1, 25)[1] == 0
+        result, total = query.list(date(2026, 12, 27), 1, 25)
+        assert total == 1 and result[0].due_date == date(2026, 12, 26)
+    clock[0] = datetime(2026, 12, 26, 2, tzinfo=timezone.utc)
+    assert worker._queue(identity) == 0
+    clock[0] = datetime(2026, 12, 27, 2, tzinfo=timezone.utc)
+    assert worker._queue(identity) == 1 and worker._queue(identity) == 0
+    stale, replacement = tasks(FOLLOWUP)
+    assert stale["id"] == old_followup["id"] and stale["idempotency_key"] != replacement["idempotency_key"]
+    assert replacement["processing_status"] == "pending"
+    card_has_date(replacement, "2026-12-26")
+    assert tasks(INITIAL)[1]["processing_status"] == "sent"

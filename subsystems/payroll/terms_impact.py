@@ -220,6 +220,11 @@ class PayrollTermsImpactCandidate:
     frozen_settlements: tuple[PayrollFrozenSettlement, ...] = ()
     rate_source_assignments: tuple[tuple[str, int | None], ...] = ()
     projected_order_due_date: date | None = None
+    early_end_protected_assignment_keys: frozenset[str] = frozenset()
+    early_end_split_amounts: tuple[tuple[str, int], ...] = ()
+    early_end_funding_review_required: bool = False
+    early_end_unallocated_subsidy_ntd: int = 0
+    early_end_funding_deferred: bool = False
 
 
 def build_payroll_terms_impact_candidate(facts: PayrollTermsImpactFacts, change_identity: str) -> PayrollTermsImpactCandidate:
@@ -253,6 +258,146 @@ def build_payroll_rate_correction_impact(source_facts: PayrollTermsSourceFacts, 
         for action in _build_actions(facts, payroll, change_identity)
     )
     return _candidate(facts, payroll, rates, actions)
+
+
+def build_payroll_early_end_impact(
+    source: PayrollTermsSourceFacts, scheduling: SchedulingGenerationCandidate,
+    order_terms: OrderTerms, change_identity: str, *,
+    protected_obligation_ids: frozenset[str] = frozenset(),
+    reuse_existing_assignments: bool = False,
+    split_subsidy_ntd: int | None = None,
+    full_subsidy: bool = False,
+    prior_unestablished_funding_deferred: bool = False,
+) -> PayrollTermsImpactCandidate:
+    """Reprice only mutable obligation lineages, retaining protected rates.
+
+    The caller snapshots exact principal mutability. The writer rechecks
+    those same obligations under lock immediately before saving.
+    """
+    facts = _impact_facts(source, scheduling, order_terms)
+    payroll, rates = _calculate_payroll(facts)
+    existing = facts.existing_obligations
+    from domains.payroll.installments import (defer_unestablished_full_subsidy_funding,
+        early_end_unverified_subsidy_shortfall)
+    funding_deferred = defer_unestablished_full_subsidy_funding(
+        (full_subsidy or prior_unestablished_funding_deferred) and split_subsidy_ntd is not None,
+        (item.confirmed_subsidy_installment_ntd for item in existing),
+    )
+    if funding_deferred:
+        split_subsidy_ntd = None
+    protected = {
+        item.obligation_identity for item in existing
+        if item.obligation_identity in protected_obligation_ids
+        or item.payout_history_exists or item.historically_settled
+        or not item.paid_net_amount.is_zero or item.amount_manually_controlled
+    }
+    # Protect a principal with a protected correction child, not all other
+    # assignments owned by the same caregiver.
+    protected.update(item.source_obligation_identity for item in existing
+                     if item.obligation_identity in protected and item.source_obligation_identity is not None)
+    by_source = {item.source_assignment_id: item for item in facts.source_terms}
+    roots = _service_obligations_by_source(facts)
+    retained = set()
+    actions = []
+    protected_keys = set()
+    funding_delta = 0
+    funding_basis_unknown = False
+    for assignment in payroll.assignments:
+        segment = _scheduling_assignment(facts, assignment)
+        source_id = segment.source_assignment_id
+        source_terms = by_source.get(source_id)
+        lineage = {source_id, *(source_terms.ancestor_assignment_ids if source_terms else ())}
+        matches = [root for root in roots.values()
+                   if root.source_assignment_id in lineage and root.staff_id == assignment.staff_id]
+        if len(matches) > 1:
+            raise ValueError("payroll_early_end_lineage_ambiguous")
+        root = matches[0] if matches else None
+        if root is not None:
+            if root.obligation_identity in retained:
+                raise ValueError("payroll_early_end_lineage_ambiguous")
+            retained.add(root.obligation_identity)
+            if root.obligation_identity in protected:
+                protected_keys.add(assignment.assignment_identity)
+                continue
+            # only unpaid split allocations may be recalculated below
+            if split_subsidy_ntd is None and root.confirmed_subsidy_installment_ntd:
+                shortfall = early_end_unverified_subsidy_shortfall(
+                    assignment.total_payable.amount, root.confirmed_subsidy_installment_ntd,
+                )
+                if shortfall:
+                    # Do not invent a new subsidy or close its source before review.
+                    protected_keys.add(assignment.assignment_identity)
+                    funding_delta += shortfall
+                    funding_basis_unknown = True
+                    continue
+            actions.append(_close_unpaid_action(root))
+        if assignment.total_payable.amount:
+            actions.append(_establish_action(
+                facts, assignment, root.source_assignment_id if root is not None else source_id,
+                change_identity if reuse_existing_assignments or root is not None else None,
+            ))
+    for root in roots.values():
+        if root.obligation_identity not in retained and root.obligation_identity not in protected:
+            if split_subsidy_ntd is None and root.confirmed_subsidy_installment_ntd:
+                funding_delta -= root.confirmed_subsidy_installment_ntd
+                funding_basis_unknown = True
+                continue
+            actions.append(_close_unpaid_action(root))
+
+    split_amounts = ()
+    if split_subsidy_ntd is not None:
+        # The confirmed split follows primary staff service ownership. A
+        # historical paid share cannot be reassigned to another unpaid root.
+        from domains.payroll.installments import allocate_primary_staff_subsidy
+        protected_share = sum(
+            root.confirmed_subsidy_installment_ntd for root in roots.values()
+            if root.obligation_identity in protected
+        )
+        available = max(0, split_subsidy_ntd - protected_share)
+        eligible = [a for a in payroll.assignments if a.assignment_identity not in protected_keys
+                    and a.total_payable.amount > 0]
+        service = {}
+        amounts = {}
+        for a in eligible:
+            hours, days = service.get(a.staff_id, (Decimal(0), 0))
+            service[a.staff_id] = (hours + Decimal(str(a.actual_hours)), days + a.official_service_day_count)
+            amounts[a.staff_id] = amounts.get(a.staff_id, 0) + a.total_payable.amount
+        # A protected share may exceed the new claim, or the remaining
+        # claim may not fit an unpaid primary owner's entitlement. Never
+        # reassign to a secondary owner to hide that funding discrepancy.
+        # Persist the allocatable unpaid portions and surface the difference
+        # for review; the original protected cash and funding remain intact.
+        allocatable = min(available, sum(amounts.values()))
+        if 0 < allocatable < sum(amounts.values()):
+            primary = min(service, key=lambda staff_id: (-service[staff_id][0], -service[staff_id][1], staff_id))
+            allocatable = min(allocatable, amounts[primary])
+        shares = allocate_primary_staff_subsidy(allocatable, service, amounts)
+        funding_delta = split_subsidy_ntd - protected_share - allocatable
+        splits = []
+        for a in sorted(eligible, key=lambda a: (a.staff_id, -a.actual_hours, -a.official_service_day_count, a.assignment_identity)):
+            amount = min(shares[a.staff_id], a.total_payable.amount)
+            shares[a.staff_id] -= amount
+            splits.append((a.assignment_identity, amount))
+        split_amounts = tuple(sorted(splits))
+    candidate = _candidate(facts, payroll, rates, tuple(actions))
+    return replace(candidate,
+        blockers=tuple(dict.fromkeys((*candidate.blockers, "staff_funding_review_required")))
+            if funding_basis_unknown else candidate.blockers,
+        early_end_protected_assignment_keys=frozenset(protected_keys),
+        early_end_split_amounts=split_amounts,
+        early_end_funding_review_required=funding_delta != 0,
+        early_end_unallocated_subsidy_ntd=funding_delta,
+        early_end_funding_deferred=funding_deferred,
+        fingerprint=fingerprint_payload({
+            "payroll": candidate.fingerprint.value,
+            "early_end_protected": sorted(protected),
+            "early_end_protected_assignments": sorted(protected_keys),
+            "early_end_split_amounts": split_amounts,
+            "early_end_unallocated_subsidy_ntd": funding_delta,
+            "early_end_funding_basis_unknown": funding_basis_unknown,
+            "early_end_funding_deferred": funding_deferred,
+        }),
+    )
 
 
 def build_preassignment_payroll_noop(

@@ -6,6 +6,7 @@ Description: 實作 Orders Terms transaction 與 typed borrowed owner read adapt
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 import json
 from typing import Any, cast
 
@@ -56,9 +57,10 @@ class MySqlOrderTermsRepository:
         with self._connection.cursor() as cursor:
             return load_terms_query_facts(cursor, case_no)
 
-    def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False) -> TermsWorkflowFacts:
+    def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
-            facts = load_terms_preview_facts(cursor, case_no, proposed_terms, floor_fee_correction=floor_fee_correction)
+            facts = load_terms_preview_facts(cursor, case_no, proposed_terms, floor_fee_correction=floor_fee_correction,
+                                             allow_started_service_change=allow_started_service_change)
             if (proposed_terms is not None and not facts.order.historical_terms_correction_available
                     and facts.order.terms.service_time != proposed_terms.service_time):
                 _validate_active_reservation_time(
@@ -129,12 +131,13 @@ class MySqlOrderTermsRepository:
         self,
         case_no: str,
         preflight_staff_ids: tuple[int, ...],
-        *, proposed_terms=None, floor_fee_correction: bool = False,
+        *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False,
     ) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
             facts = load_terms_locked_facts(
                 cursor, case_no, preflight_staff_ids, proposed_terms=proposed_terms,
                 floor_fee_correction=floor_fee_correction,
+                allow_started_service_change=allow_started_service_change,
             )
             if (proposed_terms is not None and not facts.order.historical_terms_correction_available
                     and facts.order.terms.service_time != proposed_terms.service_time):
@@ -384,6 +387,31 @@ def _receipt_insert_values(command) -> tuple[object, ...]:
     stored_receipt = command.stored_receipt
     receipt = stored_receipt.receipt
     payload = _receipt_payload(receipt)
+    if command.early_end_accounting_reconciled:
+        payload["early_end_accounting_reconciled"] = True
+    if command.early_end_funding_review_ntd is not None:
+        payload["early_end_funding_review_ntd"] = command.early_end_funding_review_ntd
+    if command.early_end_split_basis is not None:
+        self_pay, subsidy, gross, end, scheme_version = command.early_end_split_basis
+        payload["early_end_split_basis"] = {
+            "self_pay_ntd": self_pay, "subsidy_ntd": subsidy,
+            "gross_ntd": gross, "formal_end_date": end.isoformat(), "scheme_version": scheme_version,
+        }
+    if getattr(command, "started_service_accounting_reconciled", False):
+        payload["started_service_accounting_reconciled"] = True
+        payload["started_service_refund_deferred"] = command.started_service_refund_deferred
+        if command.started_service_funding_review_ntd is not None:
+            payload["started_service_funding_review_ntd"] = command.started_service_funding_review_ntd
+        if command.started_service_refund_basis is not None:
+            payable, gross, subsidy, end, scheme, version, day_count = command.started_service_refund_basis
+            payload["started_service_refund_basis"] = {
+                "payable_ntd": payable, "gross_ntd": gross, "subsidy_ntd": subsidy,
+                "formal_end_date": end.isoformat(), "scheme": scheme, "scheme_version": version,
+                "official_service_day_count": day_count,
+            }
+    deferred_version = getattr(command, "unestablished_split_funding_deferred_version", None)
+    if deferred_version is not None:
+        payload["unestablished_split_funding_deferred"] = {"scheme_version": deferred_version}
     if command.split_shortening_coverage_target is not None:
         identity, amount, self_pay = command.split_shortening_coverage_target
         payload["split_shortening_coverage_target"] = {
@@ -507,9 +535,81 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     keys = set(payload)
-    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target"}
+    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target",
+                "early_end_accounting_reconciled", "early_end_split_basis", "early_end_funding_review_ntd",
+                "started_service_accounting_reconciled", "started_service_refund_deferred",
+                "started_service_refund_basis", "started_service_funding_review_ntd",
+                "unestablished_split_funding_deferred"}
     if not _RECEIPT_PAYLOAD_KEYS <= keys <= (_RECEIPT_PAYLOAD_KEYS | optional):
         raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_accounting_reconciled" in keys and payload["early_end_accounting_reconciled"] is not True:
+        raise ValueError("order_terms_receipt_integrity_violation")
+    generic_keys = {"started_service_refund_deferred", "started_service_refund_basis", "started_service_funding_review_ntd"}
+    if "started_service_accounting_reconciled" in keys:
+        if (payload["started_service_accounting_reconciled"] is not True
+                or "early_end_accounting_reconciled" in keys
+                or type(payload.get("started_service_refund_deferred")) is not bool):
+            raise ValueError("order_terms_receipt_integrity_violation")
+    elif generic_keys & keys:
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if "started_service_funding_review_ntd" in keys and (
+        type(payload["started_service_funding_review_ntd"]) is not int
+        or payload["started_service_funding_review_ntd"] == 0
+    ):
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if "started_service_refund_basis" in keys:
+        b = payload["started_service_refund_basis"]
+        if (not isinstance(b, Mapping)
+                or set(b) != {"payable_ntd", "gross_ntd", "subsidy_ntd", "formal_end_date", "scheme",
+                              "scheme_version", "official_service_day_count"}
+                or any(_required_integer(b, key) < 0 for key in ("payable_ntd", "gross_ntd", "scheme_version"))
+                or _required_integer(b, "official_service_day_count") <= 0
+                or _required_integer(b, "payable_ntd") > _required_integer(b, "gross_ntd")
+                or b["scheme"] not in (None, "split", "advance", "direct")
+                or (b["scheme"] is None) != (_required_integer(b, "scheme_version") == 0)
+                or (b["scheme"] == "split") != (type(b["subsidy_ntd"]) is int)
+                or (type(b["subsidy_ntd"]) is int and b["subsidy_ntd"] < 0)
+                or (b["scheme"] != "split" and b["subsidy_ntd"] is not None)
+                or (b["scheme"] != "split" and b["payable_ntd"] != b["gross_ntd"])):
+            raise ValueError("order_terms_receipt_integrity_violation")
+        try:
+            end = _required_text(b, "formal_end_date")
+            if date.fromisoformat(end).isoformat() != end:
+                raise ValueError("noncanonical date")
+        except ValueError as exc:
+            raise ValueError("order_terms_receipt_integrity_violation") from exc
+    if "unestablished_split_funding_deferred" in keys:
+        deferred = payload["unestablished_split_funding_deferred"]
+        basis = payload.get("early_end_split_basis") or payload.get("started_service_refund_basis")
+        if (not isinstance(deferred, Mapping) or set(deferred) != {"scheme_version"}
+                or type(deferred["scheme_version"]) is not int or deferred["scheme_version"] <= 0
+                or not isinstance(basis, Mapping)
+                or basis.get("scheme_version") != deferred["scheme_version"]
+                or ("started_service_refund_basis" in keys and basis.get("scheme") != "split")
+                or not (payload.get("early_end_accounting_reconciled") is True
+                        or payload.get("started_service_accounting_reconciled") is True)):
+            raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_funding_review_ntd" in keys and (
+        payload.get("early_end_accounting_reconciled") is not True
+        or type(payload["early_end_funding_review_ntd"]) is not int
+        or payload["early_end_funding_review_ntd"] == 0
+    ):
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_split_basis" in keys:
+        basis = payload["early_end_split_basis"]
+        if (payload.get("early_end_accounting_reconciled") is not True
+                or not isinstance(basis, Mapping)
+                or set(basis) != {"self_pay_ntd", "subsidy_ntd", "gross_ntd", "formal_end_date", "scheme_version"}
+                or any(_required_integer(basis, key) < 0 for key in ("self_pay_ntd", "subsidy_ntd", "gross_ntd"))
+                or _required_integer(basis, "scheme_version") <= 0
+                or _required_integer(basis, "self_pay_ntd") > _required_integer(basis, "gross_ntd")):
+            raise ValueError("order_terms_receipt_integrity_violation")
+        try:
+            end = _required_text(basis, "formal_end_date")
+            if date.fromisoformat(end).isoformat() != end:
+                raise ValueError("noncanonical date")
+        except ValueError as exc:
+            raise ValueError("order_terms_receipt_integrity_violation") from exc
     if "split_shortening_coverage_target" in keys:
         target = payload["split_shortening_coverage_target"]
         if (not isinstance(target, Mapping) or set(target) != {"obligation_identity", "remaining_ntd", "self_pay_ntd"}

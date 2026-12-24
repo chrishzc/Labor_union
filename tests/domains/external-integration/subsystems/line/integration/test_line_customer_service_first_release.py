@@ -518,17 +518,23 @@ def test_customer_menu_case_information_unbound_and_no_case_guidance():
 
 
 @pytest.mark.parametrize(
-    ("contract_completed", "saved_dates"),
+    ("contract_completed", "saved_dates", "signing_date"),
     [
-        pytest.param(False, (), id="before-signing"),
-        pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), id="before-signing-saved-dates"),
-        pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), id="signed"),
+        pytest.param(False, (), None, id="before-signing"),
+        pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), None, id="before-signing-saved-dates"),
+        pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), date(2027, 3, 1), id="manual-signing-date"),
+        pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), None, id="signed"),
+        pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), date(2027, 3, 1), id="signed-with-manual-date"),
     ],
 )
 def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
-    monkeypatch, contract_completed, saved_dates,
+    monkeypatch, contract_completed, saved_dates, signing_date,
 ):
+    from contextlib import closing
+    import sqlite3
     from domains.line.identities import LineWebhookEventId
+    from infrastructure.mysql.contract_signing_date_repository import MySqlContractSigningDateRepository
+    from shared_kernel.identities import ActorContext, CorrelationId
     from domains.line.order_group import LineOrderGroupBindingStatus
     from infrastructure.mysql import order_information_repository
     from infrastructure.mysql.deposit_notification_repository import MySqlDepositNotificationRepository
@@ -543,6 +549,31 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
         "planned_start_date": date(2027, 3, 5), "planned_end_date": date(2027, 3, 20),
     }
     queries = []
+    # Exercise the real date-write SQL against a disposable database, then use its
+    # readback in the customer projection. The remainder of the LINE facts are synthetic.
+    with closing(sqlite3.connect(":memory:")) as storage:
+        storage.execute("CREATE TABLE orders(case_no TEXT PRIMARY KEY, contract_signing_date DATE)")
+        storage.execute("INSERT INTO orders VALUES (?, ?)", (case_no, "2027-02-28"))
+
+        class SigningCursor:
+            def execute(self, sql, params):
+                storage.execute(sql.replace("%s", "?"), tuple(
+                    value.isoformat() if isinstance(value, date) else value for value in params
+                ))
+
+        signing_repo = MySqlContractSigningDateRepository(
+            SimpleNamespace(cursor=lambda: nullcontext(SigningCursor()))
+        )
+        signing_repo.save_signing_date(
+            case_no, contract_signing_date=signing_date, new_deposit_due_date=None,
+            actor=ActorContext("admin:synthetic"), correlation_id=CorrelationId("synthetic-signing-date"),
+        )
+        storage.commit()
+        saved = storage.execute(
+            "SELECT contract_signing_date FROM orders WHERE case_no=?", (case_no,)
+        ).fetchone()[0]
+        persisted_signing_date = date.fromisoformat(saved) if saved else None
+        assert persisted_signing_date == signing_date
 
     class Cursor:
         def execute(self, sql, params):
@@ -555,7 +586,10 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
             if self.sql.startswith("SELECT o.case_no FROM orders o WHERE o.client_id="):
                 return {"case_no": case_no}
             if self.sql == order_information_repository._CASE_SQL:
-                return case
+                row = dict(case)
+                if "o.contract_signing_date" in self.sql:
+                    row["contract_signing_date"] = persisted_signing_date
+                return row
             if "event_type='contract_completed'" in self.sql:
                 assert "flow.contract_identity=o.contract_identity" in self.sql
                 return {"case_no": case_no} if contract_completed else None
@@ -583,9 +617,11 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
 
     monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
     monkeypatch.setattr(order_information_repository, "_merge_contract_payment_facts",
-                        lambda _, __, facts, **_kwargs: facts.update(deposit_amount=5000))
+                        lambda _, __, facts, **_kwargs: facts.update(
+                            deposit_amount=5000, deposit_due_date=date(2027, 3, 3)))
+    bank_reads = []
     monkeypatch.setattr(virtual_account_resolution, "resolve_case_virtual_account",
-                        lambda _, value: {"virtual_account": account} if value == case_no else {})
+                        lambda _, value: bank_reads.append(value) or ({"virtual_account": account} if value == case_no else {}))
 
     connection = SimpleNamespace(cursor=lambda: nullcontext(Cursor()))
     uow = SimpleNamespace(
@@ -610,11 +646,19 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     view = json.loads(request.payload_json)["contents"]
     assert view["type"] == "carousel"
     first, second = (json.dumps(bubble, ensure_ascii=False) for bubble in view["contents"])
-    status = "目前狀態:已簽約已定案" if contract_completed else "目前狀態:未簽約未定案"
+    display_signed = contract_completed or signing_date is not None
+    signed_status = "目前狀態:已簽約已定案"
+    unsigned_status = "目前狀態:未簽約未定案"
+    status = signed_status if display_signed else unsigned_status
     assert status in first and status in second
+    assert (unsigned_status if display_signed else signed_status) not in first + second
+    assert ("匯款帳號" in json.loads(request.payload_json)["altText"]) == display_signed
+    assert '"text": "預計訂金繳款日"' in first
+    assert ('"text": "2027-03-03"' in first) == display_signed
+    assert ('"text": "未簽約"' in first) != display_signed
     assert "訂單資訊－1" in first and "測試服務地址" in first and "NT$ 5,000" in first
     assert "2027-03-10 測試節日" in first
-    if contract_completed:
+    if contract_completed or signing_date is not None:
         assert "匯款帳號" in first and '"type": "clipboard"' in first and account in first
     else:
         assert "案件專屬匯款帳號" not in first
@@ -653,13 +697,31 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     assert "產婦登記資料核對" in json.dumps(customer_bubbles[0], ensure_ascii=False)
     assert "產婦登記資料核對" not in json.dumps(group_bubbles[0], ensure_ascii=False)
     assert group_bubbles[1] == customer_bubbles[1]
-    assert "2027-03-10 測試節日" in json.dumps(group_bubbles[0], ensure_ascii=False)
+    group_first, group_second = (json.dumps(bubble, ensure_ascii=False) for bubble in group_bubbles)
+    group_status = signed_status if display_signed else unsigned_status
+    assert group_status in group_first and group_status in group_second
+    assert (unsigned_status if display_signed else signed_status) not in group_first + group_second
+    assert ("匯款帳號" in json.loads(group_request.payload_json)["altText"]) == display_signed
+    assert '"text": "預計訂金繳款日"' in group_first
+    assert ('"text": "2027-03-03"' in group_first) == display_signed
+    assert ('"text": "未簽約"' in group_first) != display_signed
+    assert "2027-03-10 測試節日" in group_first
+    assert account not in group_second
+    if display_signed:
+        assert "案件專屬匯款帳號" in group_first
+        assert account in group_first
+        assert '"type": "clipboard"' in group_first
+    else:
+        assert "案件專屬匯款帳號" not in group_first
+        assert account not in group_first
+        assert '"type": "clipboard"' not in group_first
     assert group_request.recipient.identity.value == "G-case-info"
     assert group_request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     before = len(queries)
     assert group_app.handle_postback(group_inbox("G-unbound"), uow)
     assert uow.delivery_tasks.requests == [request, group_request]
     assert len(queries) == before
+    assert bank_reads == ([case_no, case_no] if display_signed else [])
 
 
 def test_case_bank_account_resolution_by_year_rules():
@@ -866,6 +928,14 @@ def test_case_information_hides_bank_account_and_masks_deposit_due_date_before_s
     assert '"text": "預計訂金繳款日"' in unsigned_json
     assert '"text": "未簽約"' in unsigned_json
     assert "2026-12-18" not in unsigned_json
+
+    # Default callers still do not opt in even if the stored manual date exists.
+    unsigned_uow.order_information.load_customer_case_information = lambda _case_no: CustomerCaseInformation(
+        "林月嫂", "王小姐", sections_one, sections_two, contract_signing_date=date(2026, 12, 1),
+    )
+    unopted_card = load_case_information_card(unsigned_uow, "115000214")
+    assert unopted_card == unsigned_card
+    assert bank_calls == []
 
     # 2. 即使直接呼叫 customer_case_information_card 誤傳 bank_account_info，contract_completed=False 仍強制隱藏
     forced_unsigned = customer_case_information_card(

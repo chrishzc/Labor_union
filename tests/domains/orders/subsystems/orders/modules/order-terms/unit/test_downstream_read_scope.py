@@ -191,8 +191,18 @@ def test_historical_terms_protect_formal_workdays_from_clock_and_hours_changes(m
         assert preview.scheduling_replacement_required is False
 
 
-@pytest.mark.parametrize("accounting_frozen", [False, True])
-def test_assigned_early_completion_freezes_accounting_when_intervened(accounting_frozen):
+@pytest.mark.parametrize("accounting_frozen, allowed, staff_protected, before_completion", [
+    (False, None, False, False),
+    (True, False, False, False),
+    (False, False, False, False),  # root/manual/unsafe history independent of ordinary freeze
+    (True, True, False, False),
+    (True, True, True, False),
+    (True, True, False, True),
+])
+@pytest.mark.parametrize("new_days,new_hours", [(6,8), (13,8), (11,9)])
+def test_assigned_early_completion_preserves_protected_and_recalculates_mutable(
+    accounting_frozen, allowed, staff_protected, before_completion, new_days, new_hours,
+):
     from datetime import datetime, timedelta
     from domains.client_finance.obligation_planning import (
         ClientFinanceTermsSourceFacts,
@@ -221,9 +231,10 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
     case_no = "CASE-FREEZE-UNIT"
     start = date(2026, 10, 1)
     original_dates = tuple(start + timedelta(days=i) for i in range(11))
-    shortened_dates = tuple(start + timedelta(days=i) for i in range(6))
+    shortened_dates = tuple(start + timedelta(days=i) for i in range(new_days))
     current = OrderTerms(start, 11, 8, MoneyNTD(0), ServiceTimeTerms(time(9), time(17), 0))
-    proposed = replace(current, service_days=6)
+    proposed = replace(current, service_days=new_days, service_hours_per_day=new_hours,
+                       service_time=ServiceTimeTerms(time(9), time(9+new_hours), 0))
     facts = TermsWorkflowFacts(
         order=OrderAggregateFacts(case_no, 2, current, False, "一般市民"),
         scheduling=SchedulingGenerationFacts(
@@ -266,6 +277,8 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         confirmed_service_date_version=1,
         confirmed_service_dates=original_dates,
         accounting_frozen=accounting_frozen,
+        early_end_reconciliation_allowed=allowed,
+        protected_payroll_obligation_ids=frozenset({"staff-ob"}) if staff_protected else frozenset(),
     )
 
     calls: list[str] = []
@@ -284,13 +297,22 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
         def append_terms_event(self, *_args):
             calls.append("terms_event")
             return 10
-        def replace_scheduling_generation(self, *_args):
+        def replace_scheduling_generation(self, command):
             calls.append("scheduling")
+            # Early-end recalculation must preserve source rate provenance
+            # independently from the effective tiered amount calculation.
+            assert command.carry_existing_payroll_rates is (allowed is not None)
             return SimpleNamespace(scheduling_receipt_id=20, assignment_resolution=object())
-        def persist_client_finance_impact(self, *_args):
+        def persist_client_finance_impact(self, command):
             calls.append("client_finance")
-        def persist_payroll_impact(self, *_args):
+            if allowed is True:
+                assert command.defer_refund_until_completion is before_completion
+                assert command.completion_correction_end_date == (None if before_completion else shortened_dates[-1])
+                assert command.projected_recalculation_end_date == (shortened_dates[-1] if new_days >= 11 else None)
+        def persist_payroll_impact(self, command):
             calls.append("payroll")
+            if allowed is True:
+                assert command.early_end_unpaid_only
         def persist_lifecycle_impact(self, cmd):
             calls.append(f"lifecycle:{cmd.candidate.actual_end_date.isoformat()}")
             return 30
@@ -298,42 +320,79 @@ def test_assigned_early_completion_freezes_accounting_when_intervened(accounting
             calls.append(f"order:{cmd.terms.service_days}:{cmd.actual_end_date.isoformat()}")
         def replace_confirmed_service_dates(self, *_args):
             calls.append("confirmed_dates")
-        def save_receipt(self, *_args):
+        def save_receipt(self, command):
             calls.append("save_receipt")
+            assert command.early_end_accounting_reconciled is (allowed is True and new_days < 11)
+            assert command.started_service_accounting_reconciled is (allowed is True and new_days >= 11)
+            if command.started_service_accounting_reconciled:
+                assert command.started_service_refund_deferred is before_completion
 
     workflow = OrderTermsWorkflow(
-        FakeRepo(), FakeUow, FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)),
+        FakeRepo(), FakeUow, FixedBusinessClock(datetime(2026, 10, new_days if before_completion else new_days+1, 12, tzinfo=TAIPEI_TIME_ZONE)),
     )
     replacement = dict(
         replacement_service_dates=shortened_dates,
-        replacement_allocations=((1, 6),),
+        replacement_allocations=((1, new_days),),
         replacement_assignment_dates=((1, shortened_dates),),
         allow_started_service_change=True,
     )
     preview = workflow.preview(case_no, proposed, **replacement)
-    if accounting_frozen:
+    if allowed is False:
         assert preview.client_finance_impact is None
         assert preview.payroll_impact is None
         assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
     else:
         assert preview.client_finance_impact is not None
         assert preview.payroll_impact is not None
-        assert preview.accounting_freeze_reminder is None
+        if allowed is True:
+            assert preview.early_end_accounting_reconciled is (new_days < 11)
+            assert preview.started_service_accounting_reconciled
+            assert sum(stage.amount.amount for stage in preview.client_finance_impact.stage_plans) == new_days*new_hours*300
+            assert not preview.payroll_impact.actions if staff_protected else preview.payroll_impact.actions
+            if staff_protected:
+                assert preview.payroll_impact.early_end_protected_assignment_keys
+        else:
+            assert preview.accounting_freeze_reminder is None
 
     receipt = workflow.apply(OrderTermsApplyRequest(
         case_no, proposed, ExpectedVersion(2), ExpectedVersion(3), ExpectedVersion(4), ExpectedVersion(5),
         preview.fingerprint, IdempotencyKey("freeze-unit-test"), ActorContext("tester"),
         "縮短服務天數", CorrelationId("freeze-unit-corr"), **replacement,
     ))
-    if accounting_frozen:
+    if allowed is False:
         assert receipt.client_finance_version == 4
         assert receipt.payroll_version == 5
         assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
         assert "client_finance" not in calls
         assert "payroll" not in calls
         assert "scheduling" in calls
-        assert "order:6:2026-10-06" in calls
+        assert f"order:{new_days}:{shortened_dates[-1].isoformat()}" in calls
     else:
-        assert receipt.accounting_freeze_reminder is None
         assert "client_finance" in calls
         assert "payroll" in calls
+        if allowed is True:
+            assert calls.index("confirmed_dates") < calls.index("client_finance")
+            assert calls.index("client_finance") < calls.index("payroll")
+        else:
+            assert receipt.accounting_freeze_reminder is None
+
+
+@pytest.mark.parametrize("holiday,override,changed", [(False,False,False),(True,False,True),(False,True,True)])
+def test_started_shift_change_only_reconciles_when_payment_inputs_change(holiday, override, changed):
+    from domains.scheduling.generation import AssignmentCandidate, EffectiveAssignmentSegment
+    from subsystems.orders.terms_workflow import _started_service_volume_changed
+    from datetime import timedelta
+
+    start = date(2026, 10, 1)
+    end = start + timedelta(days=1)
+    moved = end + timedelta(days=1)
+    terms = OrderTerms(start, 2, 8, MoneyNTD(0), ServiceTimeTerms(time(9), time(17), 0))
+    holidays = (moved,) if holiday else ()
+    facts = SimpleNamespace(order=SimpleNamespace(terms=terms),
+        scheduling=SimpleNamespace(segments=(EffectiveAssignmentSegment(1,7,1,2,start,end,(start,end)),)),
+        planned_service_dates=(start,end),
+        client_finance=SimpleNamespace(double_pay_dates=holidays),
+        payroll=SimpleNamespace(double_pay_dates=holidays))
+    assignment = AssignmentCandidate("candidate",1,7,1,start,moved,(start,moved),16,
+                                     service_hours_overrides=((moved,4),) if override else ())
+    assert _started_service_volume_changed(facts,terms,SimpleNamespace(assignments=(assignment,))) is changed

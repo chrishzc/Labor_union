@@ -86,7 +86,7 @@ def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowF
 
 
 def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
-                             floor_fee_correction: bool = False) -> TermsWorkflowFacts:
+                             floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
     """Load only downstream facts that an Orders Terms preview can affect."""
 
     order_row = select_order(cursor, case_no, lock=False)
@@ -99,6 +99,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
+        allow_started_service_change=allow_started_service_change,
     )
 
 
@@ -500,6 +501,7 @@ def load_terms_locked_facts(
     after_staff_lock: Callable[[Any], None] | None = None,
     proposed_terms: OrderTerms | None = None,
     floor_fee_correction: bool = False,
+    allow_started_service_change: bool = False,
 ) -> TermsWorkflowFacts:
     """Lock the current Terms impact set without requiring unrelated roots."""
 
@@ -516,6 +518,7 @@ def load_terms_locked_facts(
         omit_preassignment_downstream=True,
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
+        allow_started_service_change=allow_started_service_change,
     )
 
 
@@ -610,6 +613,7 @@ def _assemble_facts(
     proposed_terms: OrderTerms | None = None,
     office_first_schedule: bool = False,
     floor_fee_correction: bool = False,
+    allow_started_service_change: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
     if (proposed_terms is not None and current_order is not None
@@ -678,6 +682,13 @@ def _assemble_facts(
         _select_confirmed_service_dates(cursor, str(order_row["case_no"]), lock)
     )
     accounting_frozen = False
+    started_volume_candidate = bool(
+        omit_preassignment_downstream and assignment_rows and proposed_terms is not None
+        and order_row.get("status") == OrderLifecycleStatus.IN_SERVICE
+        and (allow_started_service_change or proposed_terms.service_days < int(order_row["service_days"]))
+    )
+    early_end_allowed = None
+    protected_payroll_ids = frozenset()
     if omit_preassignment_downstream and not assignment_rows:
         client_finance = None
         payroll = None
@@ -711,7 +722,7 @@ def _assemble_facts(
                 cursor, case_no, staff_payment_due_date=order_row.get("staff_payment_due_date"),
                 lock=lock and accounting_frozen,
             )
-            if omit_payroll_details or accounting_frozen
+            if omit_payroll_details or (accounting_frozen and not started_volume_candidate)
             else _load_payroll(cursor, order_row, assignment_rows, lock)
         )
     lifecycle = _load_lifecycle(cursor, order_row, lock)
@@ -725,7 +736,31 @@ def _assemble_facts(
     if office_first_schedule:
         dated_assignments = _service_dates_by_assignment(schedule_rows)
         assignment_rows = tuple(row for row in assignment_rows if row["id"] in dated_assignments)
-    if (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
+    if started_volume_candidate and client_finance is not None and not omit_payroll_details:
+        from infrastructure.mysql.accounting_freeze import (
+            classify_staff_obligation_mutability, has_client_manual_override, has_root_accounting_marker,
+        )
+        from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
+
+        case_no = client_finance.case_no
+        cash = load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+        early_end_allowed = (
+            not has_root_accounting_marker(cursor, case_no, lock=lock)
+            and not has_client_manual_override(cursor, case_no, lock=lock)
+            and cash is not None and not cash.unsupported_history
+        )
+        if early_end_allowed:
+            client_finance = replace(client_finance, full_subsidy_client_cash=cash)
+            client_finance = load_confirmed_split_cash_for_service_change(
+                cursor, client_finance, lock=lock, early_end=True,
+                current_order_version=order_row["lifecycle_version"],
+                current_scheduling_version=aggregate_row["aggregate_version"],
+            )
+            mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
+            protected_payroll_ids = frozenset(
+                identity for identity, decision in mutability.obligations.items() if not decision.mutable
+            )
+    elif (omit_preassignment_downstream and assignment_rows and not omit_payroll_details
             and client_finance is not None and proposed_terms is not None
             and proposed_terms.service_days < int(order_row["service_days"])):
         client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
@@ -743,6 +778,10 @@ def _assemble_facts(
     )
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
         accounting_frozen = _is_accounting_frozen(cursor, str(order_row["case_no"]), lock)
+    if early_end_allowed is not None:
+        return replace(facts, accounting_frozen=accounting_frozen,
+                       early_end_reconciliation_allowed=early_end_allowed,
+                       protected_payroll_obligation_ids=protected_payroll_ids)
     return replace(facts, accounting_frozen=True) if accounting_frozen else facts
 
 
@@ -1051,9 +1090,36 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
 
 
 def load_confirmed_split_cash_for_service_change(
-    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool,
+    cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool, early_end: bool = False,
+    current_order_version: int | None = None, current_scheduling_version: int | None = None,
 ) -> ClientFinanceTermsSourceFacts:
-    """Only an unfrozen, formally confirmed split can narrow the cash freeze."""
+    """Read the selected scheme without mistaking an inferred scheme for a decision."""
+    if early_end:
+        from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+        from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+        plan = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(
+            source.case_no, for_update=lock,
+        )
+        selected = plan.selected_scheme
+        source = replace(source, early_end_scheme=selected, early_end_scheme_version=plan.version)
+        if selected != "split" or source.pricing is None or source.existing_subsidy_return_count:
+            return source
+        # Cash and root protection were checked in the Terms snapshot.
+        # A protected staff installment does not make client history unsafe.
+        subsidy = query_case_subsidy_amount(cursor.connection, source.case_no, lock=lock)
+        from infrastructure.mysql.payroll_installments import unestablished_split_funding_deferred
+
+        funding_deferred = (
+            current_order_version is not None and current_scheduling_version is not None
+            and unestablished_split_funding_deferred(
+                cursor, source.case_no, plan.version, order_version=current_order_version,
+                scheduling_version=current_scheduling_version, lock=lock,
+            )
+        )
+        return replace(source, confirmed_split_subsidy_ntd=subsidy.amount_ntd,
+                       early_end_subsidy_manually_controlled=subsidy.manually_controlled,
+                       unestablished_split_funding_deferred=funding_deferred)
     if (source.pricing is None or source.existing_subsidy_return_count
             or any(item.manual_amount is not None for item in source.existing_obligations)
             or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):

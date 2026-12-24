@@ -31,6 +31,8 @@ class _Connection:
     """Transactional harness. Calculation and orchestration use the production services."""
     def __init__(self):
         self.receipts = {}
+        self.latest_terms_receipt = None
+        self.connection = self
         self.log = []
         self.row = None
 
@@ -46,6 +48,8 @@ class _Connection:
     def execute(self, sql, params):
         if "SELECT scheme,version" in sql:
             self.row = self.scheme
+        elif "SELECT result_snapshot,order_version,scheduling_version,lifecycle_status FROM order_terms_apply_receipts" in sql:
+            self.row = self.latest_terms_receipt
         elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
             self.row = {"marker": 1} if self.accounting_closed else None
         elif "AS effective_total FROM staff_obligations o" in sql:
@@ -91,6 +95,8 @@ def situation(monkeypatch):
     conn.scheme = {"scheme": "advance", "version": 4}
     conn.order = {"case_no": CASE, "status": "訂單完成", "lifecycle_version": 27}
     conn.shortening = SimpleNamespace(receipt_id=41, scheduling_version=10)
+    conn.cash_evidence = None
+    conn.legacy_freeze_receipt = False
     conn.holiday = None
     conn.holiday_default = 1
     conn.payroll_paid = 0
@@ -145,6 +151,8 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
     monkeypatch.setattr(adjustment, "find_service_shortening_pricing_basis", lambda *_args, **_kw: conn.shortening)
+    monkeypatch.setattr(adjustment, "_needs_legacy_shortening_reconciliation", lambda *_a, **_k: conn.legacy_freeze_receipt, raising=False)
+    monkeypatch.setattr(adjustment, "load_full_subsidy_client_cash", lambda *_args: {CASE: conn.cash_evidence} if conn.cash_evidence else {}, raising=False)
     monkeypatch.setattr(adjustment, "load_frozen_holiday_case_total", lambda *_args, **_kw: conn.holiday)
     monkeypatch.setattr(adjustment, "load_calculable_client_finance_facts", lambda *_args, **_kw: (conn.finance, None))
     monkeypatch.setattr(adjustment, "query_case_accounting", items)
@@ -831,3 +839,193 @@ def test_client_adjustment_preserves_protected_stage_in_preview_apply_and_replay
     replay = service.apply(CASE, fingerprint, reason, actor, key)
     assert [row.action for row in replay.client_rows] == ["unchanged", "unchanged"]
     assert len(conn.changed) == 1
+
+
+@pytest.mark.parametrize("scheme", [None, "split", "advance"])
+@pytest.mark.parametrize("completed", [True, False])
+def test_verified_shortening_accepts_cash_overage_and_reuses_owner_writer(situation, scheme, completed):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None if scheme is None else {"scheme": scheme, "version": 4}
+    conn.split_subsidy_ntd = 8_000
+    conn.order["status"] = "訂單完成" if completed else "服務中"
+    if completed:
+        conn.order["actual_end_date"] = DAYS[-1]
+    conn.cash_evidence = FullSubsidyClientCash(14_000,22_000,0,0,False)
+    deposit, first = conn.finance.existing_obligations
+    conn.finance = replace(conn.finance, existing_obligations=(
+        deposit, replace(first, net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000)),
+    ))
+    before = conn.finance.existing_obligations
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    assert (preview.client_before_ntd, preview.client_after_ntd, preview.client_paid_ntd) == (36000,19200,22000)
+    assert preview.client_rows[1].remaining_after_ntd == 0
+    result = service.apply(CASE, preview.preview_fingerprint, "shortening repair", "clerk", "verified-key")
+    assert conn.finance.existing_obligations == before
+    _, command, options = next(item for item in conn.changed if item[0] == "client")
+    assert command.completion_correction_end_date == (DAYS[-1] if completed else None)
+    assert command.defer_refund_until_completion is not completed
+    assert options == {"synchronize_government": True, "synchronize_payment_terms": False}
+    assert command.candidate.stage_plans[0].amount.amount == 7200
+    assert command.candidate.actions[0].action.value == "create_refund"
+    assert [action.after_amount.amount for action in next(item for item in conn.changed if item[0] == "payroll")[1].actions] == [9600,9600]
+    former_writes = len(conn.changed)
+    assert service.apply(CASE, preview.preview_fingerprint, "shortening repair", "clerk", "verified-key") == result
+    assert len(conn.changed) == former_writes
+
+
+@pytest.mark.parametrize("boundary", ["manual", "unsupported", "root", "coverage"])
+def test_verified_shortening_still_rejects_protected_client_history(situation, boundary):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False, boundary == "unsupported")
+    if boundary == "manual":
+        deposit, first = conn.finance.existing_obligations
+        conn.finance = replace(conn.finance, existing_obligations=(deposit, replace(first, manual_amount=MoneyNTD(24000))))
+    elif boundary == "root":
+        conn.accounting_closed = True
+    elif boundary == "coverage":
+        conn.items_extra["first"] = {"subsidy_covered_ntd": 100}
+    preview = service.query(CASE)
+    assert preview.status == "blocked"
+    assert not conn.changed and not conn.receipts
+
+
+def test_auto_completion_payroll_only_skips_protected_client_history(situation):
+    conn, service = situation
+    conn.finance = None
+    conn.payroll_paid = 100
+    first, second = conn.payroll.existing_obligations
+    conn.payroll = replace(conn.payroll, existing_obligations=(replace(first, payout_history_exists=True), second))
+    reasons = []
+    assert service.refresh_in_transaction(conn, CASE, actor="completion", refresh_client=False,
+                                          payroll_only=True, staff_review_reasons=reasons)
+    assert reasons == ["payroll_frozen_difference_requires_review"]
+    _, preview, _ = next(item for item in conn.changed if item[0] == "payroll")
+    assert [action.obligation_identity for action in preview.actions] == ["staff:2"]
+    assert not any(item[0] == "client" for item in conn.changed)
+
+
+def test_verified_shortening_effective_control_and_cancelled_stage_do_not_reprice_on_replay(situation):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None
+    conn.cash_evidence = FullSubsidyClientCash(0,22000,2800,0,False)
+    deposit, first = conn.finance.existing_obligations
+    # Nominal remains >= immutable allocation, while the automatic effective
+    # amount was already corrected by the owner transaction.
+    first = replace(first, contracted_amount=MoneyNTD(10000), automatic_amount=MoneyNTD(7200),
+                    net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000))
+    conn.finance = replace(conn.finance, existing_obligations=(deposit, first))
+    conn.payroll = replace(conn.payroll, existing_obligations=tuple(
+        replace(root, amount_due=MoneyNTD(9600)) for root in conn.payroll.existing_obligations))
+    result = service.query(CASE)
+    assert result.status == "not_needed"
+    assert result.client_after_ntd == result.client_before_ntd == 19200
+    assert not conn.changed
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_legacy_shortening_marker_is_written_only_after_owner_reconciliation(situation, completed, monkeypatch):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+
+    conn, service = situation
+    conn.scheme = None
+    conn.legacy_freeze_receipt = True
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False)
+    conn.order["status"] = "訂單完成" if completed else "服務中"
+    if completed:
+        conn.order["actual_end_date"] = DAYS[-1]
+
+    def require_refund(*_):
+        # This guard runs after both persisted commands, not preview.
+        assert {item[0] for item in conn.changed} == {"client", "payroll"}
+
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", require_refund)
+    preview = service.query(CASE)
+    assert preview.status == "ready" and not conn.receipts
+    service.apply(CASE, preview.preview_fingerprint, "verified legacy correction", "admin", "legacy-key")
+    receipt, = conn.receipts.values()
+    marker = json.loads(receipt["result_snapshot"])["early_end_reconciliation"]
+    assert marker == {"case_no":CASE, "order_terms_receipt_id":41,
+                      "status":"settled" if completed else "deferred_until_completion"}
+    assert type(marker["order_terms_receipt_id"]) is int
+
+
+def test_legacy_marker_is_not_written_when_completed_refund_remains_unresolved(situation, monkeypatch):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+
+    conn, service = situation
+    conn.scheme = None
+    conn.legacy_freeze_receipt = True
+    conn.order["actual_end_date"] = DAYS[-1]
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False)
+    def require_refund(*_):
+        raise refresh.SettlementReviewRequired("client_early_end_refund_missing")
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", require_refund)
+    monkeypatch.setattr(refresh, "_can_repair_completed_shortening_refund", lambda *_a: False, raising=False)
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    service.apply(CASE, preview.preview_fingerprint, "verified partial correction", "admin", "legacy-key")
+    receipt, = conn.receipts.values()
+    assert "early_end_reconciliation" not in json.loads(receipt["result_snapshot"])
+
+
+@pytest.mark.parametrize("covered_stage,subsidy,allowed", [
+    ("deposit", 8000, True),      # unchanged covered stage, other stage repriced
+    ("first", 8000, False),       # affected covered principal cannot be rewritten
+    ("deposit", 1000, False),     # corrected government entitlement can't support posted coverage
+])
+def test_verified_split_preserves_existing_coverage_without_forcing_unpaid_review(situation, covered_stage, subsidy, allowed):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.split_subsidy_ntd = subsidy
+    conn.cash_evidence = FullSubsidyClientCash(22000,12000,0,0,False)
+    deposit, first = conn.finance.existing_obligations
+    conn.finance = replace(conn.finance, existing_obligations=(
+        replace(deposit, net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000)),
+        first,
+    ))
+    conn.items_extra[covered_stage] = {"subsidy_covered_ntd": 2000}
+    conn.client_protection[covered_stage] = "posted_subsidy_coverage"
+    preview = service.query(CASE)
+    assert preview.status == ("ready" if allowed else "blocked")
+    if not allowed:
+        assert preview.reason_code == "protected_principal_requires_review"
+        assert not conn.changed
+        return
+    covered = next(row for row in preview.client_rows if row.payment_stage == "deposit")
+    assert (covered.before_ntd,covered.after_ntd,covered.remaining_before_ntd,covered.remaining_after_ntd) == (
+        12000,12000,0,0)
+    service.apply(CASE, preview.preview_fingerprint, "preserve paid coverage", "admin", "covered-key")
+    _, cmd, _ = next(item for item in conn.changed if item[0] == "client")
+    assert [stage.payment_stage.value for stage in cmd.candidate.stage_plans] == ["first"]
+    assert [item.payment_stage.value for item in cmd.candidate.actions] == ["first"]
+    assert conn.items_extra[covered_stage]["subsidy_covered_ntd"] == 2000
+
+
+def test_in_service_restored_partial_keeps_exact_prior_split_funding_hold(situation):
+    conn, service = situation
+    conn.order["status"] = "服務中"
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.shortening = None
+    conn.latest_terms_receipt = {
+        "order_version": 27, "scheduling_version": 10, "lifecycle_status": "服務中",
+        "result_snapshot": {"started_service_accounting_reconciled": True,
+                            "started_service_refund_basis": {"scheme": "split", "scheme_version": 4},
+                            "unestablished_split_funding_deferred": {"scheme_version": 4}},
+    }
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    service.apply(CASE, preview.preview_fingerprint, "hold unestablished funding", "clerk", "pending-split")
+    assert [action.after_amount.amount for action in next(item for item in conn.changed if item[0] == "payroll")[1].actions] == [9600,9600]
+    assert conn.funding_writes == {}

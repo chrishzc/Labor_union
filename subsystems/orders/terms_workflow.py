@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, cast
 
@@ -51,6 +52,7 @@ from subsystems.client_finance.pricing_configuration import HistoricalRepricingP
 from subsystems.payroll.terms_impact import (
     build_payroll_terms_impact,
     build_payroll_rate_correction_impact,
+    build_payroll_early_end_impact,
     build_preassignment_payroll_noop,
     PayrollSpecialPayEventCandidate,
 )
@@ -108,6 +110,8 @@ class TermsWorkflowFacts:
     actual_end_date: date | None = None
     historical_correction: HistoricalRepricingPlan | None = None
     accounting_frozen: bool = False
+    early_end_reconciliation_allowed: bool | None = None
+    protected_payroll_obligation_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +170,8 @@ class OrderTermsPreview:
     historical_correction: HistoricalRepricingPlan | None = None
     actual_start_date: date | None = None
     accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
+    early_end_accounting_reconciled: bool = False
+    started_service_accounting_reconciled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +248,7 @@ class ClientFinanceImpactPersistenceCommand:
     source_event_id: int | str
     completion_correction_end_date: date | None = None
     defer_refund_until_completion: bool = False
+    projected_recalculation_end_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +264,7 @@ class PayrollImpactPersistenceCommand:
     reuse_existing_assignments: bool = False
     replace_unpaid_amount_controls: tuple[str, ...] = ()
     installment_staff_ids: frozenset[int] | None = None
+    early_end_unpaid_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +291,14 @@ class OrderTermsReceiptPersistenceCommand:
     lifecycle_event_id: int
     correlation_id: Any
     split_shortening_coverage_target: tuple[str, int, int] | None = None
+    early_end_accounting_reconciled: bool = False
+    early_end_split_basis: tuple[int, int, int, date, int] | None = None
+    early_end_funding_review_ntd: int | None = None
+    started_service_accounting_reconciled: bool = False
+    started_service_refund_basis: tuple[int, int, int | None, date, str | None, int, int] | None = None
+    started_service_refund_deferred: bool | None = None
+    started_service_funding_review_ntd: int | None = None
+    unestablished_split_funding_deferred_version: int | None = None
 
 
 class CommandClaimState(StrEnum):
@@ -334,6 +350,8 @@ class OrderTermsWorkflow:
                 replacement_service_dates=None, replacement_allocations=(), floor_fee_correction=False,
                 allow_started_service_change=False, replacement_assignment_dates=()) -> Any:
         options = {"floor_fee_correction": True} if floor_fee_correction else {}
+        if allow_started_service_change:
+            options["allow_started_service_change"] = True
         return self._build_preview(
             self._repository.load_for_preview(case_no, proposed_terms=proposed_terms, **options), proposed_terms,
             replacement_service_dates, replacement_allocations, floor_fee_correction,
@@ -363,6 +381,7 @@ class OrderTermsWorkflow:
         facts = self._repository.load_for_apply(
             request.case_no, staff_ids, proposed_terms=request.proposed_terms,
             **({"floor_fee_correction": True} if request.floor_fee_correction else {}),
+            **({"allow_started_service_change": True} if request.allow_started_service_change else {}),
         )
         preview = self._fresh_preview(request, facts, staff_ids)
         receipt = _build_receipt(preview)
@@ -562,6 +581,8 @@ class OrderTermsWorkflow:
             change_identity = f"terms:{facts.order.case_no}:order:{facts.order.version + 1}"
         if floor_fee_correction:
             change_identity = f"floor-fee:{facts.order.case_no}:order:{facts.order.version + 1}"
+        early_end_reconciled = False
+        started_service_reconciled = False
         if not facts.scheduling.segments:
             accounting_freeze_reminder = None
             change_identity = f"terms:{scheduling.case_no}:order:{facts.order.version + 1}"
@@ -606,26 +627,60 @@ class OrderTermsWorkflow:
             if actual_start is not None:
                 lifecycle_facts = replace(lifecycle_facts, actual_start_date=actual_start)
                 finance_facts = replace(finance_facts, effective_start_date=actual_start)
-            if facts.accounting_frozen and not floor_fee_correction:
+            shorten_started = (
+                allow_started_service_change
+                and facts.order.terms.service_days > effective_schedule_terms.service_days
+            )
+            # A root closure, manual client amount or unsupported cash history is
+            # authoritative even when the ordinary accounting freeze is absent.
+            started_volume_change = allow_started_service_change and (
+                shorten_started or _started_service_volume_changed(facts, effective_schedule_terms, scheduling)
+            )
+            may_reconcile = started_volume_change and facts.early_end_reconciliation_allowed is True
+            if may_reconcile:
+                client_finance = build_client_finance_terms_impact(
+                    finance_facts, effective_schedule_terms, scheduling, change_identity,
+                    settle_full_subsidy=True, settle_split_shortening=shorten_started,
+                    reconcile_started_service_change=True,
+                )
+                if not client_finance.blockers:
+                    payroll = build_payroll_early_end_impact(
+                        facts.payroll, scheduling, effective_schedule_terms, change_identity,
+                        protected_obligation_ids=facts.protected_payroll_obligation_ids,
+                        split_subsidy_ntd=client_finance.early_end_split_subsidy_ntd,
+                        full_subsidy=client_finance.early_end_full_subsidy,
+                        prior_unestablished_funding_deferred=finance_facts.unestablished_split_funding_deferred,
+                        reuse_existing_assignments=reuses_assignments,
+                    )
+                    started_service_reconciled = True
+                    early_end_reconciled = shorten_started
+                    accounting_freeze_reminder = (
+                        "已保留受保護帳務；未收期款、未付月嫂薪資及補助依本次服務量變更重算，退款依正式完工時刻結算。"
+                        if facts.accounting_frozen or facts.protected_payroll_obligation_ids else None
+                    )
+                    if "staff_funding_review_required" in payroll.blockers:
+                        accounting_freeze_reminder = (
+                            "補助分攤缺乏可核對的計算依據，請先核對後再調整服務條件；未變更帳務。"
+                        )
+                    elif payroll.early_end_funding_review_required:
+                        accounting_freeze_reminder = (
+                            "已重算可安全調整的未結帳務；受保護月嫂款項的補助分攤仍有差額，"
+                            "請人工核對，不改已付或人工金額。"
+                        )
+                    settlement = client_finance.settlement
+                else:
+                    # Unsupported downstream history remains protected.
+                    client_finance = payroll = None
+                    accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
+                    settlement = _frozen_client_settlement(finance_facts)
+                lifecycle = build_terms_lifecycle_impact(
+                    lifecycle_facts, effective_schedule_terms, scheduling,
+                    settlement, self._clock.now(),
+                )
+            elif (facts.accounting_frozen or
+                  (started_volume_change and facts.early_end_reconciliation_allowed is False)) and not floor_fee_correction:
                 client_finance = None
                 payroll = None
-                if (
-                    allow_started_service_change and facts.order.terms.service_days > effective_schedule_terms.service_days
-                    and finance_facts.full_subsidy_client_cash is not None
-                ):
-                    settlement = build_client_finance_terms_impact(
-                        finance_facts, effective_schedule_terms, scheduling, change_identity,
-                        settle_full_subsidy=True, settle_split_shortening=True,
-                    )
-                    if settlement.full_subsidy_cash_settlement is not None:
-                        client_finance = settlement
-                    elif settlement.split_shortening_refund_ntd is not None:
-                        payroll_builder = (
-                            build_payroll_rate_correction_impact if reuses_assignments else build_payroll_terms_impact
-                        )
-                        candidate_payroll = payroll_builder(facts.payroll, scheduling, effective_schedule_terms, change_identity)
-                        if not candidate_payroll.blockers:
-                            client_finance, payroll = settlement, candidate_payroll
                 lifecycle = build_terms_lifecycle_impact(
                     lifecycle_facts,
                     effective_schedule_terms,
@@ -633,11 +688,7 @@ class OrderTermsWorkflow:
                     _frozen_client_settlement(finance_facts),
                     self._clock.now(),
                 )
-                accounting_freeze_reminder = (
-                    "已保留既有核銷，原未收期款、一般退款與未付月嫂薪資依本次縮短重算。"
-                    if payroll is not None else "既有核銷與月嫂帳務維持原紀錄，未收期款與一般退款依預覽調整。"
-                    if client_finance is not None else ACCOUNTING_FREEZE_REMINDER
-                )
+                accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
             else:
                 client_finance = build_client_finance_terms_impact(
                     finance_facts, effective_schedule_terms, scheduling, change_identity
@@ -661,7 +712,8 @@ class OrderTermsWorkflow:
         result = _preview_result(facts, proposed_terms, scheduling, client_finance, payroll, lifecycle,
                                  replacement_service_dates,
                                  accounting_freeze_reminder=accounting_freeze_reminder)
-        result = replace(result, actual_start_date=actual_start)
+        result = replace(result, actual_start_date=actual_start, early_end_accounting_reconciled=early_end_reconciled,
+                         started_service_accounting_reconciled=started_service_reconciled)
         if floor_fee_correction:
             if result.scheduling_replacement_required:
                 raise ValueError("floor_fee_correction_service_facts_conflict")
@@ -673,6 +725,8 @@ class OrderTermsWorkflow:
         if allow_started_service_change:
             result = replace(result, requires_formal_apply=True, fingerprint=fingerprint_payload({
                 "allow_started_service_change": True, "preview": result.fingerprint.value,
+                **({"early_end_accounting_reconciled": True} if early_end_reconciled else
+                   {"started_service_accounting_reconciled": True} if started_service_reconciled else {}),
             }))
         return result
 
@@ -715,7 +769,7 @@ class OrderTermsWorkflow:
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(
                         bool(preview.scheduling.assignments)
-                        and not will_persist_payroll_impact
+                        and (_started_service_reconciled(preview) or not will_persist_payroll_impact)
                     ),
                 )
             )
@@ -723,36 +777,8 @@ class OrderTermsWorkflow:
             assignment_resolution = scheduling_result.assignment_resolution
         else:
             assignment_resolution = _existing_assignment_resolution(preview.scheduling)
-        if preview.client_finance_impact is not None and _client_finance_impact_mutates(preview.client_finance_impact):
-            evaluation_at = self._clock.now()
-            self._repository.persist_client_finance_impact(
-                ClientFinanceImpactPersistenceCommand(
-                    candidate=preview.client_finance_impact,
-                    idempotency_key=request.idempotency_key,
-                    actor=request.actor,
-                    reason=request.reason,
-                    correlation_id=request.correlation_id,
-                    source_event_family=_TERMS_SOURCE_EVENT_FAMILY,
-                    source_event_id=event_id,
-                    completion_correction_end_date=_completion_correction_end_date(preview, request, evaluation_at),
-                    defer_refund_until_completion=_defer_refund_until_completion(preview, request, evaluation_at),
-                )
-            )
-        if preview.payroll_impact is not None and _payroll_impact_mutates(preview.payroll_impact):
-            self._repository.persist_payroll_impact(
-                PayrollImpactPersistenceCommand(
-                    candidate=preview.payroll_impact,
-                    assignment_resolution=assignment_resolution,
-                    idempotency_key=request.idempotency_key,
-                    actor=request.actor,
-                    reason=request.reason,
-                    correlation_id=request.correlation_id,
-                    source_event_id=event_id,
-                    reuse_existing_assignments=(
-                        not preview.scheduling_replacement_required
-                    ),
-                )
-            )
+        if not _started_service_reconciled(preview):
+            self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
         lifecycle_event_id = self._repository.persist_lifecycle_impact(
             LifecycleImpactPersistenceCommand(
                 candidate=preview.lifecycle_impact,
@@ -789,6 +815,10 @@ class OrderTermsWorkflow:
                 request,
                 command_fingerprint,
             )
+        # The government estimate and completion refund resolve from the
+        # effective order dates, so do not read the pre-shortening projection.
+        if _started_service_reconciled(preview):
+            self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
         self._repository.save_receipt(
             OrderTermsReceiptPersistenceCommand(
                 key=request.idempotency_key,
@@ -800,8 +830,138 @@ class OrderTermsWorkflow:
                 split_shortening_coverage_target=getattr(
                     preview.client_finance_impact, "split_shortening_coverage_target", None,
                 ),
+                early_end_accounting_reconciled=preview.early_end_accounting_reconciled,
+                early_end_split_basis=_early_end_split_basis(preview),
+                early_end_funding_review_ntd=(
+                    _started_service_funding_review(preview) if preview.early_end_accounting_reconciled else None
+                ),
+                started_service_accounting_reconciled=(
+                    _started_service_reconciled(preview) and not preview.early_end_accounting_reconciled
+                ),
+                started_service_refund_basis=_started_service_refund_basis(preview),
+                started_service_refund_deferred=(
+                    _defer_refund_until_completion(preview, request, self._clock.now())
+                    if _started_service_reconciled(preview) and not preview.early_end_accounting_reconciled else None
+                ),
+                started_service_funding_review_ntd=(
+                    _started_service_funding_review(preview) if not preview.early_end_accounting_reconciled else None
+                ),
+                unestablished_split_funding_deferred_version=(
+                    preview.client_finance_impact.early_end_split_scheme_version
+                    if _started_service_reconciled(preview) and preview.client_finance_impact is not None
+                    and preview.payroll_impact is not None and preview.payroll_impact.early_end_funding_deferred
+                    else None
+                ),
             )
         )
+
+    def _persist_financial_impacts(self, request, preview, event_id, assignment_resolution):
+        if preview.client_finance_impact is not None and _client_finance_impact_mutates(preview.client_finance_impact):
+            evaluation_at = self._clock.now()
+            self._repository.persist_client_finance_impact(
+                ClientFinanceImpactPersistenceCommand(
+                    candidate=preview.client_finance_impact,
+                    idempotency_key=request.idempotency_key,
+                    actor=request.actor,
+                    reason=request.reason,
+                    correlation_id=request.correlation_id,
+                    source_event_family=_TERMS_SOURCE_EVENT_FAMILY,
+                    source_event_id=event_id,
+                    completion_correction_end_date=_completion_correction_end_date(preview, request, evaluation_at),
+                    defer_refund_until_completion=_defer_refund_until_completion(preview, request, evaluation_at),
+                    projected_recalculation_end_date=(
+                        preview.lifecycle_impact.actual_end_date
+                        if _started_service_reconciled(preview) and not preview.early_end_accounting_reconciled else None
+                    ),
+                )
+            )
+        if preview.payroll_impact is not None and _payroll_impact_mutates(preview.payroll_impact):
+            self._repository.persist_payroll_impact(
+                PayrollImpactPersistenceCommand(
+                    candidate=preview.payroll_impact,
+                    assignment_resolution=assignment_resolution,
+                    idempotency_key=request.idempotency_key,
+                    actor=request.actor,
+                    reason=request.reason,
+                    correlation_id=request.correlation_id,
+                    source_event_id=event_id,
+                    reuse_existing_assignments=(
+                        not preview.scheduling_replacement_required
+                    ),
+                    early_end_unpaid_only=_started_service_reconciled(preview),
+                )
+            )
+
+def _started_service_reconciled(preview):
+    return preview.early_end_accounting_reconciled or getattr(preview, "started_service_accounting_reconciled", False)
+
+
+def _started_service_funding_review(preview):
+    payroll = preview.payroll_impact
+    return (payroll.early_end_unallocated_subsidy_ntd
+            if _started_service_reconciled(preview) and payroll is not None
+            and payroll.early_end_funding_review_required else None)
+
+
+def _started_service_refund_basis(preview):
+    if not _started_service_reconciled(preview) or preview.early_end_accounting_reconciled:
+        return None
+    candidate = preview.client_finance_impact
+    end = preview.lifecycle_impact.actual_end_date
+    if candidate is None or end is None or candidate.started_service_scheme_version is None:
+        return None
+    payable = (0 if candidate.early_end_full_subsidy else candidate.early_end_split_self_pay_ntd
+               if candidate.started_service_scheme == "split" else candidate.early_end_non_split_payable_ntd)
+    if payable is None or (candidate.started_service_scheme == "split"
+                            and candidate.early_end_split_subsidy_ntd is None):
+        return None
+    return (payable, sum(stage.amount.amount for stage in candidate.stage_plans),
+            candidate.early_end_split_subsidy_ntd, end, candidate.started_service_scheme,
+            candidate.started_service_scheme_version,
+            sum(len(item.service_dates) for item in preview.scheduling.assignments))
+
+
+def _started_service_volume_changed(facts, after_terms, scheduling):
+    """Compare financially meaningful effective shifts, not a bare date move."""
+    before_terms = facts.order.terms
+    if (before_terms.service_days != after_terms.service_days
+            or before_terms.service_hours_per_day != after_terms.service_hours_per_day):
+        return True
+    holidays = set(getattr(facts.client_finance, "double_pay_dates", ())) | set(getattr(facts.payroll, "double_pay_dates", ()))
+    before_shifts = []
+    offset = 0
+    for segment in sorted(facts.scheduling.segments, key=lambda item: item.sequence):
+        dates = segment.official_service_dates or facts.planned_service_dates[offset:offset+segment.service_day_count]
+        offset += segment.service_day_count
+        overrides = dict(segment.service_hours_overrides)
+        before_shifts.extend((day, segment.staff_id, Decimal(str(overrides.get(day, before_terms.service_hours_per_day))),
+                              day in holidays) for day in dates)
+    after_shifts = []
+    for item in scheduling.assignments:
+        overrides = dict(item.service_hours_overrides)
+        after_shifts.extend((day, item.staff_id, Decimal(str(overrides.get(day, after_terms.service_hours_per_day))),
+                             day in holidays) for day in item.service_dates)
+    # Ordered signature preserves tier cutoff and holiday placement/ownership.
+    signature = lambda shifts: tuple(value[1:] for value in sorted(shifts))
+    return signature(before_shifts) != signature(after_shifts)
+
+
+def _early_end_split_basis(preview):
+    finance = preview.client_finance_impact
+    end = preview.lifecycle_impact.actual_end_date
+    if (not preview.early_end_accounting_reconciled or finance is None or end is None
+            or finance.early_end_split_self_pay_ntd is None
+            or finance.early_end_split_subsidy_ntd is None
+            or finance.early_end_split_scheme_version is None):
+        return None
+    return (
+        finance.early_end_split_self_pay_ntd,
+        finance.early_end_split_subsidy_ntd,
+        sum(stage.amount.amount for stage in finance.stage_plans),
+        end,
+        finance.early_end_split_scheme_version,
+    )
+
 
 def service_quantity_lock_reason(service_started, status):
     if not service_started:
@@ -885,7 +1045,9 @@ def _replacement_facts(facts, terms, dates, allocations, *, actual_start_date=No
             rebuilt.append(replace(segment, service_day_count=count,
                                    assigned_start_date=segment_dates[0],
                                    assigned_end_date=segment_dates[-1],
-                                   official_service_dates=segment_dates))
+                                   official_service_dates=segment_dates,
+                                   service_hours_overrides=tuple((day, hours) for day, hours in segment.service_hours_overrides
+                                                                 if day in segment_dates)))
         segments = tuple(rebuilt)
     elif allocations:
         raise ValueError("scheduling_reallocation_required")

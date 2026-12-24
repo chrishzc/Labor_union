@@ -155,7 +155,9 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
     database = sqlite3.connect(":memory:")
     database.row_factory = sqlite3.Row
     database.executescript("""
-        CREATE TABLE orders(case_no TEXT,status TEXT,staff_payment_due_date DATE);
+        CREATE TABLE orders(case_no TEXT,status TEXT,staff_payment_due_date DATE,actual_end_date DATE,end_date DATE,service_days INT);
+        CREATE TABLE order_terms_apply_receipts(id INT,case_no TEXT,lifecycle_status TEXT,order_terms_event_id INT,order_version INT,result_snapshot TEXT);
+        CREATE TABLE order_terms_change_events(id INT,case_no TEXT,before_terms TEXT,after_terms TEXT);
         CREATE TABLE client_obligations(case_no TEXT,status TEXT,obligation_type TEXT);
         CREATE TABLE staff_obligations(case_no TEXT,status TEXT,obligation_identity TEXT,obligation_kind TEXT,
             direction TEXT,amount_due_ntd INT,staff_id INT,source_obligation_identity TEXT,assignment_id INT);
@@ -171,7 +173,7 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
     """)
     for case_no in ("complete", "missing", "stale", "superseded", "root-closed", "not-complete"):
         status = "服務中" if case_no == "not-complete" else "歷史訂單－服務完成"
-        database.execute("INSERT INTO orders VALUES(?,?,'2026-10-15')", (case_no, status))
+        database.execute("INSERT INTO orders(case_no,status,staff_payment_due_date) VALUES(?,?,'2026-10-15')", (case_no, status))
         database.execute("INSERT INTO client_obligations VALUES (?,'settled','first')", (case_no,))
         database.execute(
             "INSERT INTO staff_obligations VALUES(?,'settled',?,'service_pay','payable_to_staff',36000,1,NULL,NULL)",
@@ -248,6 +250,31 @@ def test_sql_selects_settled_cases_only_for_missing_advance_or_stale_funding():
         database.execute("UPDATE orders SET status='訂單完成' WHERE case_no='missing'")
         database.execute("INSERT INTO finance_case_subsidy_plan_events VALUES('missing',2,'split')")
         assert has_open_principal()
+
+        # A completely paid case (no open roots) with equal planned and actual
+        # shortened dates still needs the missing-refund repair candidate.
+        database.execute("INSERT INTO orders VALUES('shortened','訂單完成','2026-11-15','2026-10-10','2026-10-10',10)")
+        database.execute("INSERT INTO client_obligations VALUES('shortened','settled','deposit')")
+        database.execute("INSERT INTO order_terms_change_events VALUES(1,'shortened',?,?)",
+                         ('{"service_days":20}','{"service_days":10}'))
+        database.execute("INSERT INTO order_terms_apply_receipts VALUES(1,'shortened','服務中',1,3,NULL)")
+        database.commit()
+        assert "shortened" in repository.candidates("",100)
+        # A later service-days change supersedes that shortening receipt.
+        database.execute("INSERT INTO order_terms_change_events VALUES(2,'shortened',?,?)",
+                         ('{"service_days":10}','{"service_days":20}'))
+        database.execute("INSERT INTO order_terms_apply_receipts VALUES(2,'shortened','服務中',2,4,NULL)")
+        database.commit()
+        assert "shortened" not in repository.candidates("",100)
+        # Non-shortening deferred receipt is independently discoverable.
+        database.execute("UPDATE order_terms_apply_receipts SET result_snapshot=? WHERE id=2",
+                         ('{"started_service_accounting_reconciled":true,"started_service_refund_deferred":true,'
+                          '"started_service_refund_basis":{"payable_ntd":1000}}',))
+        database.commit()
+        assert "shortened" in repository.candidates("",100)
+        database.execute("UPDATE order_terms_apply_receipts SET result_snapshot=NULL WHERE id=2")
+        database.commit()
+        assert "shortened" not in repository.candidates("",100)
     finally:
         database.close()
 
@@ -348,3 +375,101 @@ def test_refresh_uses_existing_confirmed_plan_when_no_unpaid_principal(monkeypat
     assert stages == ["retire", "refund", "dates"] and conn.commits == 1
     assert conn.current_plan == {"scheme": "advance", "version": 4}
     assert conn.ledger == original_ledger and conn.funding == {"client": 36000}
+
+
+def test_completed_shortening_repair_recomputes_before_refund_and_is_idempotent(monkeypatch):
+    from types import SimpleNamespace
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+    from infrastructure.mysql import client_difference_repository, client_payments_query_repository
+
+    class Connection:
+        def __init__(self):
+            self.amount = 24000
+            self.refund = 0
+            self.ledger = (("receipt", 18000),)
+            self.commits = 0
+            self.sequence = []
+            self.root_closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self, *_):
+            return self
+
+        def begin(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def commit(self):
+            self.commits += 1
+
+        def execute(self, sql, _params):
+            if "SELECT case_no FROM orders" in sql:
+                self.row = {"case_no": "shortened"}
+            elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
+                self.row = {"marker": 1} if self.root_closed else None
+            elif "AS client_open" in sql:
+                self.row = dict(order_status="訂單完成", client_open=0, staff_open=0,
+                                stale_at_start=0, completed_shortening=True)
+            elif "SELECT aggregate_version FROM client_finance_accounts" in sql:
+                self.row = {"aggregate_version": 14}
+            else:
+                raise AssertionError(sql)
+
+        def fetchone(self):
+            return self.row
+
+    conn = Connection()
+    def require_refund(*_):
+        if conn.refund != 6000:
+            raise refresh.SettlementReviewRequired("client_early_end_refund_missing")
+
+    def refresh_principal(_cursor, _case, **kwargs):
+        assert kwargs["refresh_client"] is True
+        conn.sequence.append("principal")
+        changed = conn.amount != 12000
+        conn.amount = 12000
+        return changed
+
+    def reconcile(_cursor, case_no, **kwargs):
+        assert case_no == "shortened" and conn.amount == 12000
+        assert kwargs["key"] == "open-accounting-early-end:shortened:14"
+        conn.sequence.append("refund")
+        conn.refund = 6000
+        return True
+
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", require_refund)
+    monkeypatch.setattr(refresh, "_can_repair_completed_shortening_refund", lambda *_a: True, raising=False)
+    monkeypatch.setattr(refresh, "MySqlUnsettledAccountingAdjustment",
+                        lambda _: SimpleNamespace(refresh_in_transaction=refresh_principal))
+    monkeypatch.setattr(refresh, "_sync_confirmed_subsidy_plan", lambda *_a, **_k: refresh._FundingRefresh())
+    monkeypatch.setattr(refresh, "sync_unpaid_case_due_dates", lambda *_a, **_k: SimpleNamespace(
+        orders=0, staff_obligations=0, installments=0, refunds=0, rebalanced_installments=0, synced_projections=0))
+    monkeypatch.setattr(refresh, "_reconcile_verified_shortening_refund", reconcile, raising=False)
+    monkeypatch.setattr(refresh, "root_accounting_is_closed", lambda *_a: True)
+    repo = refresh.MySqlOpenAccountingRefreshRepository(conn)
+    result = repo.refresh_case("shortened", actor="admin")
+    assert result.recomputed_principal == 1 and result.refunds == 1 and result.changed
+    assert not result.settlement_blocked
+    assert conn.sequence == ["principal", "refund"] and conn.commits == 1
+    assert conn.ledger == (("receipt", 18000),)
+    assert not repo.refresh_case("shortened", actor="admin").changed
+    assert conn.sequence == ["principal", "refund", "principal"]
+    assert conn.commits == 1
+    conn.root_closed = True
+    assert repo.refresh_case("shortened", actor="admin").root_settled
+    assert conn.sequence == ["principal", "refund", "principal"]
+
+    # An unresolved protected history cannot run either writer.
+    conn.root_closed = False
+    conn.refund = 0
+    monkeypatch.setattr(refresh, "_can_repair_completed_shortening_refund", lambda *_a: False, raising=False)
+    blocked = repo.refresh_case("shortened", actor="admin")
+    assert blocked.settlement_blocked and not blocked.changed
+    assert conn.sequence == ["principal", "refund", "principal"]

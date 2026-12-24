@@ -23,6 +23,11 @@ class ObsoleteSubsidyPortion:
     due_date: date | None
 
 
+def defer_unestablished_full_subsidy_funding(full_subsidy: bool, established_subsidy_amounts) -> bool:
+    """Keep full-subsidy entitlement unsplit until its funding arrangement is established."""
+    return full_subsidy is True and not any(amount > 0 for amount in established_subsidy_amounts)
+
+
 def unpaid_client_installment_amount(new_total: int, fixed_subsidy: int) -> int:
     if new_total < fixed_subsidy:
         raise ValueError("payroll_installment_amount_below_subsidy")
@@ -44,6 +49,24 @@ def rebalance_unpaid_installments(
         portion.funding_kind, client_amount if portion.funding_kind == "client" else portion.amount,
         portion.due_date,
     ) for portion in portions)
+
+
+
+def early_end_unverified_subsidy_shortfall(new_total: int, established_subsidy: int) -> int:
+    """A historical split is not evidence for a lower new subsidy entitlement."""
+    if any(type(value) is not int or value < 0 for value in (new_total, established_subsidy)):
+        raise ValueError("staff_subsidy_split_amount_conflict")
+    return min(0, new_total - established_subsidy)
+
+
+def rebalance_early_end_unpaid_installments(
+    portions: tuple[PayrollInstallment, ...], old_total: int, new_total: int,
+) -> tuple[PayrollInstallment, ...]:
+    """Keep known funding only when it still fits. Reallocation requires a verified basis."""
+    subsidy = sum(part.amount for part in portions if part.funding_kind == "subsidy")
+    if early_end_unverified_subsidy_shortfall(new_total, subsidy):
+        raise ValueError("staff_funding_review_required")
+    return rebalance_unpaid_installments(portions, old_total, new_total)
 
 
 def confirmed_subsidy_installments(total: int, subsidy: int, client_due: date | None, completed_on: date) -> tuple[PayrollInstallment, ...]:

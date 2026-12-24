@@ -492,12 +492,33 @@ class MySqlOfficialServiceDateCorrectionRepository:
             dates = tuple(day for assignment in command.candidate.assignments for day in assignment.service_dates)
             end = max(dates) if dates_changed else facts.actual_end_date
             start = min(dates)
-            order = select_order(cursor, facts.case_no, lock=True)
+            select_order(cursor, facts.case_no, lock=True)
             cursor.execute(
                 "SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s FOR UPDATE",
                 (facts.case_no,),
             )
             root_closed = cursor.fetchone() is not None
+            # A normal official schedule projects one service day per date.
+            # Split/merged shifts with explicit hour overrides conserve agreed
+            # contract hours, not calendar-day cardinality; the contracted day
+            # count remains the original denominator for payment/holiday lineage.
+            # Payroll and Client Finance use the effective schedule (per-day
+            # overrides), as does the Government allocation.
+            service_days = (
+                len(set(dates))
+                if dates_changed and not any(a.service_hours_overrides for a in command.candidate.assignments)
+                else facts.service_days
+            )
+            # Save and version-check the new Orders facts before any monetary
+            # calculation reads them. Everything still belongs to this UoW.
+            cursor.execute(
+                "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,service_days=%s,"
+                "lifecycle_version=lifecycle_version+1 "
+                "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
+                (start, end, service_days, facts.case_no, facts.order_version, facts.order_status),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("official_date_version_conflict")
             if root_closed:
                 persist_payroll_rate_snapshots(cursor, payroll)
             elif preview.accounting_freeze_reminder is not None or preview.funding_review_staff:
@@ -511,6 +532,7 @@ class MySqlOfficialServiceDateCorrectionRepository:
                 and dates_changed
                 and facts.client_finance_version is not None
             ):
+                order = select_order(cursor, facts.case_no, lock=True)
                 client_facts, _ = load_calculable_client_finance_facts(
                     cursor, order, lock=True, allow_planned=False, preserve_payment_due_dates=True,
                 )
@@ -535,6 +557,8 @@ class MySqlOfficialServiceDateCorrectionRepository:
                                     end if preview.accounting_freeze_reminder is not None else None
                                 ),
                             ),
+                            # Government must read the final Orders and
+                            # Scheduling facts, even without a client delta.
                             synchronize_government=False,
                         )
             cursor.execute(
@@ -556,13 +580,13 @@ class MySqlOfficialServiceDateCorrectionRepository:
                          "obligation_ids": preview.funding_review_roots}} if preview.funding_review_staff else {}),
                  }, ensure_ascii=False)),
             )
-            cursor.execute(
-                "UPDATE orders SET actual_start_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 "
-                "WHERE case_no=%s AND lifecycle_version=%s AND status=%s",
-                (start, end, facts.case_no, facts.order_version, facts.order_status),
-            )
-            if cursor.rowcount != 1:
-                raise ValueError("official_date_version_conflict")
+            if dates_changed and not root_closed:
+                from infrastructure.mysql.government_period_difference_repository import synchronize_government_case_amount
+
+                synchronize_government_case_amount(
+                    cursor, facts.case_no, command.idempotency_key.value,
+                    command.actor.actor_id, command.reason,
+                )
             sync_unpaid_case_due_dates(
                 cursor, command.candidate.case_no, completed=True, actor=command.actor.actor_id,
             )

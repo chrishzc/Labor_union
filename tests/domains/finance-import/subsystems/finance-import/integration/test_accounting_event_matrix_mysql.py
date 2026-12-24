@@ -1565,7 +1565,7 @@ def _seed_older_service_total(case):
            json.dumps({'case_results': [{'case_no': case, 'case_total_amount': 72000}]})))
 
 
-def _shorten_matrix_service(case, service_dates, *, expect_frozen):
+def _shorten_matrix_service(case, service_dates, *, seed_legacy_staleness):
     from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
 
     terms_url = f'/api/v1/orders/{case}/terms'
@@ -1578,15 +1578,35 @@ def _shorten_matrix_service(case, service_dates, *, expect_frozen):
                                      'service_dates': service_dates}],
         'allow_started_service_change': True,
     }
-    plan = checked(http.post(terms_url + '/preview', json=terms))
-    expected_reminder = ACCOUNTING_FREEZE_REMINDER if expect_frozen else None
-    assert plan['accounting_freeze_reminder'] == expected_reminder
-    applied_terms = {**terms, **{f'expected_{k}_version': plan[f'{k}_version'] for k in
-                                 ('order', 'scheduling', 'client_finance', 'payroll')},
-                     'preview_fingerprint': plan['preview_fingerprint'],
-                     'requires_formal_apply': plan['requires_formal_apply'], 'reason': 'synthetic actual early end'}
-    receipt = checked(http.post(terms_url + '/apply', json=applied_terms, headers={'Idempotency-Key': case + ':shorten'}))
-    assert receipt['accounting_freeze_reminder'] == expected_reminder
+    # These terminal-bank tests also exercise the pre-fix legacy stale
+    # principal case. The fixture alone suppresses reconciliation for that
+    # historical Terms call. The ordinary production entry now recalculates.
+    from dataclasses import replace
+    from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
+    preview_source = MySqlOrderTermsRepository.load_for_preview
+    apply_source = MySqlOrderTermsRepository.load_for_apply
+
+    def legacy_snapshot(method):
+        def load(repository, case_no, *args, **kwargs):
+            facts = method(repository, case_no, *args, **kwargs)
+            if case_no == case:
+                return replace(facts, accounting_frozen=True, early_end_reconciliation_allowed=False)
+            return facts
+        return load
+
+    with pytest.MonkeyPatch.context() as patch:
+        if seed_legacy_staleness:
+            patch.setattr(MySqlOrderTermsRepository, 'load_for_preview', legacy_snapshot(preview_source))
+            patch.setattr(MySqlOrderTermsRepository, 'load_for_apply', legacy_snapshot(apply_source))
+        plan = checked(http.post(terms_url + '/preview', json=terms))
+        expected_reminder = ACCOUNTING_FREEZE_REMINDER if seed_legacy_staleness else None
+        assert plan['accounting_freeze_reminder'] == expected_reminder
+        applied_terms = {**terms, **{f'expected_{k}_version': plan[f'{k}_version'] for k in
+                                     ('order', 'scheduling', 'client_finance', 'payroll')},
+                         'preview_fingerprint': plan['preview_fingerprint'],
+                         'requires_formal_apply': plan['requires_formal_apply'], 'reason': 'synthetic actual early end'}
+        receipt = checked(http.post(terms_url + '/apply', json=applied_terms, headers={'Idempotency-Key': case + ':shorten'}))
+        assert receipt['accounting_freeze_reminder'] == expected_reminder
 
 
 def _confirm_matrix_split_scheme(case, *, expect_frozen):
@@ -1624,7 +1644,7 @@ def test_terminal_sinopac_receipt_uses_formally_shortened_service_without_cancel
         bid, _ = stage(case, bank_amount, 14, incoming=True)
     service_dates = [f'2026-10-{day:02d}' for day in range(1, days + 1)]
     before_shortening = snapshot(case)
-    _shorten_matrix_service(case, service_dates, expect_frozen=not confirmed_split)
+    _shorten_matrix_service(case, service_dates, seed_legacy_staleness=not confirmed_split)
     after_shortening = snapshot(case)
     if not confirmed_split:
         for key in ('client', 'ledger', 'payroll', 'recovery'):
@@ -1709,7 +1729,7 @@ def test_terminal_sinopac_receipt_keeps_current_shortened_total_after_holiday_ch
     bank(case, 12000, 1)
     seed_service(case)
     _seed_older_service_total(case)
-    _shorten_matrix_service(case, [f'2026-10-{day:02d}' for day in range(1, 16)], expect_frozen=True)
+    _shorten_matrix_service(case, [f'2026-10-{day:02d}' for day in range(1, 16)], seed_legacy_staleness=True)
     accounting_url = f'/api/v1/finance-import/cases/{case}/accounting'
     assert int(checked(http.get(accounting_url))['case_total_ntd']) == 36000
 

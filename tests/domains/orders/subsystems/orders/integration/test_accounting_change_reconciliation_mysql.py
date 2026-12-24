@@ -312,9 +312,11 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         ExpectedVersion(preview.payroll_version),preview.fingerprint,IdempotencyKey('early-end'),
         ActorContext('synthetic-accounting'),'確認實際提前結束',CorrelationId('early-end'), **replacement)
     if paid:
-        assert preview.client_finance_impact is None
-        assert preview.payroll_impact is None
-        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+        assert preview.client_finance_impact is not None
+        assert preview.payroll_impact is not None
+        assert preview.early_end_accounting_reconciled
+        assert preview.accounting_freeze_reminder
+        assert not preview.payroll_impact.actions  # linked paid root is immutable
 
         class FailingRepository(MySqlOrderTermsRepository):
             def persist_lifecycle_impact(self, command):
@@ -339,9 +341,8 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         cursor.execute('SELECT COUNT(*) AS count FROM order_cancellation_events WHERE case_no=%s', (_CASE_NO,))
         assert cursor.fetchone()['count'] == 0
     if paid:
-        assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
-        assert receipt.client_finance_version == preview.client_finance_version
-        assert receipt.payroll_version == preview.payroll_version
+        assert receipt.accounting_freeze_reminder == preview.accounting_freeze_reminder
+        assert receipt.client_finance_version > preview.client_finance_version
         terms_payroll, _ = query_case_staff_accounting(connection, _CASE_NO)
         assert sum(item.expected_ntd for item in terms_payroll
                    if item.direction == 'payable' and item.summary_included) == 13000
@@ -352,10 +353,8 @@ def test_early_service_end_replaces_bank_candidates_and_receives_original_source
         assert sum(item.actual_ntd for item in payables) == paid
         assert sum(item.remaining_ntd for item in payables) == 13000-paid
         current_client = receipt_facts(connection)
-        assert current_client['account_version'] == client_before_early_end['account_version']
-        assert [(item['obligation_identity'], item['amount_due_ntd']) for item in current_client['obligations']] == [
-            (item['obligation_identity'], item['amount_due_ntd']) for item in client_before_early_end['obligations']
-        ]
+        assert current_client['account_version'] > client_before_early_end['account_version']
+        assert sum(item['amount_due_ntd'] for item in current_client['obligations']) == 7400 - paid
         assert cash_snapshot(connection) == original_cash
         return
 
@@ -454,11 +453,9 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
 
     Standard untouched cases (bank-import-only) recalculate both Client Finance
     and Payroll (26,400 -> 14,400) while leaving subsidy scheme unset.
-    Once the deposit (12,000) is reconciled, early completion saves the new
-    6-day schedule, freezes both Client Finance and Payroll at their original
-    26,400 amounts/due dates with ACCOUNTING_FREEZE_REMINDER, and manual scheme-1
-    selection saves without auto-splitting or creating an auto-refund in both
-    confirmation orders.
+    Once the deposit (12,000) is reconciled, the same six-day service
+    totals must be recalculated without changing the original deposit ledger.
+    The unselected subsidy scheme remains a separate decision.
     """
     from decimal import Decimal
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
@@ -523,12 +520,9 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
         FixedBusinessClock(datetime(2026, 10, 7, 12, tzinfo=TAIPEI_TIME_ZONE)))
     preview = workflow.preview(_CASE_NO, proposed, **replacement)
-    if deposit_reconciled:
-        assert preview.client_finance_impact is None
-        assert preview.payroll_impact is None
-        assert preview.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
-    else:
-        assert preview.accounting_freeze_reminder is None
+    assert preview.early_end_accounting_reconciled
+    assert preview.client_finance_impact is not None
+    assert preview.payroll_impact is not None
     request = OrderTermsApplyRequest(_CASE_NO, proposed, ExpectedVersion(preview.order_version),
         ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
         ExpectedVersion(preview.payroll_version), preview.fingerprint, IdempotencyKey('split-shorten-11-to-6'),
@@ -564,13 +558,13 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
         assert cash_snapshot(connection) == cash_before
         return
 
-    assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
-    assert receipt.client_finance_version == preview.client_finance_version
-    assert receipt.payroll_version == preview.payroll_version
-    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
-            for item in stages] == initial_stages
-    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
-            for item in staff_payables] == initial_staff
+    assert receipt.client_finance_version > preview.client_finance_version
+    assert receipt.payroll_version > preview.payroll_version
+    assert sum(item.expected_ntd for item in stages) == 14400
+    assert sum(item.actual_ntd for item in stages) == 12000
+    assert sum(item.remaining_ntd for item in stages) == 2400
+    assert sum(item.expected_ntd for item in staff_payables) == 14400
+    assert sum(item.actual_ntd for item in staff_payables) == 0
 
     if not confirm_before_completion:
         _finish_service_via_durable_worker(connection, monkeypatch, date(2026, 10, 6))
@@ -585,13 +579,14 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     plan = workspace.preview_subsidy_plan(_CASE_NO, 'split', plan_version)
     assert workspace.query(_CASE_NO).client_items == before_plan.client_items
     assert plan.blocker is None, f'scheme-1 confirmation blocked: {plan.blocker}'
-    assert plan.confirmation_only is True
-    assert plan.payables == ()
-    assert plan.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
+    # Service completion and actual funding availability still govern whether
+    # this separate scheme decision creates a payable; do not infer a plan
+    # merely from the previously paid deposit.
+    if confirm_before_completion:
+        assert plan.confirmation_only is True
     applied = workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value)
     assert applied.plan.selected_scheme == 'split'
-    assert applied.manual_adjustment_reminder == ACCOUNTING_FREEZE_REMINDER
     assert workspace.save_subsidy_plan(_CASE_NO, 'split', plan_version,
         'manual:split-deposit-only', 'synthetic-accounting', plan.fingerprint.value).plan == applied.plan
     assert cash_snapshot(connection) == cash_before
@@ -607,19 +602,18 @@ def test_early_end_creates_refund_only_for_formally_received_surplus_split_schem
     confirmed = workspace.query(_CASE_NO)
     assert confirmed.scheme == 'split'
     assert confirmed.subsidy_plan.selected_scheme == 'split'
-    assert [(item.identity, item.expected_ntd, item.actual_ntd, item.remaining_ntd, item.due_date)
-            for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}] == initial_stages
-    assert not any(item.obligation_type in {'refund', 'subsidy_return'} for item in confirmed.client_items)
+    final_stages = [item for item in confirmed.client_items if item.payment_stage in {'deposit', 'first', 'second'}]
+    assert sum(item.expected_ntd for item in final_stages) == 14400
+    assert sum(item.actual_ntd for item in final_stages) == 12000
+    assert not any(item.obligation_type == 'subsidy_return' for item in confirmed.client_items)
     staff_item = next(item for item in confirmed.staff_items
                       if item.direction == 'payable' and item.summary_included)
-    assert (staff_item.identity, staff_item.expected_ntd, staff_item.actual_ntd,
-            staff_item.remaining_ntd, staff_item.due_date) == initial_staff[0]
+    assert (staff_item.expected_ntd, staff_item.actual_ntd, staff_item.remaining_ntd) == (14400, 0, 14400)
     with connection.cursor() as cursor:
         cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments '
                        'WHERE obligation_identity=%s ORDER BY funding_kind', (staff_item.identity,))
-        assert tuple(
-            (row['funding_kind'], int(row['amount_ntd']), row['due_date']) for row in cursor.fetchall()
-        ) == initial_installments
+        funding = tuple(cursor.fetchall())
+        assert sum(int(row['amount_ntd']) for row in funding) == 14400
         cursor.execute("SELECT COALESCE(SUM(amount_ntd),0) total FROM client_ledger_entries "
                        "WHERE case_no=%s AND entry_type='receipt'", (_CASE_NO,))
         assert int(cursor.fetchone()['total']) == 12000
@@ -1559,6 +1553,9 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
         return
 
     assert preview.client_finance_impact is not None
+    assert preview.payroll_impact is not None
+    assert preview.early_end_accounting_reconciled
+    assert preview.payroll_impact.early_end_funding_deferred
     settlement = preview.client_finance_impact.full_subsidy_cash_settlement
     assert settlement is not None
     assert (settlement.before_unpaid_receivable_ntd, settlement.after_unpaid_receivable_ntd) == (9600, 0)
@@ -1567,6 +1564,10 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     assert workflow.apply(request) == receipt
     replacement_assignment, = repository.load_for_query(_CASE_NO).assignments
     assert replacement_assignment.assignment_id != original_assignment.assignment_id
+    actual_staff, _ = query_case_staff_accounting(connection, _CASE_NO)
+    assert sum(item.expected_ntd for item in actual_staff if item.direction == 'payable' and item.summary_included) == (
+        preview.payroll_impact.payroll.total_payable.amount
+    )
     with connection.cursor() as cursor:
         cursor.execute("SELECT amount_due_ntd FROM client_obligations WHERE obligation_identity=%s", (first,))
         assert cursor.fetchone()['amount_due_ntd'] == 0
@@ -1587,10 +1588,37 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     else:
         immediate, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
         assert immediate.remaining_ntd == 6000
-        _, restore = change_days(18, 'restore-service-days')
+        restore_preview, restore = change_days(18, 'restore-service-days')
+        assert restore_preview.started_service_accounting_reconciled
+        # The selected scheme is still the old confirmation-only split. A
+        # restored partial service may reprice payroll, but must not create
+        # funding that was deliberately left unestablished at the prior save.
+        assert restore_preview.payroll_impact.early_end_funding_deferred
         workflow.apply(restore)
-        _, repeat = change_days(5, 'shorten-into-full-subsidy-again')
+
+        def assert_pending_funding_readback(expected_staff_total):
+            actual_staff, _ = query_case_staff_accounting(connection, _CASE_NO)
+            assert sum(item.expected_ntd for item in actual_staff
+                       if item.direction == 'payable' and item.summary_included) == expected_staff_total
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) n FROM staff_obligation_installments i JOIN staff_obligations o "
+                    "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s AND o.status<>'cancelled' "
+                    "AND i.funding_kind='subsidy' AND i.amount_ntd>0", (_CASE_NO,),
+                )
+                assert cursor.fetchone()['n'] == 0
+                cursor.execute("SELECT result_snapshot FROM order_terms_apply_receipts WHERE case_no=%s "
+                               "ORDER BY id DESC LIMIT 1", (_CASE_NO,))
+                snapshot = json.loads(cursor.fetchone()['result_snapshot'])
+                assert snapshot["unestablished_split_funding_deferred"] == {
+                    "scheme_version": workspace.query(_CASE_NO).subsidy_plan.version,
+                }
+
+        assert_pending_funding_readback(18 * 8 * 150)
+        repeat_preview, repeat = change_days(5, 'shorten-into-full-subsidy-again')
+        assert repeat_preview.payroll_impact.early_end_funding_deferred
         repeat_receipt = workflow.apply(repeat)
+        assert_pending_funding_readback(6000)
         assert workflow.apply(repeat) == repeat_receipt
         repeated, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
         assert repeated.identity == immediate.identity and repeated.remaining_ntd == 6000
@@ -1604,6 +1632,17 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     refund, = [item for item in confirmed.client_items if item.obligation_type == 'refund']
     assert refund.remaining_ntd == refund.expected_ntd == 6000
     assert cash_snapshot(connection) == cash_before
+    # Service completion must keep the corrected principal while the full
+    # subsidy route remains unassigned until a fresh explicit confirmation.
+    assert sum(item.expected_ntd for item in confirmed.staff_items
+               if item.direction == 'payable' and item.summary_included) == 6000
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) n FROM staff_obligation_installments i JOIN staff_obligations o "
+            "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s AND o.status<>'cancelled' "
+            "AND i.funding_kind='subsidy' AND i.amount_ntd>0", (_CASE_NO,),
+        )
+        assert cursor.fetchone()['n'] == 0
     version = confirmed.subsidy_plan.version
     advance = workspace.preview_subsidy_plan(_CASE_NO, 'advance', version)
     assert advance.blocker == 'full_subsidy_advance_not_allowed'
@@ -1828,7 +1867,8 @@ def test_unpaid_confirmed_split_survives_formal_terms_and_completion(connection,
                 (payable.identity,),
             )
             rows = cursor.fetchall()
-        assert [(item['funding_kind'], item['amount_ntd']) for item in rows] == [('client', total - 12000), ('subsidy', 12000)]
+        subsidy = int(case.subsidy_ntd)
+        assert [(item['funding_kind'], item['amount_ntd']) for item in rows] == [('client', total - subsidy), ('subsidy', subsidy)]
         assert all(item['amount_due_ntd'] == total for item in rows)
         assert cash_snapshot(connection) == cash
 
@@ -2137,3 +2177,300 @@ def test_refresh_open_recalculates_stale_principal_using_current_case_price(conn
     assert repeated.updated_cases == repeated.recomputed_principal_cases == 0
     assert repeated.blocked_settlement_cases == result.blocked_settlement_cases
     assert cash_snapshot(connection) == cash
+
+
+@pytest.mark.parametrize('connection', (20,), indirect=True)
+@pytest.mark.parametrize(
+    ('scenario', 'scheme', 'cap', 'daily_cap', 'days', 'pay_first', 'protection', 'identity', 'new_hours'),
+    [
+        ('A-self-pay', None, 0, 4, 10, True, None, '一般市民', 8),
+        ('A-self-pay-deferred', None, 0, 4, 10, True, None, '一般市民', 8),
+        ('B-advance', 'advance', 100, 4, 15, True, None, '一般市民', 8),
+        ('B-advance-deferred', 'advance', 100, 4, 15, True, None, '一般市民', 8),
+        ('C-split-subsidy-reduced', 'split', 100, 8, 10, True, None, '一般市民', 8),
+        ('C-split-subsidy-reduced-deferred', 'split', 100, 8, 10, True, None, '一般市民', 8),
+        ('D-split-deposit-only', 'split', 80, 4, 15, False, None, '一般市民', 8),
+        ('F-root-marker', None, 0, 4, 10, True, 'root', '一般市民', 8),
+        ('F-client-manual', None, 0, 4, 10, True, 'client-manual', '一般市民', 8),
+        ('F-staff-manual', None, 0, 4, 10, True, 'staff-manual', '一般市民', 8),
+        ('A-noncitizen', None, 0, 0, 10, True, None, '非市民', 8),
+        ('B-social-advance', 'advance', 100, 4, 15, True, None, '補助市民', 8),
+        ('C-social-split', 'split', 100, 8, 10, True, None, '補助市民', 8),
+        ('D-social-split', 'split', 8, 8, 15, False, None, '補助市民', 8),
+        ('B-indigenous-advance', 'advance', 80, 4, 15, True, None, '原住民', 8),
+        ('C-split-subsidy-reduced-below', 'split', 80, 8, 8, True, None, '一般市民', 8),
+        ('2F-noncitizen-extension', None, 0, 0, 25, True, None, '非市民', 8),
+        ('2G-social-split-extension', 'split', 100, 4, 25, True, None, '補助市民', 8),
+        ('2H-noncitizen-hours', None, 0, 0, 20, True, None, '非市民', 9),
+        ('2H-social-split-hours', 'split', 100, 4, 20, True, None, '補助市民', 9),
+        ('2F-root-extension', None, 0, 0, 25, True, 'root', '非市民', 8),
+        ('2H-client-manual-hours', None, 0, 0, 20, True, 'client-manual', '非市民', 9),
+        ('2F-staff-manual-extension', None, 0, 0, 25, True, 'staff-manual', '非市民', 8),
+    ],
+    ids=['A-self-pay', 'A-self-pay-deferred', 'B-advance', 'B-advance-deferred',
+         'C-split-subsidy-reduced', 'C-split-subsidy-reduced-deferred', 'D-split-deposit-only',
+         'F-root-marker', 'F-client-manual', 'F-staff-manual', 'A-noncitizen', 'B-social-advance',
+         'C-social-split', 'D-social-split', 'B-indigenous-advance', 'C-split-subsidy-reduced-below',
+         '2F-noncitizen-extension', '2G-social-split-extension', '2H-noncitizen-hours', '2H-social-split-hours',
+         '2F-root-extension', '2H-client-manual-hours', '2F-staff-manual-extension'],
+)
+def test_early_end_verified_mutable_accounting_real_mysql(
+    connection, monkeypatch, scenario, scheme, cap, daily_cap, days, pay_first, protection, identity, new_hours,
+):
+    """Actual owner Apply, immutable cash, persisted automatic subsidy and payroll.
+
+    The separate full-subsidy-to-zero and linked staff payout tests exercise
+    E and the paid-principal peer of the manual protection cases here.
+    """
+    from decimal import Decimal
+    from datetime import time
+    from domains.orders.terms import ServiceTimeTerms
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+    from domains.payroll.installments import confirmed_subsidy_installments
+    from infrastructure.mysql.accounting_freeze import _subsidy_plan_hard_freeze
+    from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+    from infrastructure.mysql.payroll_installments import establish_confirmed_subsidy_installments
+    from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository
+    from subsystems.client_finance.pricing_configuration import PricingConfigurationApplication, pricing_payload
+
+    price = PricingConfigurationApplication(
+        MySqlPricingConfigurationRepository(connection), lambda: MySqlUnitOfWork(connection),
+    )
+    rates = HourlyRates(300, 300)
+    rule = {'一般市民': IdentityRule.CITIZEN, '補助市民': IdentityRule.SOCIAL,
+            '非市民': IdentityRule.NON_CITIZEN, '原住民': IdentityRule.CITIZEN}[identity]
+    pricing = CasePricingTerms(
+        identity, rule, Decimal(cap), rates, rates,
+        deposit_service_days=1, daily_subsidy_hours=Decimal(daily_cap),
+    )
+    defaults = {
+        '一般市民': CasePricingTerms('一般市民', IdentityRule.CITIZEN, Decimal(40), rates, rates),
+        '補助市民': CasePricingTerms('補助市民', IdentityRule.SOCIAL, Decimal(120), rates, rates),
+        '非市民': CasePricingTerms('非市民', IdentityRule.NON_CITIZEN, Decimal(0), rates, rates),
+        '原住民': CasePricingTerms('原住民', IdentityRule.CITIZEN, Decimal(80), rates, rates),
+    }
+    defaults[identity] = pricing
+    policy = PricingPolicy(date(2026, 9, 1), tuple(defaults.values()), rates, rates)
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE clients SET identity_status=%s WHERE case_no=%s", (identity, _CASE_NO))
+        cursor.execute("SELECT COALESCE(MAX(id),0)+1 AS id FROM accounting_pricing_policies")
+        policy_id = cursor.fetchone()['id']
+        cursor.execute(
+            "INSERT INTO accounting_pricing_policies(id,effective_on,policy_json,actor,reason,created_at_utc) "
+            "VALUES(%s,%s,%s,'synthetic','initial pricing',UTC_TIMESTAMP(6))",
+            (policy_id, policy.effective_on, json.dumps(pricing_payload(policy))),
+        )
+        cursor.execute("UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s", (policy_id, _CASE_NO))
+        cursor.execute(
+            "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+            "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
+            "expected_account_version,source_event_identity,idempotency_key,actor,reason) "
+            "SELECT case_no,policy_version,client_hourly_rate_ntd,1,deposit_due_date,first_payment_due_date,"
+            "second_payment_due_date,expected_account_version,'early-end-matrix-payment-terms',"
+            "'early-end-matrix-payment-terms','synthetic','synthetic stage fixture' "
+            "FROM client_payment_terms_events WHERE id=(SELECT current_event_id FROM client_payment_terms WHERE case_no=%s)",
+            (_CASE_NO,),
+        )
+        fixture_terms_event = cursor.lastrowid
+        assert fixture_terms_event
+        cursor.execute("UPDATE client_payment_terms SET deposit_service_days=1,current_event_id=%s WHERE case_no=%s",
+                       (fixture_terms_event, _CASE_NO))
+    connection.commit()
+    pricing_facts, _ = price.query_case(_CASE_NO)
+    price.apply_case(_CASE_NO, pricing, pricing_facts.revision, None,
+                     'synthetic-accounting', '合成提前結束定價', 'early-end-matrix-price')
+    original = {item['payment_stage']: item for item in receipt_facts(connection)['obligations']}
+    original_subsidy = min(cap, 20 * daily_cap) * 300
+    new_subsidy = min(cap, days * min(daily_cap, new_hours)) * 300
+    social = rule is IdentityRule.SOCIAL
+    assert sum(item['amount_due_ntd'] for item in original.values()) == 48000 - (original_subsidy if social else 0)
+    if scenario.startswith(('A-', 'D-', 'F-')) or not social:
+        assert original['second']['amount_due_ntd'] > 0, original
+    received_items = [original['deposit']]
+    if pay_first:
+        received_items.append(original['first'])
+    received_ntd = sum(item['amount_due_ntd'] for item in received_items)
+    targets = tuple(item['obligation_identity'] for item in received_items)
+    receive(connection, bank_source(connection, received_ntd, targets), targets, 'early-end-matrix-receipt')
+    cash_before = cash_snapshot(connection)
+    salary, = tuple(item for item in build_accounting_workspace(connection).query(_CASE_NO).staff_items
+                    if item.summary_included and item.direction == 'payable')
+    assert salary.expected_ntd == 48000
+
+    if scheme:
+        MySqlAccountingWorkspaceState(connection).append_subsidy_plan(
+            _CASE_NO, 1, scheme, 'synthetic-accounting', 'early-end-matrix-plan',
+        )
+    with connection.cursor() as cursor:
+        if scheme == 'split':
+            # SOCIAL tiered pricing has already projected these two funding
+            # portions, even before scheme confirmation. The replacement
+            # guard correctly rejects replacing a schedule that isn't client-only.
+            # Assert the real persisted amounts rather than manufacturing a
+            # second funding schedule or overriding the mature calculation.
+            cursor.execute(
+                'SELECT funding_kind,amount_ntd FROM staff_obligation_installments WHERE obligation_identity=%s',
+                (salary.identity,),
+            )
+            existing_funding = {row['funding_kind']: row['amount_ntd'] for row in cursor.fetchall()}
+            if social:
+                assert existing_funding == {'client': 48000 - original_subsidy, 'subsidy': original_subsidy}
+            else:
+                assert existing_funding.get('client') == 48000
+                assert existing_funding.get('subsidy', 0) == 0
+                establish_confirmed_subsidy_installments(
+                    cursor, salary.identity,
+                    confirmed_subsidy_installments(48000, original_subsidy, None, date(2026, 10, 20)),
+                    replace_unpaid_client_only=True,
+                )
+        if cap:
+            cursor.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES(2026)")
+            cursor.execute(
+                "INSERT INTO government_subsidy_amount_controls"
+                "(case_no,period_year,amount_mode,computed_ntd,effective_ntd) VALUES(%s,2026,'automatic',%s,%s) "
+                "ON DUPLICATE KEY UPDATE computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
+                (_CASE_NO, original_subsidy, original_subsidy),
+            )
+        if protection == 'root':
+            cursor.execute(
+                "INSERT INTO finance_case_accounting_markers"
+                "(case_no,reason,actor,source_versions,accounting_snapshot,operation_key) "
+                "VALUES(%s,'synthetic root','synthetic','{}',JSON_OBJECT('amounts',JSON_ARRAY()),%s)",
+                (_CASE_NO, 'early-end-matrix-root'),
+            )
+        elif protection == 'client-manual':
+            cursor.execute(
+                "INSERT INTO client_finance_amount_controls"
+                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',%s,%s) "
+                "ON DUPLICATE KEY UPDATE amount_mode='manual',computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
+                (original['second']['obligation_identity'], _CASE_NO,
+                 original['second']['amount_due_ntd'], original['second']['amount_due_ntd']),
+            )
+        elif protection == 'staff-manual':
+            cursor.execute(
+                "INSERT INTO payroll_amount_controls"
+                "(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) VALUES(%s,%s,'manual',48000,48000) "
+                "ON DUPLICATE KEY UPDATE amount_mode='manual',computed_ntd=VALUES(computed_ntd),effective_ntd=VALUES(effective_ntd)",
+                (salary.identity, _CASE_NO),
+            )
+        cursor.execute(
+            "UPDATE orders SET status='服務中',actual_start_date='2026-10-01',service_start_time='09:00:00',"
+            "service_end_time='17:00:00',service_end_day_offset=0 WHERE case_no=%s", (_CASE_NO,),
+        )
+        cursor.execute(
+            "SELECT a.id FROM case_staff_assignments a JOIN scheduling_aggregates s "
+            "ON s.case_no=a.case_no AND s.effective_generation_id=a.generation_id WHERE a.case_no=%s", (_CASE_NO,),
+        )
+        assignment_id = int(cursor.fetchone()['id'])
+    connection.commit()
+
+    repository = MySqlOrderTermsRepository(connection)
+    original_terms = repository.load_for_query(_CASE_NO).registry.order.terms
+    proposed = replace(original_terms, service_days=days, service_hours_per_day=new_hours,
+                       service_time=ServiceTimeTerms(time(9), time(9 + new_hours), 0))
+    dates = tuple(date(2026, 10, 1) + timedelta(days=index) for index in range(days))
+    replacement = _ServiceReplacement(
+        replacement_service_dates=dates, replacement_allocations=((assignment_id, days),),
+        replacement_assignment_dates=((assignment_id, dates),), allow_started_service_change=True,
+    )
+    deferred = scenario.endswith('-deferred')
+    workflow = terms_workflow(connection, now=datetime(
+        2026, 10, days if deferred else 10 if days >= 20 else 21,
+        12 if deferred or days >= 20 else 18, tzinfo=TAIPEI_TIME_ZONE,
+    ))
+    preview = workflow.preview(_CASE_NO, proposed, **replacement)
+    blocked = protection in {'root', 'client-manual'}
+    shortening = days < 20
+    assert preview.early_end_accounting_reconciled is (shortening and not blocked)
+    assert preview.started_service_accounting_reconciled is (not blocked)
+    assert (preview.client_finance_impact is None) is blocked
+    assert (preview.payroll_impact is None) is blocked
+    if protection == 'staff-manual':
+        assert not preview.payroll_impact.actions
+    request = OrderTermsApplyRequest(
+        _CASE_NO, proposed, ExpectedVersion(preview.order_version),
+        ExpectedVersion(preview.scheduling_version), ExpectedVersion(preview.client_finance_version),
+        ExpectedVersion(preview.payroll_version), preview.fingerprint,
+        IdempotencyKey('early-end-matrix-apply'), ActorContext('synthetic-accounting'),
+        '合成提前結束', CorrelationId('early-end-matrix-apply'), **replacement,
+    )
+    receipt = workflow.apply(request)
+    assert workflow.apply(request) == receipt
+    assert cash_snapshot(connection) == cash_before
+    after = build_accounting_workspace(connection).query(_CASE_NO)
+    expected_gross = days * new_hours * 300
+    staff_after = [item for item in after.staff_items if item.direction == 'payable' and item.summary_included]
+    assert sum(item.expected_ntd for item in staff_after) == (
+        48000 if blocked or protection == 'staff-manual' else expected_gross
+    )
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT service_days,service_hours_per_day,actual_end_date FROM orders WHERE case_no=%s', (_CASE_NO,))
+        result = cursor.fetchone()
+        assert (result['service_days'], int(result['service_hours_per_day']), result['actual_end_date']) == (days, new_hours, dates[-1])
+        cursor.execute(
+            "SELECT result_snapshot FROM order_terms_apply_receipts WHERE case_no=%s ORDER BY id DESC LIMIT 1",
+            (_CASE_NO,),
+        )
+        snap = json.loads(cursor.fetchone()['result_snapshot'])
+        assert snap.get('early_end_accounting_reconciled', False) is (shortening and not blocked)
+        assert snap.get('started_service_accounting_reconciled', False) is (not shortening and not blocked)
+        if not shortening and not blocked:
+            assert snap['started_service_refund_deferred'] is True
+        if blocked or protection == 'staff-manual':
+            # Genuine/manual freeze remains even after another unprotected part
+            # of the case is shortened, and original protected amounts survive.
+            assert snap['accounting_freeze_reminder']
+        else:
+            assert not _subsidy_plan_hard_freeze(cursor, _CASE_NO, lock=False)
+        if not blocked and shortening:
+            cursor.execute(
+                "SELECT o.amount_due_ntd FROM client_obligations o WHERE o.case_no=%s AND o.obligation_type='second'",
+                (_CASE_NO,),
+            )
+            second = cursor.fetchone()
+            assert second is None or second['amount_due_ntd'] == 0
+        if cap:
+            cursor.execute("SELECT computed_ntd,effective_ntd FROM government_subsidy_amount_controls WHERE case_no=%s",
+                           (_CASE_NO,))
+            assert cursor.fetchone() == {'computed_ntd': new_subsidy, 'effective_ntd': new_subsidy}
+        if scheme == 'split':
+            if shortening:
+                assert snap['early_end_split_basis'] == {
+                    'self_pay_ntd': expected_gross - new_subsidy, 'subsidy_ntd': new_subsidy,
+                    'gross_ntd': expected_gross - (new_subsidy if social else 0), 'formal_end_date': dates[-1].isoformat(), 'scheme_version': 1,
+                }
+            else:
+                assert snap['started_service_refund_basis'] == {
+                    'payable_ntd': expected_gross - new_subsidy, 'subsidy_ntd': new_subsidy,
+                    'gross_ntd': expected_gross - (new_subsidy if social else 0), 'formal_end_date': dates[-1].isoformat(),
+                    'scheme_version': 1, 'scheme': 'split', 'official_service_day_count': days,
+                }
+            new_salary, = staff_after
+            cursor.execute(
+                'SELECT funding_kind,amount_ntd FROM staff_obligation_installments WHERE obligation_identity=%s',
+                (new_salary.identity,),
+            )
+            portions = {row['funding_kind']: row['amount_ntd'] for row in cursor.fetchall()}
+            assert sum(portions.values()) == expected_gross
+            assert portions.get('client', 0) == expected_gross - new_subsidy
+            assert portions.get('subsidy', 0) == new_subsidy
+    if not blocked:
+        payable = expected_gross - new_subsidy if scheme == 'split' or social else expected_gross
+        refund = sum(item.remaining_ntd for item in after.client_items if item.obligation_type == 'refund')
+        expected_refund = max(0, received_ntd - payable)
+        if not shortening:
+            from infrastructure.mysql.client_difference_repository import _stage_snapshot
+            with connection.cursor() as cursor:
+                stage_amounts, _ = _stage_snapshot(cursor, _CASE_NO)
+                assert sum(stage_amounts.values()) == expected_gross - (new_subsidy if social else 0)
+            remaining_customer = sum(item.remaining_ntd for item in after.client_items
+                                     if item.direction == 'receivable')
+            assert remaining_customer == payable - received_ntd
+        if deferred:
+            assert refund == 0
+            _finish_service_via_durable_worker(connection, monkeypatch, dates[-1])
+            completed = build_accounting_workspace(connection).query(_CASE_NO)
+            assert sum(item.remaining_ntd for item in completed.client_items if item.obligation_type == 'refund') == expected_refund
+            assert cash_snapshot(connection) == cash_before
+        else:
+            assert refund == expected_refund

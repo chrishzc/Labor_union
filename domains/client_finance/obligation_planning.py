@@ -200,6 +200,10 @@ class ClientFinanceTermsSourceFacts:
     confirmed_split_subsidy_ntd: int | None = None
     actual_end_date: date | None = None
     formal_correction_net: MoneyNTD | None = None
+    early_end_scheme: str | None = None
+    early_end_subsidy_manually_controlled: bool = False
+    early_end_scheme_version: int | None = None
+    unestablished_split_funding_deferred: bool = False
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -282,6 +286,13 @@ class ClientFinanceTermsCandidate:
     full_subsidy_cash_settlement: FullSubsidyCashSettlement | None = None
     split_shortening_refund_ntd: int | None = None
     split_shortening_coverage_target: tuple[str, int, int] | None = None
+    early_end_split_subsidy_ntd: int | None = None
+    early_end_split_self_pay_ntd: int | None = None
+    early_end_non_split_payable_ntd: int | None = None
+    early_end_split_scheme_version: int | None = None
+    early_end_full_subsidy: bool = False
+    started_service_scheme: str | None = None
+    started_service_scheme_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,18 +574,90 @@ def precontract_deposit_terms_impact(
     )
 
 
+def early_end_split_customer_self_pay_ntd(pricing_rule, gross_ntd: int, subsidy_ntd: int) -> int:
+    """Gross stage charge includes citizen subsidy but social already excludes it."""
+    from domains.client_finance.pricing_policy import IdentityRule
+
+    if pricing_rule is IdentityRule.CITIZEN:
+        return max(0, gross_ntd - subsidy_ntd)
+    if pricing_rule is IdentityRule.SOCIAL:
+        return gross_ntd
+    raise ValueError("early_end_split_requires_subsidy_identity")
+
+
 def build_client_finance_terms_impact(
     source_facts: ClientFinanceTermsSourceFacts,
     order_terms: OrderTerms,
     scheduling: SchedulingGenerationCandidate,
     change_identity: str,
     *, settle_full_subsidy: bool = False, settle_split_shortening: bool = False,
+    reconcile_early_end: bool = False,
+    reconcile_started_service_change: bool = False,
 ) -> ClientFinanceTermsCandidate:
     source_facts = replace(source_facts, payment_terms=_payment_terms_for_order(
         source_facts.payment_terms, order_terms, source_facts.effective_start_date,
     ))
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
     candidate = build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
+    reconcile_verified_change = reconcile_early_end or reconcile_started_service_change
+    if reconcile_verified_change and not candidate.blockers:
+        candidate = replace(candidate, early_end_full_subsidy=_full_subsidy(facts),
+                            started_service_scheme=source_facts.early_end_scheme,
+                            started_service_scheme_version=source_facts.early_end_scheme_version,
+                            fingerprint=fingerprint_payload({
+                                "terms": candidate.fingerprint.value,
+                                "verified_started_scheme": (source_facts.early_end_scheme,
+                                                            source_facts.early_end_scheme_version),
+                            }))
+        total = sum(stage.amount.amount for stage in candidate.stage_plans)
+        cash = source_facts.full_subsidy_client_cash
+        # Even before scheme selection, confirmed cash beyond the entire
+        # revised gross bill is unambiguously a surplus; this does not select
+        # a subsidy scheme or anticipate a future subsidy refund.
+        gross_surplus = (
+            source_facts.early_end_scheme is None and cash is not None
+            and not cash.unsupported_history
+            and cash.net_received_ntd - cash.net_general_refunded_ntd - cash.open_general_refund_ntd > total
+        )
+        if (source_facts.early_end_scheme in {"advance", "direct"} or gross_surplus
+                or (source_facts.early_end_scheme != "split" and facts.pricing is not None and facts.pricing.subsidy_hours == 0)):
+            candidate = replace(candidate, early_end_non_split_payable_ntd=total, fingerprint=fingerprint_payload({
+                "terms": candidate.fingerprint.value, "early_end_non_split": total,
+            }))
+    if reconcile_verified_change and source_facts.confirmed_split_subsidy_ntd is not None and not candidate.blockers:
+        # Confirmed split funding is a projection of the earned subsidy, not
+        # an immutable payment. Recalculate only the unpaid allocation.
+        confirmed = source_facts.confirmed_split_subsidy_ntd
+        if facts.pricing is not None:
+            from domains.client_finance.subsidy_coverage import allocate_subsidy_hours
+            from domains.government_subsidy.pricing import subsidy_claim_amount
+            allocation = allocate_subsidy_hours(
+                facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
+                daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
+            )
+            calculated_subsidy = subsidy_claim_amount(
+                allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
+            )
+            earned = (
+                confirmed if source_facts.early_end_subsidy_manually_controlled else
+                calculated_subsidy if reconcile_started_service_change else min(confirmed, calculated_subsidy)
+            )
+            total = sum(stage.amount.amount for stage in candidate.stage_plans)
+            # Social pricing already bills only the self-pay volume; citizen
+            # split uses gross stage amounts less the earned subsidy.
+            self_pay = (
+                0 if _full_subsidy(facts) else
+                early_end_split_customer_self_pay_ntd(facts.pricing.rule, total, earned)
+            )
+            candidate = replace(
+                candidate, early_end_split_subsidy_ntd=earned,
+                early_end_split_self_pay_ntd=self_pay,
+                early_end_split_scheme_version=source_facts.early_end_scheme_version,
+                fingerprint=fingerprint_payload({
+                    "terms": candidate.fingerprint.value,
+                    "early_end_split": (earned, self_pay, source_facts.early_end_scheme_version),
+                }),
+            )
     if not settle_split_shortening or _full_subsidy(facts) or candidate.blockers:
         return candidate
     cash = source_facts.full_subsidy_client_cash
