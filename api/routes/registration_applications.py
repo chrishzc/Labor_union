@@ -65,6 +65,7 @@ class ManualNonCitizenCaseCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     beclass_details: dict[str, str | bool | int | float | None] | None = None
     mode: Literal["new"] = "new"
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=100)
     phone: str = Field(min_length=8, max_length=20)
     gender: str = "女"
@@ -325,7 +326,9 @@ def create_manual_non_citizen(
     principal=Depends(require_admin),
 ):
     from infrastructure.mysql.mysql_adapter import get_connection
-    from subsystems.case_import.non_citizen_registration_application import create_manual_non_citizen_case
+    from subsystems.case_import.non_citizen_registration_application import (
+        create_manual_non_citizen_case, ManualNonCitizenIdempotencyConflict,
+    )
     actor = admin_actor_context(principal).actor_id
     connection = get_connection()
     try:
@@ -334,6 +337,11 @@ def create_manual_non_citizen(
             data=ManualNonCitizenCaseReceiptView(**result),
             message=result["message"],
         )
+    except ManualNonCitizenIdempotencyConflict as exc:
+        raise typed_http_error(
+            409, "idempotency_mismatch", "idempotency_mismatch",
+            "本次操作識別已用於不同內容，請先核對原建案結果。", uuid4().hex,
+        ) from exc
     except ValueError as exc:
         raise typed_http_error(422, "validation", "manual_non_citizen_invalid", str(exc), uuid4().hex) from exc
     except ProvisionalRegistrationConflictError as exc:
