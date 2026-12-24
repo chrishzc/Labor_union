@@ -577,7 +577,7 @@ export const LineNotificationRulesMutationPanel: React.FC<
       {!settingsOnly && (ownerManagedNotification ? (
         <OwnerManagedNotificationPanel notification={ownerManagedNotification} />
       ) : activeRule && committedActiveRule && activeRule.template_id === committedActiveRule.template_id ? (
-        <LineNotificationTemplateEditor ruleId={committedActiveRule.id} client={templateClient} />
+        <LineNotificationTemplateEditor key={committedActiveRule.id} ruleId={committedActiveRule.id} client={templateClient} />
       ) : activeRule ? (
         <p className="line-scope-note notification-rule-dirty-note">
           <TriangleAlert aria-hidden="true" />請先儲存通知規則變更，再編輯實際發送的訊息內容。

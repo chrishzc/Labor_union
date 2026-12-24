@@ -2,7 +2,7 @@
  * File: case_manual_supplement_workbench.test.tsx
  * Description: 驗證案件抽屜手動補登款項工作台（操作銀行、交易方向、期款對象、金額帶入與自動銷帳提交）。
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CaseManualSupplementWorkbench } from '../../../../../../../components/CaseManualSupplementWorkbench';
 import { financeAccountingClient, type AccountingItem, type CaseAccounting } from '../../../../../../../api/finance_import/finance_accounting_client';
@@ -77,6 +77,7 @@ describe('CaseManualSupplementWorkbench', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(financeAccountingClient.manualSupplement).mockReset();
   });
 
   it('renders bank selection (永豐, 台新) and default client receipt direction', () => {
@@ -208,6 +209,89 @@ describe('CaseManualSupplementWorkbench', () => {
     fireEvent.click(screen.getByRole('button',{name:'原樣重送並查詢結果'}));
     await waitFor(()=>expect(onSuccess).toHaveBeenCalled());
     expect(vi.mocked(financeAccountingClient.manualSupplement).mock.calls.at(-1)).toEqual(original);
+  });
+
+  const nextClientItems = mockClientItems.map(item => ({
+    ...item, identity: item.identity.replace('115001', 'CASE-B'), expected_ntd: 22000, remaining_ntd: 22000,
+  }));
+  const nextCase = {case_no: 'CASE-B'} as CaseAccounting;
+
+  function caseView(caseNo: string) {
+    return <CaseManualSupplementWorkbench caseNo={caseNo}
+      clientItems={caseNo === 'CASE-B' ? nextClientItems : mockClientItems}
+      staffItems={mockStaffItems} onSuccess={onSuccess} onClose={onClose}/>;
+  }
+
+  function expectNextCaseDefaults() {
+    expect(screen.getByLabelText('客戶收款（入帳）')).toBeChecked();
+    expect(screen.getByLabelText('永豐銀行')).toBeChecked();
+    expect(screen.getByLabelText('沖銷對象／期款')).toHaveValue('client-obligation:CASE-B:deposit');
+    expect(screen.getByLabelText('補登金額 (NT$)')).toHaveValue(22000);
+    expect(screen.getByLabelText('備註說明（選填）')).toHaveValue('');
+    expect(screen.getByLabelText('核銷方式')).toHaveValue('exact');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'確認補登並自動銷帳'})).toBeEnabled();
+  }
+
+  it('resets the draft and rejection on case changes, then saves only the next case', async () => {
+    vi.mocked(financeAccountingClient.manualSupplement)
+      .mockRejectedValueOnce(new ApiHttpError(422,'blocked','請核對原款項'))
+      .mockResolvedValueOnce(nextCase);
+    const {rerender} = render(caseView('115001'));
+    fireEvent.click(screen.getByLabelText('台新銀行'));
+    fireEvent.click(screen.getByLabelText('月嫂薪資（出款）'));
+    fireEvent.change(screen.getByLabelText('補登金額 (NT$)'), {target:{value:'1234'}});
+    fireEvent.change(screen.getByLabelText('備註說明（選填）'), {target:{value:'前案備註'}});
+    fireEvent.change(screen.getByLabelText('核銷方式'), {target:{value:'partial'}});
+    fireEvent.click(screen.getByRole('button',{name:'確認補登並自動銷帳'}));
+    await screen.findByText('請核對原款項');
+    rerender(caseView('CASE-B'));
+    expectNextCaseDefaults();
+    fireEvent.click(screen.getByRole('button',{name:'確認補登並自動銷帳'}));
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledWith(nextCase));
+    expect(financeAccountingClient.manualSupplement).toHaveBeenLastCalledWith('CASE-B', expect.objectContaining({
+      bank: 'sinopac', direction: 'client_receipt', target_item: 'client-obligation:CASE-B:deposit',
+      amount_ntd: 22000, reason: null, settlement_mode: 'exact',
+    }), expect.stringMatching(/^manual-supp-CASE-B-/));
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a prior case’s unknown operation as a new case', async () => {
+    vi.mocked(financeAccountingClient.manualSupplement).mockRejectedValueOnce(new ApiNetworkError())
+      .mockResolvedValueOnce(nextCase);
+    const {rerender} = render(caseView('115001'));
+    fireEvent.click(screen.getByRole('button',{name:'確認補登並自動銷帳'}));
+    await screen.findByRole('button',{name:'原樣重送並查詢結果'});
+    const original = vi.mocked(financeAccountingClient.manualSupplement).mock.calls[0];
+    rerender(caseView('CASE-B'));
+    expectNextCaseDefaults();
+    fireEvent.click(screen.getByRole('button',{name:'確認補登並自動銷帳'}));
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledWith(nextCase));
+    expect(financeAccountingClient.manualSupplement).toHaveBeenCalledTimes(2);
+    const next = vi.mocked(financeAccountingClient.manualSupplement).mock.calls[1];
+    expect(next[0]).toBe('CASE-B');
+    expect(next[1].target_item).toBe('client-obligation:CASE-B:deposit');
+    expect(next[2]).not.toBe(original[2]);
+  });
+
+  it.each(['success', 'error'])('ignores a delayed prior case %s after the case changes', async outcome => {
+    let finish!: () => void;
+    vi.mocked(financeAccountingClient.manualSupplement).mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve({case_no:'115001'} as CaseAccounting) : reject(new ApiNetworkError());
+    }));
+    const {rerender} = render(caseView('115001'));
+    fireEvent.click(screen.getByRole('button',{name:'確認補登並自動銷帳'}));
+    rerender(caseView('CASE-B'));
+    expectNextCaseDefaults();
+    fireEvent.change(screen.getByLabelText('備註說明（選填）'), {target:{value:'新案備註'}});
+    await act(async () => finish());
+    expect(screen.getByLabelText('備註說明（選填）')).toHaveValue('新案備註');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('allows correcting input after a confirmed rejection', async () => {
