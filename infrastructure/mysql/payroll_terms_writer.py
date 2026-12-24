@@ -13,7 +13,7 @@ from infrastructure.mysql.effective_case_service_rate import (
 )
 
 
-def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
+def _rebalanced_successor_installments(cursor, candidate, controlled, carry, *, early_end=False):
     unpaid_closures = tuple(
         action for action in candidate.actions
         if action.action is PayrollTermsActionKind.CLOSE_UNPAID
@@ -32,7 +32,10 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
     for action in candidate.actions:
         if action.action is PayrollTermsActionKind.ESTABLISH:
             successors.setdefault((action.source_assignment_id, action.staff_id), []).append(action)
-    from domains.payroll.installments import rebalance_unpaid_installments
+    from domains.payroll.installments import (
+        rebalance_early_end_unpaid_installments, rebalance_unpaid_installments,
+    )
+    rebalance = rebalance_early_end_unpaid_installments if early_end else rebalance_unpaid_installments
 
     rebalanced = {}
     for action in unpaid_closures:
@@ -54,13 +57,15 @@ def _rebalanced_successor_installments(cursor, candidate, controlled, carry):
         if successor.obligation_identity in rebalanced:
             raise ValueError("staff_subsidy_split_schedule_changed")
         new_total = old_total if control and control["amount_mode"] == "manual" else successor.amount.amount
-        rebalanced[successor.obligation_identity] = rebalance_unpaid_installments(portions, old_total, new_total)
+        rebalanced[successor.obligation_identity] = rebalance(portions, old_total, new_total)
     return rebalanced
 
 
 def persist_payroll_terms_impact(cursor, command) -> None:
     early_end = getattr(command, "early_end_unpaid_only", False)
     if early_end:
+        if "staff_funding_review_required" in command.candidate.blockers:
+            raise ValueError("staff_funding_review_required")
         from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
         mutability = classify_staff_obligation_mutability(cursor, command.candidate.case_no, lock=True)
         if mutability.root_closed:
@@ -77,9 +82,31 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         persist_payroll_rate_snapshots(cursor, command)
     from infrastructure.mysql.payroll_amount_correction_repository import controlled_payroll_terms,carry_payroll_amount_control
     controlled,carry=controlled_payroll_terms(cursor,command)
-    split_amounts = dict(getattr(command.candidate, "early_end_split_amounts", ())) if early_end else {}
+    split_pairs = getattr(command.candidate, "early_end_split_amounts", ()) if early_end else ()
+    split_amounts = dict(split_pairs)
     funding_deferred = early_end and command.candidate.early_end_funding_deferred
-    rebalanced = {} if split_amounts or funding_deferred else _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
+    verified_installments = {}
+    if split_amounts:
+        from domains.payroll.installments import confirmed_subsidy_installments
+        from infrastructure.mysql.accounting_due_date import select_effective_end_date
+
+        establishments = tuple(action for action in command.candidate.actions
+                               if action.action is PayrollTermsActionKind.ESTABLISH and action.amount.amount > 0)
+        established = {action.candidate_assignment_key: action for action in establishments}
+        if (len(establishments) != len(established) or len(split_pairs) != len(split_amounts)
+                or set(split_amounts) != set(established)
+                or funding_deferred or None in established):
+            raise ValueError("staff_funding_review_required")
+        end = select_effective_end_date(cursor, command.candidate.case_no)
+        if end is None:
+            raise ValueError("payroll_early_end_service_end_missing")
+        for key, action in established.items():
+            verified_installments[action.obligation_identity] = confirmed_subsidy_installments(
+                action.amount.amount, split_amounts[key], action.due_date, end,
+            )
+    rebalanced = {} if split_amounts or funding_deferred else _rebalanced_successor_installments(
+        cursor, command.candidate, controlled, carry, early_end=early_end,
+    )
     from infrastructure.mysql.payroll_installments import carry_rebalanced_installments
     for ordinal, action in enumerate(command.candidate.actions, start=1):
         if (action.source_obligation_identity or action.obligation_identity) in controlled:
@@ -90,16 +117,8 @@ def persist_payroll_terms_impact(cursor, command) -> None:
         _persist_projection(cursor, command, action, event_id)
         if action.obligation_identity in carry:
             carry_payroll_amount_control(cursor,command,action,carry[action.obligation_identity])
-        if action.action is PayrollTermsActionKind.ESTABLISH and action.candidate_assignment_key in split_amounts:
-            from domains.payroll.installments import confirmed_subsidy_installments
-            from infrastructure.mysql.accounting_due_date import select_effective_end_date
-            end = select_effective_end_date(cursor, command.candidate.case_no)
-            if end is None:
-                raise ValueError("payroll_early_end_service_end_missing")
-            installments = confirmed_subsidy_installments(
-                action.amount.amount, split_amounts[action.candidate_assignment_key], action.due_date, end,
-            )
-            carry_rebalanced_installments(cursor, action.obligation_identity, installments)
+        if action.obligation_identity in verified_installments:
+            carry_rebalanced_installments(cursor, action.obligation_identity, verified_installments[action.obligation_identity])
         if action.obligation_identity in rebalanced:
             installments = rebalanced[action.obligation_identity]
             effective = sum(portion.amount for portion in installments)

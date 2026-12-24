@@ -255,3 +255,62 @@ def test_early_end_payroll_keeps_snapshot_already_carried_by_scheduling(monkeypa
     cursor.connection = object()
     writer.persist_payroll_terms_impact(cursor, command)
     assert calls == ["version", "outbox"]
+
+
+@pytest.mark.parametrize("split_pairs,expected_code", [
+    ((("tiered:g2:a1", 5800),), None),
+    ((("tiered:g2:a1", 5801),), "staff_subsidy_split_amount_conflict"),
+    ((("wrong-assignment", 5800),), "staff_funding_review_required"),
+    ((("tiered:g2:a1", 5800), ("tiered:g2:a1", 5800)), "staff_funding_review_required"),
+])
+def test_early_end_verified_split_is_validated_before_any_principal_write(
+    monkeypatch, split_pairs, expected_code,
+):
+    from dataclasses import replace
+    from infrastructure.mysql import accounting_freeze, payroll_installments, accounting_due_date
+    from subsystems.payroll.terms_impact import PayrollTermsAction, StaffObligationKind, StaffObligationDirection
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    action = PayrollTermsAction(
+        PayrollTermsActionKind.ESTABLISH, "new-unpaid-root", None, 200, "tiered:g2:a1", 7,
+        StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(5800), date(2026, 11, 15),
+    )
+    command = replace(command, candidate=replace(
+        command.candidate, actions=(action,), early_end_split_amounts=split_pairs,
+    ))
+    writer, calls = _isolate_terms_side_effects(monkeypatch)
+    monkeypatch.setattr(accounting_freeze, "classify_staff_obligation_mutability",
+                        lambda *_a, **_kw: SimpleNamespace(root_closed=False,
+                            decision=lambda _: SimpleNamespace(mutable=True)))
+    monkeypatch.setattr(accounting_due_date, "select_effective_end_date", lambda *_: date(2026, 10, 2))
+    monkeypatch.setattr(writer, "_append_obligation_event", lambda *_: calls.append("event") or 1)
+    monkeypatch.setattr(writer, "_persist_projection", lambda *_: calls.append("principal"))
+    monkeypatch.setattr(payroll_installments, "persist_payroll_installments", lambda *_a, **_kw: None)
+    cursor = InstallmentCursor()
+    if expected_code:
+        with pytest.raises(ValueError, match=f"^{expected_code}$"):
+            writer.persist_payroll_terms_impact(cursor, command)
+        assert calls == [] and cursor.calls == []
+        return
+
+    writer.persist_payroll_terms_impact(cursor, command)
+    inserts = [params for sql, params in cursor.calls
+               if sql.startswith("INSERT INTO staff_obligation_installments")]
+    assert inserts == [
+        ("new-unpaid-root", "client", 0, date(2026, 11, 15)),
+        ("new-unpaid-root", "subsidy", 5800, date(2026, 12, 15)),
+    ]
+    assert calls == ["event", "principal", "version", "outbox"]
+
+
+def test_early_end_funding_review_candidate_cannot_be_applied_by_writer_directly():
+    from dataclasses import replace
+    from infrastructure.mysql import payroll_terms_writer
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    command = replace(command, candidate=replace(command.candidate, blockers=("staff_funding_review_required",)))
+    cursor = InstallmentCursor()
+    with pytest.raises(ValueError, match="^staff_funding_review_required$"):
+        payroll_terms_writer.persist_payroll_terms_impact(cursor, command)
+    assert cursor.calls == []

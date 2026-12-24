@@ -51,6 +51,24 @@ def rebalance_unpaid_installments(
     ) for portion in portions)
 
 
+
+def early_end_unverified_subsidy_shortfall(new_total: int, established_subsidy: int) -> int:
+    """A historical split is not evidence for a lower new subsidy entitlement."""
+    if any(type(value) is not int or value < 0 for value in (new_total, established_subsidy)):
+        raise ValueError("staff_subsidy_split_amount_conflict")
+    return min(0, new_total - established_subsidy)
+
+
+def rebalance_early_end_unpaid_installments(
+    portions: tuple[PayrollInstallment, ...], old_total: int, new_total: int,
+) -> tuple[PayrollInstallment, ...]:
+    """Keep known funding only when it still fits. Reallocation requires a verified basis."""
+    subsidy = sum(part.amount for part in portions if part.funding_kind == "subsidy")
+    if early_end_unverified_subsidy_shortfall(new_total, subsidy):
+        raise ValueError("staff_funding_review_required")
+    return rebalance_unpaid_installments(portions, old_total, new_total)
+
+
 def confirmed_subsidy_installments(total: int, subsidy: int, client_due: date | None, completed_on: date) -> tuple[PayrollInstallment, ...]:
     """Schedule a confirmed split of one existing entitlement; never add salary."""
     if any(not isinstance(v, int) or isinstance(v, bool) for v in (total, subsidy)) or total <= 0 or not 0 <= subsidy <= total:

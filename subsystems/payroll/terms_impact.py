@@ -276,7 +276,8 @@ def build_payroll_early_end_impact(
     facts = _impact_facts(source, scheduling, order_terms)
     payroll, rates = _calculate_payroll(facts)
     existing = facts.existing_obligations
-    from domains.payroll.installments import defer_unestablished_full_subsidy_funding
+    from domains.payroll.installments import (defer_unestablished_full_subsidy_funding,
+        early_end_unverified_subsidy_shortfall)
     funding_deferred = defer_unestablished_full_subsidy_funding(
         full_subsidy and split_subsidy_ntd is not None,
         (item.confirmed_subsidy_installment_ntd for item in existing),
@@ -298,6 +299,8 @@ def build_payroll_early_end_impact(
     retained = set()
     actions = []
     protected_keys = set()
+    funding_delta = 0
+    funding_basis_unknown = False
     for assignment in payroll.assignments:
         segment = _scheduling_assignment(facts, assignment)
         source_id = segment.source_assignment_id
@@ -317,8 +320,15 @@ def build_payroll_early_end_impact(
                 continue
             # only unpaid split allocations may be recalculated below
             if split_subsidy_ntd is None and root.confirmed_subsidy_installment_ntd:
-                from domains.payroll.installments import unpaid_client_installment_amount
-                unpaid_client_installment_amount(assignment.total_payable.amount, root.confirmed_subsidy_installment_ntd)
+                shortfall = early_end_unverified_subsidy_shortfall(
+                    assignment.total_payable.amount, root.confirmed_subsidy_installment_ntd,
+                )
+                if shortfall:
+                    # Do not invent a new subsidy or close its source before review.
+                    protected_keys.add(assignment.assignment_identity)
+                    funding_delta += shortfall
+                    funding_basis_unknown = True
+                    continue
             actions.append(_close_unpaid_action(root))
         if assignment.total_payable.amount:
             actions.append(_establish_action(
@@ -327,10 +337,13 @@ def build_payroll_early_end_impact(
             ))
     for root in roots.values():
         if root.obligation_identity not in retained and root.obligation_identity not in protected:
+            if split_subsidy_ntd is None and root.confirmed_subsidy_installment_ntd:
+                funding_delta -= root.confirmed_subsidy_installment_ntd
+                funding_basis_unknown = True
+                continue
             actions.append(_close_unpaid_action(root))
 
     split_amounts = ()
-    funding_delta = 0
     if split_subsidy_ntd is not None:
         # The confirmed split follows primary staff service ownership. A
         # historical paid share cannot be reassigned to another unpaid root.
@@ -367,6 +380,8 @@ def build_payroll_early_end_impact(
         split_amounts = tuple(sorted(splits))
     candidate = _candidate(facts, payroll, rates, tuple(actions))
     return replace(candidate,
+        blockers=tuple(dict.fromkeys((*candidate.blockers, "staff_funding_review_required")))
+            if funding_basis_unknown else candidate.blockers,
         early_end_protected_assignment_keys=frozenset(protected_keys),
         early_end_split_amounts=split_amounts,
         early_end_funding_review_required=funding_delta != 0,
@@ -378,6 +393,7 @@ def build_payroll_early_end_impact(
             "early_end_protected_assignments": sorted(protected_keys),
             "early_end_split_amounts": split_amounts,
             "early_end_unallocated_subsidy_ntd": funding_delta,
+            "early_end_funding_basis_unknown": funding_basis_unknown,
             "early_end_funding_deferred": funding_deferred,
         }),
     )

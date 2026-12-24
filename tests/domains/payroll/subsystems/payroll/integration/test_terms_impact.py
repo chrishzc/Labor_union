@@ -265,3 +265,67 @@ def test_early_end_full_subsidy_preserves_only_established_funding(established_s
     assert candidate.actions[1].amount.amount == 5800
     assert candidate.early_end_funding_deferred is deferred
     assert candidate.early_end_split_amounts == (() if deferred or split_subsidy is None else (("CASE-1:g2:a1", split_subsidy),))
+
+
+@pytest.mark.parametrize("verified_subsidy,expected_split", [(20_000, 20_000), (18_000, 18_000), (24_000, 20_000)])
+def test_early_end_recalculates_unpaid_established_split(verified_subsidy, expected_split):
+    from dataclasses import replace
+    from datetime import timedelta
+    from decimal import Decimal
+    from domains.payroll.tiered_rates import TieredPayrollRate
+    from subsystems.payroll.terms_impact import build_payroll_early_end_impact
+    from domains.payroll.installments import confirmed_subsidy_installments
+
+    root = ExistingStaffObligationTermsFact(
+        "split-root", 1, 7, StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(30_000),
+        MoneyNTD(30_000), MoneyNTD(0), False, date(2026, 1, 31),
+        confirmed_subsidy_installment_ntd=24_000,
+    )
+    source = _source_facts((root,))
+    source = replace(source, source_terms=tuple(replace(item, hourly_rate=MoneyNTD(250),
+                                                        tiered=TieredPayrollRate(250, 250, Decimal(96), True))
+                                                for item in source.source_terms))
+    dates = tuple(date(2026, 1, 1) + timedelta(days=i) for i in range(10))
+    scheduling = _scheduling()
+    scheduling = replace(scheduling, assignments=(replace(
+        scheduling.assignments[0], service_dates=dates, assigned_start_date=dates[0], assigned_end_date=dates[-1],
+        actual_hours=80,
+    ),))
+    terms = replace(_terms(), service_days=10, floor_fee=MoneyNTD(0))
+    candidate = build_payroll_early_end_impact(
+        source, scheduling, terms, "verified-shortening", split_subsidy_ntd=verified_subsidy,
+    )
+    assert [action.action for action in candidate.actions] == [
+        PayrollTermsActionKind.CLOSE_UNPAID, PayrollTermsActionKind.ESTABLISH,
+    ]
+    assert candidate.actions[-1].amount.amount == 20_000
+    assert candidate.early_end_split_amounts == ((candidate.actions[-1].candidate_assignment_key, expected_split),)
+    portions = confirmed_subsidy_installments(20_000, expected_split, None, dates[-1])
+    assert {part.funding_kind: part.amount for part in portions} == {
+        "client": 20_000 - expected_split, "subsidy": expected_split,
+    }
+    assert sum(part.amount for part in portions) == 20_000
+    assert candidate.early_end_funding_review_required is (verified_subsidy > 20_000)
+    assert candidate.early_end_unallocated_subsidy_ntd == verified_subsidy - expected_split
+
+
+def test_early_end_missing_split_basis_preserves_existing_unpaid_root_for_review():
+    from subsystems.payroll.terms_impact import build_payroll_early_end_impact
+
+    root = ExistingStaffObligationTermsFact(
+        "split-root", 1, 7, StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF, MoneyNTD(30_000),
+        MoneyNTD(30_000), MoneyNTD(0), False, date(2026, 1, 31),
+        confirmed_subsidy_installment_ntd=24_000,
+    )
+    candidate = build_payroll_early_end_impact(
+        _source_facts((root,)), _scheduling(), _terms(), "unverified-shortening",
+    )
+    assert candidate.payroll.total_payable.amount == 5800
+    assert not candidate.actions
+    assert candidate.early_end_protected_assignment_keys == frozenset({"CASE-1:g2:a1"})
+    assert candidate.early_end_split_amounts == ()
+    assert candidate.early_end_funding_review_required
+    assert candidate.early_end_unallocated_subsidy_ntd == 5800 - 24_000
+    assert candidate.blockers == ("staff_funding_review_required",)
