@@ -16,6 +16,7 @@ import {
 import type { LineIdentityClient } from '../api/line_identity/line_identity_client';
 import { LineIdentityClientError } from '../api/line_identity/line_identity_errors';
 import type {
+  PairProvisionalRegistrationRequest,
   UnboundOrderCandidate,
   UnboundProvisionalCandidate,
 } from '../api/line_identity/line_identity_schemas';
@@ -65,12 +66,46 @@ export function LineUnboundPairingWorkbench({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const orderRef = useRef<UnboundOrderCandidate | null>(null);
+  const provisionalRef = useRef<UnboundProvisionalCandidate | null>(null);
+  const pairInFlightRef = useRef(false);
+  const queryInFlightRef = useRef(false);
+  const intentRef = useRef<PairProvisionalRegistrationRequest | null>(null);
+  const [reasonLocked, setReasonLocked] = useState(false);
+
+  const clearIntent = () => {
+    intentRef.current = null;
+    setReasonLocked(false);
+  };
+
+  const selectOrder = (order: UnboundOrderCandidate | null) => {
+    if (orderRef.current?.case_no !== order?.case_no) clearIntent();
+    orderRef.current = order;
+    setSelectedOrder(order);
+  };
+
+  const selectProvisional = (provisional: UnboundProvisionalCandidate | null) => {
+    if (provisionalRef.current?.registration_id !== provisional?.registration_id) clearIntent();
+    provisionalRef.current = provisional;
+    setSelectedProvisional(provisional);
+  };
+
+  const toggleOrder = (order: UnboundOrderCandidate) => {
+    if (pairInFlightRef.current || submitting) return;
+    selectOrder(orderRef.current?.case_no === order.case_no ? null : order);
+  };
+
+  const toggleProvisional = (provisional: UnboundProvisionalCandidate) => {
+    if (pairInFlightRef.current || submitting) return;
+    selectProvisional(provisionalRef.current?.registration_id === provisional.registration_id ? null : provisional);
+  };
 
   const loadCandidates = async () => {
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    queryInFlightRef.current = true;
     setLoading(true);
     setQueryError(null);
     try {
@@ -78,6 +113,8 @@ export function LineUnboundPairingWorkbench({
       if (!controller.signal.aborted) {
         setOrders(data.orders);
         setProvisionals(data.provisional_registrations);
+        selectOrder(data.orders.find((order) => order.case_no === orderRef.current?.case_no) ?? null);
+        selectProvisional(data.provisional_registrations.find((provisional) => provisional.registration_id === provisionalRef.current?.registration_id) ?? null);
       }
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -89,6 +126,7 @@ export function LineUnboundPairingWorkbench({
       }
     } finally {
       if (!controller.signal.aborted) {
+        queryInFlightRef.current = false;
         setLoading(false);
       }
     }
@@ -102,41 +140,48 @@ export function LineUnboundPairingWorkbench({
   }, []);
 
   const handlePair = async () => {
-    if (!selectedOrder || !selectedProvisional) return;
-    const trimmedReason = reason.trim();
-
+    if (pairInFlightRef.current || submitting || queryInFlightRef.current) return;
+    const order = orderRef.current;
+    const provisional = provisionalRef.current;
+    if (!order || !provisional) return;
+    pairInFlightRef.current = true;
     setSubmitting(true);
     setActionError(null);
     setSuccessMessage(null);
 
-    const idempotencyKey = operationIdentity('pair-provisional');
-    const correlationId = operationIdentity('corr-provisional');
+    const intent = intentRef.current ?? {
+      provisional_registration_id: provisional.registration_id,
+      target_case_no: order.case_no,
+      reason: reason.trim(),
+      idempotency_key: operationIdentity('pair-provisional'),
+      correlation_id: operationIdentity('corr-provisional'),
+    };
+    intentRef.current = intent;
+    setReasonLocked(true);
 
     try {
-      const result = await client.pairProvisionalRegistration({
-        provisional_registration_id: selectedProvisional.registration_id,
-        target_case_no: selectedOrder.case_no,
-        reason: trimmedReason,
-        idempotency_key: idempotencyKey,
-        correlation_id: correlationId,
-      });
-
+      const result = await client.pairProvisionalRegistration(intent);
+      clearIntent();
       setSuccessMessage(
         `配對成功：案號 ${result.case_no}（${result.client_name}）已綁定 LINE 帳號，並排入 Rich Menu 晉級。`
       );
-      setSelectedOrder(null);
-      setSelectedProvisional(null);
+      selectOrder(null);
+      selectProvisional(null);
 
       // Refresh candidate list and trigger parent refresh
       await loadCandidates();
       onPairSuccess?.();
     } catch (err) {
       if (err instanceof LineIdentityClientError) {
+        if (err.status !== undefined && err.status >= 400 && err.status < 500 && err.status !== 408 && !err.outcomeUnknown) {
+          clearIntent();
+        }
         setActionError(err.message);
       } else {
         setActionError('手動配對操作失敗，請重新整理後再試。');
       }
     } finally {
+      pairInFlightRef.current = false;
       setSubmitting(false);
     }
   };
@@ -177,8 +222,8 @@ export function LineUnboundPairingWorkbench({
         <button
           type="button"
           className="line-secondary-btn line-nowrap"
-          onClick={() => void loadCandidates()}
-          disabled={loading}
+          onClick={() => { if (!pairInFlightRef.current) void loadCandidates(); }}
+          disabled={loading || submitting}
         >
           <RefreshCw aria-hidden="true" />{loading ? '載入中…' : '重新整理'}
         </button>
@@ -241,7 +286,7 @@ export function LineUnboundPairingWorkbench({
                         className={isSelected ? 'is-selected' : ''}
                         aria-selected={isSelected}
                         onClick={() => {
-                          setSelectedOrder(isSelected ? null : o);
+                          toggleOrder(o);
                         }}
                       >
                         <td>
@@ -258,9 +303,10 @@ export function LineUnboundPairingWorkbench({
                           <button
                             type="button"
                             className={`line-pairing-select-button${isSelected ? ' is-selected' : ''}`}
+                            disabled={submitting}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedOrder(isSelected ? null : o);
+                              toggleOrder(o);
                             }}
                           >
                             {isSelected ? '取消' : '選取'}
@@ -316,7 +362,7 @@ export function LineUnboundPairingWorkbench({
                         className={`${isSelected ? 'is-selected' : ''}${suggested && !isSelected ? ' is-suggested' : ''}`}
                         aria-selected={isSelected}
                         onClick={() => {
-                          setSelectedProvisional(isSelected ? null : p);
+                          toggleProvisional(p);
                         }}
                       >
                         <td>
@@ -338,9 +384,10 @@ export function LineUnboundPairingWorkbench({
                           <button
                             type="button"
                             className={`line-pairing-select-button${isSelected ? ' is-selected' : ''}`}
+                            disabled={submitting}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedProvisional(isSelected ? null : p);
+                              toggleProvisional(p);
                             }}
                           >
                             {isSelected ? '取消' : '選取'}
@@ -393,6 +440,7 @@ export function LineUnboundPairingWorkbench({
                 id="line-pairing-reason"
                 type="text"
                 value={reason}
+                disabled={reasonLocked}
                 onChange={(e) => {
                   setReason(e.target.value);
                 }}
@@ -404,7 +452,7 @@ export function LineUnboundPairingWorkbench({
               <button
                 type="button"
                 className="line-primary-btn"
-                disabled={submitting}
+                disabled={submitting || loading}
                 onClick={() => void handlePair()}
               >
                 <Link aria-hidden="true" />{submitting ? '正在執行配對…' : '手動配對並綁定'}
