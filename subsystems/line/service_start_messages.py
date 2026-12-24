@@ -790,8 +790,11 @@ def case_information_card(
         '其他約定': '📝',
     }
 
+    # A stored signing date is an authorized display-only alternative for
+    # the customer entry point; it does not create a contract completion event.
+    display_contract_completed = True if manual_signing_date is not None else contract_completed
     bank_box_added = False
-    bank_box = (None if contract_completed is False and manual_signing_date is None
+    bank_box = (None if display_contract_completed is False
                 else _build_bank_account_box(bank_account_info))
 
     if not sections:
@@ -804,7 +807,7 @@ def case_information_card(
             'borderColor': '#E2E8F0',
             'paddingAll': '16px',
             'contents': [
-                {'type': 'text', 'text': '目前無此案件資料。' if contract_completed is not None else '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
+                {'type': 'text', 'text': '目前無此案件資料。' if display_contract_completed is not None else '目前無此案件之服務條件與費用約定資料。', 'size': 'sm', 'color': '#64748B', 'align': 'center'},
             ],
         })
         if bank_box:
@@ -839,7 +842,7 @@ def case_information_card(
                     label, val = str(r), ''
 
                 if (
-                    contract_completed is False
+                    display_contract_completed is False
                     and sec_title == '客戶付款約定'
                     and str(label) == '預計訂金繳款日'
                 ):
@@ -892,9 +895,9 @@ def case_information_card(
     badge = '服務案件小幫手'
     status = ('方案約定', '#10B981', '#FFFFFF')
     footer = '本約定為確認月嫂時之正式方案 · 實際服務日程以「服務排程」為準'
-    if contract_completed is not None:
+    if display_contract_completed is not None:
         badge = '案件資訊'
-        if contract_completed:
+        if display_contract_completed:
             status = ('目前狀態:已簽約已定案', '#065F46', '#FFFFFF')
             footer = '實際服務日程以工會確認的服務安排為準。'
         else:
@@ -972,6 +975,7 @@ def customer_case_information_card(
                 case_no, staff_name, information_two,
                 client_name=client_name,
                 title='訂單資訊－2｜飲食與照護需求', contract_completed=contract_completed,
+                manual_signing_date=manual_signing_date,
             )['contents'],
         ]},
     }

@@ -524,6 +524,7 @@ def test_customer_menu_case_information_unbound_and_no_case_guidance():
         pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), None, id="before-signing-saved-dates"),
         pytest.param(False, (date(2027, 3, 7), date(2027, 3, 18)), date(2027, 3, 1), id="manual-signing-date"),
         pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), None, id="signed"),
+        pytest.param(True, (date(2027, 3, 7), date(2027, 3, 18)), date(2027, 3, 1), id="signed-with-manual-date"),
     ],
 )
 def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
@@ -616,7 +617,8 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
 
     monkeypatch.setattr(order_information_repository, "_apply_explicit_rate_correction", lambda _, row, __: row)
     monkeypatch.setattr(order_information_repository, "_merge_contract_payment_facts",
-                        lambda _, __, facts, **_kwargs: facts.update(deposit_amount=5000))
+                        lambda _, __, facts, **_kwargs: facts.update(
+                            deposit_amount=5000, deposit_due_date=date(2027, 3, 3)))
     monkeypatch.setattr(virtual_account_resolution, "resolve_case_virtual_account",
                         lambda _, value: {"virtual_account": account} if value == case_no else {})
 
@@ -643,8 +645,16 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     view = json.loads(request.payload_json)["contents"]
     assert view["type"] == "carousel"
     first, second = (json.dumps(bubble, ensure_ascii=False) for bubble in view["contents"])
-    status = "目前狀態:已簽約已定案" if contract_completed else "目前狀態:未簽約未定案"
+    display_signed = contract_completed or signing_date is not None
+    signed_status = "目前狀態:已簽約已定案"
+    unsigned_status = "目前狀態:未簽約未定案"
+    status = signed_status if display_signed else unsigned_status
     assert status in first and status in second
+    assert (unsigned_status if display_signed else signed_status) not in first + second
+    assert ("匯款帳號" in json.loads(request.payload_json)["altText"]) == display_signed
+    assert '"text": "預計訂金繳款日"' in first
+    assert ('"text": "2027-03-03"' in first) == display_signed
+    assert ('"text": "未簽約"' in first) != display_signed
     assert "訂單資訊－1" in first and "測試服務地址" in first and "NT$ 5,000" in first
     assert "2027-03-10 測試節日" in first
     if contract_completed or signing_date is not None:
@@ -685,10 +695,23 @@ def test_customer_menu_and_group_share_both_live_sheets_and_contract_status(
     assert len(customer_bubbles) == len(group_bubbles) == 2
     assert "產婦登記資料核對" in json.dumps(customer_bubbles[0], ensure_ascii=False)
     assert "產婦登記資料核對" not in json.dumps(group_bubbles[0], ensure_ascii=False)
-    assert group_bubbles[1] == customer_bubbles[1]
-    group_first = json.dumps(group_bubbles[0], ensure_ascii=False)
+    if display_signed == contract_completed:
+        assert group_bubbles[1] == customer_bubbles[1]
+    group_first, group_second = (json.dumps(bubble, ensure_ascii=False) for bubble in group_bubbles)
+    group_status = signed_status if contract_completed else unsigned_status
+    assert group_status in group_first and group_status in group_second
+    assert (unsigned_status if contract_completed else signed_status) not in group_first + group_second
+    assert ("匯款帳號" in json.loads(group_request.payload_json)["altText"]) == contract_completed
+    assert '"text": "預計訂金繳款日"' in group_first
+    assert ('"text": "2027-03-03"' in group_first) == contract_completed
+    assert ('"text": "未簽約"' in group_first) != contract_completed
     assert "2027-03-10 測試節日" in group_first
-    if not contract_completed:
+    assert account not in group_second
+    if contract_completed:
+        assert "案件專屬匯款帳號" in group_first
+        assert account in group_first
+        assert '"type": "clipboard"' in group_first
+    else:
         assert "案件專屬匯款帳號" not in group_first
         assert account not in group_first
         assert '"type": "clipboard"' not in group_first
