@@ -162,6 +162,10 @@ class MySqlStaffBankAccountRepository:
                     raise ValueError("staff_bank_account_not_found")
                 if command.successor_account_id is not None:
                     cursor.execute(
+                        "UPDATE staff_bank_accounts SET is_primary=0 WHERE staff_id=%s",
+                        (snapshot.staff_id,),
+                    )
+                    cursor.execute(
                         "UPDATE staff_bank_accounts SET is_primary=1 "
                         "WHERE id=%s AND staff_id=%s AND is_active=1",
                         (command.successor_account_id, snapshot.staff_id),

@@ -515,3 +515,27 @@ def test_bank_deactivation_preview_reports_missing_successor_without_writing():
     assert captured.value.detail["error"]["code"] == "staff_bank_primary_successor_required"
     assert "接替" in captured.value.detail["error"]["message"]
     assert repository.persist_count == 0
+
+
+@pytest.mark.parametrize(("initial_flags", "command", "expected_primary", "expected_active"), [
+    ((1, 0, 0), {"operation": "deactivate", "account_id": 5}, 3, {3, 6}),
+    ((1, 0, 0), {"operation": "deactivate", "account_id": 5, "successor_account_id": 6}, 6, {3, 6}),
+    ((0, 0, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777"}, 4, {3, 4, 5, 6}),
+    ((1, 1, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777"}, 4, {3, 4, 5, 6}),
+    ((1, 0, 0), {"operation": "add", "bank_code": "004", "branch_code": "0001", "account_no": "777777777777"}, 3, {3, 4, 5, 6}),
+])
+def test_bank_primary_state_preview_apply_readback(initial_flags, command, expected_primary, expected_active):
+    repository = _BankRepository()
+    repository.row["accounts"] = tuple(
+        {"id": account_id, "bank_code": "004", "branch_code": "0001",
+         "account_no": str(account_id) * 12, "is_primary": primary, "is_active": 1}
+        for account_id, primary in zip((3, 5, 6), initial_flags)
+    )
+    workflow = StaffBankAccountWorkflow(repository, _Uow)
+    preview = workflow.preview(7, command, ExpectedVersion(0))
+    actor, correlation = _identity()
+    receipt = workflow.apply(7, command, ExpectedVersion(0), preview.preview_fingerprint,
+                             IdempotencyKey("synthetic-primary-state"), actor, "", correlation)
+    assert receipt.resulting_version == 1
+    assert {x.account_id for x in receipt.readback.accounts if x.is_active} == expected_active
+    assert [x.account_id for x in receipt.readback.accounts if x.is_primary] == [expected_primary]
