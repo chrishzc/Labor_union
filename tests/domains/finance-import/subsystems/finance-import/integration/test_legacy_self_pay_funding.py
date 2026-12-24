@@ -44,6 +44,7 @@ def test_legacy_self_pay_requires_verified_formal_lineage(monkeypatch, mutation,
         db.create_function("CONCAT_WS", -1, lambda sep, *parts: sep.join(p for p in parts if p is not None))
         db.create_function("regexp", 2, lambda pattern, value: bool(re.search(pattern, value)))
         db.create_function("JSON_CONTAINS_PATH", -1, lambda *_: 0)
+        db.create_function("JSON_UNQUOTE", 1, lambda value: value)
         db.executescript("""
             CREATE TABLE staff_obligations (
                 obligation_identity TEXT, case_no TEXT, staff_id INT, status TEXT, direction TEXT,
@@ -69,7 +70,8 @@ def test_legacy_self_pay_requires_verified_formal_lineage(monkeypatch, mutation,
             CREATE TABLE finance_import_classification_events (
                 finance_import_row_id INT, classification_type TEXT, reason TEXT, evidence TEXT
             );
-            CREATE TABLE order_terms_apply_receipts (case_no TEXT,result_snapshot TEXT);
+            CREATE TABLE order_terms_apply_receipts (id INTEGER PRIMARY KEY, case_no TEXT,result_snapshot TEXT);
+            CREATE TABLE admin_command_receipts (id INTEGER PRIMARY KEY, command_family TEXT, result_snapshot TEXT);
             CREATE TABLE payroll_amount_controls (
                 obligation_identity TEXT,amount_mode TEXT,effective_ntd INT,settlement_base_ntd INT
             );

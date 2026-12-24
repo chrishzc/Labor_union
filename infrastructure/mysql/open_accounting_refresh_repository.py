@@ -480,7 +480,7 @@ def _can_repair_completed_shortening_refund(cursor: Any, case_no: str) -> bool:
     cursor.execute(
         f"SELECT 1 FROM orders o WHERE o.case_no=%s AND {_COMPLETED_SHORTENING} "
         "AND NOT EXISTS (SELECT 1 FROM order_cancellation_events e WHERE e.case_no=o.case_no) "
-        "AND NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m WHERE m.case_no=o.case_no)",
+        f"AND NOT {root_accounting_marker_exists_sql('o')}",
         (case_no,),
     )
     if cursor.fetchone() is None or has_client_manual_override(cursor, case_no, lock=True):
