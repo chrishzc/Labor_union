@@ -2252,11 +2252,26 @@ def test_early_end_verified_mutable_accounting_real_mysql(
         )
     with connection.cursor() as cursor:
         if scheme == 'split':
-            establish_confirmed_subsidy_installments(
-                cursor, salary.identity,
-                confirmed_subsidy_installments(48000, original_subsidy, None, date(2026, 10, 20)),
-                replace_unpaid_client_only=True,
+            # SOCIAL tiered pricing has already projected these two funding
+            # portions, even before scheme confirmation. The replacement
+            # guard correctly rejects replacing a schedule that isn't client-only.
+            # Assert the real persisted amounts rather than manufacturing a
+            # second funding schedule or overriding the mature calculation.
+            cursor.execute(
+                'SELECT funding_kind,amount_ntd FROM staff_obligation_installments WHERE obligation_identity=%s',
+                (salary.identity,),
             )
+            existing_funding = {row['funding_kind']: row['amount_ntd'] for row in cursor.fetchall()}
+            if social:
+                assert existing_funding == {'client': 48000 - original_subsidy, 'subsidy': original_subsidy}
+            else:
+                assert existing_funding.get('client') == 48000
+                assert existing_funding.get('subsidy', 0) == 0
+                establish_confirmed_subsidy_installments(
+                    cursor, salary.identity,
+                    confirmed_subsidy_installments(48000, original_subsidy, None, date(2026, 10, 20)),
+                    replace_unpaid_client_only=True,
+                )
         if cap:
             cursor.execute("INSERT IGNORE INTO government_subsidy_period_years(period_year) VALUES(2026)")
             cursor.execute(

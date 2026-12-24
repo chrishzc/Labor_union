@@ -295,8 +295,11 @@ def test_assigned_early_completion_preserves_protected_and_recalculates_mutable(
         def append_terms_event(self, *_args):
             calls.append("terms_event")
             return 10
-        def replace_scheduling_generation(self, *_args):
+        def replace_scheduling_generation(self, command):
             calls.append("scheduling")
+            # Early-end recalculation must preserve source rate provenance
+            # independently from the effective tiered amount calculation.
+            assert command.carry_existing_payroll_rates is (allowed is not None)
             return SimpleNamespace(scheduling_receipt_id=20, assignment_resolution=object())
         def persist_client_finance_impact(self, command):
             calls.append("client_finance")

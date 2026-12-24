@@ -744,7 +744,7 @@ class OrderTermsWorkflow:
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(
                         bool(preview.scheduling.assignments)
-                        and not will_persist_payroll_impact
+                        and (preview.early_end_accounting_reconciled or not will_persist_payroll_impact)
                     ),
                 )
             )

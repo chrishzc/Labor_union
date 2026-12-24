@@ -69,7 +69,11 @@ def persist_payroll_terms_impact(cursor, command) -> None:
             identity = action.source_obligation_identity or action.obligation_identity
             if not mutability.decision(identity).mutable:
                 raise ValueError("payroll_early_end_protected_obligation")
-    if not command.reuse_existing_assignments:
+    # Started-service shortening changes the dates and payable entitlement,
+    # not the immutable assignment rate provenance. Scheduling has already
+    # carried its exact source snapshot (including explicit rate overrides).
+    # The calculation can separately use the effective bound pricing tiers.
+    if not command.reuse_existing_assignments and not early_end:
         persist_payroll_rate_snapshots(cursor, command)
     from infrastructure.mysql.payroll_amount_correction_repository import controlled_payroll_terms,carry_payroll_amount_control
     controlled,carry=controlled_payroll_terms(cursor,command)

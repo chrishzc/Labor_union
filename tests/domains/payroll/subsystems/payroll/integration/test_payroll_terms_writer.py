@@ -239,3 +239,19 @@ def test_preserved_funding_mismatch_stays_unknown_for_original_confirmation(monk
     ]
     assert all(p.settled_ntd is None and p.remaining_ntd is None for p in portions)
     assert all(statement.startswith("SELECT ") for statement, _ in cursor.calls)
+
+
+def test_early_end_payroll_keeps_snapshot_already_carried_by_scheduling(monkeypatch):
+    from dataclasses import replace
+    from infrastructure.mysql import accounting_freeze, payroll_installments
+
+    command = replace(_tiered_terms_command(()), early_end_unpaid_only=True)
+    writer, calls = _isolate_terms_side_effects(monkeypatch)
+    monkeypatch.setattr(writer, "persist_payroll_rate_snapshots", lambda *_: pytest.fail("overwriting carried snapshot"))
+    monkeypatch.setattr(accounting_freeze, "classify_staff_obligation_mutability",
+                        lambda *_a, **_kw: SimpleNamespace(root_closed=False))
+    monkeypatch.setattr(payroll_installments, "persist_payroll_installments", lambda *_a, **_kw: None)
+    cursor = InstallmentCursor()
+    cursor.connection = object()
+    writer.persist_payroll_terms_impact(cursor, command)
+    assert calls == ["version", "outbox"]
