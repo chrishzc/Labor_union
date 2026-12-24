@@ -442,9 +442,7 @@ def test_completed_shortening_repair_recomputes_before_refund_and_is_idempotent(
     monkeypatch.setattr(refresh, "_sync_confirmed_subsidy_plan", lambda *_a, **_k: refresh._FundingRefresh())
     monkeypatch.setattr(refresh, "sync_unpaid_case_due_dates", lambda *_a, **_k: SimpleNamespace(
         orders=0, staff_obligations=0, installments=0, refunds=0, rebalanced_installments=0, synced_projections=0))
-    monkeypatch.setattr(client_difference_repository, "reconcile_refund_at_service_completion", reconcile)
-    monkeypatch.setattr(client_payments_query_repository, "query_case_payment_terms",
-                        lambda *_a: SimpleNamespace(full_subsidy_eligibility=False))
+    monkeypatch.setattr(refresh, "_reconcile_verified_shortening_refund", reconcile, raising=False)
     monkeypatch.setattr(refresh, "root_accounting_is_closed", lambda *_a: True)
     repo = refresh.MySqlOpenAccountingRefreshRepository(conn)
     result = repo.refresh_case("shortened", actor="admin")

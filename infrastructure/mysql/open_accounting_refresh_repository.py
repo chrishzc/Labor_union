@@ -272,8 +272,6 @@ class MySqlOpenAccountingRefreshRepository:
                     )
                 repaired_refund = 0
                 if repair_refund:
-                    from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
-                    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
                     # Re-run after the owner terms writer corrects effective stage amounts;
                     # it preserves all posted allocations and is a no-op when already balanced.
                     cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
@@ -282,11 +280,8 @@ class MySqlOpenAccountingRefreshRepository:
                     if account is None:
                         raise SettlementReviewRequired("client_early_end_terms_unconfirmed")
                     key = f"open-accounting-early-end:{case_no}:{account['aggregate_version']}"
-                    terms = query_case_payment_terms(self.connection, case_no)
-                    repaired_refund = int(reconcile_refund_at_service_completion(
-                        cursor, case_no, key=key, actor=actor,
-                        reason="提前結束服務未結帳務退款補結算",
-                        force_zero_client_payable=terms.full_subsidy_eligibility is True,
+                    repaired_refund = int(_reconcile_verified_shortening_refund(
+                        cursor, case_no, key=key, actor=actor, reason="提前結束服務未結帳務退款補結算",
                     ))
                     _require_early_end_refund_covered(self.connection, cursor, case_no)
                 funding = (
@@ -451,6 +446,32 @@ def _establish_missing_confirmed_split(connection: Any, cursor: Any, case_no: st
             establish_confirmed_subsidy_installments(cursor, item.identity, item.portions)
             created += len(item.portions)
     return created
+
+def _reconcile_verified_shortening_refund(cursor: Any, case_no: str, *, key: str, actor: str, reason: str) -> bool:
+    """The caller independently verified the same completed shortening and cash history."""
+    from infrastructure.mysql.automatic_client_accounting import synchronize_client_refund_at_completion
+
+    cursor.execute(
+        "SELECT scheme FROM finance_case_subsidy_plan_events "
+        "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    selected = cursor.fetchone()
+    if selected is not None and selected["scheme"] == "split":
+        # Legacy split may predate the exact receipt marker consumed by the
+        # automatic route. Its current confirmed scheme/amount are checked by
+        # the canonical resolver, not inferred from a generic cash balance.
+        from infrastructure.mysql.client_difference_repository import reconcile_refund_at_service_completion
+        from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+        terms = query_case_payment_terms(cursor.connection, case_no)
+        return reconcile_refund_at_service_completion(
+            cursor, case_no, key=key, actor=actor, reason=reason,
+            force_zero_client_payable=terms.full_subsidy_eligibility is True,
+        )
+    return synchronize_client_refund_at_completion(
+        cursor, case_no, key=key, actor=actor, reason=reason, accounting_intervened=True,
+    )
+
 
 def _can_repair_completed_shortening_refund(cursor: Any, case_no: str) -> bool:
     from infrastructure.mysql.accounting_freeze import has_client_manual_override

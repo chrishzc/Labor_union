@@ -31,6 +31,7 @@ class _Connection:
     """Transactional harness. Calculation and orchestration use the production services."""
     def __init__(self):
         self.receipts = {}
+        self.connection = self
         self.log = []
         self.row = None
 
@@ -92,6 +93,7 @@ def situation(monkeypatch):
     conn.order = {"case_no": CASE, "status": "訂單完成", "lifecycle_version": 27}
     conn.shortening = SimpleNamespace(receipt_id=41, scheduling_version=10)
     conn.cash_evidence = None
+    conn.legacy_freeze_receipt = False
     conn.holiday = None
     conn.holiday_default = 1
     conn.payroll_paid = 0
@@ -146,6 +148,7 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
     monkeypatch.setattr(adjustment, "find_service_shortening_pricing_basis", lambda *_args, **_kw: conn.shortening)
+    monkeypatch.setattr(adjustment, "_needs_legacy_shortening_reconciliation", lambda *_a, **_k: conn.legacy_freeze_receipt, raising=False)
     monkeypatch.setattr(adjustment, "load_full_subsidy_client_cash", lambda *_args: {CASE: conn.cash_evidence} if conn.cash_evidence else {}, raising=False)
     monkeypatch.setattr(adjustment, "load_frozen_holiday_case_total", lambda *_args, **_kw: conn.holiday)
     monkeypatch.setattr(adjustment, "load_calculable_client_finance_facts", lambda *_args, **_kw: (conn.finance, None))
@@ -922,3 +925,51 @@ def test_verified_shortening_effective_control_and_cancelled_stage_do_not_repric
     assert result.status == "not_needed"
     assert result.client_after_ntd == result.client_before_ntd == 19200
     assert not conn.changed
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_legacy_shortening_marker_is_written_only_after_owner_reconciliation(situation, completed, monkeypatch):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+
+    conn, service = situation
+    conn.scheme = None
+    conn.legacy_freeze_receipt = True
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False)
+    conn.order["status"] = "訂單完成" if completed else "服務中"
+    if completed:
+        conn.order["actual_end_date"] = DAYS[-1]
+
+    def require_refund(*_):
+        # This guard runs after both persisted commands, not preview.
+        assert {item[0] for item in conn.changed} == {"client", "payroll"}
+
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", require_refund)
+    preview = service.query(CASE)
+    assert preview.status == "ready" and not conn.receipts
+    service.apply(CASE, preview.preview_fingerprint, "verified legacy correction", "admin", "legacy-key")
+    receipt, = conn.receipts.values()
+    marker = json.loads(receipt["result_snapshot"])["early_end_reconciliation"]
+    assert marker == {"case_no":CASE, "order_terms_receipt_id":41,
+                      "status":"settled" if completed else "deferred_until_completion"}
+    assert type(marker["order_terms_receipt_id"]) is int
+
+
+def test_legacy_marker_is_not_written_when_completed_refund_remains_unresolved(situation, monkeypatch):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+    from infrastructure.mysql import open_accounting_refresh_repository as refresh
+
+    conn, service = situation
+    conn.scheme = None
+    conn.legacy_freeze_receipt = True
+    conn.order["actual_end_date"] = DAYS[-1]
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False)
+    def require_refund(*_):
+        raise refresh.SettlementReviewRequired("client_early_end_refund_missing")
+    monkeypatch.setattr(refresh, "_require_early_end_refund_covered", require_refund)
+    monkeypatch.setattr(refresh, "_can_repair_completed_shortening_refund", lambda *_a: False, raising=False)
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    service.apply(CASE, preview.preview_fingerprint, "verified partial correction", "admin", "legacy-key")
+    receipt, = conn.receipts.values()
+    assert "early_end_reconciliation" not in json.loads(receipt["result_snapshot"])

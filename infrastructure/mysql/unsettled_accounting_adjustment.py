@@ -109,6 +109,8 @@ class _Plan:
     staff_review_reasons: tuple[str, ...] = ()
     verified_shortening: bool = False
     completed_end: date | None = None
+    reconcile_legacy_receipt: bool = False
+    pending_completion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +230,11 @@ class MySqlUnsettledAccountingAdjustment:
                 completion_correction_end_date=plan.completed_end,
                 defer_refund_until_completion=plan.verified_shortening and plan.completed_end is None,
             ), synchronize_government=plan.verified_shortening, synchronize_payment_terms=False)
+        elif plan.verified_shortening:
+            # A previously corrected client principal does not imply that an
+            # existing government amount-control projection was synchronized.
+            from infrastructure.mysql.government_period_difference_repository import synchronize_government_case_amount
+            synchronize_government_case_amount(cursor, case_no, receipt_key, actor, reason)
         if plan.historical_preview is not None:
             observed = synchronize_historical_payroll(
                 self.connection, case_no, actor=context, _include_review_sources=True,
@@ -282,6 +289,14 @@ class MySqlUnsettledAccountingAdjustment:
             ) if row.action != "protected" else row for row in plan.view.payroll_rows),
         )
         snapshot = {"adjustment": asdict(result)}
+        marker = _verified_early_end_reconciliation_marker(cursor, case_no, plan, actor, receipt_key, reason)
+        if marker is not None:
+            snapshot["early_end_reconciliation"] = marker
+        elif plan.reconcile_legacy_receipt and not (plan.client or plan.payroll or plan.installment_updates):
+            # No principal changed, so a failed marker must not leave a
+            # successful receipt or consume an idempotency key.
+            from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired
+            raise SettlementReviewRequired("protected_principal_requires_review")
         if plan.holiday_default_facts:
             # This is a new accepted baseline, not permission to unfreeze
             # the old receipts or any future holiday change.
@@ -396,6 +411,7 @@ class MySqlUnsettledAccountingAdjustment:
         ledger = ()
         verified_shortening = False
         completed_end = None
+        pending_completion = False
         if not historical and not payroll_only and (actual_shortening is not None or holiday_baseline is not None or refresh_client):
             finance, _ = load_calculable_client_finance_facts(
                 cursor, order, lock=lock, allow_planned=False, preserve_payment_due_dates=True,
@@ -422,6 +438,8 @@ class MySqlUnsettledAccountingAdjustment:
                     actions = client.actions if client is not None else ()
                     if order["status"] == OrderLifecycleStatus.COMPLETED:
                         completed_end = order.get("actual_end_date")
+                    else:
+                        pending_completion = order["status"] == OrderLifecycleStatus.IN_SERVICE
             if not verified_shortening and (actual_shortening or holiday_correction or
                                             (refresh_client and holiday_baseline is None)) and not _full_subsidy(finance):
                 basis = (f"shortening:{actual_shortening.receipt_id}" if actual_shortening
@@ -512,7 +530,11 @@ class MySqlUnsettledAccountingAdjustment:
                 replace(row, action="protected", remaining_after_ntd=None)
                 if row.obligation_identity in funding.held_ids else row for row in view.payroll_rows
             ))
-        if not actions and not changed_payroll and not installment_updates:
+        reconcile_legacy_receipt = (
+            verified_shortening and not review and (pending_completion or completed_end is not None)
+            and _needs_legacy_shortening_reconciliation(cursor, case_no, actual_shortening.receipt_id, lock=lock)
+        )
+        if not actions and not changed_payroll and not installment_updates and not reconcile_legacy_receipt:
             return _Plan(replace(view, status="blocked" if review else "not_needed",
                                  reason_code=review[0] if review else None), staff_review_reasons=review)
         payroll = build_source_preview(case_no, payroll.payroll_version, payroll.payroll, changed_payroll)
@@ -521,6 +543,7 @@ class MySqlUnsettledAccountingAdjustment:
             "scheme": scheme, "holiday_baseline": holiday_baseline, "holiday_defaults": holiday_defaults,
             "amounts": asdict(view), "verified_shortening": verified_shortening,
             "completed_end": completed_end.isoformat() if completed_end is not None else None,
+            "legacy_reconciliation": reconcile_legacy_receipt,
             "client": client.fingerprint.value if client is not None else None, "payroll": payroll.fingerprint.value,
             "ledger": tuple((tx.identity, tx.amount_ntd) for tx in ledger),
             "installments": tuple((identity, tuple((p.funding_kind, p.amount, p.due_date.isoformat() if p.due_date else None)
@@ -536,7 +559,8 @@ class MySqlUnsettledAccountingAdjustment:
                      client if actions else None, payroll if changed_payroll else None, basis,
                      shortening.receipt_id if shortening is not None else None, holiday_defaults,
                      installment_updates=installment_updates, staff_review_reasons=review,
-                     verified_shortening=verified_shortening, completed_end=completed_end)
+                     verified_shortening=verified_shortening, completed_end=completed_end,
+                     reconcile_legacy_receipt=reconcile_legacy_receipt, pending_completion=pending_completion)
 
     def _plan_installments(self, cursor, case_no, payroll, changed, mutability, *, confirmed_split, lock):
         changed_ids = {action.obligation_identity for action in changed}
@@ -717,6 +741,60 @@ class MySqlUnsettledAccountingAdjustment:
         return _Plan(replace(view, status="ready", reason_code=review[0] if review else "payroll_entitlement_mismatch",
                              preview_fingerprint=fingerprint), historical_preview=historical,
                      staff_review_reasons=review)
+
+
+def _needs_legacy_shortening_reconciliation(cursor, case_no, receipt_id, *, lock):
+    # Only the original erroneous reminder is retired by a new immutable
+    # resolution receipt. Other old freezes or subsequent changes remain.
+    cursor.execute(
+        "SELECT 1 FROM order_terms_apply_receipts original "
+        "WHERE original.case_no=%s AND original.id=%s "
+        "AND JSON_TYPE(JSON_EXTRACT(original.result_snapshot,'$.accounting_freeze_reminder'))='STRING' "
+        "AND NOT JSON_CONTAINS_PATH(original.result_snapshot,'one','$.split_shortening_coverage_target') "
+        "AND NOT EXISTS (SELECT 1 FROM admin_command_receipts repair "
+        "WHERE repair.command_family='unsettled-accounting-adjustment/v1' "
+        "AND JSON_UNQUOTE(JSON_EXTRACT(repair.result_snapshot,'$.early_end_reconciliation.case_no'))=original.case_no "
+        "AND JSON_TYPE(JSON_EXTRACT(repair.result_snapshot,'$.early_end_reconciliation.order_terms_receipt_id'))='INTEGER' "
+        "AND CAST(JSON_EXTRACT(repair.result_snapshot,'$.early_end_reconciliation.order_terms_receipt_id') AS UNSIGNED)=original.id "
+        "AND JSON_UNQUOTE(JSON_EXTRACT(repair.result_snapshot,'$.early_end_reconciliation.status')) "
+        "IN ('settled','deferred_until_completion'))" + (" FOR UPDATE" if lock else ""),
+        (case_no, receipt_id),
+    )
+    return cursor.fetchone() is not None
+
+
+def _verified_early_end_reconciliation_marker(cursor, case_no, plan, actor, receipt_key, reason):
+    if not plan.reconcile_legacy_receipt:
+        return None
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    if query_case_subsidy_amount(cursor.connection, case_no, lock=True).amount_ntd is None:
+        return None
+    if plan.completed_end is not None:
+        from infrastructure.mysql.open_accounting_refresh_repository import (
+            _can_repair_completed_shortening_refund, _require_early_end_refund_covered,
+            _reconcile_verified_shortening_refund,
+        )
+        from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired
+
+        try:
+            _require_early_end_refund_covered(cursor.connection, cursor, case_no)
+        except SettlementReviewRequired as error:
+            if str(error) != "client_early_end_refund_missing" or not _can_repair_completed_shortening_refund(cursor, case_no):
+                return None
+            _reconcile_verified_shortening_refund(
+                cursor, case_no, key=receipt_key + ":legacy-refund", actor=actor, reason=reason,
+            )
+            try:
+                _require_early_end_refund_covered(cursor.connection, cursor, case_no)
+            except SettlementReviewRequired:
+                return None
+        status = "settled"
+    elif plan.pending_completion:
+        status = "deferred_until_completion"
+    else:
+        return None
+    return {"case_no":case_no, "order_terms_receipt_id":plan.shortening_receipt_id, "status":status}
 
 
 def _verified_shortening_client_plan(finance, basis, stage_map, stage_items, ledger, view, mutability):
