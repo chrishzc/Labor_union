@@ -255,7 +255,7 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     expect(cache.read('page-21')).toBeDefined();
   });
 
-  it('always refetches NotificationTasksPage on mount and focus (stale-while-revalidate, never 30s skip)', async () => {
+  it('keeps fresh notifications on focus or same-scope remount, then revalidates stale snapshots', async () => {
     window.location.hash = '#notifications';
     const catalogSpy = vi.spyOn(notificationTasksClient, 'catalog').mockResolvedValue([
       {
@@ -307,25 +307,27 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     expect(initialCatalogCalls).toBeGreaterThanOrEqual(1);
     expect(initialListCalls).toBeGreaterThanOrEqual(1);
 
-    // Focus event must trigger immediate refetch (never skipped)
-    act(() => {
-      window.dispatchEvent(new Event('focus'));
-    });
-    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(initialCatalogCalls));
-    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(initialListCalls));
-    const afterFocusCatalogCalls = catalogSpy.mock.calls.length;
-    const afterFocusListCalls = listSpy.mock.calls.length;
+    // Fresh focus does not refetch or blank the existing list.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(catalogSpy.mock.calls.length).toBe(initialCatalogCalls);
+    expect(listSpy.mock.calls.length).toBe(initialListCalls);
+    expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
 
-    // Remounting within 30s renders cached snapshot immediately AND still refetches
-    view.unmount();
-    render(
-      <UnsavedChangesProvider>
-        <AdminOperationsViewProvider>
-          <NotificationTasksPage />
-        </AdminOperationsViewProvider>
-      </UnsavedChangesProvider>,
-    );
-    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(afterFocusCatalogCalls));
-    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(afterFocusListCalls));
+    // Returning to the page under the same provider retains the fresh snapshot.
+    view.rerender(<UnsavedChangesProvider><AdminOperationsViewProvider>{null}</AdminOperationsViewProvider></UnsavedChangesProvider>);
+    view.rerender(<UnsavedChangesProvider><AdminOperationsViewProvider><NotificationTasksPage /></AdminOperationsViewProvider></UnsavedChangesProvider>);
+    expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
+    expect(catalogSpy.mock.calls.length).toBe(initialCatalogCalls);
+    expect(listSpy.mock.calls.length).toBe(initialListCalls);
+
+    // After the freshness window, focus silently revalidates without clearing the list.
+    const afterExpiry = Date.now() + 31_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(afterExpiry);
+    try {
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
+      await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(initialCatalogCalls));
+      await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(initialListCalls));
+    } finally { now.mockRestore(); }
   });
 });
