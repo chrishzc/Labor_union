@@ -5,7 +5,7 @@ import { useSaveValidation } from './useSaveValidation';
  * File: LineNotificationTemplateEditor.tsx
  * Description: 編輯通知規則實際發送的文字內容，並即時模擬手機顯示。
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, RotateCcw, Save, Smartphone } from 'lucide-react';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import {
@@ -37,6 +37,17 @@ function renderPreview(content: string, variables: string[]): string {
   );
 }
 
+function parseStructuredContent(content: string): Record<string, string> | null {
+  try {
+    const value: unknown = JSON.parse(content);
+    if (value === null || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype ||
+        !Object.values(value).every(entry => typeof entry === 'string')) return null;
+    return value as Record<string, string>;
+  } catch {
+    return null;
+  }
+}
+
 export const LineNotificationTemplateEditor: React.FC<
   LineNotificationTemplateEditorProps
 > = ({ ruleId, client = lineNotificationTemplateClient }) => {
@@ -50,9 +61,15 @@ export const LineNotificationTemplateEditor: React.FC<
   const [reloadVersion, setReloadVersion] = useState(0);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
+  const loadScope = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
+    loadScope.current = controller;
     setLoading(true);
+    setTemplate(null);
+    setContent('');
+    setSavedContent('');
+    setSaving(false);
     setFeedback(null);
     client.get(ruleId, { signal: controller.signal })
       .then((result) => {
@@ -72,22 +89,34 @@ export const LineNotificationTemplateEditor: React.FC<
   }, [client, reloadVersion, ruleId]);
 
   const hasChanges = content !== savedContent;
+  const isStructured = Boolean(template?.fields?.length);
+  const structured = useMemo(() => isStructured ? parseStructuredContent(content) : null, [content, isStructured]);
+  const invalidStructured = isStructured && structured === null;
   const unsavedRef = useUnsavedDraft('通知訊息內容', { '通知內容': content }, { baseline: { '通知內容': savedContent }, busy: saving, enabled: !loading && !!template, save: () => save() });
   const preview = useMemo(
-    () => renderPreview(template?.fields?.length ? Object.values(JSON.parse(content) as Record<string, string>).join('\n\n') : content, template?.variables ?? []),
-    [content, template?.variables, template?.fields],
+    () => renderPreview(isStructured ? Object.values(structured ?? {}).join('\n\n') : content, template?.variables ?? []),
+    [content, template?.variables, isStructured, structured],
   );
 
   const save = async (): Promise<void> => {
-    if (!template || !hasChanges || saving) return;
+    if (!template || saving || loading) return;
+    if (invalidStructured) {
+      setFeedback({ type: 'error', message: '通知內容 JSON 格式不正確，請重新填寫各欄位後再試。' });
+      return;
+    }
+    if (!hasChanges) return;
     if (!saveValidation.validate([{ value: content, label: '通知內容', ref: saveFieldRef }])) return;
     if (template.fields?.length) {
-      const values = JSON.parse(content) as Record<string, string>;
-      if (template.fields.some(field => !values[field.id]?.trim() || values[field.id].length > field.max_length)) {
+      if (template.fields.some(field => {
+        const value = structured && Object.hasOwn(structured, field.id) ? structured[field.id] : '';
+        return !value.trim() || value.length > field.max_length;
+      })) {
         setFeedback({ type: 'error', message: '請填寫完整文案，並確認各欄位的字數限制。' });
         return;
       }
     }
+    const scope = loadScope.current;
+    const isCurrent = () => loadScope.current === scope && !scope?.signal.aborted;
     setSaving(true);
     setFeedback(null);
     try {
@@ -95,14 +124,15 @@ export const LineNotificationTemplateEditor: React.FC<
         content,
         expected_revision: template.revision,
       });
+      if (!isCurrent()) return;
       setTemplate(updated);
       setContent(updated.content);
       setSavedContent(updated.content);
       setFeedback({ type: 'success', message: '通知訊息內容已成功儲存！' });
     } catch (error) {
-      setFeedback({ type: 'error', message: displayError(error) });
+      if (isCurrent()) setFeedback({ type: 'error', message: displayError(error) });
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   };
 
@@ -148,7 +178,7 @@ export const LineNotificationTemplateEditor: React.FC<
                 <RotateCcw aria-hidden="true" />放棄修改
               </button>
             </div>
-            {template.fields?.length ? template.fields.map((field, index) => <label key={field.id} htmlFor={`line-notification-copy-${ruleId}-${index}`}>{field.label} {index + 1}<textarea id={`line-notification-copy-${ruleId}-${index}`} aria-required="true" rows={field.label === '按鈕名稱' ? 1 : 4} maxLength={field.max_length} value={(JSON.parse(content) as Record<string, string>)[field.id] ?? ''} disabled={saving} onChange={event => { setContent(JSON.stringify({ ...JSON.parse(content), [field.id]: event.target.value })); setFeedback(null); }} /></label>) : <textarea ref={saveFieldRef} aria-required="true"
+            {template.fields?.length ? template.fields.map((field, index) => <label key={field.id} htmlFor={`line-notification-copy-${ruleId}-${index}`}>{field.label} {index + 1}<textarea id={`line-notification-copy-${ruleId}-${index}`} aria-required="true" rows={field.label === '按鈕名稱' ? 1 : 4} maxLength={field.max_length} value={structured && Object.hasOwn(structured, field.id) ? structured[field.id] : ''} disabled={saving} onChange={event => { setContent(JSON.stringify({ ...(structured ?? {}), [field.id]: event.target.value })); setFeedback(null); }} /></label>) : <textarea ref={saveFieldRef} aria-required="true"
               id={`line-notification-template-content-${ruleId}`}
               value={content}
               rows={14}
@@ -170,7 +200,7 @@ export const LineNotificationTemplateEditor: React.FC<
             <button
               type="button"
               className="line-primary-btn notification-template-save"
-              disabled={saving || !hasChanges}
+              disabled={saving || loading || (!hasChanges && !invalidStructured)}
               onClick={() => void save()}
             >
               <Save aria-hidden="true" />{saving ? '儲存中…' : '儲存訊息內容'}

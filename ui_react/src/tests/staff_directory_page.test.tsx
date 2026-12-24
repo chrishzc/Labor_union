@@ -36,7 +36,7 @@ describe('StaffPage directory presentation', () => {
     expect(screen.getByText(/正在載入服務人員摘要名冊/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('去敏人員甲')).toBeInTheDocument());
     expect(screen.getByRole('table', { name: '月嫂名冊清單' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: '公會編號' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '工會編號' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: 'A001' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: '09********' })).toBeInTheDocument();
     expect(screen.getByRole('cell', { name: '大學' })).toBeInTheDocument();
@@ -91,7 +91,7 @@ describe('StaffPage directory presentation', () => {
 
     const drawer = screen.getByText(/月嫂詳情 — A001 去敏人員甲/).closest('.drawer-container');
     expect(drawer).not.toBeNull();
-    expect(within(drawer as HTMLElement).getByText('公會編號：A001')).toBeInTheDocument();
+    expect(within(drawer as HTMLElement).getByText('工會編號：A001')).toBeInTheDocument();
     expect(drawer).toHaveTextContent('聯絡電話：09********');
     await waitFor(() => expect(within(drawer as HTMLElement).getAllByText('在職').length).toBeGreaterThan(0));
     expect(within(drawer as HTMLElement).getByRole('heading', { name: /接案狀態管理/ })).toBeInTheDocument();
@@ -132,7 +132,7 @@ describe('StaffPage directory presentation', () => {
     const row = screen.getByRole('row', { name: '開啟 去敏人員乙 的詳情' });
     fireEvent.keyDown(row, { key: 'Enter' });
     expect(screen.getByText('月嫂詳情 — B002 去敏人員乙')).toBeInTheDocument();
-    expect(screen.getByText('公會編號：B002')).toBeInTheDocument();
+    expect(screen.getByText('工會編號：B002')).toBeInTheDocument();
   });
 
   it('較舊搜尋回應不會覆蓋較新的查詢結果', async () => {

@@ -34,7 +34,7 @@ describe('StaffPage request budget', () => {
     render(<React.StrictMode><StaffPage /></React.StrictMode>);
     expect(await screen.findByText('去敏人員甲')).toBeVisible();
     expect(screen.getByText('目前已載入 2 位，名冊仍在載入')).toBeVisible();
-    expect(screen.getByText(/公會編號排序與人數會在載入完成後更新/)).toBeVisible();
+    expect(screen.getByText(/工會編號排序與人數會在載入完成後更新/)).toBeVisible();
     expect(screen.queryByText('去敏人員乙')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '載入下一頁' })).not.toBeInTheDocument();
 

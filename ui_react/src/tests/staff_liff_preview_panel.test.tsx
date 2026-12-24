@@ -113,7 +113,7 @@ describe('StaffLiffPreviewPanel', () => {
     fireEvent.click(screen.getByRole('tab', { name: '薪資查詢' }));
 
     // 搜尋並切換至未綁定月嫂 E099
-    fireEvent.change(screen.getByLabelText('快速篩選（公會編號或姓名，選填）'), {
+    fireEvent.change(screen.getByLabelText('快速篩選（工會編號或姓名，選填）'), {
       target: { value: 'E099' },
     });
     fireEvent.change(screen.getByLabelText(/選擇月嫂/), {

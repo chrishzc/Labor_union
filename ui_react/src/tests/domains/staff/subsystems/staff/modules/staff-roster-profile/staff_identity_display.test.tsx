@@ -36,7 +36,7 @@ describe('shared Staff identity presentation', () => {
     query.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce({ items: [person(17, null), person(18, '001')], next_cursor: null });
     render(<StaffIdentityProvider><IdentityConsumers /></StaffIdentityProvider>);
     expect(screen.queryByRole('option', { name: '未設定 姓名未設定' })).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole('button', { name: '重新讀取公會編號' }));
+    fireEvent.click(await screen.findByRole('button', { name: '重新讀取工會編號' }));
     await screen.findByRole('option', { name: '001 同名月嫂' });
     expect((screen.getByLabelText('測試月嫂選單') as HTMLSelectElement).options[1]).toHaveTextContent('未設定 同名月嫂');
   });

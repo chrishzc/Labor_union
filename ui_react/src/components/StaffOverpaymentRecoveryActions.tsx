@@ -95,6 +95,7 @@ export function StaffOverpaymentRecoveryActions({
   const [notice, setNotice] = useState<string | null>(null);
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
   const requestGeneration = useRef(0);
+  const scopeGeneration = useRef(0);
   const identities = useRef(new Map<string, StaffOverpaymentRecoveryCommand>());
 
   const loadQuery = useCallback(async (signal?: AbortSignal): Promise<StaffOverpaymentRecoveryQuery> => {
@@ -112,10 +113,14 @@ export function StaffOverpaymentRecoveryActions({
   useEffect(() => {
     const controller = new AbortController();
     identities.current.clear();
+    setOperation('query');
     setQuery(null);
     setPreview(null);
     setError(null);
     setNotice(null);
+    setReason('');
+    setEvidenceReference('');
+    setOutcomeUnknown(false);
     setRowIdText(initialFinanceImportRowId?.toString() ?? '');
     void loadQuery(controller.signal).catch((cause: unknown) => {
       if (!controller.signal.aborted) {
@@ -125,6 +130,7 @@ export function StaffOverpaymentRecoveryActions({
     });
     return () => {
       requestGeneration.current += 1;
+      scopeGeneration.current += 1;
       controller.abort();
     };
   }, [initialFinanceImportRowId, loadQuery]);
@@ -145,34 +151,41 @@ export function StaffOverpaymentRecoveryActions({
   const busy = operation !== 'query' && operation !== 'reconcile';
 
   const runPreview = async (kind: 'matching' | 'collection' | 'adjustment') => {
-    if (!query || !active || !inputReady || busy) return;
+    if (!query || !active || !inputReady || busy || outcomeUnknown) return;
+    const scope = scopeGeneration.current;
     setError(null);
     setNotice(null);
     setOperation('preview');
     try {
+      let checked: PreviewState;
       if (kind === 'matching') {
         const id = positiveRowId(rowIdText);
         if (query.matchings.length !== 0 || id === null) throw new StaffOverpaymentRecoveryError('STAFF_RECOVERY_BANK_ROW_INVALID', '請提供正確的銀行流水編號。');
         const input: StaffOverpaymentRecoveryMatchingInput = { recovery_identity: recoveryIdentity, finance_import_row_id: id, evidence_reference: evidenceReference };
-        const checked: PreviewState = { kind, value: await staffOverpaymentRecoveryClient.previewMatching(input) }; setPreview(checked); await runApply(checked);
+        checked = { kind, value: await staffOverpaymentRecoveryClient.previewMatching(input) };
       } else if (kind === 'collection') {
         if (multipleMatchings || uniqueMatching === null || collectionRowId === null) throw new StaffOverpaymentRecoveryError('STAFF_RECOVERY_MATCHING_AMBIGUOUS', '目前入款配對不唯一或缺少銀行流水綁定，已停止操作。');
         const input: StaffOverpaymentRecoveryCollectionInput = { recovery_identity: recoveryIdentity, finance_import_row_id: collectionRowId, matching_identity: uniqueMatching.matching_identity, matching_version: uniqueMatching.matching_version, evidence_reference: evidenceReference };
-        const checked: PreviewState = { kind, value: await staffOverpaymentRecoveryClient.previewCollection(input) }; setPreview(checked); await runApply(checked);
+        checked = { kind, value: await staffOverpaymentRecoveryClient.previewCollection(input) };
       } else {
         const input: StaffOverpaymentRecoveryAdjustmentInput = { recovery_identity: recoveryIdentity, adjustment_amount_ntd: query.remaining_amount_ntd, evidence_reference: evidenceReference };
-        const checked: PreviewState = { kind, value: await staffOverpaymentRecoveryClient.previewAdjustment(input) }; setPreview(checked); await runApply(checked);
+        checked = { kind, value: await staffOverpaymentRecoveryClient.previewAdjustment(input) };
       }
+      if (scope !== scopeGeneration.current) return;
+      setPreview(checked);
+      await runApply(checked);
     } catch (cause) {
+      if (scope !== scopeGeneration.current) return;
       setPreview(null);
       setError(displayError(cause));
     } finally {
-      setOperation('query');
+      if (scope === scopeGeneration.current) setOperation('query');
     }
   };
 
   const runApply = async (preview: PreviewState) => {
     if (!query || !inputReady) return;
+    const scope = scopeGeneration.current;
     setError(null);
     setNotice(null);
     setOperation('apply');
@@ -191,8 +204,10 @@ export function StaffOverpaymentRecoveryActions({
         await staffOverpaymentRecoveryClient.applyAdjustment(preview.value, { recovery_identity: recoveryIdentity, adjustment_amount_ntd: query.remaining_amount_ntd, evidence_reference: evidenceReference, reason }, commandFor(identities.current, 'adjustment-apply'));
         terminal = true;
       }
+      if (scope !== scopeGeneration.current) return;
       identities.current.delete(`${preview.kind}-apply`);
       const readback = await loadQuery();
+      if (scope !== scopeGeneration.current) return;
       if (terminal && (readback.status === 'recovered' || readback.status === 'adjusted') && readback.remaining_amount_ntd === 0) {
         setNotice('已重新確認追償餘額歸零且完成處理，異常可解除。');
         await onCommitted?.();
@@ -202,21 +217,24 @@ export function StaffOverpaymentRecoveryActions({
         setNotice('入款配對已建立；配對本身不解除異常，請依最新追償資料繼續收款。');
       }
     } catch (cause) {
+      if (scope !== scopeGeneration.current) return;
       if (isOutcomeUnknown(cause)) {
         setOutcomeUnknown(true);
         setError('操作結果目前無法安全確認，禁止重複送出；請使用原操作重新查詢。');
       } else setError(displayError(cause));
     } finally {
-      setOperation('query');
+      if (scope === scopeGeneration.current) setOperation('query');
     }
   };
 
   const reconcileUnknown = async () => {
     if (!outcomeUnknown || busy) return;
+    const scope = scopeGeneration.current;
     setError(null);
     setOperation('reconcile');
     try {
       const readback = await loadQuery();
+      if (scope !== scopeGeneration.current) return;
       if (readback.remaining_amount_ntd === 0 && (readback.status === 'recovered' || readback.status === 'adjusted')) {
         setNotice('已由最新追償資料確認完成，異常可解除；原操作紀錄仍會保留供稽核。');
         setOutcomeUnknown(false);
@@ -226,9 +244,9 @@ export function StaffOverpaymentRecoveryActions({
         setNotice('最新追償資料仍未完成；系統不會重複送出操作，異常仍會保留。');
       }
     } catch (cause) {
-      setError(displayError(cause));
+      if (scope === scopeGeneration.current) setError(displayError(cause));
     } finally {
-      setOperation('query');
+      if (scope === scopeGeneration.current) setOperation('query');
     }
   };
   useUnsavedDraft('月嫂溢付追回', { '銀行交易資料列': rowIdText, '原因': reason, '佐證': evidenceReference }, { busy: busy || outcomeUnknown, resetKey: query });

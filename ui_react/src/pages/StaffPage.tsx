@@ -147,7 +147,7 @@ type StaffRosterColumnId =
   | 'actions';
 
 const staffRosterColumns: readonly RosterColumnDefinition<StaffRosterColumnId>[] = [
-  { id: 'union_no', label: '公會編號', group: '基本識別', defaultWidth: 115, minWidth: 90, locked: true, defaultFrozen: true },
+  { id: 'union_no', label: '工會編號', group: '基本識別', defaultWidth: 115, minWidth: 90, locked: true, defaultFrozen: true },
   { id: 'display_name', label: '姓名', group: '基本識別', defaultWidth: 115, minWidth: 85 },
   { id: 'phone', label: '電話', group: '基本識別', defaultWidth: 130, minWidth: 100 },
   { id: 'education', label: '學歷', group: '基本識別', defaultWidth: 110, minWidth: 85 },
@@ -1421,7 +1421,7 @@ const StaffRosterPage: React.FC = () => {
             <input
               type="text"
               aria-label="即時搜尋月嫂"
-              placeholder="搜尋公會編號、月嫂姓名或電話…"
+              placeholder="搜尋工會編號、月嫂姓名或電話…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -1472,7 +1472,7 @@ const StaffRosterPage: React.FC = () => {
           {directory.status === 'loading' && (
             <div className="staff-directory-message" data-control-id="staff.directory.query" role="status">
               {directory.items.length > 0
-                ? '名冊尚未完整載入，公會編號排序與人數會在載入完成後更新。'
+                ? '名冊尚未完整載入，工會編號排序與人數會在載入完成後更新。'
                 : '正在載入服務人員摘要名冊…'}
             </div>
           )}
@@ -1635,7 +1635,7 @@ const StaffRosterPage: React.FC = () => {
                       <div className="staff-avatar" style={{ width: '44px', height: '44px', fontSize: '1.3rem', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#ffe4d6', borderRadius: '50%' }}>👩‍🍼</div>
                       <div>
                         <div style={{ fontSize: '1.15rem', fontWeight: 700, color: '#4a2818' }}>
-                          <span className="staff-id-badge">公會編號：{selectedStaff.unionNo ?? '未設定'}</span> {selectedStaff.displayName}
+                          <span className="staff-id-badge">工會編號：{selectedStaff.unionNo ?? '未設定'}</span> {selectedStaff.displayName}
                         </div>
                         <div style={{ fontSize: '0.85rem', color: '#74593f', marginTop: '2px' }}>聯絡電話：{selectedStaff.displayPhone}</div>
                       </div>

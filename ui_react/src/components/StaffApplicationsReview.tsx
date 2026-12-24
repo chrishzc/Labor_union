@@ -117,13 +117,13 @@ function ReviewDecision({
   return <section className="staff-application-decision">
     <h4>審核操作</h4>
     <form onSubmit={approve}>
-      <label className="staff-op-field">{recovering ? '原核准公會編號' : '公會編號'}<input required maxLength={50}
+      <label className="staff-op-field">{recovering ? '原核准工會編號' : '工會編號'}<input required maxLength={50}
         disabled={busy} value={unionNo}
         aria-invalid={duplicate || undefined} onChange={event => setUnionNo(event.target.value)} /></label>
-      {recovering && <p role="status">前次核准尚待確認。請以當時輸入的同一公會編號核對並續辦，不要換號或重建名冊。</p>}
+      {recovering && <p role="status">前次核准尚待確認。請以當時輸入的同一工會編號核對並續辦，不要換號或重建名冊。</p>}
       {!recovering && detail.suggested_union_no && <p>可用建議編號：{detail.suggested_union_no}</p>}
-      {duplicate && <p role="alert">此公會編號已使用，包含退役月嫂的編號，請改填其他編號。</p>}
-      {currentCheck?.kind === 'checking' && <p role="status">正在檢查公會編號…</p>}
+      {duplicate && <p role="alert">此工會編號已使用，包含退役月嫂的編號，請改填其他編號。</p>}
+      {currentCheck?.kind === 'checking' && <p role="status">正在檢查工會編號…</p>}
       {currentCheck?.kind === 'unknown' && <p role="status">無法預查編號，核准時仍會由系統檢查。</p>}
       <button type="submit" className="staff-primary-btn" disabled={busy || !unionNoValue || duplicate}>{recovering ? '核對並續辦原核准' : '核准申請'}</button>
     </form>
@@ -136,7 +136,7 @@ function ReviewDecision({
     {confirm && <dialog ref={dialog} aria-labelledby={headingId} onCancel={() => setConfirm(null)}>
       <h4 id={headingId}>{confirm.type === 'approve' ? '確認核准申請' : '確認拒絕申請'}</h4>
       <p>{confirm.type === 'approve'
-        ? (recovering ? `以原公會編號 ${confirm.union_no} 續辦核准，不會重新建立已完成的名冊。` : `確認以公會編號 ${confirm.union_no} 建檔並綁定申請人的 LINE 帳號？`)
+        ? (recovering ? `以原工會編號 ${confirm.union_no} 續辦核准，不會重新建立已完成的名冊。` : `確認以工會編號 ${confirm.union_no} 建檔並綁定申請人的 LINE 帳號？`)
         : '確認拒絕申請？送出後將清除暫存的身分、聯絡與帳戶資料。'}</p>
       <div className="staff-op-actions">
         <button type="button" className="staff-secondary-btn" autoFocus onClick={() => setConfirm(null)}>返回編輯</button>
@@ -263,7 +263,7 @@ export function StaffApplicationsReview({
       {detail && <>
         <h3>申請 #{detail.id}</h3>
         <p>{statusLabels[detail.status]}｜{submittedDate(detail.submitted_at)}</p>
-        {detail.approved_union_no && <p>核准公會編號：{detail.approved_union_no}</p>}
+        {detail.approved_union_no && <p>核准工會編號：{detail.approved_union_no}</p>}
         {detail.reason && <p>拒絕原因：{detail.reason}</p>}
         <ApplicationInformation key={`info:${detail.id}:${detail.version}`} detail={detail} />
         {((detail.status === 'pending' && detail.application) || detail.status === 'approving') &&

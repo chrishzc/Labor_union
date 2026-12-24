@@ -28,7 +28,7 @@ export function StaffIdentityProvider({ children, enabled = true }: { children: 
     return () => controller.abort();
   }, [enabled, revision]);
   return <StaffIdentityContext.Provider value={sharedDirectory}>
-    {enabled && snapshot.status === 'error' && <p role="status">公會編號暫時無法讀取。<button type="button" onClick={refresh}>重新讀取公會編號</button></p>}
+    {enabled && snapshot.status === 'error' && <p role="status">工會編號暫時無法讀取。<button type="button" onClick={refresh}>重新讀取工會編號</button></p>}
     {children}
   </StaffIdentityContext.Provider>;
 }

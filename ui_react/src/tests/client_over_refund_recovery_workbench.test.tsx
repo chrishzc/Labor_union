@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ClientOverRefundRecoveryWorkbench } from '../components/ClientOverRefundRecoveryWorkbench';
 import type { ClientOverRefundRecoveryClient } from '../api/client_finance/client_over_refund_recovery_client';
+import type { ClientOverRefundRecoveryReceipt } from '../api/client_finance/client_over_refund_recovery_schemas';
 
 const openQuery = { case_no: 'CASE-1', recovery_identity: 'recovery:1', remaining_amount_ntd: 500, status: 'open' as const, recovery_version: 3, account_version: 8, source_row_reference: 'bank:10', current_matchings: [] };
 const matchedQuery = { ...openQuery, current_matchings: [{ matching_identity: 'match:1', matching_version: 1, incoming_row_reference: 'bank:10' }] };
@@ -116,6 +117,105 @@ describe('ClientOverRefundRecoveryWorkbench', () => {
     rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:2" client={other} />);
     await waitFor(() => expect(screen.getByRole('button', { name: '核銷已配對入款', pressed: true })).toBeVisible());
     expect(other.query).toHaveBeenCalledWith('CASE-1', 'recovery:2');
+  });
+
+  it('clears drafts and manual action across both case and recovery identities before saving the new recovery', async () => {
+    const newQuery = { ...openQuery, case_no: 'CASE-2', recovery_identity: 'recovery:2', remaining_amount_ntd: 250 };
+    const owner = client({
+      query: vi.fn().mockImplementation((caseNo, recoveryIdentity) =>
+        Promise.resolve({ ...newQuery, case_no: caseNo, recovery_identity: recoveryIdentity })),
+      previewMatching: vi.fn().mockResolvedValue({ recovery_identity: 'recovery:2', finance_import_row_identity: 'bank:30', recovery_version: 3, account_version: 8, preview_fingerprint: 'b'.repeat(64) }),
+      applyMatching: vi.fn().mockResolvedValue({ recovery_identity: 'recovery:2', finance_import_row_identity: 'bank:30', matching_identity: 'match:2', matching_version: 1, recovery_version: 4, account_version: 9 }),
+    });
+    const {rerender} = render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" initialFinanceImportRowId={10} client={owner} />);
+    await screen.findByText('案件：CASE-1');
+    fireEvent.change(screen.getByLabelText(/入款流水紀錄編號/), { target: { value: '99' } });
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/處理原因/), { target: { value: 'old reason' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'old evidence' } });
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:2" initialFinanceImportRowId={20} client={owner} />);
+    await waitFor(() => expect(screen.getByLabelText(/入款流水紀錄編號/)).toHaveValue('20'));
+    expect(screen.getByLabelText(/處理原因/)).toHaveValue('');
+    expect(screen.getByLabelText(/佐證紀錄/)).toHaveValue('');
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    expect(screen.getByLabelText(/調整金額/)).toHaveValue('');
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '42' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'second evidence' } });
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-2" recoveryIdentity="recovery:2" client={owner} />);
+    await screen.findByText('案件：CASE-2');
+    expect(screen.getByLabelText(/入款流水紀錄編號/)).toHaveValue('');
+    expect(screen.getByLabelText(/佐證紀錄/)).toHaveValue('');
+    expect(screen.getByRole('button', { name: '儲存處理' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/入款流水紀錄編號/), { target: { value: '30' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'new evidence' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
+    await waitFor(() => expect(owner.applyMatching).toHaveBeenCalledOnce());
+    expect(owner.previewMatching).toHaveBeenCalledWith('CASE-2', {
+      recovery_identity: 'recovery:2', finance_import_row_id: 30, evidence_reference: 'new evidence',
+    });
+    expect(owner.applyMatching).toHaveBeenCalledWith('CASE-2', expect.objectContaining({
+      recovery_identity: 'recovery:2', finance_import_row_id: 30, evidence_reference: 'new evidence', reason: '',
+    }), expect.objectContaining({idempotencyKey: expect.any(String)}));
+  });
+
+  it('does not apply a delayed preview or re-read an old recovery after switching identities', async () => {
+    let resolvePreview!: (value: typeof adjustmentPreview) => void;
+    const old = client({ previewAdjustment: vi.fn(() => new Promise<typeof adjustmentPreview>(resolve => { resolvePreview = resolve; })) });
+    const next = client({ query: vi.fn().mockResolvedValue({ ...openQuery, case_no: 'CASE-2', recovery_identity: 'recovery:2' }) });
+    const committed = vi.fn();
+    const {rerender} = render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" client={old} onCommitted={committed} />);
+    await screen.findByText('案件：CASE-1');
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'old evidence' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
+    expect(old.previewAdjustment).toHaveBeenCalledOnce();
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-2" recoveryIdentity="recovery:2" client={next} onCommitted={committed} />);
+    await screen.findByText('案件：CASE-2');
+    await act(async () => resolvePreview(adjustmentPreview));
+    expect(old.applyAdjustment).not.toHaveBeenCalled();
+    expect(old.query).toHaveBeenCalledOnce();
+    expect(committed).toHaveBeenLastCalledWith(expect.objectContaining({ case_no: 'CASE-2' }));
+    expect(screen.getByText('案件：CASE-2')).toBeVisible();
+  });
+
+  it('does not overwrite the current case with readback after a previously sent apply finishes', async () => {
+    let resolveApply!: (value: ClientOverRefundRecoveryReceipt) => void;
+    const old = client({ applyAdjustment: vi.fn(() => new Promise<ClientOverRefundRecoveryReceipt>(resolve => { resolveApply = resolve; })) });
+    const next = client({ query: vi.fn().mockResolvedValue({ ...openQuery, case_no: 'CASE-2', recovery_identity: 'recovery:2' }) });
+    const committed = vi.fn();
+    const {rerender} = render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" client={old} onCommitted={committed} />);
+    await screen.findByText('案件：CASE-1');
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'old evidence' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
+    await waitFor(() => expect(old.applyAdjustment).toHaveBeenCalledOnce());
+    rerender(<ClientOverRefundRecoveryWorkbench caseNo="CASE-2" recoveryIdentity="recovery:2" client={next} onCommitted={committed} />);
+    await screen.findByText('案件：CASE-2');
+    await act(async () => resolveApply({ recovery_identity: 'recovery:1', account_version: 9, recovery_version: 4, remaining_after_ntd: 0, resulting_status: 'adjusted' }));
+    expect(old.query).toHaveBeenCalledOnce();
+    expect(committed).toHaveBeenLastCalledWith(expect.objectContaining({ case_no: 'CASE-2' }));
+    expect(screen.getByText('案件：CASE-2')).toBeVisible();
+    expect(screen.queryByText(/處理已記錄/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the original idempotency key for a same-recovery uncertain apply', async () => {
+    const owner = client({ applyAdjustment: vi.fn().mockRejectedValueOnce(new Error('network disconnected')).mockResolvedValueOnce({}) });
+    render(<ClientOverRefundRecoveryWorkbench caseNo="CASE-1" recoveryIdentity="recovery:1" client={owner} />);
+    await screen.findByText('案件：CASE-1');
+    fireEvent.click(screen.getByRole('button', { name: '授權人工調整' }));
+    fireEvent.change(screen.getByLabelText(/調整金額/), { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'phone-log:1' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
+    const retry = await screen.findByRole('button', { name: '以原操作確認結果' });
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(screen.getByRole('button', { name: '儲存處理' })).toBeDisabled();
+    expect(screen.getByLabelText(/佐證紀錄/)).toBeDisabled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(owner.applyAdjustment).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(owner.applyAdjustment).mock.calls[1]).toEqual(vi.mocked(owner.applyAdjustment).mock.calls[0]);
   });
 
 });

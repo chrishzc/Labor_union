@@ -2,10 +2,11 @@
  * File: staff_overpayment_recovery_actions.test.tsx
  * Description: 驗證 Staff recovery renderer 的 branch、Preview invalidation、精確調整與 owner readback。
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { StaffOverpaymentRecoveryActions } from '../components/StaffOverpaymentRecoveryActions';
 import { staffOverpaymentRecoveryClient } from '../api/staff_payables/staff_overpayment_recovery_client';
+import { ApiTimeoutError } from '../api/shared/typed_errors';
 
 it('keeps the actual recovery entry without offering an unclassified noncash adjustment', async () => {
   vi.spyOn(staffOverpaymentRecoveryClient, 'query').mockResolvedValue(openQuery);
@@ -94,6 +95,123 @@ describe('StaffOverpaymentRecoveryActions', () => {
     expect(apply).toHaveBeenCalledWith(collectionPreview, expect.objectContaining({ finance_import_row_id: 11, matching_identity: 'staff-recovery-match:1', matching_version: 1 }), expect.anything());
     expect(query).toHaveBeenCalledTimes(2);
     expect(onCommitted).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets explanation and unknown outcome on identity switch and applies only fresh input', async () => {
+    const next = { ...openQuery, staff_id: 8, recovery_identity: 'staff-overpayment-recovery:2', remaining_amount_ntd: 800 };
+    const nextPreview = { ...adjustmentPreview, recovery_identity: next.recovery_identity, adjustment_amount_ntd: 800, remaining_before_ntd: 800 };
+    vi.spyOn(staffOverpaymentRecoveryClient, 'query').mockResolvedValueOnce(openQuery).mockResolvedValue(next);
+    vi.spyOn(staffOverpaymentRecoveryClient, 'previewAdjustment').mockResolvedValueOnce(adjustmentPreview).mockResolvedValue(nextPreview);
+    const apply = vi.spyOn(staffOverpaymentRecoveryClient, 'applyAdjustment')
+      .mockRejectedValueOnce(new ApiTimeoutError(1000))
+      .mockResolvedValue({
+        recovery_identity: next.recovery_identity, recovery_version: 4, staff_payables_version: 10,
+        remaining_after_ntd: 0, resulting_status: 'adjusted', preview_fingerprint: nextPreview.preview_fingerprint,
+        evidence_reference: '新案件紀錄',
+      });
+    const { rerender } = render(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={openQuery.recovery_identity} />);
+    await screen.findByText(/目前狀態：待處理/);
+    fillExplanation();
+    fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
+    expect(await screen.findByRole('button', { name: '重新查詢原操作結果' })).toBeVisible();
+    expect(screen.getByLabelText('處理理由')).toHaveValue('人工電話確認已完成追償。');
+    expect(screen.getByLabelText('佐證紀錄')).toBeDisabled();
+
+    rerender(<StaffOverpaymentRecoveryActions staffId={8} recoveryIdentity={next.recovery_identity} />);
+    await screen.findByText(/目前狀態：待處理.*800/);
+    expect(screen.getByLabelText('處理理由')).toHaveValue('');
+    expect(screen.getByLabelText('佐證紀錄')).toHaveValue('');
+    expect(screen.getByLabelText('佐證紀錄')).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '重新查詢原操作結果' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('處理理由'), { target: { value: '新案件理由' } });
+    fireEvent.change(screen.getByLabelText('佐證紀錄'), { target: { value: '新案件紀錄' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply).toHaveBeenLastCalledWith(nextPreview, expect.objectContaining({
+      recovery_identity: next.recovery_identity, adjustment_amount_ntd: 800, evidence_reference: '新案件紀錄', reason: '新案件理由',
+    }), expect.anything());
+    expect(apply.mock.calls[1][2]).not.toEqual(apply.mock.calls[0][2]);
+  });
+
+  it('keeps the unknown result blocked on the same identity but clears it even when the new Query fails', async () => {
+    const query = vi.spyOn(staffOverpaymentRecoveryClient, 'query').mockResolvedValueOnce(openQuery).mockResolvedValueOnce(openQuery)
+      .mockRejectedValueOnce(new Error('new query unavailable'));
+    vi.spyOn(staffOverpaymentRecoveryClient, 'previewAdjustment').mockResolvedValue(adjustmentPreview);
+    const apply = vi.spyOn(staffOverpaymentRecoveryClient, 'applyAdjustment').mockRejectedValue(new ApiTimeoutError(1000));
+    const { rerender } = render(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={openQuery.recovery_identity} />);
+    await screen.findByText(/目前狀態：待處理/);
+    fillExplanation();
+    fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
+    fireEvent.click(await screen.findByRole('button', { name: '重新查詢原操作結果' }));
+    await screen.findByText(/最新追償資料仍未完成/);
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeDisabled();
+    expect(apply).toHaveBeenCalledOnce();
+
+    rerender(<StaffOverpaymentRecoveryActions staffId={8} recoveryIdentity="staff-overpayment-recovery:2" />);
+    await screen.findByRole('alert');
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('button', { name: '重新查詢原操作結果' })).not.toBeInTheDocument();
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it('does not apply an old pending Preview after switching recovery identity', async () => {
+    const next = { ...openQuery, recovery_identity: 'staff-overpayment-recovery:2', remaining_amount_ntd: 800 };
+    vi.spyOn(staffOverpaymentRecoveryClient, 'query').mockResolvedValueOnce(openQuery).mockResolvedValue(next);
+    let finishPreview!: (value: typeof adjustmentPreview) => void;
+    const pending = new Promise<typeof adjustmentPreview>(resolve => { finishPreview = resolve; });
+    const preview = vi.spyOn(staffOverpaymentRecoveryClient, 'previewAdjustment').mockReturnValue(pending);
+    const apply = vi.spyOn(staffOverpaymentRecoveryClient, 'applyAdjustment').mockResolvedValue({
+      recovery_identity: openQuery.recovery_identity, recovery_version: 4, staff_payables_version: 10,
+      remaining_after_ntd: 0, resulting_status: 'adjusted', preview_fingerprint: adjustmentPreview.preview_fingerprint,
+      evidence_reference: '電話紀錄:case-1',
+    });
+    const { rerender } = render(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={openQuery.recovery_identity} />);
+    await screen.findByText(/目前狀態：待處理/);
+    fillExplanation();
+    fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
+    expect(preview).toHaveBeenCalledOnce();
+    rerender(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={next.recovery_identity} />);
+    await screen.findByText(/目前狀態：待處理.*800/);
+    // The old request is still pending: the new identity must already be editable.
+    expect(screen.getByLabelText('佐證紀錄')).toBeEnabled();
+    fillExplanation();
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeEnabled();
+    await act(async () => finishPreview(adjustmentPreview));
+    expect(apply).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeEnabled();
+  });
+
+  it.each(['timeout', 'success'] as const)('ignores an old pending Apply %s after switching staff', async (result) => {
+    const next = { ...openQuery, staff_id: 8, remaining_amount_ntd: 800 };
+    const query = vi.spyOn(staffOverpaymentRecoveryClient, 'query').mockResolvedValueOnce(openQuery).mockResolvedValueOnce(next).mockResolvedValue(recoveredQuery);
+    vi.spyOn(staffOverpaymentRecoveryClient, 'previewAdjustment').mockResolvedValue(adjustmentPreview);
+    type Receipt = Awaited<ReturnType<typeof staffOverpaymentRecoveryClient.applyAdjustment>>;
+    let finishApply!: (value: Receipt) => void;
+    let rejectApply!: (cause: unknown) => void;
+    const pending = new Promise<Receipt>((resolve, reject) => { finishApply = resolve; rejectApply = reject; });
+    const apply = vi.spyOn(staffOverpaymentRecoveryClient, 'applyAdjustment').mockReturnValue(pending);
+    const onCommitted = vi.fn();
+    const { rerender } = render(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={openQuery.recovery_identity} onCommitted={onCommitted} />);
+    await screen.findByText(/目前狀態：待處理/);
+    fillExplanation();
+    fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+    rerender(<StaffOverpaymentRecoveryActions staffId={8} recoveryIdentity={next.recovery_identity} onCommitted={onCommitted} />);
+    await screen.findByText(/目前狀態：待處理.*800/);
+    await act(async () => {
+      if (result === 'timeout') rejectApply(new ApiTimeoutError(1000));
+      else finishApply({
+        recovery_identity: openQuery.recovery_identity, recovery_version: 4, staff_payables_version: 10,
+        remaining_after_ntd: 0, resulting_status: 'adjusted', preview_fingerprint: adjustmentPreview.preview_fingerprint,
+        evidence_reference: '電話紀錄:case-1',
+      });
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/目前狀態：待處理.*800/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重新查詢原操作結果' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('佐證紀錄')).toBeEnabled();
+    expect(onCommitted).not.toHaveBeenCalled();
   });
 
   it('fails closed when Query contains ambiguous current matchings', async () => {

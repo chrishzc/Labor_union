@@ -28,7 +28,7 @@ describe('ClientDepositSkipActions', () => {
     });
   });
 
-  it.each(['', '公會突發狀況測試'])('saves the audited skip in one click with optional reason %j', async (reason) => {
+  it.each(['', '工會突發狀況測試'])('saves the audited skip in one click with optional reason %j', async (reason) => {
     const onCommitted = vi.fn();
     render(<ClientDepositSkipActions caseNo="CASE-001" onCommitted={onCommitted} />);
     fireEvent.change(screen.getByLabelText('放行原因（選填）'), { target: { value: reason } });
