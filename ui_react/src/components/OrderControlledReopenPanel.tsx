@@ -22,11 +22,28 @@ export const OrderControlledReopenPanel: FC<Props> = ({ caseNo, startDisabled = 
   const previewController = useRef<AbortController | null>(null);
   const actionInFlight = useRef(false);
   const mounted = useRef(true);
+  const scopeGeneration = useRef(0);
   useEffect(() => {
     mounted.current = true;
     const unsubscribe = orderMutationFlowStore.subscribe(() => setRevision((value) => value + 1));
     return () => { mounted.current = false; previewController.current?.abort(); unsubscribe(); };
   }, []);
+  useEffect(() => {
+    setReason('');
+    setError(null);
+    return () => {
+      scopeGeneration.current += 1;
+      const controller = previewController.current;
+      previewController.current = null;
+      if (controller) {
+        controller.abort();
+        // An aborted preview has no observable result to reconcile.
+        if (orderMutationFlowStore.getReopenDraft(caseNo)?.status === 'preview_loading') {
+          orderMutationFlowStore.resetReopenDraft(caseNo);
+        }
+      }
+    };
+  }, [caseNo]);
 
   const draft = orderMutationFlowStore.getReopenDraft(caseNo);
   const status = draft?.status ?? 'closed';
@@ -36,7 +53,7 @@ export const OrderControlledReopenPanel: FC<Props> = ({ caseNo, startDisabled = 
   useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
 
   const preview = async () => {
-    if (startDisabled || unresolved || actionInFlight.current || status === 'preview_loading') return;
+    if (startDisabled || unresolved || actionInFlight.current || status === 'preview_loading' || status === 'observed') return;
     previewController.current?.abort();
     const controller = new AbortController();
     previewController.current = controller;
@@ -48,11 +65,13 @@ export const OrderControlledReopenPanel: FC<Props> = ({ caseNo, startDisabled = 
       updateReopenReason(caseNo, reason.trim());
       await apply();
     } catch (caught) {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && mounted.current) {
         setError(caught instanceof OrderMutationError && caught.code === 'order_reopen_financial_history_exists'
           ? '此案件已有取消相關的退款、沖正或結算紀錄，無法重開。請另建新案。'
           : caught instanceof Error ? caught.message : '無法檢查重開條件。');
       }
+    } finally {
+      if (previewController.current === controller) previewController.current = null;
     }
   };
 
@@ -78,18 +97,20 @@ export const OrderControlledReopenPanel: FC<Props> = ({ caseNo, startDisabled = 
     }
     if (retry === null && current?.status !== 'preview_ready') return;
     actionInFlight.current = true;
+    const generation = scopeGeneration.current;
+    const isCurrent = () => mounted.current && scopeGeneration.current === generation;
     setError(null);
     onBusyChange?.(true);
     try {
       if (retry === 'observation') await retryReopenObservationFlow(caseNo, observe);
       else if (retry === 'apply') await retryReopenApplyFlow(caseNo, observe);
       else await applyReopenFlow(caseNo, observe);
-      if (mounted.current) onObserved?.();
+      if (isCurrent()) onObserved?.();
     } catch (caught) {
-      if (mounted.current) setError(caught instanceof Error ? caught.message : '重開未完成。');
+      if (isCurrent()) setError(caught instanceof Error ? caught.message : '重開未完成。');
     } finally {
       actionInFlight.current = false;
-      if (mounted.current) {
+      if (isCurrent()) {
         const phase = orderMutationFlowStore.getReopenDraft(caseNo)?.status;
         onBusyChange?.(phase === 'outcome_unknown' || phase === 'observation_failed');
       }
@@ -102,8 +123,8 @@ export const OrderControlledReopenPanel: FC<Props> = ({ caseNo, startDisabled = 
     <section aria-label={`案件 ${caseNo} 重開取消案件`}>
       <h4>重開取消案件</h4>
       <p>重開後須重新確認月嫂與排班。原指派、排班及檔期鎖不會恢復。</p>
-      <label>重開原因（選填）<textarea aria-label="重開原因（選填）" maxLength={500} value={reason} disabled={startDisabled || unresolved || status === 'preview_loading'} onChange={event => setReason(event.target.value)} /></label>
-      <button type="button" disabled={startDisabled || unresolved || status === 'preview_loading'} onClick={() => void preview()}>重開訂單</button>
+      <label>重開原因（選填）<textarea aria-label="重開原因（選填）" maxLength={500} value={reason} disabled={startDisabled || unresolved || status === 'preview_loading' || status === 'observed'} onChange={event => setReason(event.target.value)} /></label>
+      <button type="button" disabled={startDisabled || unresolved || status === 'preview_loading' || status === 'observed'} onClick={() => void preview()}>重開訂單</button>
       {status === 'preview_loading' && <p role="status">正在檢查重開條件…</p>}
       {draft?.previewView && (
         <>

@@ -30,6 +30,7 @@ export type BeClassCopyDetails = Pick<BeClassChanges, 'tel' | 'ext' | 'zip_code'
 export interface ManualNonCitizenCaseInput {
   beclass_details?: BeClassCopyDetails;
   mode?: 'new';
+  idempotency_key?: string;
   name: string;
   phone: string;
   gender?: string;

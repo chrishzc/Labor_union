@@ -1,5 +1,7 @@
+import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { UnsavedChangesProvider, useUnsavedNavigation } from '../../../../../../../components/UnsavedChanges';
 import { StaffCasePreferenceManualEditor, StaffCasePreferenceManualPreview, updateManualDraftRow } from '../../../../../../../pages/StaffPage';
 import { staffCasePreferenceManualClient } from '../../../../../../../api/staff_case_preferences/staff_case_preferences_client';
@@ -144,5 +146,71 @@ describe('two informational service preferences and preserved imported facts', (
     expect(dialog.queryByRole('rowheader', { name: '接案能力' })).not.toBeInTheDocument();
     expect(dialog.queryByRole('rowheader', { name: '週間服務' })).not.toBeInTheDocument();
     expect(dialog.queryByText(/8小時|家常料理|中秋節|雙胞胎/)).not.toBeInTheDocument();
+  });
+});
+
+describe('preference mutation intent recovery', () => {
+  it('coalesces synchronous saves and ignores a late apply receipt after changing staff', async () => {
+    let resolve!: (value: Awaited<ReturnType<typeof staffCasePreferenceManualClient.apply>>) => void;
+    vi.mocked(staffCasePreferenceManualClient.apply).mockReturnValueOnce(new Promise(r=>{resolve=r;}));
+    const onUpdated=vi.fn();
+    const {rerender}=render(<StaffCasePreferenceManualEditor staffId={531} directEditing onUpdated={onUpdated}/>);
+    await screen.findByLabelText('可承接區域值1');
+    const save=screen.getByRole('button',{name:'儲存服務偏好'});
+    await act(async()=>{
+      save.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      save.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+    });
+    expect(staffCasePreferenceManualClient.preview).toHaveBeenCalledOnce();
+    expect(staffCasePreferenceManualClient.apply).toHaveBeenCalledOnce();
+    vi.mocked(staffCasePreferenceManualClient.query).mockResolvedValue({...snapshot,staff_id:532});
+    rerender(<StaffCasePreferenceManualEditor staffId={532} directEditing onUpdated={onUpdated}/>);
+    await screen.findByLabelText('可承接區域值1');
+    fireEvent.change(screen.getByLabelText('接案條件備註（選填）'),{target:{value:'new staff'}});
+    await act(async()=>resolve({staff_id:531,relations,snapshot_fingerprint:'c'.repeat(64),preview_fingerprint:'b'.repeat(64),idempotency_key:'synthetic',replayed:false}));
+    expect(onUpdated).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('接案條件備註（選填）')).toHaveValue('new staff');
+    expect(screen.getByRole('button',{name:'儲存服務偏好'})).toBeEnabled();
+  });
+  it.each([
+    new Error('unknown outcome'),
+    new ApiHttpError(409, 'retryable_conflict', 'unknown outcome', true),
+    new ApiHttpError(422, 'retryable_validation', 'unknown outcome', true),
+    new ApiHttpError(408, 'timeout', 'unknown outcome'),
+    new ApiHttpError(429, 'rate_limit', 'unknown outcome'),
+    new ApiHttpError(429, 'rate_limit', 'unknown outcome', true),
+  ])('retries an unknown result with the exact prior mutation key and payload (%j)', async error => {
+    vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(error);
+    render(<StaffCasePreferenceManualEditor staffId={531} directEditing />);
+    fireEvent.change(await screen.findByLabelText('可承接區域值1'),{target:{value:'東區'}});
+    fireEvent.click(screen.getByRole('button',{name:'儲存服務偏好'}));
+    await screen.findByText('unknown outcome');
+    fireEvent.click(screen.getByRole('button',{name:'儲存服務偏好'}));
+    await screen.findByText('服務偏好已儲存。');
+    const calls = vi.mocked(staffCasePreferenceManualClient.apply).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][1]).toEqual(calls[0][1]);
+    expect(calls[1][2].idempotencyKey).toBe(calls[0][2].idempotencyKey);
+  });
+  it.each(['draft','draft reverted','reason reverted','4xx','409'])('allocates a new key after %s is changed or rejected', async kind => {
+    vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(kind==='4xx' ? new ApiHttpError(422,'invalid','failure') : kind==='409' ? new ApiHttpError(409,'conflict','failure') : new Error('failure'));
+    render(<StaffCasePreferenceManualEditor staffId={531} directEditing />);
+    await screen.findByLabelText('可承接區域值1');
+    fireEvent.click(screen.getByRole('button',{name:'儲存服務偏好'}));
+    await screen.findByText('failure');
+    if(kind==='draft' || kind==='reason reverted') {
+      const reason=screen.getByLabelText('接案條件備註（選填）');
+      fireEvent.change(reason,{target:{value:'new intent'}});
+      if(kind==='reason reverted') fireEvent.change(reason,{target:{value:''}});
+    }
+    if(kind==='draft reverted') {
+      const rest=screen.getByLabelText('週間服務值1');
+      fireEvent.change(rest,{target:{value:'週休一日'}});
+      fireEvent.change(rest,{target:{value:'週休二日'}});
+    }
+    fireEvent.click(screen.getByRole('button',{name:'儲存服務偏好'}));
+    await screen.findByText('服務偏好已儲存。');
+    const calls=vi.mocked(staffCasePreferenceManualClient.apply).mock.calls;
+    expect(calls[1][2].idempotencyKey).not.toBe(calls[0][2].idempotencyKey);
   });
 });

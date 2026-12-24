@@ -224,7 +224,7 @@ def _search_availability(
         planned_start, planned_end = matching_service_date_bounds(
             official_dates, int(order_row["service_days"]),
         )
-    if not inquiry and (planned_end - planned_start).days + 1 > int(order_row["service_days"]) + 45:
+    if not inquiry and (planned_end - planned_start).days + 1 > int(order_row["service_days"]) * 4 + 30:
         raise ValueError("service period exceeds the Orders selectable range")
 
     candidate_rows = loaded_facts["staff_rows"]

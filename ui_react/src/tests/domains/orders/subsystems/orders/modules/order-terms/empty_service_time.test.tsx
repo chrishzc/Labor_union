@@ -112,6 +112,40 @@ it('replaces started-service dates directly in the calendar and previews with an
   expect(calculate).not.toHaveBeenCalled();
 });
 
+it.each([14, 200])('keeps every existing service date when replanning 60 workdays with a %i-day additional pause', async (pauseDays) => {
+  const actualStart = '2026-10-01';
+  const dates: string[] = [];
+  for (let offset = 0; dates.length < 60; offset++) {
+    const day = new Date(Date.parse(actualStart) + offset * 86_400_000);
+    if (day.getUTCDay() === 0 || day.getUTCDay() === 6 || (offset >= 7 && offset < 7 + pauseDays)) continue;
+    dates.push(day.toISOString().slice(0, 10));
+  }
+  expect(Date.parse(dates.at(-1)!) - Date.parse(actualStart)).toBeGreaterThan(89 * 86_400_000);
+  const fixture = queryFixture();
+  const query = OrderTermsQuerySchema.parse({
+    ...fixture,
+    terms: { ...fixture.terms, service_days: 60 },
+    actual_start_date: actualStart,
+    service_quantity_lock_reason: 'service_started',
+    confirmed_service_dates: dates,
+    assignments: [{ assignment_id: 42, staff_id: 7, service_days: 60, service_dates: dates }],
+  });
+  render(<OrderTermsMutationPanel caseNo={query.case_no} query={query} />);
+  fireEvent.click(screen.getByRole('button', { name: '解除鎖定並修改' }));
+  fireEvent.click(screen.getByRole('button', { name: '重新排班' }));
+  expect(screen.getByText('60／60 天')).toBeVisible();
+  expect(screen.getByText(dates.at(-1)!)).toBeVisible();
+  const preview = screen.getByRole('button', { name: '預覽服務條件與排班' });
+  expect(preview).toBeEnabled();
+  fireEvent.click(preview);
+  await screen.findByRole('button', { name: '確認並儲存' });
+  expect(vi.mocked(orderTermsMutationClient.preview).mock.calls[0][1]).toMatchObject({
+    allow_started_service_change: true,
+    replacement_service_dates: dates,
+    replacement_allocations: [{ assignment_id: 42, service_days: 60, service_dates: dates }],
+  });
+});
+
 it('saves 15 to 10 service days from the registry and reads back the replacement', async () => {
   const fixture = queryFixture();
   const registry = { ...fixture, terms: { ...fixture.terms, service_days: 15 } };

@@ -5,7 +5,8 @@ import { financeImportCorrectionClient as corrections, financeRefundBlockerMessa
 import { clientReceiptQueryClient } from '../../../../../../../api/client_finance/client_receipt_query_client';
 import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { clientSettlementRemediationClient } from '../../../../../../../api/client_finance/client_settlement_remediation_client';
-import { subsidyPeriodClient } from '../../../../../../../api/government_subsidy/period_reconciliation_client';
+import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
+import { subsidyPeriodClient, type SubsidyPeriodView } from '../../../../../../../api/government_subsidy/period_reconciliation_client';
 
 vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQueryClient: { getOrderSummaries: vi.fn() } }));
 vi.mock('../../../../../../../api/client_finance/client_receipt_query_client', () => ({ clientReceiptQueryClient: { query: vi.fn() } }));
@@ -369,4 +370,91 @@ it.each([7800, 0, null])('previews terminal original deposit %s separately from 
   fireEvent.click(screen.getByRole('button', { name: '確認核銷' }));
   expect(await screen.findByText('永豐入款已核銷。待退款請查閱本案帳務，尚未出款。')).toBeInTheDocument();
   expect(corrections.apply).toHaveBeenCalledOnce();
+});
+
+async function renderSubsidy() {
+  const onPosted = vi.fn();
+  render(<FinanceImportCorrectionForm rowIdentity="finance-import-row:42" sourceLabel="synthetic row" staff={[]} bankAmount={5000} initialKind="government_subsidy" onPosted={onPosted} />);
+  await screen.findByText('115年第1季');
+  fireEvent.click(screen.getByRole('checkbox', { name: /我已確認整期期別/ }));
+  return { onPosted, button: screen.getByRole('button', { name: '確認核銷本期政府入款' }) };
+}
+
+it('limits rapid subsidy confirmation to one request and locks after success', async () => {
+  const result = await vi.mocked(subsidyPeriodClient.difference).getMockImplementation()!({} as never);
+  let resolve!: (value: SubsidyPeriodView) => void;
+  vi.mocked(subsidyPeriodClient.difference).mockImplementation(() => new Promise(r => { resolve = r; }));
+  const { button, onPosted } = await renderSubsidy();
+  act(() => { fireEvent.click(button); fireEvent.click(button); });
+  expect(subsidyPeriodClient.difference).toHaveBeenCalledTimes(1);
+  await act(async () => resolve(result));
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  expect(subsidyPeriodClient.difference).toHaveBeenCalledTimes(1);
+  expect(onPosted).toHaveBeenCalledTimes(1);
+});
+
+it('ignores late subsidy results and aborts superseded period requests', async () => {
+  const base = await vi.mocked(subsidyPeriodClient.query).getMockImplementation()!({} as never);
+  let resolveOld!: (value: SubsidyPeriodView) => void;
+  vi.mocked(subsidyPeriodClient.query)
+    .mockImplementationOnce(() => new Promise(r => { resolveOld = r; }))
+    .mockResolvedValue({ ...base, label: '新選擇的期別' });
+  const { unmount } = render(<FinanceImportCorrectionForm rowIdentity="finance-import-row:42" sourceLabel="synthetic row" staff={[]} bankAmount={5000} initialKind="government_subsidy" />);
+  await waitFor(() => expect(subsidyPeriodClient.query).toHaveBeenCalledTimes(1));
+  const previousSignal = vi.mocked(subsidyPeriodClient.query).mock.calls[0][1];
+  fireEvent.change(screen.getByLabelText('彙總單位'), { target: { value: 'month' } });
+  await screen.findByText('新選擇的期別');
+  await act(async () => resolveOld({ ...base, label: '過期的資料' }));
+  expect(screen.queryByText('過期的資料')).not.toBeInTheDocument();
+  expect(screen.getByText('新選擇的期別')).toBeInTheDocument();
+  expect(previousSignal?.aborted).toBe(true);
+  const latestSignal = vi.mocked(subsidyPeriodClient.query).mock.calls[1][1];
+  unmount();
+  expect(latestSignal?.aborted).toBe(true);
+});
+
+it('reuses the subsidy command key after an unknown result but rotates on a definitive rejection', async () => {
+  vi.mocked(subsidyPeriodClient.difference)
+    .mockRejectedValueOnce(new Error('timeout'))
+    .mockRejectedValueOnce(new ApiHttpError(422, 'invalid', 'invalid command'));
+  const { button } = await renderSubsidy();
+  fireEvent.click(button);
+  await screen.findByText('timeout');
+  fireEvent.click(button);
+  await screen.findByText('invalid command');
+  const calls = vi.mocked(subsidyPeriodClient.difference).mock.calls;
+  expect(calls[1][0].key).toBe(calls[0][0].key);
+  fireEvent.click(button);
+  await screen.findByText('政府補助整期入款核銷完成！已確認核銷收據。');
+  expect(calls[2][0].key).not.toBe(calls[1][0].key);
+});
+
+it('binds unknown subsidy commands to the operation and period rather than reusing a stale key', async () => {
+  vi.mocked(subsidyPeriodClient.difference)
+    .mockRejectedValueOnce(new Error('timeout'))
+    .mockRejectedValueOnce(new ApiHttpError(429, 'rate_limited', 'rate limited'))
+    .mockRejectedValueOnce(new ApiHttpError(409, 'retryable', 'retry later', true))
+    .mockRejectedValueOnce(new Error('timeout'));
+  const { button } = await renderSubsidy();
+  fireEvent.click(button);
+  await screen.findByText('timeout');
+  fireEvent.click(button);
+  await screen.findByText('rate limited');
+  fireEvent.click(button);
+  await screen.findByText('retry later');
+  const calls = vi.mocked(subsidyPeriodClient.difference).mock.calls;
+  expect(calls[1][0].key).toBe(calls[0][0].key);
+  expect(calls[2][0].key).toBe(calls[0][0].key);
+  fireEvent.change(screen.getByLabelText('核銷備註（選填）'), { target: { value: 'synthetic change' } });
+  fireEvent.click(button);
+  await screen.findByText('timeout');
+  expect(calls[3][0].key).not.toBe(calls[2][0].key);
+  fireEvent.change(screen.getByLabelText('彙總單位'), { target: { value: 'month' } });
+  await screen.findByText('115年第1季');
+  fireEvent.click(screen.getByRole('checkbox', { name: /我已確認整期期別/ }));
+  fireEvent.click(screen.getByRole('button', { name: '確認核銷本期政府入款' }));
+  await screen.findByText('政府補助整期入款核銷完成！已確認核銷收據。');
+  expect(calls[4][0]).toMatchObject({ unit: 'month', index: 1 });
+  expect(calls[4][0].key).not.toBe(calls[3][0].key);
 });

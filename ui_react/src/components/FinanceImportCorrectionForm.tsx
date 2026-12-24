@@ -7,6 +7,7 @@ import { useUnsavedDraft } from './UnsavedChanges';
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { financeImportCorrectionClient, financeRefundBlockerMessage, type FinanceImportCorrectionPreview, type FinanceImportCorrectionSelection } from '../api/finance_import/finance_import_correction_client';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import { FinanceImportQueryError } from '../api/finance_import/finance_import_query_errors';
 import { clientReceiptQueryClient } from '../api/client_finance/client_receipt_query_client';
 import { StaffPayoutRemediationWorkbench, type StaffPayoutRemediationTarget } from './StaffPayoutRemediationWorkbench';
@@ -112,6 +113,13 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   const [subsidyBalanceId, setSubsidyBalanceId] = useState<string>('');
   const [subsidyConfirmed, setSubsidyConfirmed] = useState(false);
 
+  const subsidyQuery = useRef<AbortController | null>(null);
+  const subsidyQuerySequence = useRef(0);
+  const subsidyInFlightRef = useRef(false);
+  const subsidyCompletedRef = useRef(false);
+  const subsidyCommandKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const clearSubsidyCommand = () => { subsidyCommandKeyRef.current = null; };
+
   const subsidyLabel = governmentRefund ? '政府退回款' : '政府入款';
   const refundLimit = (balance: NonNullable<SubsidyPeriodView['balances']>[number]) =>
     balance.direction === 'receivable' ? balance.refund_due_ntd : balance.remaining_ntd;
@@ -120,28 +128,39 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   const canRefund = refundBalance != null && bankAmount != null && bankAmount <= refundLimit(refundBalance);
 
   const loadSubsidyPeriod = async () => {
-    setSubsidyLoading(true); setSubsidyError(''); setSubsidyView(null);
+    subsidyQuery.current?.abort();
+    const controller = new AbortController();
+    subsidyQuery.current = controller;
+    const sequence = ++subsidyQuerySequence.current;
+    const isCurrent = () => !controller.signal.aborted && sequence === subsidyQuerySequence.current;
+    setSubsidyLoading(true); setSubsidyError(''); setSubsidyView(null); setSubsidyConfirmed(false);
     try {
       const data = await subsidyPeriodClient.query({
         unit: subsidyUnit,
         year: subsidyYear,
         index: subsidyIndex,
-      });
+      }, controller.signal);
+      if (!isCurrent()) return;
       setSubsidyView(data);
       setSubsidyHandling('');
       setSubsidyBalanceId(governmentRefund ? '' : data.balances?.find(b => b.direction === 'receivable')?.identity || '');
       setSubsidyConfirmed(false);
     } catch (err) {
-      setSubsidyError(err instanceof Error ? err.message : '整期補助資料載入失敗，請確認期間後重試。');
+      if (isCurrent()) setSubsidyError(err instanceof Error ? err.message : '整期補助資料載入失敗，請確認期間後重試。');
     } finally {
-      setSubsidyLoading(false);
+      if (isCurrent()) setSubsidyLoading(false);
     }
   };
 
   useEffect(() => {
+    clearSubsidyCommand();
     if (kind !== 'government_subsidy') return;
     void loadSubsidyPeriod();
-  }, [kind, subsidyUnit, subsidyYear, subsidyIndex]);
+    return () => {
+      subsidyQuery.current?.abort();
+      ++subsidyQuerySequence.current;
+    };
+  }, [kind, rowIdentity, governmentRefund, subsidyUnit, subsidyYear, subsidyIndex]);
 
   const wantedHandling = (() => {
     if (governmentRefund || !subsidyView || bankAmount === undefined) return 'exact';
@@ -156,12 +175,20 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   })();
 
   const applySubsidyPeriod = async () => {
-    if (!subsidyView || !bankRow || busy || !subsidyConfirmed || (governmentRefund && !canRefund)) return;
+    if (!subsidyView || !bankRow || busy || subsidyLoading || completed || subsidyCompletedRef.current
+      || subsidyInFlightRef.current || !subsidyConfirmed || (governmentRefund && !canRefund)) return;
+    subsidyInFlightRef.current = true;
     setBusy(true); setMessage(''); setSubsidyError('');
     try {
       const mode = subsidyView.coverage.length ? 'balance' : 'initial';
       const action = governmentRefund ? 'refund' : mode === 'initial' ? 'initial_receipt' : 'receipt';
       const handling = wantedHandling === 'exact' ? 'exact' : (subsidyHandling || wantedHandling);
+      const submissionReason = reason.trim() || `銀行對帳手動核對${subsidyLabel}`;
+      const signature = JSON.stringify([rowIdentity, subsidyUnit, subsidyYear, subsidyIndex, action,
+        subsidyBalanceId, governmentRefund ? '' : handling, subsidyView.version, submissionReason]);
+      if (subsidyCommandKeyRef.current?.signature !== signature) {
+        subsidyCommandKeyRef.current = { signature, key: crypto.randomUUID() };
+      }
       await subsidyPeriodClient.difference({
         unit: subsidyUnit,
         year: subsidyYear,
@@ -171,16 +198,24 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
         amount_ntd: null,
         bank_row_id: Number(bankRow[1]),
         handling: governmentRefund ? '' : handling,
-        reason: reason.trim() || `銀行對帳手動核對${subsidyLabel}`,
+        reason: submissionReason,
         expected_version: subsidyView.version,
-        key: crypto.randomUUID(),
+        key: subsidyCommandKeyRef.current.key,
       });
+      subsidyCompletedRef.current = true;
+      clearSubsidyCommand();
       setMessage(governmentRefund ? '政府退回款核銷完成。' : '政府補助整期入款核銷完成！已確認核銷收據。');
       setCompleted(true);
       onPosted?.();
     } catch (err) {
+      if (err instanceof ApiHttpError && !err.retryable && err.status >= 400 && err.status < 500
+        && err.status !== 408 && err.status !== 429
+        && (!err.typedError || isBusinessRejection(err.status, err.typedError.category))) {
+        clearSubsidyCommand();
+      }
       setSubsidyError(err instanceof Error ? err.message : `${subsidyLabel}核銷失敗，請重新整理後重試。`);
     } finally {
+      subsidyInFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -331,7 +366,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   return <section aria-label="銀行款項更正" className="order-case-review-note finance-correction-form">
     {serviceEndCaseNo && <p>確認原永豐入款與案件 {serviceEndCaseNo}，差額列為待退款，不會送出退款。</p>}
     {!serviceEndCaseNo && !lockedObligations && <p>將這筆銀行紀錄對應至正確的客戶收款、客戶退款、月嫂付款或政府整期入款。金額由後端核對，不可手動標記已付。</p>}
-    <fieldset disabled={busy || payoutBusy || groupOpen || submitted || retryCommand !== null}>
+    <fieldset disabled={busy || payoutBusy || groupOpen || submitted || retryCommand !== null || (kind === 'government_subsidy' && completed)}>
       {!serviceEndCaseNo && !lockedObligations && kind !== 'government_subsidy' && <label>款項用途<select value={kind} onChange={(event) => { if (retryCommand) return; setKind(event.target.value as typeof kind); setCaseSearch(''); setRefundMode('exact'); setTarget(''); setOptions([]); setSelected([]); invalidate(); }}><option value="client_receipt">客戶收款</option><option value="client_refund">客戶退款</option><option value="client_subsidy_return">退客戶先墊補助</option><option value="staff_payout">月嫂付款</option><option value="government_subsidy">{subsidyLabel}</option></select></label>}
       {kind === 'government_subsidy' ? (
         <div className="government-subsidy-correction-section" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginTop: '0.5rem' }}>
@@ -382,7 +417,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
                   ))}
                   {!governmentRefund && subsidyView.balances && subsidyView.balances.length > 0 && (
                     <label>選擇核對的差額款項
-                      <select value={subsidyBalanceId} onChange={(e) => setSubsidyBalanceId(e.target.value)}>
+                      <select value={subsidyBalanceId} onChange={(e) => { clearSubsidyCommand(); setSubsidyBalanceId(e.target.value); setSubsidyConfirmed(false); }}>
                         <option value="">請選擇</option>
                         {subsidyView.balances.map(b => (
                           <option key={b.identity} value={b.identity}>
@@ -399,6 +434,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
                 refundBalances.length ? (
                   <label>選擇本筆退回的款項
                     <select value={subsidyBalanceId} onChange={event => {
+                      clearSubsidyCommand();
                       setSubsidyBalanceId(event.target.value);
                       setSubsidyConfirmed(false);
                     }}>
@@ -417,7 +453,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
               {wantedHandling !== 'exact' && (
                 <div style={{ margin: '0.5rem 0' }}>
                   <label>{wantedHandling === 'partial' ? '本次少撥的下一步' : '本次超撥的下一步'}
-                    <select value={subsidyHandling || wantedHandling} onChange={(e) => setSubsidyHandling(e.target.value as typeof subsidyHandling)}>
+                    <select value={subsidyHandling || wantedHandling} onChange={(e) => { clearSubsidyCommand(); setSubsidyHandling(e.target.value as typeof subsidyHandling); setSubsidyConfirmed(false); }}>
                       {wantedHandling === 'partial' ? (
                         <option value="partial">先記實收，剩餘款項繼續追收補撥</option>
                       ) : (
@@ -443,7 +479,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
               )}
 
               <label>核銷備註（選填）
-                <input maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} placeholder={`例：銀行對帳手動核對${subsidyLabel}`} />
+                <input maxLength={500} value={reason} onChange={(event) => { clearSubsidyCommand(); setReason(event.target.value); }} placeholder={`例：銀行對帳手動核對${subsidyLabel}`} />
               </label>
 
               <div style={{ marginTop: '0.75rem' }}>
@@ -457,7 +493,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
                 <button
                   type="button"
                   className="finance-btn-primary"
-                  disabled={!subsidyConfirmed || busy || subsidyLoading || (governmentRefund && !canRefund)}
+                  disabled={completed || !subsidyConfirmed || busy || subsidyLoading || (governmentRefund && !canRefund)}
                   onClick={() => void applySubsidyPeriod()}
                 >
                   {busy ? '核銷中…' : `確認核銷本期${subsidyLabel}`}

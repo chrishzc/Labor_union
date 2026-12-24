@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrderControlledReopenPanel } from '../components/OrderControlledReopenPanel';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
@@ -42,12 +42,81 @@ describe('Beta 沿用正式受控重開狀態機', () => {
     expect(screen.getByText(/原指派、排班及檔期鎖不會恢復/)).toBeInTheDocument();
   });
 
+  it('已觀察重開成功時不允許再開始一筆操作', async () => {
+    render(<OrderControlledReopenPanel caseNo={CASE} />);
+    fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
+    await screen.findByText(/訂單已重開為/);
+    expect(screen.getByLabelText('重開原因（選填）')).toBeDisabled();
+    const button = screen.getByRole('button', { name: '重開訂單' });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(mocks.preview).toHaveBeenCalledOnce();
+    expect(mocks.apply).toHaveBeenCalledOnce();
+  });
+
+  it('切換案件取消舊預覽且清空原因，遲到成功不提交舊案並可回案重試', async () => {
+    let resolvePreview!: (value: OrderReopenPreviewView) => void;
+    mocks.preview.mockImplementationOnce(() => new Promise(resolve => { resolvePreview = resolve; }));
+    const onObserved = vi.fn();
+    const view = render(<OrderControlledReopenPanel caseNo={CASE} onObserved={onObserved} />);
+    await check();
+    fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
+    const signal = mocks.preview.mock.calls[0][1].signal as AbortSignal;
+    view.rerender(<OrderControlledReopenPanel caseNo="OTHER" onObserved={onObserved} />);
+    expect(signal.aborted).toBe(true);
+    expect(screen.getByLabelText('重開原因（選填）')).toHaveValue('');
+    await act(async () => resolvePreview(preview()));
+    expect(mocks.apply).not.toHaveBeenCalled();
+    expect(onObserved).not.toHaveBeenCalled();
+    view.rerender(<OrderControlledReopenPanel caseNo={CASE} onObserved={onObserved} />);
+    expect(screen.getByRole('button', { name: '重開訂單' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
+    await screen.findByText(/訂單已重開為/);
+    expect(mocks.apply.mock.calls[0][1].reason).toBe('');
+  });
+
+  it('切換案件不呈現前案錯誤或原因', async () => {
+    mocks.preview.mockRejectedValueOnce(new Error('前案預覽失敗'));
+    const view = render(<OrderControlledReopenPanel caseNo={CASE} />);
+    await check();
+    fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
+    await screen.findByText('前案預覽失敗');
+    view.rerender(<OrderControlledReopenPanel caseNo="OTHER" />);
+    expect(screen.getByLabelText('重開原因（選填）')).toHaveValue('');
+    expect(screen.queryByText('前案預覽失敗')).not.toBeInTheDocument();
+  });
+
+  it.each(['success', 'failure'] as const)('切換案件後仍核對前案 mutation，但遲到 %s 不通知新案或污染其錯誤', async outcome => {
+    let resolveApply!: (value: OrderReopenReceiptView) => void;
+    let rejectApply!: (error: Error) => void;
+    mocks.apply.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      resolveApply = resolve;
+      rejectApply = reject;
+    }));
+    const onObserved = vi.fn();
+    const onBusyChange = vi.fn();
+    const view = render(<OrderControlledReopenPanel caseNo={CASE} onObserved={onObserved} onBusyChange={onBusyChange} />);
+    fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
+    await waitFor(() => expect(mocks.apply).toHaveBeenCalledOnce());
+    view.rerender(<OrderControlledReopenPanel caseNo="OTHER" onObserved={onObserved} onBusyChange={onBusyChange} />);
+    onBusyChange.mockClear();
+    await act(async () => {
+      if (outcome === 'success') resolveApply(receipt());
+      else rejectApply(new ApiHttpError(503, 'unavailable', '前案結果未知', true));
+    });
+    expect(onObserved).not.toHaveBeenCalled();
+    expect(onBusyChange).not.toHaveBeenCalled();
+    expect(screen.queryByText('前案結果未知')).not.toBeInTheDocument();
+    expect(orderMutationFlowStore.getReopenDraft(CASE)?.status).toBe(outcome === 'success' ? 'observed' : 'outcome_unknown');
+    expect(orderMutationFlowStore.getReopenDraft('OTHER')).toBeUndefined();
+  });
+
   it('accepts an empty reason while refusing restored roots from the backend calculation', async () => {
     render(<OrderControlledReopenPanel caseNo={CASE} />);
     fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
     await screen.findByText(/訂單已重開為/);
     expect(mocks.apply.mock.calls[0][1].reason).toBe('');
-    orderMutationFlowStore.clearAll(); mocks.apply.mockClear();
+    act(() => orderMutationFlowStore.clearAll()); mocks.apply.mockClear();
     mocks.preview.mockResolvedValue({ ...preview(), restored_assignment_ids: [17] });
     fireEvent.click(screen.getByRole('button', { name: '重開訂單' }));
     await screen.findByText('伺服器返回非空的 restored 列表，拒絕重開操作');

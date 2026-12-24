@@ -8,6 +8,7 @@ import {
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import type { ClientRegistryDetail } from '../api/client_registry/client_registry_schemas';
 import type { RegistryEditState } from './ClientRegistryDetailEditor';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import './RegistrationApplications.css';
 
 const fieldLabels: Record<string, string> = {
@@ -16,7 +17,7 @@ const fieldLabels: Record<string, string> = {
   identity_status: '身分類別', service_start_date: '預計服務開始日',
 };
 
-type ManualCaseForm = Omit<ManualNonCitizenCaseInput, 'service_days'> & {
+type ManualCaseForm = Omit<ManualNonCitizenCaseInput, 'service_days' | 'idempotency_key'> & {
   service_days: number | '';
   startTime: string;
   endTime: string;
@@ -132,6 +133,8 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
   const [numberPreview, setNumberPreview] = useState<NonCitizenCaseNumber | null>(null);
   const [manualForm, setManualForm] = useState(defaultForm);
   const [manualBusy, setManualBusy] = useState(false);
+  const manualSubmitLock = useRef(false);
+  const manualOperation = useRef<ManualNonCitizenCaseInput | null>(null);
   const [manualError, setManualError] = useState('');
   const [manualSource, setManualSource] = useState('');
 
@@ -155,6 +158,7 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
     setError(false); setMessage('');
     void clientRegistryClient.query(sourceCaseNo, controller.signal, true).then(detail => {
       if (controller.signal.aborted) return;
+      manualOperation.current = null;
       setManualForm(formFromSource(detail));
       setManualSource(detail.case_no);
       setNumberPreview(null);
@@ -170,6 +174,7 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
   }, [sourceCaseNo]);
 
   const openManual = () => {
+    manualOperation.current = null;
     setManualError('');
     setNumberPreview(null);
     setManualForm(defaultForm);
@@ -253,24 +258,33 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
 
   // Submit manual creation
   const handleManualSubmit = async () => {
-    if (manualBusy || !numberPreview) return;
+    if (manualSubmitLock.current || manualBusy || !numberPreview) return;
     const validationError = validateManualForm();
     if (validationError) {
       setManualError(validationError);
       return;
     }
+    manualSubmitLock.current = true;
     setManualBusy(true); setManualError('');
 
     try {
       const { startTime, endTime, ...fields } = manualForm;
-      const receipt = await client.createManualNonCitizen({
+      const input: ManualNonCitizenCaseInput = {
         ...fields,
         mode: 'new',
         name: manualForm.name.trim(),
         phone: manualForm.phone.trim(),
         service_days: Number(manualForm.service_days),
         service_time: `${startTime}-${endTime} (${serviceHours}小時)`,
-      });
+        idempotency_key: manualOperation.current?.idempotency_key ?? crypto.randomUUID(),
+      };
+      if (manualOperation.current && JSON.stringify(input) !== JSON.stringify(manualOperation.current)) {
+        setManualError('前一次建案結果尚未確認，請先以原內容重試確認。');
+        return;
+      }
+      manualOperation.current = input;
+      const receipt = await client.createManualNonCitizen(input);
+      manualOperation.current = null;
       setShowManualModal(false);
       setManualSource('');
       setManualForm(defaultForm);
@@ -285,8 +299,17 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
       }
       await onCommitted?.();
     } catch (caught) {
+      if (caught instanceof ApiHttpError && caught.typedError
+        && !caught.retryable && !caught.typedError.retryable
+        && isBusinessRejection(caught.status, caught.typedError.category)
+        && caught.typedError.category !== 'idempotency_mismatch'
+        && ([400, 422].includes(caught.status)
+          || (caught.status === 409 && caught.code === 'non_citizen_case_sequence_exhausted'))) {
+        manualOperation.current = null;
+      }
       setManualError(caught instanceof Error ? caught.message : '非市民案件建立失敗');
     } finally {
+      manualSubmitLock.current = false;
       setManualBusy(false);
     }
   };

@@ -158,7 +158,7 @@ describe('ClientRosterPage', () => {
     expect(cooking).toHaveAccessibleDescription(cookingIssue.message);
     const beclass = screen.getByRole('region', { name: '報名問卷資料（BeClass）' });
     expect(within(beclass).getByRole('combobox', { name: '下廚料理需求' })).toBe(cooking);
-    expect(cooking).toHaveFocus();
+    await waitFor(() => expect(cooking).toHaveFocus());
     const serviceDays = await screen.findByLabelText('服務天數');
     expect(serviceDays).toBeDisabled();
     expect(serviceDays).not.toHaveAttribute('aria-invalid');

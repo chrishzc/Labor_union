@@ -5,7 +5,9 @@ Description: 非市民需求申請之案件意圖投影、重複檢查與歷史�
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 from typing import Any, Mapping
 
@@ -18,6 +20,7 @@ from domains.case_import.provisional_registration import ProvisionalRegistration
 from domains.case_import.refund_account import normalize_refund_field
 from domains.case_import.registration_details import HOLIDAY_DOUBLE_PAY_SURVEY_FIELD, normalize_holiday_double_pay
 from domains.clients.profile import CLIENT_PHONE_PATTERN, normalize_client_phone
+from infrastructure.mysql.admin_command_repository import AdminCommandRepository
 from infrastructure.mysql.case_import_repository import (
     CaseImportMySqlUnitOfWork,
     MySqlCaseImportRepository,
@@ -69,12 +72,53 @@ def non_citizen_case_intent(
     )
 
 
+class ManualNonCitizenIdempotencyConflict(Exception):
+    pass
+
+
+_MANUAL_COMMAND_FAMILY = "manual_non_citizen_creation/v1"
+
+
 def create_manual_non_citizen_case(
     connection,
     payload: Mapping[str, Any],
     actor: str,
 ) -> dict[str, Any]:
-    """Create a new case using the shared annual sequence."""
+    """Create once, serializing keyed requests before the annual sequence changes."""
+    key = payload.get("idempotency_key")
+    if key is None:
+        return _create_manual_non_citizen_case(connection, payload, actor)
+    request_payload = {k: v for k, v in payload.items() if k != "idempotency_key"}
+    fingerprint = hashlib.sha256(json.dumps(
+        {"actor": actor, "payload": request_payload}, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"), default=str,
+    ).encode()).hexdigest()
+    key = "manual-non-citizen-request:" + hashlib.sha256(str(key).encode()).hexdigest()
+    receipts = AdminCommandRepository(connection)
+    with CaseImportMySqlUnitOfWork(connection) as uow:
+        state = receipts.claim_receipt(_MANUAL_COMMAND_FAMILY, key, fingerprint)
+        if state == "conflict":
+            raise ManualNonCitizenIdempotencyConflict()
+        if state == "replay":
+            stored = receipts.load_receipt(_MANUAL_COMMAND_FAMILY, key)
+            if not stored or stored["request_fingerprint"] != fingerprint:
+                raise RuntimeError("manual_non_citizen_receipt_incomplete")
+            result = stored["result_snapshot"]
+            result = json.loads(result) if isinstance(result, (str, bytes)) else result
+        else:
+            result = _create_manual_non_citizen_case(connection, request_payload, actor, current_uow=True)
+            receipts.save_receipt(
+                _MANUAL_COMMAND_FAMILY, key, fingerprint, fingerprint, actor,
+                "後台手動新增非市民新案",
+                {field: result[field] for field in ("case_no", "virtual_account", "client_id")},
+            )
+        uow.commit()
+    return {**result, "message": f"非市民新案「{result['case_no']}」建立成功。"}
+
+
+def _create_manual_non_citizen_case(
+    connection, payload: Mapping[str, Any], actor: str, *, current_uow=False,
+) -> dict[str, Any]:
     name = str(payload.get("name") or "").strip()
     if not name:
         raise ValueError("請輸入客戶姓名。")
@@ -143,7 +187,7 @@ def create_manual_non_citizen_case(
     copied_details = normalize_beclass_changes(copied_details) if copied_details else {}
 
     created_at_utc = datetime.now(timezone.utc)
-    with CaseImportMySqlUnitOfWork(connection) as uow:
+    with (nullcontext() if current_uow else CaseImportMySqlUnitOfWork(connection)) as uow:
         case_no = allocate_non_citizen_case_number(connection, created_at_utc)
         va = build_client_virtual_account(case_no)
         with connection.cursor() as cursor:
@@ -248,7 +292,8 @@ def create_manual_non_citizen_case(
                 ),
             )
 
-        uow.commit()
+        if uow is not None:
+            uow.commit()
 
     return {
         "case_no": case_no,

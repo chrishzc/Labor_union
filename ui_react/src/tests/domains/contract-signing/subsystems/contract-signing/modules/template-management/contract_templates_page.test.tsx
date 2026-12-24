@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContractTemplatesPage } from '../../../../../../../pages/ContractTemplatesPage';
 import { UnsavedChangesProvider } from '../../../../../../../components/UnsavedChanges';
@@ -63,6 +63,27 @@ describe('ContractTemplatesPage', () => {
     await screen.findByText('指定模板已啟用，後續產製使用此版本；既有契約保留原版本。');
     expect(client.activate).toHaveBeenCalledWith(key, nextVersion.version_id, 1, expect.any(String));
   });
+  it('sends only one activation on repeated confirmation before React renders busy', async () => {
+    vi.mocked(client.query).mockResolvedValue(savedCatalog);
+    vi.mocked(client.read).mockResolvedValueOnce(original).mockResolvedValueOnce({ ...original, filename: nextVersion.filename });
+    let resolveActivation!: (value: Awaited<ReturnType<typeof client.activate>>) => void;
+    vi.mocked(client.activate).mockImplementationOnce(() => new Promise(resolve => { resolveActivation = resolve; }))
+      .mockRejectedValueOnce(new ApiHttpError(409, 'contract_template_catalog_stale', '模板目錄已更新'));
+    page(); await ready();
+    fireEvent.click(screen.getAllByRole('button', { name: '版本清單' })[0]!);
+    fireEvent.click(within(screen.getByRole('dialog', { name: '模板版本清單' })).getAllByRole('button', { name: '查看' })[0]!);
+    await screen.findByText(nextVersion.filename, { selector: '.ctm-file strong' });
+    fireEvent.click(screen.getByRole('button', { name: '啟用此版本' }));
+    const confirm = within(screen.getByRole('dialog', { name: '啟用此模板版本？' })).getByRole('button', { name: '確認啟用' });
+    act(() => { confirm.click(); confirm.click(); });
+    expect(client.activate).toHaveBeenCalledTimes(1);
+    expect(confirm).toBeDisabled();
+    await act(async () => resolveActivation({ catalog: { ...savedCatalog, active_version_id: nextVersion.version_id, catalog_version: 2 }, version_id: nextVersion.version_id, replayed: false }));
+    await screen.findByText(/指定模板已啟用/);
+    expect(screen.queryByText(/版本清單已更新/)).not.toBeInTheDocument();
+    expect(client.query).toHaveBeenCalledOnce();
+  });
+
   it('inherits current mappings by default and saves only the adjusted positions with the uploaded workbook', async () => {
     page(); await ready();
     expect(screen.getByRole('checkbox', { name: '沿用目前版本映射' })).toBeChecked();
