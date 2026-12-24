@@ -267,6 +267,7 @@ def build_payroll_early_end_impact(
     reuse_existing_assignments: bool = False,
     split_subsidy_ntd: int | None = None,
     full_subsidy: bool = False,
+    prior_unestablished_funding_deferred: bool = False,
 ) -> PayrollTermsImpactCandidate:
     """Reprice only mutable obligation lineages, retaining protected rates.
 
@@ -279,7 +280,7 @@ def build_payroll_early_end_impact(
     from domains.payroll.installments import (defer_unestablished_full_subsidy_funding,
         early_end_unverified_subsidy_shortfall)
     funding_deferred = defer_unestablished_full_subsidy_funding(
-        full_subsidy and split_subsidy_ntd is not None,
+        (full_subsidy or prior_unestablished_funding_deferred) and split_subsidy_ntd is not None,
         (item.confirmed_subsidy_installment_ntd for item in existing),
     )
     if funding_deferred:

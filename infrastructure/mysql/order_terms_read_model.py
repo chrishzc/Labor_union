@@ -753,6 +753,8 @@ def _assemble_facts(
             client_finance = replace(client_finance, full_subsidy_client_cash=cash)
             client_finance = load_confirmed_split_cash_for_service_change(
                 cursor, client_finance, lock=lock, early_end=True,
+                current_order_version=order_row["lifecycle_version"],
+                current_scheduling_version=aggregate_row["aggregate_version"],
             )
             mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
             protected_payroll_ids = frozenset(
@@ -1089,6 +1091,7 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
 
 def load_confirmed_split_cash_for_service_change(
     cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool, early_end: bool = False,
+    current_order_version: int | None = None, current_scheduling_version: int | None = None,
 ) -> ClientFinanceTermsSourceFacts:
     """Read the selected scheme without mistaking an inferred scheme for a decision."""
     if early_end:
@@ -1105,8 +1108,18 @@ def load_confirmed_split_cash_for_service_change(
         # Cash and root protection were checked in the Terms snapshot.
         # A protected staff installment does not make client history unsafe.
         subsidy = query_case_subsidy_amount(cursor.connection, source.case_no, lock=lock)
+        from infrastructure.mysql.payroll_installments import unestablished_split_funding_deferred
+
+        funding_deferred = (
+            current_order_version is not None and current_scheduling_version is not None
+            and unestablished_split_funding_deferred(
+                cursor, source.case_no, plan.version, order_version=current_order_version,
+                scheduling_version=current_scheduling_version, lock=lock,
+            )
+        )
         return replace(source, confirmed_split_subsidy_ntd=subsidy.amount_ntd,
-                       early_end_subsidy_manually_controlled=subsidy.manually_controlled)
+                       early_end_subsidy_manually_controlled=subsidy.manually_controlled,
+                       unestablished_split_funding_deferred=funding_deferred)
     if (source.pricing is None or source.existing_subsidy_return_count
             or any(item.manual_amount is not None for item in source.existing_obligations)
             or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):

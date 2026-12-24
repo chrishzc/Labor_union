@@ -63,6 +63,41 @@ def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_tot
     return True
 
 
+def unestablished_split_funding_deferred(cursor, case_no, scheme_version, *, order_version, scheduling_version, lock):
+    """Carry only an exact current Terms hold until an explicit plan revision."""
+    import json
+
+    if type(scheme_version) is not int or scheme_version <= 0:
+        return False
+    cursor.execute(
+        "SELECT result_snapshot,order_version,scheduling_version,lifecycle_status FROM order_terms_apply_receipts "
+        "WHERE case_no=%s ORDER BY id DESC LIMIT 1" + (" FOR UPDATE" if lock else ""), (case_no,),
+    )
+    row = cursor.fetchone()
+    if (not row or row["lifecycle_status"] != "服務中"
+            or int(row["order_version"]) != int(order_version)
+            or int(row["scheduling_version"]) != int(scheduling_version)):
+        return False
+    try:
+        snapshot = row["result_snapshot"]
+        if isinstance(snapshot, (str, bytes)):
+            snapshot = json.loads(snapshot)
+        deferred = snapshot.get("unestablished_split_funding_deferred")
+        early_end = snapshot.get("early_end_accounting_reconciled") is True
+        started = snapshot.get("started_service_accounting_reconciled") is True
+        basis = snapshot.get("early_end_split_basis") if early_end else snapshot.get("started_service_refund_basis")
+        return bool(
+            isinstance(deferred, dict) and set(deferred) == {"scheme_version"}
+            and isinstance(basis, dict) and type(basis.get("scheme_version")) is int
+            and basis["scheme_version"] == scheme_version
+            and (early_end != started) and (early_end or basis.get("scheme") == "split")
+            and type(deferred["scheme_version"]) is int
+            and deferred["scheme_version"] == scheme_version
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def early_end_full_subsidy_funding_pending(cursor, case_no, *, mutability=None, lock=True, full_subsidy=None):
     """Read the canonical full-subsidy eligibility and established funding, not scheme labels."""
     from domains.payroll.installments import defer_unestablished_full_subsidy_funding

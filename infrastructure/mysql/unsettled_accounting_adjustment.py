@@ -29,7 +29,7 @@ from infrastructure.mysql.order_terms_read_model import (
     preflight_staff_ids, select_order, select_scheduling_aggregate,
 )
 from infrastructure.mysql.payroll_installments import (
-    query_subsidy_completion_date, early_end_full_subsidy_funding_pending,
+    query_subsidy_completion_date, early_end_full_subsidy_funding_pending, unestablished_split_funding_deferred,
 )
 from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository, lock_service_pay_owners
 from infrastructure.mysql.pricing_configuration_repository import (
@@ -515,11 +515,18 @@ class MySqlUnsettledAccountingAdjustment:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
         confirmed_split = bool(scheme and scheme["scheme"] == "split")
         try:
+            prior_pending = False
+            if confirmed_split and order["status"] == OrderLifecycleStatus.IN_SERVICE:
+                schedule = select_scheduling_aggregate(cursor, case_no, lock=lock)
+                prior_pending = bool(unestablished_split_funding_deferred(
+                    cursor, case_no, int(scheme["version"]), order_version=order["lifecycle_version"],
+                    scheduling_version=schedule["aggregate_version"], lock=lock,
+                ))
             pending_full_subsidy = bool(
-                actual_shortening is not None and confirmed_split
+                (actual_shortening is not None or prior_pending) and confirmed_split
                 and early_end_full_subsidy_funding_pending(
                     cursor, case_no, mutability=mutability, lock=lock,
-                    full_subsidy=_full_subsidy(finance) if finance is not None else None,
+                    full_subsidy=True if prior_pending else _full_subsidy(finance) if finance is not None else None,
                 )
             )
             # Principal remains independently recalculable; an unestablished

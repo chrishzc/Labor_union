@@ -31,6 +31,7 @@ class _Connection:
     """Transactional harness. Calculation and orchestration use the production services."""
     def __init__(self):
         self.receipts = {}
+        self.latest_terms_receipt = None
         self.connection = self
         self.log = []
         self.row = None
@@ -47,6 +48,8 @@ class _Connection:
     def execute(self, sql, params):
         if "SELECT scheme,version" in sql:
             self.row = self.scheme
+        elif "SELECT result_snapshot,order_version,scheduling_version,lifecycle_status FROM order_terms_apply_receipts" in sql:
+            self.row = self.latest_terms_receipt
         elif "SELECT 1 FROM finance_case_accounting_markers" in sql:
             self.row = {"marker": 1} if self.accounting_closed else None
         elif "AS effective_total FROM staff_obligations o" in sql:
@@ -1008,3 +1011,21 @@ def test_verified_split_preserves_existing_coverage_without_forcing_unpaid_revie
     assert [stage.payment_stage.value for stage in cmd.candidate.stage_plans] == ["first"]
     assert [item.payment_stage.value for item in cmd.candidate.actions] == ["first"]
     assert conn.items_extra[covered_stage]["subsidy_covered_ntd"] == 2000
+
+
+def test_in_service_restored_partial_keeps_exact_prior_split_funding_hold(situation):
+    conn, service = situation
+    conn.order["status"] = "服務中"
+    conn.scheme = {"scheme": "split", "version": 4}
+    conn.shortening = None
+    conn.latest_terms_receipt = {
+        "order_version": 27, "scheduling_version": 10, "lifecycle_status": "服務中",
+        "result_snapshot": {"started_service_accounting_reconciled": True,
+                            "started_service_refund_basis": {"scheme": "split", "scheme_version": 4},
+                            "unestablished_split_funding_deferred": {"scheme_version": 4}},
+    }
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    service.apply(CASE, preview.preview_fingerprint, "hold unestablished funding", "clerk", "pending-split")
+    assert [action.after_amount.amount for action in next(item for item in conn.changed if item[0] == "payroll")[1].actions] == [9600,9600]
+    assert conn.funding_writes == {}

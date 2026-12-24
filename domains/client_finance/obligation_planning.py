@@ -203,6 +203,7 @@ class ClientFinanceTermsSourceFacts:
     early_end_scheme: str | None = None
     early_end_subsidy_manually_controlled: bool = False
     early_end_scheme_version: int | None = None
+    unestablished_split_funding_deferred: bool = False
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")

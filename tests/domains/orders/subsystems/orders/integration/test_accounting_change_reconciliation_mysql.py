@@ -1588,10 +1588,37 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     else:
         immediate, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
         assert immediate.remaining_ntd == 6000
-        _, restore = change_days(18, 'restore-service-days')
+        restore_preview, restore = change_days(18, 'restore-service-days')
+        assert restore_preview.started_service_accounting_reconciled
+        # The selected scheme is still the old confirmation-only split. A
+        # restored partial service may reprice payroll, but must not create
+        # funding that was deliberately left unestablished at the prior save.
+        assert restore_preview.payroll_impact.early_end_funding_deferred
         workflow.apply(restore)
-        _, repeat = change_days(5, 'shorten-into-full-subsidy-again')
+
+        def assert_pending_funding_readback(expected_staff_total):
+            actual_staff, _ = query_case_staff_accounting(connection, _CASE_NO)
+            assert sum(item.expected_ntd for item in actual_staff
+                       if item.direction == 'payable' and item.summary_included) == expected_staff_total
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) n FROM staff_obligation_installments i JOIN staff_obligations o "
+                    "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s AND o.status<>'cancelled' "
+                    "AND i.funding_kind='subsidy' AND i.amount_ntd>0", (_CASE_NO,),
+                )
+                assert cursor.fetchone()['n'] == 0
+                cursor.execute("SELECT result_snapshot FROM order_terms_apply_receipts WHERE case_no=%s "
+                               "ORDER BY id DESC LIMIT 1", (_CASE_NO,))
+                snapshot = json.loads(cursor.fetchone()['result_snapshot'])
+                assert snapshot["unestablished_split_funding_deferred"] == {
+                    "scheme_version": workspace.query(_CASE_NO).subsidy_plan.version,
+                }
+
+        assert_pending_funding_readback(18 * 8 * 150)
+        repeat_preview, repeat = change_days(5, 'shorten-into-full-subsidy-again')
+        assert repeat_preview.payroll_impact.early_end_funding_deferred
         repeat_receipt = workflow.apply(repeat)
+        assert_pending_funding_readback(6000)
         assert workflow.apply(repeat) == repeat_receipt
         repeated, = [item for item in workspace.query(_CASE_NO).client_items if item.obligation_type == 'refund']
         assert repeated.identity == immediate.identity and repeated.remaining_ntd == 6000

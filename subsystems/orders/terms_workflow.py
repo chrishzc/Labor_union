@@ -298,6 +298,7 @@ class OrderTermsReceiptPersistenceCommand:
     started_service_refund_basis: tuple[int, int, int | None, date, str | None, int, int] | None = None
     started_service_refund_deferred: bool | None = None
     started_service_funding_review_ntd: int | None = None
+    unestablished_split_funding_deferred_version: int | None = None
 
 
 class CommandClaimState(StrEnum):
@@ -648,6 +649,7 @@ class OrderTermsWorkflow:
                         protected_obligation_ids=facts.protected_payroll_obligation_ids,
                         split_subsidy_ntd=client_finance.early_end_split_subsidy_ntd,
                         full_subsidy=client_finance.early_end_full_subsidy,
+                        prior_unestablished_funding_deferred=finance_facts.unestablished_split_funding_deferred,
                         reuse_existing_assignments=reuses_assignments,
                     )
                     started_service_reconciled = True
@@ -843,6 +845,12 @@ class OrderTermsWorkflow:
                 ),
                 started_service_funding_review_ntd=(
                     _started_service_funding_review(preview) if not preview.early_end_accounting_reconciled else None
+                ),
+                unestablished_split_funding_deferred_version=(
+                    preview.client_finance_impact.early_end_split_scheme_version
+                    if _started_service_reconciled(preview) and preview.client_finance_impact is not None
+                    and preview.payroll_impact is not None and preview.payroll_impact.early_end_funding_deferred
+                    else None
                 ),
             )
         )

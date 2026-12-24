@@ -409,6 +409,9 @@ def _receipt_insert_values(command) -> tuple[object, ...]:
                 "formal_end_date": end.isoformat(), "scheme": scheme, "scheme_version": version,
                 "official_service_day_count": day_count,
             }
+    deferred_version = getattr(command, "unestablished_split_funding_deferred_version", None)
+    if deferred_version is not None:
+        payload["unestablished_split_funding_deferred"] = {"scheme_version": deferred_version}
     if command.split_shortening_coverage_target is not None:
         identity, amount, self_pay = command.split_shortening_coverage_target
         payload["split_shortening_coverage_target"] = {
@@ -535,7 +538,8 @@ def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     optional = {"accounting_freeze_reminder", "split_shortening_coverage_target",
                 "early_end_accounting_reconciled", "early_end_split_basis", "early_end_funding_review_ntd",
                 "started_service_accounting_reconciled", "started_service_refund_deferred",
-                "started_service_refund_basis", "started_service_funding_review_ntd"}
+                "started_service_refund_basis", "started_service_funding_review_ntd",
+                "unestablished_split_funding_deferred"}
     if not _RECEIPT_PAYLOAD_KEYS <= keys <= (_RECEIPT_PAYLOAD_KEYS | optional):
         raise ValueError("order_terms_receipt_integrity_violation")
     if "early_end_accounting_reconciled" in keys and payload["early_end_accounting_reconciled"] is not True:
@@ -574,6 +578,17 @@ def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
                 raise ValueError("noncanonical date")
         except ValueError as exc:
             raise ValueError("order_terms_receipt_integrity_violation") from exc
+    if "unestablished_split_funding_deferred" in keys:
+        deferred = payload["unestablished_split_funding_deferred"]
+        basis = payload.get("early_end_split_basis") or payload.get("started_service_refund_basis")
+        if (not isinstance(deferred, Mapping) or set(deferred) != {"scheme_version"}
+                or type(deferred["scheme_version"]) is not int or deferred["scheme_version"] <= 0
+                or not isinstance(basis, Mapping)
+                or basis.get("scheme_version") != deferred["scheme_version"]
+                or ("started_service_refund_basis" in keys and basis.get("scheme") != "split")
+                or not (payload.get("early_end_accounting_reconciled") is True
+                        or payload.get("started_service_accounting_reconciled") is True)):
+            raise ValueError("order_terms_receipt_integrity_violation")
     if "early_end_funding_review_ntd" in keys and (
         payload.get("early_end_accounting_reconciled") is not True
         or type(payload["early_end_funding_review_ntd"]) is not int

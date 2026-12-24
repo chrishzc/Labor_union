@@ -314,3 +314,25 @@ def test_early_end_funding_review_candidate_cannot_be_applied_by_writer_directly
     with pytest.raises(ValueError, match="^staff_funding_review_required$"):
         payroll_terms_writer.persist_payroll_terms_impact(cursor, command)
     assert cursor.calls == []
+
+
+@pytest.mark.parametrize("scheme_version,order_version,schedule_version,expected", [
+    (4,7,3,True), (5,7,3,False), (4,8,3,False), (4,7,4,False), (True,7,3,False),
+])
+def test_unestablished_split_hold_matches_current_receipt_and_plan_version(
+        scheme_version,order_version,schedule_version,expected):
+    from unittest.mock import Mock
+    from infrastructure.mysql.payroll_installments import unestablished_split_funding_deferred
+    cursor = Mock()
+    cursor.fetchone.return_value = {"order_version": 7, "scheduling_version": 3, "lifecycle_status": "服務中", "result_snapshot": {
+        "early_end_accounting_reconciled": True,
+        "early_end_split_basis": {"scheme_version": 4},
+        "unestablished_split_funding_deferred": {"scheme_version":4},
+    }}
+    assert unestablished_split_funding_deferred(
+        cursor,"CASE-1",scheme_version,order_version=order_version,scheduling_version=schedule_version,lock=True,
+    ) is expected
+    if type(scheme_version) is int:
+        query, args = cursor.execute.call_args.args
+        assert "ORDER BY id DESC LIMIT 1 FOR UPDATE" in query
+        assert args == ("CASE-1",)
