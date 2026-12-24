@@ -24,8 +24,8 @@ const CASE = 'PLANNED-UI';
 const fingerprint = 'a'.repeat(64);
 const chosen = ['2026-11-05', '2026-11-07', '2026-11-09'];
 const range = Array.from({ length: 51 }, (_, i) => new Date(Date.UTC(2026, 10, 5 + i)).toISOString().slice(0, 10));
-let saved: string[], version: number | null, orderVersion: number;
-const query = () => ({ case_no: CASE, order_version: orderVersion, scheduling_version: 0, contracted_service_days: 3,
+let saved: string[], version: number | null, orderVersion: number, schedulingGeneration: number;
+const query = () => ({ case_no: CASE, order_version: orderVersion, scheduling_version: schedulingGeneration, contracted_service_days: 3,
   suggested_dates: [], selectable_dates: range, current_version: version, current_dates: saved, bound_staff: [], arrangement_pending: false });
 const result = (dates = chosen) => ({ actual_start_date: '2026-11-05', target_service_days: 3,
   national_holidays_found: [], day_by_day: dates.map(date => ({ date, is_work_day: true })) });
@@ -40,23 +40,27 @@ async function choose() {
 }
 beforeEach(() => {
   Object.values(mocks).forEach(mock => mock.mockReset()); onPreview.mockReset(); onSaved.mockReset();
-  saved = []; version = null; orderVersion = 1; orderMutationFlowStore.clearAll();
-  mocks.terms.mockImplementation(async () => ({ case_no: CASE, order_version: orderVersion, scheduling_version: 0, scheduling_generation: 0, assignments: [], terms: {} }));
+  saved = []; version = null; orderVersion = 1; schedulingGeneration = 0; orderMutationFlowStore.clearAll();
+  mocks.terms.mockImplementation(async () => ({ case_no: CASE, order_version: orderVersion, scheduling_version: schedulingGeneration, scheduling_generation: schedulingGeneration, assignments: [], terms: {} }));
   mocks.mode.mockResolvedValue({ case_no: CASE, service_mode: null, original_service_type: '休五、日' });
   mocks.query.mockImplementation(async () => query());
   mocks.calculate.mockImplementation(async () => result());
   mocks.weekly.mockImplementation(async (_case, _candidate, options) => ({ case_no: CASE, candidate_id: 7,
     date_basis: options?.serviceDates ? 'draft' : version ? 'confirmed' : 'planned', rows: [], warnings: [] }));
-  mocks.preview.mockImplementation(async (_case, { service_dates }) => ({ case_no: CASE, order_version: orderVersion, scheduling_version: 0,
+  mocks.preview.mockImplementation(async (_case, { service_dates }) => ({ case_no: CASE, order_version: orderVersion, scheduling_version: schedulingGeneration,
     current_version: version, service_dates, weeks: [], preview_fingerprint: fingerprint }));
   mocks.apply.mockImplementation(async (_case, payload) => {
     saved = payload.service_dates; version = (version ?? 0) + 1;
-    return { case_no: CASE, confirmed_version: version, order_version: orderVersion, scheduling_version: 0, service_dates: saved, preview_fingerprint: fingerprint };
+    return { case_no: CASE, confirmed_version: version, order_version: orderVersion, scheduling_version: schedulingGeneration, service_dates: saved, preview_fingerprint: fingerprint };
   });
 });
 
-it('即時試算零寫入，一次保存日期，無第二步確認；重開使用保存日期而不恢復星期', async () => {
+it.each([0, 1])('無正式指派（generation=%i）即時試算零寫入，一次保存日期，無第二步確認；重開使用保存日期而不恢復星期', async generation => {
+  schedulingGeneration = generation;
   const view = open(); await choose();
+  expect(screen.queryByText(/目前已有正式安排，這裡的預計日期不能修改/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/尚未讀到完整的正式班表日期/)).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '無固定週休' })).toBeEnabled();
   expect(onSaved).not.toHaveBeenCalled();
   expect(screen.getByLabelText('原始匯入服務方式')).toHaveTextContent('休五、日');
   expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ service_mode: '休五、日', custom_rest_weekdays: [4, 6] }));
@@ -67,6 +71,8 @@ it('即時試算零寫入，一次保存日期，無第二步確認；重開使�
   expect(mocks.apply).toHaveBeenCalledTimes(1);
   expect(onSaved).toHaveBeenCalledTimes(1);
   expect(mocks.apply.mock.calls[0][1].service_dates).toEqual(chosen);
+  expect(mocks.apply.mock.calls[0][1].expected_scheduling_version).toBe(generation);
+  expect(saved).toEqual(chosen);
   expect(mocks.apply.mock.calls[0][1]).not.toHaveProperty('custom_rest_weekdays');
   expect(screen.queryByRole('button', { name: /確認/ })).not.toBeInTheDocument();
   view.unmount(); const count = mocks.calculate.mock.calls.length;
@@ -134,7 +140,8 @@ it('詢問面板先顯示每週服務說明，保存完成回讀後通知工作�
 });
 
 
-it('國定假日預設上班，可逐日切換休假；固定週休日優先且保存後重開讀回服務日', async () => {
+it.each([0, 1])('無正式指派（generation=%i）國定假日預設上班，可逐日切換休假；固定週休日優先且保存後重開讀回服務日', async generation => {
+  schedulingGeneration = generation;
   const holiday = '2026-11-06';
   const holidayWorkDates = ['2026-11-05', holiday, '2026-11-07'];
   mocks.calculate.mockImplementation(async request => {
@@ -150,7 +157,9 @@ it('國定假日預設上班，可逐日切換休假；固定週休日優先且�
   const workRadio = within(group).getByRole('radio', { name: '上班' });
   const restRadio = within(group).getByRole('radio', { name: '休假' });
   expect(workRadio).toBeChecked();
+  expect(workRadio).toBeEnabled();
   expect(restRadio).not.toBeChecked();
+  expect(restRadio).toBeEnabled();
   expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ custom_holiday_rest_dates: [] }));
   expect(mocks.weekly).toHaveBeenLastCalledWith(CASE, 7, { serviceDates: holidayWorkDates });
   fireEvent.click(restRadio);
