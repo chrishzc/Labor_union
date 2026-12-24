@@ -40,6 +40,7 @@ class PaymentReminderNotificationPort(Protocol):
     def recipient(self, case_no, stage='', *, lock=False) -> ReminderRecipient | None: ...
     def original(self, payment, *, lock=False) -> OriginalPaymentReminder | None: ...
     def has_followup(self, identity) -> bool: ...
+    def superseded_followup(self, identity, idempotency_key) -> bool: ...
     def replied(self, user_id, since) -> bool: ...
     def pending(self, identity) -> bool: ...
 
@@ -257,6 +258,15 @@ class PaymentReminderNotificationWorker:
                 payload=canonical_line_payload_json(configured_payload(unit,'payment-overdue-'+facts.payment.payment_stage,card,variables))
                 reference=source_reference(facts,recipient)+f':original:{original.task_id}'
                 key=f'payment-followup:{original.task_id}'
+                # Keep the original once-per-stage key, except when signing-date
+                # save explicitly cancelled an unattempted deposit followup.
+                # The replacement key is bound to the current due date and
+                # projection/event version; sent, attempted and unrelated
+                # cancelled snapshots continue to suppress automatic followup.
+                if (facts.payment.payment_stage == 'deposit'
+                        and unit.delivery_tasks.exists_for_key(IdempotencyKey(key))
+                        and repository.superseded_followup(identity, key)):
+                    key += ':signing-date:' + sha256(reference.encode()).hexdigest()
             operation_key=IdempotencyKey(key)
             if unit.delivery_tasks.exists_for_key(operation_key):
                 return 0  # A cancelled unchanged snapshot is not a new operation.
