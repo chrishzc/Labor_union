@@ -31,6 +31,7 @@ interface Snapshot<T> {
   data: T;
   updatedAt: number;
   invalidated: boolean;
+  partial?: boolean;
 }
 
 export function keepRecent<K, T>(entries: Map<K, T>, key: K, value: T, capacity: number): Map<K, T> {
@@ -60,9 +61,9 @@ class ViewCache<T> {
     this.entries.delete(key);
   }
 
-  write(key: string, data: T, revision: number): Snapshot<T> | undefined {
+  write(key: string, data: T, revision: number, complete = true): Snapshot<T> | undefined {
     if (revision !== this.revision) return undefined;
-    const snapshot = { data, updatedAt: Date.now(), invalidated: false };
+    const snapshot = { data, updatedAt: Date.now(), invalidated: false, ...(complete ? {} : { partial: true }) };
     keepRecent(this.entries, key, snapshot, this.capacity);
     return snapshot;
   }
@@ -80,8 +81,8 @@ class ViewCache<T> {
   }
 }
 
-export function isFresh(snapshot: { updatedAt: number; invalidated: boolean } | undefined): boolean {
-  return snapshot !== undefined && !snapshot.invalidated && Date.now() - snapshot.updatedAt < ADMIN_VIEW_FRESH_MS;
+export function isFresh(snapshot: { updatedAt: number; invalidated: boolean; partial?: boolean } | undefined): boolean {
+  return snapshot !== undefined && !snapshot.invalidated && !snapshot.partial && Date.now() - snapshot.updatedAt < ADMIN_VIEW_FRESH_MS;
 }
 
 export function isViewAccessDenied(error: unknown): error is Error & { status: 401 | 403 } {
@@ -349,7 +350,7 @@ type QueryStatus = { kind: 'loading' } | { kind: 'ready' } | { kind: 'failed'; e
 export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, enabled = true }: {
   cache: ViewCache<T>;
   queryKey: string;
-  read: (signal: AbortSignal) => Promise<T>;
+  read: (signal: AbortSignal, publish: (data: T) => void) => Promise<T>;
   refreshKey?: number;
   enabled?: boolean;
 }) {
@@ -384,7 +385,11 @@ export function useOperationsQuery<T>({ cache, queryKey, read, refreshKey = 0, e
     setStatus({ key: queryKey, status: { kind: 'loading' } });
     queueMicrotask(() => {
       if (controller.signal.aborted) return;
-      void read(controller.signal).then(data => {
+      void read(controller.signal, data => {
+        if (!controller.signal.aborted && cache.write(queryKey, data, revision, false)) {
+          setStatus({ key: queryKey, status: { kind: 'loading' } });
+        }
+      }).then(data => {
         if (!controller.signal.aborted && cache.write(queryKey, data, revision)) {
           setStatus({ key: queryKey, status: { kind: 'ready' } });
         }

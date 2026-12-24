@@ -122,6 +122,45 @@ describe('existing payable composition', () => {
     expect(download).not.toHaveBeenCalled();
   });
 
+  it('renders validated payment pages while the next GET is pending, retains on failure and refreshes without blanking', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('mock-token');
+    vi.spyOn(caseCategoriesClient, 'query').mockResolvedValue(new Map([['C-1', 'subsidy'], ['C-2', 'subsidy']]));
+    vi.spyOn(accountsPayableQueryClient, 'query').mockResolvedValue(ACCOUNTS_PAYABLE_RESPONSE.data);
+    const first = response([row()], 'C-1');
+    const last = response([row({row_id:'C-2:staff:2', case_no:'C-2',recipient_name:'測試月嫂乙'})]);
+    let rejectNext!: (reason: Error) => void;
+    let resolveRefresh!: (value: unknown) => void;
+    const cashPath = '/api/v1/finance-reports/accounts-payable/cash-requirements';
+    let pageReads = 0;
+    const get = vi.spyOn(transport, 'get').mockImplementation(async path => {
+      if (path !== cashPath) throw new Error('unexpected request');
+      pageReads++;
+      if (pageReads === 1) return first;
+      if (pageReads === 2) return new Promise((_resolve, reject) => { rejectNext = reject; });
+      if (pageReads === 3) return new Promise(resolve => { resolveRefresh = resolve; });
+      return last;
+    });
+    const view = render(<FinancePaymentsWorkspace revision={1} targetMonth="2026-11" onMonthChange={vi.fn()}
+      onOpenStaff={vi.fn()} onOpenCase={vi.fn()} onOpenSubsidy={vi.fn()} onOpenBank={vi.fn()} />);
+    await screen.findByText('C-1');
+    expect(screen.getByLabelText('付款摘要')).toHaveTextContent('尚未完整');
+    expect(screen.getByText(/已載入 1 筆/)).toBeVisible();
+    await waitFor(() => expect(pageReads).toBe(2));
+    await act(async () => rejectNext(new Error('第二頁失敗')));
+    expect(await screen.findByText('付款資料暫時無法取得，請重新整理。')).toBeVisible();
+    expect(screen.getByText('C-1')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name:'重試載入其餘資料'}));
+    expect(screen.getByText('C-1')).toBeVisible();
+    await waitFor(() => expect(pageReads).toBe(3));
+    await act(async () => resolveRefresh(first));
+    await screen.findByText('C-2');
+    expect(screen.getByText('C-1')).toBeVisible();
+    expect(screen.queryByText(/已載入 .*筆/)).not.toBeInTheDocument();
+    const lastSignal = get.mock.calls.filter(([path]) => path === cashPath).at(-1)?.[1]?.signal;
+    view.unmount();
+    expect(lastSignal?.aborted).toBe(true);
+  });
+
   it('filters cash requirements and keeps the export independent of the filtered rows', async () => {
     vi.spyOn(caseCategoriesClient, 'query').mockResolvedValue(new Map([['C-1', 'subsidy']]));
     const confirmed = vi.spyOn(accountsPayableQueryClient, 'query').mockResolvedValue(ACCOUNTS_PAYABLE_RESPONSE.data);

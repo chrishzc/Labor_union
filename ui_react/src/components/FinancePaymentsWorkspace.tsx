@@ -5,6 +5,7 @@ import { cashRequirementsQueryClient, type CashRequirementRow } from '../api/acc
 import { AccountsPayableExportPreflight } from './AccountsPayableExportPreflight';
 import { accountsPayableExportClient } from '../api/accounts_payable/accounts_payable_export_client';
 import { financeMoney } from './FinanceReceiptsWorkspace';
+import { isViewAccessDenied } from '../pages/admin_operations_view_cache';
 import { caseCategoriesClient, type FinanceCaseCategory, type FinanceCaseFilter } from '../api/client_finance/case_categories_client';
 
 const types = { staff_payable: '月嫂薪資', client_refund: '客戶退款', client_subsidy_return: '補助退款' };
@@ -14,6 +15,7 @@ type Props = { pendingOnly?: boolean; revision: number; targetMonth: string; onM
 export function FinancePaymentsWorkspace({pendingOnly=false, revision, targetMonth, onMonthChange, onOpenStaff, onOpenCase, onOpenBank }: Props) {
   const staffIdentity = useStaffIdentityLabels();
   const [rows, setRows] = useState<CashRequirementRow[]>([]);
+  const [hasData, setHasData] = useState(false);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [type, setType] = useState('all');
   const [caseCategory,setCaseCategory]=useState<FinanceCaseFilter>('subsidy');
@@ -29,10 +31,24 @@ export function FinancePaymentsWorkspace({pendingOnly=false, revision, targetMon
     const controller = new AbortController(); setState('loading');
     queueMicrotask(() => {
       if (controller.signal.aborted) return;
-      void Promise.all([cashRequirementsQueryClient.queryAll(controller.signal),caseCategoriesClient.query(controller.signal)]).then(([data,caseCategories]) => {
+      const categoryRead = caseCategoriesClient.query(controller.signal);
+      const publish = (data: CashRequirementRow[], caseCategories: Map<string,FinanceCaseCategory>) => {
+        if (controller.signal.aborted) return;
         if(data.some(row=>!caseCategories.has(row.case_no))) throw new Error('case_category_missing');
-        if (!controller.signal.aborted) { setRows(data);setCategories(caseCategories); setState('ready'); } })
-        .catch(() => { if (!controller.signal.aborted) setState('error'); });
+        setRows(data); setCategories(caseCategories); setHasData(true);
+      };
+      void Promise.all([
+        cashRequirementsQueryClient.queryAll(controller.signal, async page => {
+          if (page.length) publish(page, await categoryRead);
+        }),
+        categoryRead,
+      ]).then(([data,caseCategories]) => {
+        if (!controller.signal.aborted) { publish(data,caseCategories); setState('ready'); }
+      }).catch(error => {
+        if (controller.signal.aborted) return;
+        if (isViewAccessDenied(error)) { setRows([]); setCategories(new Map()); setHasData(false); }
+        setState('error');
+      });
     });
     return () => controller.abort();
   }, [revision, refresh]);
@@ -65,14 +81,17 @@ export function FinancePaymentsWorkspace({pendingOnly=false, revision, targetMon
       <label className="finance-search">搜尋<input className="finance-input" value={search} maxLength={100} placeholder="受款人或案件編號" onChange={event => setSearch(event.target.value)} /></label>
       {month && <button type="button" className="finance-reload-btn" onClick={() => setMonth('')}>全部月份</button>}
     </div>
-    {state === 'loading' ? <p className="finance-state" role="status">正在查詢付款資料…</p> : state === 'error' ? <p className="finance-state error" role="alert">付款資料暫時無法取得，請重新整理。</p> : <>
-      <div className="finance-inline-summary" aria-label="付款摘要"><span>{filtered.length} 筆</span><span>確認待付 <strong>{financeMoney(total('confirmed'))}</strong></span><span>預估 <strong>{financeMoney(total('estimated'))}</strong></span>{filtered.some(row => row.unpaid_amount_ntd === null) && <span>部分金額待確認，未計入合計</span>}</div>
+    {state === 'loading' && !hasData && <p className="finance-state" role="status">正在查詢付款資料…</p>}
+    {state === 'error' && <p className="finance-state error" role="alert">付款資料暫時無法取得，請重新整理。</p>}
+    {hasData && <>
+      <div className="finance-inline-summary" aria-label="付款摘要"><span>{filtered.length} 筆</span>{state !== 'ready' && <span>目前已載入資料小計（尚未完整）</span>}<span>確認待付 <strong>{financeMoney(total('confirmed'))}</strong></span><span>預估 <strong>{financeMoney(total('estimated'))}</strong></span>{filtered.some(row => row.unpaid_amount_ntd === null) && <span>部分金額待確認，未計入合計</span>}</div>
       <div className="finance-table-container"><table className="finance-table"><thead><tr><th>受款人／案件</th><th>款項類型</th><th className="finance-num">待付金額</th><th>付款日期</th><th>狀態</th><th>操作</th></tr></thead><tbody>{filtered.map(row => <tr key={row.row_id}>
         <td><strong>{row.payment_type === 'staff_payable' ? staffIdentity.label(row.staff_id, row.recipient_name) : row.recipient_name ?? '待確認受款人'}</strong><small className="finance-secondary">{row.case_no}</small></td><td>{types[row.payment_type]}</td><td className="finance-num">{financeMoney(row.unpaid_amount_ntd)}</td><td>{row.payment_date ?? '待確認'}{row.date_is_estimate && <small className="finance-secondary">預估日期</small>}</td>
         <td><span className={`finance-badge ${row.payment_status === 'paid' || row.payment_status === 'settled' ? 'finance-badge-paid' : row.certainty === 'estimated' ? 'finance-badge-stage' : 'finance-badge-unpaid'}`}>{row.payment_status !== 'pending' ? paymentLabels[row.payment_status] : row.source === 'missing_payroll' ? '服務與薪資資料待確認' : row.pending_reasons.length > 0 ? '待確認' : row.certainty === 'confirmed' ? '確認待付' : awaitsSubsidyData(row) ? '計算資料待確認' : '待確認'}</span>{row.pending_reasons.length > 0 && <small className="finance-secondary">{row.pending_reasons.join('；')}</small>}</td>
         <td className="finance-row-actions">{row.payment_type === 'client_subsidy_return' ? <button type="button" onClick={() => onOpenCase(row.case_no)}>查看案件</button> : row.payment_type === 'staff_payable' ? row.staff_id ? <button type="button" onClick={() => onOpenStaff(row.staff_id!)}>人員付款明細</button> : <button type="button" onClick={() => onOpenStaff()}>選擇人員明細</button> : <button type="button" onClick={() => onOpenCase(row.case_no)}>案件付款紀錄</button>}</td>
       </tr>)}</tbody></table></div>
-      {!filtered.length && <p className="finance-state">沒有符合條件的付款項目。</p>}
+      {state === 'ready' && !filtered.length && <p className="finance-state">沒有符合條件的付款項目。</p>}
+      {state !== 'ready' && <div className="finance-row-actions"><p role="status">已載入 {rows.length} 筆；{state === 'loading' ? '總數確認中' : '讀取中斷，已保留資料'}</p>{state === 'error' && <button type="button" className="finance-btn-secondary" onClick={() => setRefresh(value => value + 1)}>重試載入其餘資料</button>}</div>}
       {month && <p className="subsidy-refund-note">付款日期尚未確認的項目仍列出，供後續核對。</p>}
     </>}
     <div className="finance-export-bar"><label>會計清冊月份<input type="month" className="finance-input" value={targetMonth} onChange={event => { if (event.target.value) onMonthChange(event.target.value); }} /></label><button type="button" className="finance-btn-primary" data-control-id="finance.accounts-payable.export-xlsx" disabled={downloading} onClick={() => void exportXlsx()}>{downloading ? '正在準備下載…' : '下載應付帳款 Excel'}</button><p>依既有付款條件匯出正式清冊；預估、待確認款項及畫面篩選不會改變匯出條件。</p></div>

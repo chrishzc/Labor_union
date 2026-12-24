@@ -3,7 +3,7 @@
  * Description: 整合展示各待辦通知來源，支援入帳待辦於列表直接標記已通知消除。
  */
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowRight, Bell, Check, ChevronLeft, ChevronRight,
   ClipboardCheck, Clock3, ExternalLink, FileText, Inbox, MessageCircle,
@@ -17,7 +17,7 @@ import { useUnsavedNavigation } from '../components/UnsavedChanges';
 import { formatTaipeiDateTime } from '../shared/taipeiTime';
 import { LineDeliveryTaskActions } from '../components/LineDeliveryTaskActions';
 import { LineNotificationFailureActions } from '../components/LineNotificationFailureActions';
-import { isViewAccessDenied, useAdminOperationsViews } from './admin_operations_view_cache';
+import { ADMIN_VIEW_FRESH_MS, isViewAccessDenied, useAdminOperationsViews } from './admin_operations_view_cache';
 import './NotificationTasksPreviewPage.css';
 
 const ALL_TASKS = { id: 'all', label: '全部事項', icon: Inbox };
@@ -47,7 +47,7 @@ const PRIMARY:Record<NotificationSource,string> = {
   notification_failure:'核對與補送',
 };
 type Row = NotificationItem & {caseLabel:string;personLabel:string;primary:string;secondary?:string;tone?:'attention'|'danger'};
-type SourceRead = {kind: 'refreshing' | 'ready'} | {kind: 'refresh-failed' | 'page-failed'; message: string};
+type SourceRead = {kind: 'refreshing' | 'loading-pages' | 'ready'} | {kind: 'refresh-failed' | 'page-failed'; message: string};
 const REFRESHING_ROW = '更新中，顯示上次資料';
 const FAILED_ROW = '更新失敗，顯示上次資料';
 
@@ -77,26 +77,6 @@ function sourceAccessLost(error: unknown): boolean {
   return error instanceof ApiHttpError && (error.status === 401 || error.status === 403 || error.status === 410);
 }
 
-async function readSourcePages({
-  readPage, depth, isCurrent,
-}: {
-  readPage: (cursor?: NonNullable<NotificationPage['next_cursor']>) => Promise<NotificationPage>;
-  depth: number;
-  isCurrent: () => boolean;
-}): Promise<{page: NotificationPage; depth: number} | null> {
-  let page = await readPage();
-  if (!isCurrent()) return null;
-  const items = new Map(page.items.map(item => [item.id, item]));
-  let pagesRead = 1;
-  while (pagesRead < depth && page.next_cursor != null) {
-    page = await readPage(page.next_cursor);
-    if (!isCurrent()) return null;
-    for (const item of page.items) items.set(item.id, item);
-    pagesRead += 1;
-  }
-  return {page: {...page, items: [...items.values()]}, depth: pagesRead};
-}
-
 function row(item:NotificationItem):Row {
   const caseLabel = item.source==='registration' ? `申請編號：${item.reference_id ?? '未提供'}`
     : item.case_no ?? (item.source==='staff_binding'?'月嫂資料':item.reference_id ? `申請／事項 #${item.reference_id}`:'系統事項');
@@ -109,8 +89,6 @@ function row(item:NotificationItem):Row {
     tone:item.unavailable_reason || ['delivery','notification_failure','runtime'].includes(item.source)?'danger':item.source==='overdue'?'attention':undefined};
 }
 const PAGE_SIZE = 6;
-const AUTO_LOAD_ITEM_LIMIT = 200;
-const AUTO_LOAD_MAX_ROUNDS = 4;
 export function NotificationTasksPage() {
   const views = useAdminOperationsViews();
   const {requestLeave}=useUnsavedNavigation();
@@ -120,111 +98,198 @@ export function NotificationTasksPage() {
   const [page,setPage]=useState(1);const [selectedId,setSelectedId]=useState('');const [notice,setNotice]=useState('');
   const [catalog,setCatalog]=useState<NotificationCatalog>(() => views.notifications.snapshot?.catalog ?? []);
   const [pools,setPools]=useState<Partial<Record<NotificationSource,NotificationPage>>>(() => views.notifications.snapshot?.pools ?? {});
-  const [sourceReads,setSourceReads]=useState<Partial<Record<NotificationSource,SourceRead>>>({});
-  const [queryError,setQueryError]=useState('');const [loading,setLoading]=useState(true);const [moreBusy,setMoreBusy]=useState(false);
+  const [sourceReads,setSourceReads]=useState<Partial<Record<NotificationSource,SourceRead>>>(() => {
+    const snapshot=views.notifications.snapshot;
+    const fresh=Boolean(snapshot && snapshot.updatedAt>0 && Date.now()-snapshot.updatedAt<ADMIN_VIEW_FRESH_MS
+      && snapshot.catalog.every(({source})=>snapshot.pools[source]?.next_cursor===null));
+    return Object.fromEntries((snapshot?.catalog??[]).map(({source})=>[source,{kind:fresh?'ready':'refreshing'}]));
+  });
+  const [queryError,setQueryError]=useState('');const [loading,setLoading]=useState(!views.notifications.snapshot);
   const [revision,setRevision]=useState(0);const [busy,setBusy]=useState(false);const [expanded,setExpanded]=useState('');
   const detailRef=useRef<HTMLElement>(null);const generation=useRef(0);const locked=useRef(false);
-  const autoLoadRounds=useRef(0);
   const intents=useRef<Record<string,string>>({});
-  const sourcePageDepths = useRef(new Map<NotificationSource, number>());
-  const sourceReadVersions = useRef<Partial<Record<NotificationSource, number>>>({});
+  const catalogRef=useRef(catalog);
+  const poolsRef=useRef(pools);
+  const readsRef=useRef(sourceReads);
+  const [staleItems,setStaleItems]=useState<Partial<Record<NotificationSource,Set<string>>>>({});
+  const staleItemsRef=useRef(staleItems);
+  const activeReads=useRef(new Map<NotificationSource, AbortController>());
+  const catalogAbort=useRef<AbortController | null>(null);
+  const catalogConfirmed=useRef(false);
+  const priorViews=useRef(views);
+  const forcedRevision=useRef(0);
   const setSourceRead = useCallback((source: NotificationSource, state: SourceRead) => {
-    setSourceReads(old => ({...old, [source]: state}));
+    readsRef.current = {...readsRef.current, [source]: state};
+    setSourceReads(readsRef.current);
   }, []);
-  const recordRefreshFailure = useCallback((source: NotificationSource, error: unknown) => {
-    if (isViewAccessDenied(error)) views.reset();
-    if (sourceAccessLost(error)) {
-      sourcePageDepths.current.delete(source);
-      setPools(old => {
-        const next = {...old, [source]: undefined};
-        if (views.notifications.snapshot) {
-          views.notifications.snapshot = {...views.notifications.snapshot, pools: next};
-        }
-        return next;
-      });
-    }
-    setSourceRead(source, {kind: 'refresh-failed', message: notificationFailure(error)});
-  }, [setSourceRead, views]);
-  useEffect(()=>{
-    const abort=new AbortController();const version=++generation.current;
-    setLoading(true);setQueryError('');setSourceReads({});setExpanded('');setMoreBusy(false);
-    void client.catalog(abort.signal).then(async sources=>{
-      if (abort.signal.aborted || generation.current !== version) return;
-      const activeSources = new Set(sources.map(({source}) => source));
-      for (const source of sourcePageDepths.current.keys()) {
-        if (!activeSources.has(source)) sourcePageDepths.current.delete(source);
-      }
-      setCatalog(sources);
-      setPools(old => {
-        const next = Object.fromEntries(sources.map(({source}) => [source, old[source]]));
-        views.notifications.snapshot = { catalog: sources, pools: next, updatedAt: Date.now() };
-        return next;
-      });
-      setGroup(previous=>previous==='all' || sources.some(source=>categoryId(source)===previous) ? previous : 'all');
-      await Promise.all(sources.map(async ({source}) => {
-        const readVersion = sourceReadVersions.current[source];
-        const isCurrent = () => !abort.signal.aborted && generation.current === version
-          && sourceReadVersions.current[source] === readVersion;
-        try {
-          const refreshed = await readSourcePages({
-            readPage: (cursor = 0) => client.list(source, cursor, abort.signal),
-            depth: sourcePageDepths.current.get(source) ?? 1,
-            isCurrent,
-          });
-          if (!refreshed || !isCurrent()) return;
-          sourcePageDepths.current.set(source, refreshed.depth);
-          setPools(old => {
-            const next = {...old, [source]: refreshed.page};
-            views.notifications.snapshot = { catalog: sources, pools: next, updatedAt: Date.now() };
-            return next;
-          });
-          setSourceRead(source, {kind: 'ready'});
-        } catch (error) {
-          if (isCurrent()) recordRefreshFailure(source, error);
-        }
-      }));
-    }).catch(error => {
-      if (abort.signal.aborted || generation.current !== version) return;
-      if (isViewAccessDenied(error)) views.reset();
-      sourcePageDepths.current.clear();
-      setCatalog([]);
-      setPools({});
-      setQueryError(notificationFailure(error));
-    }).finally(()=>{if(!abort.signal.aborted)setLoading(false);});
-    return()=>abort.abort();
-  },[revision, recordRefreshFailure, setSourceRead, views]);
-  useEffect(()=>{
-    const recheck=()=>{if(window.location.hash.split('?')[0]==='#notifications'){setRevision(value=>value+1);}};
-    window.addEventListener('hashchange',recheck);
-    window.addEventListener('focus',recheck);
-    return()=>{window.removeEventListener('hashchange',recheck);window.removeEventListener('focus',recheck);};
+  const setSourceStaleItems=useCallback((source: NotificationSource, ids: Set<string>) => {
+    staleItemsRef.current={...staleItemsRef.current,[source]:ids};
+    setStaleItems(staleItemsRef.current);
   },[]);
-  const refreshSource=useCallback(async(source:NotificationSource)=>{
-    const version = generation.current;
-    const sourceVersion = (sourceReadVersions.current[source] ?? 0) + 1;
-    sourceReadVersions.current[source] = sourceVersion;
-    const isCurrent = () => version === generation.current && sourceReadVersions.current[source] === sourceVersion;
-    setSourceRead(source, {kind: 'refreshing'});
-    try {
-      const refreshed = await readSourcePages({
-        readPage: cursor => cursor == null ? client.list(source) : client.list(source, cursor),
-        depth: sourcePageDepths.current.get(source) ?? 1,
-        isCurrent,
-      });
-      if (!refreshed || !isCurrent()) return;
-      sourcePageDepths.current.set(source, refreshed.depth);
-      const refreshedPage = refreshed.page;
-      const snapshot = views.notifications.snapshot;
-      if (snapshot) {
-        views.notifications.snapshot = {...snapshot, pools: {...snapshot.pools, [source]: refreshedPage}};
-      }
-      setPools(old => ({...old, [source]: refreshedPage}));
-      setSourceRead(source, {kind: 'ready'});
-    } catch (error) {
-      if (!isCurrent()) return;
-      recordRefreshFailure(source, error);
+  const publishPools=useCallback((next: Partial<Record<NotificationSource, NotificationPage>>) => {
+    poolsRef.current = next;
+    setPools(next);
+    // Partial and failed snapshots may be displayed, but must never suppress a revalidation.
+    views.notifications.snapshot = {catalog: catalogRef.current, pools: next, updatedAt: 0};
+  }, [views]);
+  const markFresh=useCallback(() => {
+    if (catalogRef.current.every(({source}) => readsRef.current[source]?.kind === 'ready')) {
+      views.notifications.snapshot = {catalog: catalogRef.current, pools: poolsRef.current, updatedAt: Date.now()};
     }
-  },[recordRefreshFailure, setSourceRead, views]);
+  }, [views]);
+  const stopReads=useCallback(() => {
+    generation.current += 1;
+    catalogConfirmed.current=false;
+    catalogAbort.current?.abort();
+    catalogAbort.current=null;
+    for (const controller of activeReads.current.values()) controller.abort();
+    activeReads.current.clear();
+  }, []);
+  const refreshSource=useCallback(async(source:NotificationSource, resume=false)=>{
+    if (!catalogConfirmed.current || !catalogRef.current.some(entry=>entry.source===source)) return;
+    activeReads.current.get(source)?.abort();
+    const controller = new AbortController();
+    activeReads.current.set(source, controller);
+    const version=generation.current;
+    const isCurrent = () => !controller.signal.aborted && version===generation.current
+      && activeReads.current.get(source)===controller;
+    const oldPool=poolsRef.current[source];
+    const previous = resume && readsRef.current[source]?.kind === 'page-failed' ? oldPool : undefined;
+    const previousStale=staleItemsRef.current[source];
+    const items = new Map((previous?.items ?? []).filter(item=>!previousStale?.has(item.id)).map(item=>[item.id,item]));
+    const stale = new Map((oldPool?.items ?? []).filter(item=>!items.has(item.id)).map(item=>[item.id,item]));
+    let cursor: number|string|null = previous?.next_cursor ?? 0;
+    let published = Boolean(previous);
+    const visited = new Set<string>();
+    setSourceRead(source,{kind: published ? 'loading-pages' : 'refreshing'});
+    if (views.notifications.snapshot) views.notifications.snapshot={...views.notifications.snapshot,updatedAt:0};
+    try {
+      while (cursor !== null) {
+        const key = `${typeof cursor}:${cursor}`;
+        if (visited.has(key)) throw new Error('通知事項分頁無法確認。');
+        visited.add(key);
+        const next = await client.list(source,cursor,controller.signal);
+        if (!isCurrent()) return;
+        for (const item of next.items) {
+          if (item.source!==source) throw new Error('通知事項來源無法確認。');
+        }
+        for (const item of next.items) {
+          items.set(item.id,item);
+          stale.delete(item.id);
+        }
+        // Retain the old tail during revalidation so selected details do not flash away.
+        // Only confirmed pages are actionable; final cursor drops any obsolete rows.
+        if (next.next_cursor===null) stale.clear();
+        setSourceStaleItems(source,new Set(stale.keys()));
+        publishPools({...poolsRef.current,[source]:{...next,items:[...items.values(),...stale.values()]}});
+        published=true;
+        cursor=next.next_cursor;
+        setSourceRead(source,{kind:cursor===null?'ready':'loading-pages'});
+      }
+      markFresh();
+    } catch(error) {
+      if (!isCurrent()) return;
+      if (isViewAccessDenied(error)) views.reset();
+      if (error instanceof ApiHttpError && error.status===401) {
+        stopReads();
+        catalogRef.current=[];
+        poolsRef.current={};
+        readsRef.current={};
+        setCatalog([]);setPools({});setSourceReads({});staleItemsRef.current={};setStaleItems({});setLoading(false);
+        setQueryError(notificationFailure(error));
+        return;
+      }
+      if (sourceAccessLost(error)) {
+        setSourceStaleItems(source,new Set());
+        publishPools({...poolsRef.current,[source]:undefined});
+      }
+      setSourceRead(source,{kind:published && !sourceAccessLost(error)?'page-failed':'refresh-failed',message:notificationFailure(error)});
+    } finally {
+      if (activeReads.current.get(source)===controller) activeReads.current.delete(source);
+    }
+  },[markFresh,publishPools,setSourceRead,setSourceStaleItems,stopReads,views]);
+  useLayoutEffect(()=>{
+    const scopeChanged=priorViews.current!==views;
+    priorViews.current=views;
+    const snapshot=views.notifications.snapshot;
+    if (scopeChanged) {
+      catalogRef.current=snapshot?.catalog??[];
+      poolsRef.current=snapshot?.pools??{};
+      setCatalog(catalogRef.current);setPools(poolsRef.current);staleItemsRef.current={};setStaleItems({});
+    }
+    const force=forcedRevision.current!==revision;
+    forcedRevision.current=revision;
+    if (!force && snapshot && snapshot.updatedAt>0 && Date.now()-snapshot.updatedAt<ADMIN_VIEW_FRESH_MS
+      && snapshot.catalog.every(({source})=>snapshot.pools[source]?.next_cursor===null)) {
+      catalogConfirmed.current=true;
+      readsRef.current=Object.fromEntries(snapshot.catalog.map(({source})=>[source,{kind:'ready'}]));
+      setSourceReads(readsRef.current);setLoading(false);setQueryError('');
+      return stopReads;
+    }
+    const controller=new AbortController();
+    catalogAbort.current=controller;
+    const version=++generation.current;
+    const isCurrent=()=>!controller.signal.aborted && generation.current===version;
+    setLoading(true);setQueryError('');setExpanded('');
+    readsRef.current=Object.fromEntries(catalogRef.current.map(({source})=>[source,{kind:'refreshing'}]));
+    setSourceReads(readsRef.current);
+    if (snapshot) views.notifications.snapshot={...snapshot,updatedAt:0};
+    void client.catalog(controller.signal).then(sources=>{
+      if (!isCurrent()) return;
+      catalogConfirmed.current=true;
+      catalogRef.current=sources;
+      setCatalog(sources);
+      publishPools(Object.fromEntries(sources.map(({source})=>[source,poolsRef.current[source]])));
+      readsRef.current=Object.fromEntries(sources.map(({source})=>[source,{kind:'refreshing'}]));
+      setSourceReads(readsRef.current);
+      setGroup(previous=>previous==='all'||sources.some(source=>categoryId(source)===previous)?previous:'all');
+      setLoading(false);
+      for (const {source} of sources) void refreshSource(source);
+      markFresh();
+    }).catch(error=>{
+      if (!isCurrent()) return;
+      catalogConfirmed.current=false;
+      const accessLost=isViewAccessDenied(error)||sourceAccessLost(error);
+      if (isViewAccessDenied(error)) views.reset();
+      const message=notificationFailure(error);
+      if (accessLost || !views.notifications.snapshot) {
+        // The catalog defines the authorized scope. Never retain the previous
+        // scope if its access is denied, expired, or the cache has been reset.
+        views.notifications.snapshot=null;
+        catalogRef.current=[];poolsRef.current={};readsRef.current={};
+        staleItemsRef.current={};setStaleItems({});
+        setCatalog([]);setPools({});setSourceReads({});
+      } else {
+        // Transient catalog failures keep same-scope data strictly read-only;
+        // only a successful catalog revalidation may unfreeze its sources.
+        views.notifications.snapshot={...views.notifications.snapshot,updatedAt:0};
+        readsRef.current=Object.fromEntries(catalogRef.current.map(({source})=>[source,{kind:'refresh-failed',message}]));
+        setSourceReads(readsRef.current);
+      }
+      setQueryError(message);setLoading(false);
+    }).finally(()=>{
+      if (catalogAbort.current===controller) catalogAbort.current=null;
+    });
+    return stopReads;
+  },[revision,markFresh,publishPools,refreshSource,stopReads,views]);
+  useEffect(()=>{
+    const recheck=()=>{
+      if(window.location.hash.split('?')[0]!=='#notifications' || catalogAbort.current || activeReads.current.size) return;
+      const snapshot=views.notifications.snapshot;
+      if (!snapshot || snapshot.updatedAt===0 || Date.now()-snapshot.updatedAt>=ADMIN_VIEW_FRESH_MS) setRevision(value=>value+1);
+    };
+    const isNotificationRoute=()=>window.location.hash.split('?')[0]==='#notifications'||Boolean(legacyDeliveryTarget(window.location.hash));
+    let wasOnNotifications=isNotificationRoute();
+    const hashChanged=()=>{
+      const onNotifications=isNotificationRoute();
+      if(wasOnNotifications && !onNotifications && (catalogAbort.current||activeReads.current.size)) stopReads();
+      wasOnNotifications=onNotifications;
+      if(onNotifications) recheck();
+    };
+    window.addEventListener('hashchange',hashChanged);
+    window.addEventListener('focus',recheck);
+    return()=>{window.removeEventListener('hashchange',hashChanged);window.removeEventListener('focus',recheck);};
+  },[stopReads,views]);
   const refreshAfterCommit=useCallback(async()=>{
     notifyNotificationTasksChanged();
     await Promise.all(catalog.map(({source}) => refreshSource(source)));
@@ -238,21 +303,24 @@ export function NotificationTasksPage() {
     await refreshSource(source);
   };
   const reloadNotifications = () => {
-    autoLoadRounds.current = 0;
+    stopReads();
     setRevision(value => value + 1);
     notifyNotificationTasksChanged();
   };
   const sourceIsRefreshing = (source: NotificationSource): boolean => (
     sourceReads[source]?.kind === 'refreshing' || (loading && !sourceReads[source])
   );
-  const previousDataLabel = (source: NotificationSource): string => {
+  const previousDataLabel = (source: NotificationSource, id: string): string => {
     if (sourceIsRefreshing(source)) return REFRESHING_ROW;
-    return sourceReads[source]?.kind === 'refresh-failed' ? FAILED_ROW : '';
+    const kind=sourceReads[source]?.kind;
+    if (kind==='refresh-failed') return FAILED_ROW;
+    if (staleItems[source]?.has(id)) return kind==='page-failed'?FAILED_ROW:REFRESHING_ROW;
+    return '';
   };
   const loaded=catalog.flatMap(source=>pools[source.source]?.items ?? []);
-  const confirmedDeliveryIds = new Set(loaded.filter(item => item.source === 'delivery' && !previousDataLabel(item.source))
+  const confirmedDeliveryIds = new Set(loaded.filter(item => item.source === 'delivery' && !previousDataLabel(item.source,item.id))
     .map(item => item.reference_id));
-  const displayCandidates = loaded.filter(item => !previousDataLabel(item.source)
+  const displayCandidates = loaded.filter(item => !previousDataLabel(item.source,item.id)
     || !item.failure?.related_task_ids.some(taskId => confirmedDeliveryIds.has(taskId)));
   const coveredTasks = new Set(displayCandidates.flatMap(item => item.failure?.related_task_ids ?? []));
   const allItems = [...new Map(displayCandidates.filter(item => item.source !== 'delivery'
@@ -269,18 +337,13 @@ export function NotificationTasksPage() {
     const read = sourceReads[source];
     return read?.kind === 'refresh-failed' || read?.kind === 'page-failed' ? read.message : '';
   };
-  const hasPreviousData = allItems.some(item => previousDataLabel(item.source));
+  const hasPreviousData = allItems.some(item => previousDataLabel(item.source,item.id));
   const groupCount=(id:string)=>{
     const sources=catalog.filter(source=>matchesGroup(source.source,id));
-    if(loading || queryError || sources.some(({source})=>sourceIsRefreshing(source) || failureMessage(source) || !pools[source]))return '—';
+    if(queryError || (loading && sources.length===0))return '—';
     const count=allItems.filter(item=>matchesGroup(item.source,id)).length;
-    if (count === 0) return 0;
-    const hasUnloaded = sources.some(({source}) => {
-      const pool = pools[source];
-      if (!pool || pool.next_cursor == null) return false;
-      return pool.total == null ? pool.items.length > 0 : pool.total > pool.items.length;
-    });
-    return hasUnloaded ? `${count}+` : count;
+    const incomplete=loading || sources.some(({source})=>sourceReads[source]?.kind!=='ready'||!pools[source]);
+    return incomplete ? `${count}+` : count;
   };
   const filtered=allItems.filter(item=>matchesGroup(item.source,group) && [item.title,item.caseLabel,item.person,item.summary].join(' ').includes(search.trim()));
   const pages=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE));
@@ -288,37 +351,16 @@ export function NotificationTasksPage() {
   const visible=filtered.slice((currentPage-1)*PAGE_SIZE,currentPage*PAGE_SIZE);
   const selected=visible.find(item=>item.id===selectedId) ?? visible[0];
   const selectedCaseNo=selected?.case_no;
-  const selectedPreviousData = selected ? previousDataLabel(selected.source) : '';
+  const selectedPreviousData = selected ? previousDataLabel(selected.source,selected.id) : '';
   const scopedSources=catalog.filter(s=>matchesGroup(s.source,group));
-  const pendingMore=scopedSources.filter(s=>pools[s.source]?.next_cursor!=null && !previousDataLabel(s.source));
+  const backgroundSources=scopedSources.filter(({source})=>sourceIsRefreshing(source)||sourceReads[source]?.kind==='loading-pages');
   const failedSources=scopedSources.filter(s=>failureMessage(s.source));
-  const emptyLoading=loading || scopedSources.some(s=>sourceIsRefreshing(s.source));
+  const emptyLoading=loading || backgroundSources.length>0;
   const emptyError=queryError || (failedSources.length?'目前分類仍有來源無法讀取，請使用來源旁的重試按鈕。':'');
-  const emptyTitle=emptyLoading?'讀取中':emptyError?'目前無法完整讀取事項':pendingMore.length?'尚有事項待載入':search.trim()?'沒有符合搜尋條件的事項':'目前沒有待辦事項';
-  const emptyMessage=emptyLoading?'正在確認目前事項，請稍候。':emptyError?'無法確認是否還有待辦。請重新整理或重試該來源。':pendingMore.length?'目前這批沒有符合的事項，請載入更多後再確認。':search.trim()?'搜尋只涵蓋已載入事項，可清除搜尋條件後查看。':'此分類目前沒有新事項。可重新整理查看最新結果。';
-  const reset=()=>{autoLoadRounds.current=0;setSearch('');setGroup('all');setPage(1);setNotice('');setExpanded('');};
+  const emptyTitle=emptyLoading?'讀取中':emptyError?'目前無法完整讀取事項':search.trim()?'沒有符合搜尋條件的事項':'目前沒有待辦事項';
+  const emptyMessage=emptyLoading?'正在背景補完整事項，搜尋結果會自動更新。':emptyError?'無法確認是否還有待辦。請重新整理或重試該來源。':search.trim()?'可清除搜尋條件後查看其他事項。':'此分類目前沒有新事項。可重新整理查看最新結果。';
+  const reset=()=>{setSearch('');setGroup('all');setPage(1);setNotice('');setExpanded('');};
   const select=(item:Row)=>requestLeave(()=>{setSelectedId(item.id);setNotice('');setExpanded('');if(window.matchMedia('(max-width: 1000px)').matches)window.requestAnimationFrame(()=>detailRef.current?.scrollIntoView({behavior:'smooth',block:'start'}));});
-  const loadMore=async()=>{
-    if(moreBusy)return;setMoreBusy(true);const version=generation.current;
-    await Promise.all(pendingMore.map(async ({source}) => {
-      const cursor = pools[source]?.next_cursor;
-      if (cursor == null) return;
-      const readVersion = sourceReadVersions.current[source];
-      const isCurrent = () => version === generation.current && sourceReadVersions.current[source] === readVersion;
-      try {
-        const next = await client.list(source, cursor);
-        if (!isCurrent()) return;
-        sourcePageDepths.current.set(source, (sourcePageDepths.current.get(source) ?? 1) + 1);
-        setPools(old => ({...old, [source]: {...next, items: [...new Map([...(old[source]?.items ?? []), ...next.items].map(item => [item.id, item])).values()]}}));
-        setSourceRead(source, {kind: 'ready'});
-      } catch (error) {
-        if (!isCurrent()) return;
-        if (sourceAccessLost(error)) recordRefreshFailure(source, error);
-        else setSourceRead(source, {kind: 'page-failed', message: notificationFailure(error)});
-      }
-    }));
-    if (version === generation.current) setMoreBusy(false);
-  };
   const act=async(item:Row)=>{
     if(locked.current)return;
     if (item.source === 'delivery' || item.source === 'notification_failure') {
@@ -350,7 +392,7 @@ export function NotificationTasksPage() {
     <ManagementPageHeader className="notification-preview-heading" title={<><Bell size={24} aria-hidden="true" />通知事項</>} description="集中查看需要處理的事項，接續原有工作流程。">
       <div className="notification-preview-heading-actions">
         <span className="notification-preview-eyebrow">工會工作</span>
-        <button type="button" className="np-button" disabled={loading || busy} onClick={() => requestLeave(() => { setNotice('');setPage(1);reloadNotifications(); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
+        <button type="button" className="np-button" disabled={busy} onClick={() => requestLeave(() => { setNotice('');setPage(1);reloadNotifications(); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
       </div>
     </ManagementPageHeader>
     <div className="notification-preview-page">
@@ -361,11 +403,11 @@ export function NotificationTasksPage() {
       {legacyTarget.kind === 'failure' && <LineNotificationFailureActions key={legacyTarget.issueKey} issueKey={legacyTarget.issueKey} onCommitted={refreshAfterCommit} />}
     </section>}
 
-    {(queryError || failedSources.length>0) && <div className="notification-preview-banner" role="alert"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError}</p>}{failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source)}>重試{s.label}</button></p>)}</div>}
-    {emptyLoading && <p role="status">正在讀取待處理事項…</p>}
+    {(queryError || failedSources.length>0) && <div className="notification-preview-banner" role="alert"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError} <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重試讀取全部事項</button></p>}{!queryError && failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source,true)}>重試{s.label}</button></p>)}</div>}
+    {emptyLoading && <p role="status">正在背景讀取待處理事項… {backgroundSources.map(s=>s.label).join('、')}</p>}
     <div className="notification-preview-toolbar">
-      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { autoLoadRounds.current = 0; setGroup(id); setPage(1); setNotice(''); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
-      <div className="notification-preview-searches"><label className="notification-preview-search"><Search size={17} aria-hidden="true" /><input type="search" aria-label="搜尋通知事項" placeholder="搜尋已載入的事項" value={search} onChange={event => { const value=event.target.value;requestLeave(() => { setSearch(value); setPage(1); setNotice(''); }); }} /></label>
+      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { setGroup(id); setPage(1); setNotice(''); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
+      <div className="notification-preview-searches"><label className="notification-preview-search"><Search size={17} aria-hidden="true" /><input type="search" aria-label="搜尋通知事項" placeholder="搜尋通知事項" value={search} onChange={event => { const value=event.target.value;requestLeave(() => { setSearch(value); setPage(1); setNotice(''); }); }} /></label>
       </div>
     </div>
 
@@ -374,7 +416,7 @@ export function NotificationTasksPage() {
         <div className="notification-preview-list-heading"><strong>待處理事項</strong><span>{`${hasPreviousData ? '目前清單（含上次資料）' : '已載入'} ${allItems.length} 筆，符合 ${filtered.length} 筆`}</span></div>
         {visible.length ? <div className="notification-preview-rows">{visible.map(item => {
           const Icon = item.tone === 'danger' ? TriangleAlert : item.group === 'review' ? ClipboardCheck : item.group === 'reminder' ? Bell : MessageCircle;
-          const previousData = previousDataLabel(item.source);
+          const previousData = previousDataLabel(item.source,item.id);
           return <button type="button" key={item.id} data-notification-id={item.id} className={`notification-preview-row${selected?.id === item.id ? ' selected' : ''}`} aria-pressed={selected?.id === item.id} onClick={() => select(item)}>
             <span className={`notification-preview-item-icon ${item.tone ?? ''}`}><Icon size={19} aria-hidden="true" /></span>
             <span className="notification-preview-row-content"><span className="notification-preview-row-title"><strong>{item.title}</strong>{item.source!=='registration' && <span className={`np-tag ${item.tone ?? ''}`}>{item.tag}</span>}</span>{previousData && <span className="notification-preview-read-state">{previousData}</span>}<span className="notification-preview-row-subject">{item.caseLabel}{item.source!=='registration' && item.person && <><span>·</span>{item.person}</>}</span>{item.source!=='registration' && <span className="notification-preview-row-summary">{item.summary}</span>}{item.time && <span className="notification-preview-row-time"><Clock3 size={12} aria-hidden="true" />{item.time}</span>}</span>
@@ -384,22 +426,9 @@ export function NotificationTasksPage() {
           {!emptyLoading && emptyError && <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重新讀取事項</button>}
           {search.trim() && <button type="button" className="np-button" onClick={()=>requestLeave(reset)}>清除篩選</button>}</div>}
         {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(''); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => {
-          const nextPage = currentPage + 1;
-          setPage(nextPage);
+          setPage(currentPage+1);
           setNotice('');
-          if (
-            nextPage >= pages - 1
-            && pendingMore.length > 0
-            && !moreBusy
-            && !loading
-            && allItems.length < AUTO_LOAD_ITEM_LIMIT
-            && autoLoadRounds.current < AUTO_LOAD_MAX_ROUNDS
-          ) {
-            autoLoadRounds.current += 1;
-            void loadMore();
-          }
         })}><ChevronRight size={16} /></button></div></nav>}
-        {pendingMore.length>0 && <div className="notification-preview-pagination notification-preview-load-more"><span>還有事項尚未載入</span><button type="button" className="np-button notification-preview-load-more-button" disabled={moreBusy || loading} onClick={()=>void loadMore()}>{moreBusy?'載入中…':'載入更多事項'}</button></div>}
       </section>
 
       <aside ref={detailRef} className="notification-preview-detail" aria-label="事項詳細內容">

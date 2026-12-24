@@ -207,6 +207,7 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
   async function settled({ drainVisibleError = false } = {}) {
     await page.getByRole('button', { name: '查詢案件', exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('button.finance-btn-primary')?.disabled, undefined, { timeout: 30000 });
+    await page.getByText(/已載入 .*更新中/).waitFor({ state: 'hidden', timeout: 30000 });
     // A rejected list request can clear loading before its sibling finishes pagination.
     // Drain only untimed error scenarios; successful measurement timing stays unchanged.
     if (drainVisibleError && await page.getByRole('alert').isVisible()) {
@@ -248,7 +249,8 @@ async function scenario(fixture, { denied = new Set(), token = 'synthetic-sessio
     const reminderRequests = initialTrace.filter(trace => trace.path.startsWith(reminderPath));
     if (usesList) {
       const nonReminder = initialTrace.filter(trace => !trace.path.startsWith(reminderPath));
-      assert.equal(nonReminder.length, 1);
+      assert.equal(nonReminder.length, Math.max(1, Math.ceil(expected.length / 20)));
+      assert.equal(maxConcurrent, 1);
       assert(nonReminder[0].path.startsWith(listPath));
       assert.equal(reminderRequests.length, 0);
     } else if (usesBatch) {
@@ -287,7 +289,7 @@ async function verifyStaleRefresh(source) {
     const row = current.page.locator(`[data-accounting-case="${caseNo}"]`);
     const visible = await row.getByText(staleText, { exact: true }).isVisible();
     const description = await row.evaluate(element => (element.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent ?? '').join(' '));
-    const amount = await row.locator('td').nth(3).textContent();
+    const amount = await row.locator('td.finance-num').textContent();
     staleOracle.observations.push({ phase, caseNo, stale, visible, description, amount });
   }
   try {
@@ -307,6 +309,11 @@ async function verifyStaleRefresh(source) {
       if (!usesBatch) releases.push(current.hold(`${reminderPath}${id}`));
     }
     current.traces.length = 0;
+    // The progressive list intentionally keeps its controls available while serving
+    // stale rows. Wait for the actual held GET, not the old blocking button state.
+    const listRefreshRequested = usesList ? current.page.waitForRequest(request =>
+      request.method() === 'GET' && new URL(request.url()).pathname === listPath,
+    ) : null;
     await current.page.evaluate(() => {
       window.financeSettledFlash = false;
       window.financeSettledObserver = new MutationObserver(() => {
@@ -315,11 +322,20 @@ async function verifyStaleRefresh(source) {
       window.financeSettledObserver.observe(document.body, { subtree: true, childList: true });
       window.financeRefresh();
     });
-    await current.page.waitForFunction(() => document.querySelector('button.finance-btn-primary')?.disabled);
+    if (listRefreshRequested) {
+      await listRefreshRequested;
+      assert.equal(await current.page.getByRole('button', { name: '查詢案件', exact: true }).isEnabled(), true, 'A background refresh must not block the query controls');
+    } else {
+      await current.page.waitForFunction(() => document.querySelector('button.finance-btn-primary')?.disabled);
+    }
     await check(fast, true, 'before-fast');
     await check(slow, true, 'before-fast');
     if (usesList) {
       if (staleOracle.observations.some(row => !row.visible || !row.description.includes(staleText))) throw new Error('STALE_ROW_MARK_MISSING');
+      for (const row of staleOracle.observations) {
+        assert.equal(row.amount, fixture.expectedRows.find(expected => expected.caseNo === row.caseNo)?.amount,
+          'Held refresh must preserve the previous amount');
+      }
       assert.equal(await current.page.getByRole('button', { name: '發出提醒', exact: true }).count(), 0, 'Stale data must not authorize sending');
       releases[0]();
       await current.settled();

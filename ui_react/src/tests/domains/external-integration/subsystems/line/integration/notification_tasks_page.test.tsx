@@ -138,7 +138,6 @@ describe('通知事項實際接線',()=>{
 
     render(<NotificationTasksPage />);
     fireEvent.change(screen.getByRole('searchbox', {name: '搜尋通知事項'}), {target: {value: caseNo}});
-    fireEvent.click(await screen.findByRole('button', {name: '載入更多事項'}));
     fireEvent.click(await screen.findByRole('button', {name: '略過此欄'}));
     fireEvent.click(await screen.findByRole('button', {name: '確認略過此欄'}));
 
@@ -231,13 +230,12 @@ describe('通知事項實際接線',()=>{
     render(<NotificationTasksPage />);await screen.findByRole('heading',{name:'訂金逾期未清'});
     expect(await screen.findByRole('alert')).toHaveTextContent('部分事項未能載入');
     const retry=screen.getByRole('button',{name:'重試身分綁定審核'});fireEvent.click(retry);
-    await waitFor(()=>expect(client.list).toHaveBeenCalledWith('identity'));
+    await waitFor(()=>expect(client.list).toHaveBeenCalledWith('identity',0,expect.any(AbortSignal)));
   });
   it('更多事項沿用來源 cursor，不把第一批資料當成完整清單',async()=>{
     vi.mocked(client.list).mockImplementation(async (_source,cursor=0)=>({items:[item(cursor?{id:'overdue:first',title:'第一期款逾期未清'}:{})],total:26,next_cursor:cursor?null:1}));
     render(<NotificationTasksPage />);await screen.findByRole('heading',{name:'訂金逾期未清'});
-    fireEvent.click(screen.getByRole('button',{name:'載入更多事項'}));
-    await screen.findByRole('button',{name:/第一期款逾期未清/});expect(client.list).toHaveBeenCalledWith('overdue',1);
+    await screen.findByRole('button',{name:/第一期款逾期未清/});expect(client.list).toHaveBeenCalledWith('overdue',1,expect.any(AbortSignal));
     expect(screen.queryByRole('button',{name:'載入更多事項'})).not.toBeInTheDocument();
   });
   it('簽約入口定位同案契約工作區，財務入口也帶入案號',async()=>{
@@ -269,12 +267,15 @@ it('全部來源失敗顯示無法確認待辦，重試成功後才顯示真正�
  await screen.findByRole('heading',{name:'目前沒有待辦事項'});
 });
 
-it('空候選頁仍有後頁時提供載入更多，不宣稱已無待辦',async()=>{
+it('空候選頁仍自動讀後頁，不宣稱已無待辦',async()=>{
+ let resolve!: (page:NotificationPage)=>void;
  vi.mocked(client.list).mockResolvedValueOnce({items:[],total:null,next_cursor:1})
-  .mockResolvedValue({items:[item()],total:1,next_cursor:null});
- render(<NotificationTasksPage/>);await screen.findByRole('heading',{name:'尚有事項待載入'});
+  .mockImplementation(()=>new Promise(r=>{resolve=r}));
+ render(<NotificationTasksPage/>);
+ await waitFor(()=>expect(client.list).toHaveBeenCalledTimes(2));
  expect(screen.queryByRole('heading',{name:'目前沒有待辦事項'})).not.toBeInTheDocument();
- fireEvent.click(screen.getByRole('button',{name:'載入更多事項'}));
+ expect(screen.queryByRole('button',{name:'載入更多事項'})).not.toBeInTheDocument();
+ await act(async()=>resolve({items:[item()],total:1,next_cursor:null}));
  await screen.findByRole('heading',{name:'訂金逾期未清'});
 });
 
@@ -293,14 +294,10 @@ it('視窗回到通知事項時重讀已載入的寄送分頁，不清空仍有�
     throw new Error('Unexpected initial delivery cursor');
   });
   render(<NotificationTasksPage />);
-  await screen.findByRole('heading', {name: '尚有事項待載入'});
   fireEvent.change(screen.getByRole('searchbox', {name: '搜尋通知事項'}), {target: {value: '116000001'}});
-  const loadMore = await screen.findByRole('button', {name: '載入更多事項'});
-  await waitFor(() => expect(loadMore).toBeEnabled());
-  fireEvent.click(loadMore);
   fireEvent.click(await screen.findByRole('button', {name: /LINE 寄送異常 #17/}));
   expect(screen.getByRole('heading', {name: delivery.title})).toBeVisible();
-  expect(client.list).toHaveBeenLastCalledWith('delivery', initialCursor);
+  expect(client.list).toHaveBeenLastCalledWith('delivery', initialCursor, expect.any(AbortSignal));
   expect(screen.getByRole('button', {name: '核對與重送'})).toBeEnabled();
 
   let publishPage!: (page: NotificationPage) => void;
@@ -311,6 +308,8 @@ it('視窗回到通知事項時重讀已載入的寄送分頁，不清空仍有�
     throw new Error('Unexpected refreshed delivery cursor');
   });
   window.history.replaceState(null, '', '#notifications');
+  const now=Date.now();
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now+30_001);
   fireEvent(window, new Event('focus'));
   await waitFor(() => expect(client.list).toHaveBeenLastCalledWith('delivery', refreshedCursor, expect.any(AbortSignal)));
   expect(screen.getByRole('heading', {name: delivery.title})).toBeVisible();
@@ -325,6 +324,9 @@ it('視窗回到通知事項時重讀已載入的寄送分頁，不清空仍有�
 
   vi.mocked(client.list).mockClear();
   vi.mocked(client.list).mockResolvedValue({items: [], total: 0, next_cursor: null});
+  fireEvent(window, new Event('focus'));
+  expect(client.list).not.toHaveBeenCalled();
+  clock.mockReturnValue(now+60_002);
   fireEvent(window, new Event('focus'));
   await screen.findByRole('heading', {name: '沒有符合搜尋條件的事項'});
   expect(screen.queryByRole('heading', {name: updated.title})).not.toBeInTheDocument();
@@ -358,6 +360,7 @@ it('從設定頁返回時重讀待辦及計數，不沿用離頁前清單',async
   render(<NotificationTasksPage/>);
   await screen.findByRole('heading',{name:'訂金逾期未清'});
   vi.mocked(client.list).mockResolvedValue({items:[],total:0,next_cursor:null});
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+30_001);
   window.history.replaceState(null,'','#line-notifications');
   fireEvent(window,new Event('hashchange'));
   window.history.replaceState(null,'','#notifications');
@@ -390,7 +393,7 @@ it('重新整理逐來源採用新資料，舊事項的操作暫停至該來源�
   expect(screen.getByRole('button', {name: /訂金逾期未清.*更新中，顯示上次資料/})).toBeVisible();
   expect(screen.getByRole('button', {name: /原推薦待辦.*更新中，顯示上次資料/})).toBeVisible();
   expect(screen.getByRole('button', {name: '發送提醒'})).toBeDisabled();
-  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent('—');
+  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent(/\d+\+/);
 
   await act(async () => publishRecommendation({items: [{...recommendation, title: '新推薦待辦'}], total: 1, next_cursor: null}));
   const freshRow = await screen.findByRole('button', {name: /新推薦待辦/});
@@ -399,7 +402,7 @@ it('重新整理逐來源採用新資料，舊事項的操作暫停至該來源�
   await act(async () => failOverdue(new ApiHttpError(503, 'notification_source_unavailable', '款項來源暫時無法讀取。')));
   expect(screen.getByRole('button', {name: /訂金逾期未清.*更新失敗，顯示上次資料/})).toBeVisible();
   expect(screen.getByRole('button', {name: '發送提醒'})).toBeDisabled();
-  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent('—');
+  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent(/\d+\+/);
   expect(send).not.toHaveBeenCalled();
 
   vi.mocked(client.list).mockResolvedValue({items: [], total: 0, next_cursor: null});
@@ -444,7 +447,7 @@ it('寄送工作更新後取代同一任務的舊異常，異常來源重試成�
   await act(async () => failFault(new ApiHttpError(503, 'notification_source_unavailable', '異常來源暫時無法讀取。')));
   expect(refreshedRow).toBeVisible();
   expect(screen.queryByRole('button', {name: /舊通知異常/})).not.toBeInTheDocument();
-  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent('—');
+  expect(screen.getByRole('button', {name: /全部事項/})).toHaveTextContent(/\d+\+/);
 
   vi.mocked(client.list).mockResolvedValue(result({...fault, title: '已確認通知異常'}));
   fireEvent.click(screen.getByRole('button', {name: '重試通知建立異常'}));
@@ -527,7 +530,7 @@ it('客戶綁定提醒只提供有權限的單案移除，重試沿用原鍵且�
   expect(send).not.toHaveBeenCalled();
 });
 
-it('分類 0 筆時不顯示 0+，且載入更多按鈕不折行並於翻頁接近尾端自動續載', async () => {
+it('來源全部完成後分類為 0 筆，後頁自動續載並更新本地分頁', async () => {
   const overdueItems = Array.from({length: 12}, (_, index) => item({
     id: `overdue:${index + 1}`,
     title: `訂金逾期-${index + 1}`,
@@ -558,18 +561,115 @@ it('分類 0 筆時不顯示 0+，且載入更多按鈕不折行並於翻頁接�
   expect(groupsTab).toHaveTextContent('案件群組0');
   expect(groupsTab).not.toHaveTextContent('0+');
 
-  const loadMoreButton = screen.getByRole('button', {name: '載入更多事項'});
-  expect(loadMoreButton).toHaveClass('notification-preview-load-more-button');
-
-  const {readFileSync} = await import('node:fs');
-  const css = readFileSync('src/pages/NotificationTasksPreviewPage.css', 'utf8');
-  expect(css).toContain('.notification-preview-pagination > div button');
-  expect(css).toContain('.notification-preview-load-more-button');
-  expect(css).toContain('white-space: nowrap');
-  expect(css).toContain('flex-shrink: 0');
-
-  fireEvent.click(screen.getByRole('button', {name: '下一頁'}));
-  await waitFor(() => expect(client.list).toHaveBeenCalledWith('overdue', 1));
+  await waitFor(()=>expect(client.list).toHaveBeenCalledWith('overdue',1,expect.any(AbortSignal)));
+  fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
   expect(await screen.findByText('第 2／3 頁')).toBeInTheDocument();
   expect(screen.queryByRole('button', {name: '載入更多事項'})).not.toBeInTheDocument();
+});
+
+it('第一來源首頁先呈現，背景逐頁補全並即時更新搜尋與分組計數',async()=>{
+  const overdue={source:'overdue',label:'款項逾期',group:'reminder'} as const;
+  const identity={source:'identity',label:'身分綁定審核',group:'review'} as const;
+  vi.mocked(client.catalog).mockResolvedValue([overdue,identity]);
+  let resolveIdentity!: (p:NotificationPage)=>void;
+  let resolveNext!: (p:NotificationPage)=>void;
+  const identityWait=new Promise<NotificationPage>(resolve=>{resolveIdentity=resolve;});
+  const nextWait=new Promise<NotificationPage>(resolve=>{resolveNext=resolve;});
+  vi.mocked(client.list).mockImplementation((source,cursor=0)=>source==='identity'?identityWait
+    : cursor===0?Promise.resolve({items:[item()],total:2,next_cursor:'next'}):nextWait);
+  render(<NotificationTasksPage/>);
+  await screen.findByRole('heading',{name:'訂金逾期未清'});
+  expect(screen.getByRole('button',{name:/全部事項/})).toHaveTextContent('1+');
+  expect(screen.queryByRole('button',{name:'載入更多事項'})).not.toBeInTheDocument();
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:'第二頁'}});
+  expect(screen.queryByRole('heading',{name:'沒有符合搜尋條件的事項'})).not.toBeInTheDocument();
+  await act(async()=>resolveNext({items:[item({id:'overdue:2',title:'第二頁逾期'})],total:2,next_cursor:null}));
+  expect(await screen.findByRole('heading',{name:'第二頁逾期'})).toBeVisible();
+  expect(screen.getByRole('button',{name:/全部事項/})).toHaveTextContent('2+');
+  await act(async()=>resolveIdentity({items:[],total:0,next_cursor:null}));
+  expect(screen.getByRole('button',{name:/全部事項/})).toHaveTextContent('2');
+  expect(screen.getByLabelText('通知事項清單')).toHaveTextContent('已載入 2 筆，符合 1 筆');
+});
+
+it('第二頁失敗保留首頁，僅重試該來源的失敗 cursor',async()=>{
+  vi.mocked(client.catalog).mockResolvedValue([{source:'overdue',label:'各期款項逾期',group:'reminder'},{source:'identity',label:'身分綁定審核',group:'review'}]);
+  let failed=true;
+  vi.mocked(client.list).mockImplementation(async(source,cursor=0)=>{
+    if(source==='identity')return {items:[],total:0,next_cursor:null};
+    if(cursor===0)return {items:[item()],total:2,next_cursor:'page2'};
+    if(failed)throw new Error('synthetic unavailable');
+    return {items:[item({id:'overdue:2',title:'後頁讀回'})],total:2,next_cursor:null};
+  });
+  render(<NotificationTasksPage/>);
+  await screen.findByRole('button',{name:'重試各期款項逾期'});
+  expect(screen.getByRole('heading',{name:'訂金逾期未清'})).toBeVisible();
+  failed=false;vi.mocked(client.list).mockClear();
+  fireEvent.click(screen.getByRole('button',{name:'重試各期款項逾期'}));
+  await screen.findByRole('button',{name:/後頁讀回/});
+  expect(client.list).toHaveBeenCalledExactlyOnceWith('overdue','page2',expect.any(AbortSignal));
+});
+
+it('刷新中止舊 cursor，過期回應不得覆蓋新清單，離開時中止未完成來源',async()=>{
+  let oldResolve!: (p:NotificationPage)=>void;
+  let oldSignal:AbortSignal|undefined;
+  let newSignal:AbortSignal|undefined;
+  const oldWait=new Promise<NotificationPage>(resolve=>{oldResolve=resolve;});
+  let refreshing=false;
+  vi.mocked(client.list).mockImplementation((_source,cursor=0,signal)=>{
+    if(refreshing) {
+      newSignal=signal;
+      return cursor===0?Promise.resolve({items:[item({id:'overdue:new',title:'新首頁'})],total:2,next_cursor:'new'}):new Promise(()=>{});
+    }
+    if(cursor===0)return Promise.resolve({items:[item()],total:2,next_cursor:'old'});
+    oldSignal=signal;return oldWait;
+  });
+  const view=render(<NotificationTasksPage/>);
+  await screen.findByRole('heading',{name:'訂金逾期未清'});
+  await waitFor(()=>expect(oldSignal).toBeDefined());
+  refreshing=true;
+  fireEvent.click(screen.getByRole('button',{name:'重新整理'}));
+  expect(oldSignal?.aborted).toBe(true);
+  expect(screen.getByRole('heading',{name:'訂金逾期未清'})).toBeVisible();
+  await screen.findByRole('heading',{name:'新首頁'});
+  await act(async()=>oldResolve({items:[item({id:'old:2',title:'過期頁'})],total:2,next_cursor:null}));
+  expect(screen.queryByRole('button',{name:/過期頁/})).not.toBeInTheDocument();
+  view.unmount();
+  expect(newSignal?.aborted).toBe(true);
+});
+
+it('目錄重新驗證暫時失敗保留舊事項唯讀，只能完整重試目錄',async()=>{
+  vi.mocked(client.list).mockResolvedValue({items:[item({unavailable_reason:null})],total:1,next_cursor:null});
+  render(<NotificationTasksPage/>);
+  await screen.findByRole('heading',{name:'訂金逾期未清'});
+  expect(screen.getByRole('button',{name:'發送提醒'})).toBeEnabled();
+  vi.mocked(client.catalog).mockRejectedValue(new ApiHttpError(503,'notification_catalog_unavailable','通知目錄暫時無法讀取。'));
+  vi.mocked(client.list).mockClear();
+  fireEvent.click(screen.getByRole('button',{name:'重新整理'}));
+  expect(screen.getByRole('heading',{name:'訂金逾期未清'})).toBeVisible();
+  expect(screen.getByRole('button',{name:'發送提醒'})).toBeDisabled();
+  const retry=await screen.findByRole('button',{name:'重試讀取全部事項'});
+  expect(screen.getByRole('heading',{name:'訂金逾期未清'})).toBeVisible();
+  expect(screen.getByLabelText('事項詳細內容')).toHaveTextContent('更新失敗，顯示上次資料');
+  expect(screen.getByRole('button',{name:'發送提醒'})).toBeDisabled();
+  expect(screen.queryByRole('button',{name:'重試各期款項逾期'})).not.toBeInTheDocument();
+  expect(client.list).not.toHaveBeenCalled();
+  vi.mocked(client.catalog).mockResolvedValue([{source:'overdue',label:'各期款項逾期',group:'reminder'}]);
+  vi.mocked(client.list).mockResolvedValue({items:[item({title:'已確認最新事項',unavailable_reason:null})],total:1,next_cursor:null});
+  fireEvent.click(retry);
+  await screen.findByRole('heading',{name:'已確認最新事項'});
+  expect(screen.getByRole('button',{name:'發送提醒'})).toBeEnabled();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+it.each([401,403,410])('目錄重新驗證回傳 %s 立即清除未授權或失效的舊事項',async(status)=>{
+  vi.mocked(client.list).mockResolvedValue({items:[item({unavailable_reason:null})],total:1,next_cursor:null});
+  render(<NotificationTasksPage/>);
+  await screen.findByRole('heading',{name:'訂金逾期未清'});
+  vi.mocked(client.catalog).mockRejectedValue(new ApiHttpError(status,'notification_catalog_unavailable','通知目錄無法讀取。'));
+  vi.mocked(client.list).mockClear();
+  fireEvent.click(screen.getByRole('button',{name:'重新整理'}));
+  await screen.findByRole('button',{name:'重試讀取全部事項'});
+  expect(screen.queryByRole('heading',{name:'訂金逾期未清'})).not.toBeInTheDocument();
+  expect(screen.queryByRole('button',{name:'發送提醒'})).not.toBeInTheDocument();
+  expect(client.list).not.toHaveBeenCalled();
 });
