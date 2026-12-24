@@ -754,7 +754,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
           {datesReady === true && !datesDirty && !datesBusy
             ? previewDocuments ? <CandidateInformationPages documents={previewDocuments} reply={previewReply} />
               : previewError ? <p role="alert">{previewError}</p> : <p role="status">正在讀取案件資訊…</p>
-            : <p>保存每週服務說明後，即可預覽案件資訊。</p>}
+            : <p>服務日期尚未備妥。未有正式安排時，請先保存每週服務說明；已有正式安排時，請到「服務安排」核對現行服務日期。</p>}
         </div>
       </section>}
       {workbench && <header className="candidate-package-header candidate-inquiry-step-heading">
@@ -827,7 +827,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
       {workbench && refreshFlow?.status === 'observation_failed' &&
         <button type="button" onClick={recoverPeriodRefresh}>只重新讀取詢問期間</button>}
       {presentation === 'workbench' && datesReady === false &&
-        <p>請先保存每週服務說明的日期。</p>}
+        <p>目前尚未具備新增候選月嫂所需的服務日期。未有正式安排時，請先保存每週服務說明；已有正式安排時，請依「服務安排」中的現行日期及月嫂安排核對處理。</p>}
       {presentation === 'workbench' && state.status === 'loading' && <p role="status">正在讀取人選…</p>}
       {workbench && visible && hasActiveCandidates && (availability === 'error'
         ? <p className="order-case-review-note" role="alert">目前無法查詢候選月嫂的檔期。{' '}

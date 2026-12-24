@@ -40,6 +40,7 @@ class ClientProfilePreview:
     preview_fingerprint: PreviewFingerprint
     apply_ready: bool = True
     blockers: tuple[str, ...] = ()
+    identity_pricing_impact: Mapping[str, Mapping[str, int | None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

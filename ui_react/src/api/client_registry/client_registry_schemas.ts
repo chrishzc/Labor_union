@@ -144,11 +144,17 @@ export const ClientRegistryDetailSchema = z.strictObject({
   finance: z.strictObject({ status: z.enum(['ready', 'not_ready']), code: nullableText, values: financeValues.nullable() }),
   order_terms: z.strictObject({ status: z.enum(['ready', 'not_found', 'not_ready']), code: nullableText, data: OrderTermsSchema.nullable(), field_capabilities: fieldCapabilities }),
 });
+const IdentityPricingAmountsSchema = z.strictObject({
+  client_amount: z.number().int().nullable(),
+  staff_total_amount: z.number().int().nullable(),
+  subsidy_amount: z.number().int().nullable(),
+});
 export const RegistryMutationPreviewSchema = z.strictObject({
   owner: z.enum(['client_profile', 'client_beclass']), aggregate_identity: z.string(),
   current_version: z.number().int().nonnegative(), before: z.record(z.string(), orderInformationValue), after: z.record(z.string(), orderInformationValue),
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   historical_impact: HistoricalRepricingPlanSchema.nullable().optional(),
+  identity_pricing_impact: z.strictObject({ before: IdentityPricingAmountsSchema, after: IdentityPricingAmountsSchema }).nullable().optional(),
 });
 export const RegistryMutationReceiptSchema = z.strictObject({
   owner: z.enum(['client_profile', 'client_beclass']), aggregate_identity: z.string(),

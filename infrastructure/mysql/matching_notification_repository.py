@@ -472,7 +472,7 @@ class MySqlMatchingNotificationRepository:
         from subsystems.scheduling.proposed_weekly_service_projection import project_order_weekly_service
 
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT service_days,service_hours_per_day,custom_rest_dates FROM orders WHERE case_no=%s", (case_no,))
+            cursor.execute("SELECT service_days,service_hours_per_day,custom_rest_dates,COALESCE(actual_start_date,start_date) AS service_start_date FROM orders WHERE case_no=%s", (case_no,))
             order = cursor.fetchone()
             cursor.execute(
                 "SELECT d.service_date FROM confirmed_service_date_versions v "
@@ -486,10 +486,11 @@ class MySqlMatchingNotificationRepository:
         hours = order.get("service_hours_per_day")
         if hours is None or float(hours) <= 0:
             raise ValueError("order_service_hours_invalid")
-        rows = project_order_weekly_service(dates, float(hours))
+        service_start_date = _date(order["service_start_date"]) if order.get("service_start_date") else None
+        rows = project_order_weekly_service(dates, float(hours), service_start_date=service_start_date)
         if dates:
             rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, ({
-                "assigned_start_date": min(dates),
+                "assigned_start_date": min(service_start_date, min(dates)) if service_start_date else min(dates),
                 "assigned_end_date": max(dates),
                 "custom_rest_dates": order.get("custom_rest_dates"),
             },)))
@@ -521,7 +522,7 @@ class MySqlMatchingNotificationRepository:
         if service_dates is not None:
             selected_dates = frozenset(service_dates)
         if selected_dates:
-            segment.update(assigned_start_date=min(selected_dates),
+            segment.update(assigned_start_date=min(_date(segment["assigned_start_date"]), min(selected_dates)),
                            assigned_end_date=max(selected_dates), service_dates=selected_dates)
         rows = _proposed_weekly_rows((segment,))
         if rows:

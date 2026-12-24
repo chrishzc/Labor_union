@@ -172,7 +172,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
   const dirtySections = sections.filter(section => Object.keys(changes[section]).length > 0);
   const historicalBirthChanged = detail.beclass.birth_count_correction_mode === 'historical_service_completed'
     && Object.hasOwn(changes.beclass, 'multi_birth_count');
-  const unsavedRef = useUnsavedChanges('客戶名冊', sections.flatMap(section => Object.keys(changes[section]).map(field => ({ label: `${title[section]}／${labels[section][field] ?? field}`, before: section === 'identity' ? '已遮蔽' : display(source(detail, section)[field]), after: section === 'identity' ? '已遮蔽' : display(changes[section][field]) }))), { busy: pending || termsState.busy, save: historicalBirthChanged || actions.beclass.preview?.historical_impact ? undefined : async () => {
+  const unsavedRef = useUnsavedChanges('客戶名冊', sections.flatMap(section => Object.keys(changes[section]).map(field => ({ label: `${title[section]}／${labels[section][field] ?? field}`, before: section === 'identity' ? '已遮蔽' : display(source(detail, section)[field]), after: section === 'identity' ? '已遮蔽' : display(changes[section][field]) }))), { busy: pending || termsState.busy, save: historicalBirthChanged || actions.beclass.preview?.historical_impact || changes.profile.identity_status === '補助市民' ? undefined : async () => {
     let current = detail;
     for (const section of dirtySections) {
       const updated = await apply(section, false, current);
@@ -232,7 +232,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           setActions(current => ({ ...current, [section]: { ...idle(), message: '案件的更正資格已更新，請重新讀取案件資料。' } }));
           return;
         }
-        if (result.historical_impact) {
+        if (result.historical_impact || (submitted as Draft).identity_status === '補助市民') {
           setActions((current) => ({ ...current, [section]: approved }));
           return;
         }
@@ -240,7 +240,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       }
       if (!approved.preview || !approved.key) return;
       applyStarted = true;
-      const receipt = await clientRegistryClient.apply(detail.case_no, owner(section), approved.changes as ClientProfileChanges | BeClassChanges, approved.preview.current_version, approved.preview.preview_fingerprint, '', approved.key);
+      const receipt = await clientRegistryClient.apply(detail.case_no, owner(section), approved.changes as ClientProfileChanges | BeClassChanges, approved.preview.current_version, approved.preview.preview_fingerprint, approved.changes.identity_status === '補助市民' ? '管理員已確認補助市民資格' : '', approved.key);
       if (!alive.current || sequence !== request.current) return;
       setActions((current) => ({ ...current, [section]: {
         ...current[section], applied: true, unknown: false,
@@ -328,12 +328,14 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
             : section === 'care' || ['notes', 'admin_notes', 'reject_reason'].includes(field)
               ? <textarea {...issueProps} id={id} disabled={disabled} rows={2} maxLength={field === 'reject_reason' ? 500 : 2000} value={textAgreement && typeof value !== 'string' ? display(value) : String(value)} onChange={(event) => update(section, field, event.target.value)} />
               : <input {...issueProps} id={id} disabled={disabled} autoComplete={field === 'refund_account_no' ? 'off' : undefined} type={field === 'email' ? 'email' : field === 'due_month' || field === 'birth_date' ? 'date' : 'text'} maxLength={field === 'email' || field === 'service_type' ? 100 : undefined} value={String(value)} onChange={(event) => update(section, field, event.target.value)} />;
-          return <label key={field} htmlFor={id}>{label}{control}{defaultBirth && <small id={`${id}-birth-default`}>未登錄，目前依單胞胎計價</small>}{issues.length > 0 && <small id={`${id}-issue`} className="source-issue">{issues.map((issue) => issue.message).join('；')}</small>}{confirmBlank && refundField !== null && <button type="button" aria-label="確認此欄留空" disabled={disabled} aria-pressed={confirmedBlankRefunds.includes(refundField)} onClick={() => { setConfirmedBlankRefunds(current => current.includes(refundField) ? current.filter(confirmed => confirmed !== refundField) : [...current, refundField]); setActions(current => ({ ...current, beclass: idle() })); }}>確認此欄留空</button>}{capability?.editable === false && <small>{capability.reason === 'multi_birth_count_locked_after_service_start' ? '服務已開始，胎數會影響費率，不能在此直接修改。' : '此欄位目前不可修改。'}</small>}{section === 'care' && detail.order_information.field_issues[field] && <small className="source-issue">來源內容無法判定，請核對後補登。</small>}{field === 'identity_status' && <small>儲存後會依一般市民身分重算客戶應付、月嫂薪資及補助。</small>}</label>;
+          return <label key={field} htmlFor={id}>{label}{control}{defaultBirth && <small id={`${id}-birth-default`}>未登錄，目前依單胞胎計價</small>}{issues.length > 0 && <small id={`${id}-issue`} className="source-issue">{issues.map((issue) => issue.message).join('；')}</small>}{confirmBlank && refundField !== null && <button type="button" aria-label="確認此欄留空" disabled={disabled} aria-pressed={confirmedBlankRefunds.includes(refundField)} onClick={() => { setConfirmedBlankRefunds(current => current.includes(refundField) ? current.filter(confirmed => confirmed !== refundField) : [...current, refundField]); setActions(current => ({ ...current, beclass: idle() })); }}>確認此欄留空</button>}{capability?.editable === false && <small>{capability.reason === 'multi_birth_count_locked_after_service_start' ? '服務已開始，胎數會影響費率，不能在此直接修改。' : '此欄位目前不可修改。'}</small>}{section === 'care' && detail.order_information.field_issues[field] && <small className="source-issue">來源內容無法判定，請核對後補登。</small>}{field === 'identity_status' && <small>儲存後會依所選身分重算客戶應付、月嫂薪資及補助。改為補助市民前，管理員須確認客戶符合補助資格。</small>}</label>;
         })}{section === 'profile' && <label htmlFor="registry-identity-id_number">身分證字號<input aria-invalid={(detail.import_field_issues ?? []).some(issue => issue.owner === 'client_beclass' && issue.field === 'id_number') || undefined} aria-describedby={(detail.import_field_issues ?? []).some(issue => issue.owner === 'client_beclass' && issue.field === 'id_number') ? 'registry-identity-id_number-issue' : undefined} id="registry-identity-id_number" autoComplete="off" maxLength={10} value={String(drafts.identity.id_number ?? '')} disabled={pending || termsState.busy || detail.beclass.status !== 'ready' || detail.beclass.field_capabilities.id_number?.editable === false} onChange={event => update('identity', 'id_number', event.target.value)} />{(detail.import_field_issues ?? []).some(issue => issue.owner === 'client_beclass' && issue.field === 'id_number') && <small id="registry-identity-id_number-issue" className="source-issue">{(detail.import_field_issues ?? []).filter(issue => issue.owner === 'client_beclass' && issue.field === 'id_number').map(issue => issue.message).join('；')}</small>}{detail.beclass.status !== 'ready' && <small>報名來源尚未確認，暫時無法修改身分證字號。</small>}</label>}</div>
         <div className="registry-actions">
           <button type="button" disabled={pending || termsState.busy} onClick={() => { if (section === 'beclass') setConfirmedBlankRefunds([]); setDrafts((current) => ({ ...current, [section]: { ...source(detail, section) }, ...(section === 'profile' ? { identity: { ...source(detail, 'identity') } } : {}) })); setActions((current) => ({ ...current, [section]: idle(), ...(section === 'profile' ? { identity: idle() } : {}) })); }}>取消變更</button>
           <button type="button" disabled={pending || termsState.busy || (section === 'profile' && profileReadbackRequired)} onClick={() => void (section === 'profile' ? saveProfile() : apply(section, Boolean(action.preview?.historical_impact)))}>
             {action.preview?.historical_impact ? '確認歷史胎數更正'
+              : section === 'profile' && action.preview?.after.identity_status === '補助市民' ? '確認補助資格並儲存'
+              : section === 'profile' && changes.profile.identity_status === '補助市民' ? '預覽身分轉換'
               : section === 'beclass' && historicalBirthChanged ? '預覽歷史胎數更正' : '儲存'}
           </button>
           {section === 'beclass' && twinsReviewAvailable && !action.preview
@@ -347,6 +349,14 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           {action.unknown && !action.loading && <button type="button" onClick={() => void apply(section)}>確認同一筆儲存結果</button>}
         </div>
         {action.preview && <div className="registry-preview"><strong>即將變更：</strong><dl>{Object.keys(action.preview.after).map((field) => <div key={field}><dt>{labels[section][field] ?? field}</dt><dd>{display(action.preview!.before[field])} → {display(action.preview!.after[field])}</dd></div>)}</dl></div>}
+        {section === 'profile' && action.preview?.after.identity_status === '補助市民' && <div className="registry-preview">
+          <strong>確認補助資格後才儲存</strong>
+          {action.preview.identity_pricing_impact ? <dl>
+            <div><dt>客戶應付</dt><dd>{display(action.preview.identity_pricing_impact.before.client_amount)} → {display(action.preview.identity_pricing_impact.after.client_amount)}</dd></div>
+            <div><dt>月嫂薪資</dt><dd>{display(action.preview.identity_pricing_impact.before.staff_total_amount)} → {display(action.preview.identity_pricing_impact.after.staff_total_amount)}</dd></div>
+            <div><dt>政府補助</dt><dd>{display(action.preview.identity_pricing_impact.before.subsidy_amount)} → {display(action.preview.identity_pricing_impact.after.subsidy_amount)}</dd></div>
+          </dl> : <p>尚未有可計價的服務資料，後續將依補助市民政策計價。</p>}
+        </div>}
         {action.preview?.historical_impact && <HistoricalCorrectionAccounting impact={action.preview.historical_impact} />}
         {action.message && <p role="status">{action.message}</p>}
         {!action.preview?.historical_impact && <HistoricalAccountingPending pending={action.accountingPending} />}

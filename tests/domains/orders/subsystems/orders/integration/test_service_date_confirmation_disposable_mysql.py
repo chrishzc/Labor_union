@@ -305,3 +305,167 @@ def test_negotiation_confirmation_syncs_order_start_and_end_without_bumping_vers
         assert int(order_row["lifecycle_version"]) == facts.order_version
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("suffix,rest_weekday,holiday_selection,first_week_days,holiday_worked", [
+    ("sun_rest", 6, ["2027-05-01"], 0, False),
+    ("sun_work", 6, [], 1, True),
+    ("sat_rest", 5, ["2027-05-01"], 1, False),
+])
+def test_candidate_holiday_selection_survives_save_and_fresh_readback(
+    monkeypatch, suffix, rest_weekday, holiday_selection, first_week_days, holiday_worked,
+):
+    """Use actual calculator, owner HTTP writer, disposable SQL and LINE readback."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.dependencies.admin_auth import (
+        require_line_matching_override, require_line_matching_reader, require_system_admin,
+    )
+    from api.dependencies.service_date_confirmation import get_service_date_confirmation_workflow
+    from api.routes.candidate_contact_pool import router as candidate_router
+    from api.routes.order_schedule_calculation import router as calculate_router
+    from api.routes.service_date_confirmation import router as service_dates_router
+    from infrastructure.mysql import mysql_adapter
+    from subsystems.access.authentication_session import AdminPrincipal
+    from subsystems.scheduling import candidate_contact_pool_workflow
+
+    database = f"{DATABASE}_hol_{suffix}"
+    bootstrap(_arguments(database))
+    case_no = f"HOLIDAY-{suffix}"
+    connection = _connect(database)
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders SET start_date='2027-05-01', end_date='2027-05-20', service_days=14 WHERE case_no=%s",
+                (case_no,),
+            )
+            cursor.execute(
+                "INSERT INTO holidays(holiday_date,holiday_name) VALUES ('2027-05-01','測試勞動節') "
+                "ON DUPLICATE KEY UPDATE holiday_name=VALUES(holiday_name)",
+            )
+        connection.commit()
+        before = _owner_snapshot(connection, case_no)
+    finally:
+        connection.close()
+
+    # Each request uses a separate disposable database connection. Nothing
+    # in the application uses the deployment's default connection or LINE send path.
+    monkeypatch.setattr(mysql_adapter, "get_connection", lambda: _connect(database))
+    monkeypatch.setattr(candidate_contact_pool_workflow, "get_connection", lambda: _connect(database))
+
+    def isolated_workflow():
+        current = _connect(database)
+        try:
+            yield _workflow(current)
+        finally:
+            current.close()
+
+    app = FastAPI()
+    for router in (calculate_router, service_dates_router, candidate_router):
+        app.include_router(router)
+    for dependency in (require_line_matching_override, require_line_matching_reader, require_system_admin):
+        app.dependency_overrides[dependency] = lambda: AdminPrincipal(1, "holiday-test", "Holiday Test", "system_admin")
+    app.dependency_overrides[get_service_date_confirmation_workflow] = isolated_workflow
+    client = TestClient(app)
+    base = f"/api/v1/orders/{case_no}"
+    dates_path = f"{base}/service-dates"
+    weekly_path = f"{base}/candidate-contact-pool/weekly-service/preview"
+    info_path = f"{base}/candidate-contact-pool/information/preview?info_type=3"
+
+    query = client.get(dates_path)
+    assert query.status_code == 200, query.text
+    facts = query.json()["data"]
+    assert facts["current_dates"] == []
+    calculate = client.post("/api/v1/orders/calculate-schedule", json={
+        "case_no": case_no, "actual_start_date": "2027-05-01", "target_service_days": 14,
+        "service_mode": "人工排休", "custom_rest_weekdays": [rest_weekday],
+        "custom_holiday_rest_dates": holiday_selection,
+    })
+    assert calculate.status_code == 200, calculate.text
+    result = calculate.json()["data"]
+    assert result["national_holidays_found"][0]["is_worked"] is holiday_worked
+    dates = [day["date"] for day in result["day_by_day"] if day["is_work_day"]]
+    assert len(dates) == 14
+    assert ("2027-05-01" in dates) is holiday_worked
+    preview = client.post(f"{dates_path}/preview", json={"service_dates": dates})
+    assert preview.status_code == 200, preview.text
+    draft = client.post(weekly_path, json={"service_dates": dates})
+    assert draft.status_code == 200, draft.text
+    draft_weekly = draft.json()["data"]
+    assert draft_weekly["rows"][0]["week_start_date"] == "2027-04-26"
+    assert draft_weekly["rows"][0]["weekly_work_days"] == first_week_days
+    assert draft_weekly["rows"][0]["special_leave_text"] == "2027-05-01 測試勞動節"
+
+    body = {
+        "service_dates": dates,
+        "expected_order_version": facts["order_version"],
+        "expected_scheduling_version": facts["scheduling_version"],
+        "preview_fingerprint": preview.json()["data"]["preview_fingerprint"],
+        "reason": "保存每週服務時間說明的預計日期",
+    }
+    rejected = client.post(f"{dates_path}/apply", json={**body, "preview_fingerprint": "0" * 64}, headers={
+        "X-Correlation-ID": f"{case_no}-reject", "Idempotency-Key": f"{case_no}-reject",
+    })
+    assert rejected.status_code == 409, rejected.text
+    reopened = _connect(database)
+    try:
+        assert _owner_snapshot(reopened, case_no) == before
+    finally:
+        reopened.close()
+
+    headers = {"X-Correlation-ID": f"{case_no}-save", "Idempotency-Key": f"{case_no}-save"}
+    applied = client.post(f"{dates_path}/apply", json=body, headers=headers)
+    assert applied.status_code == 200, applied.text
+    receipt = applied.json()["data"]
+    assert receipt["service_dates"] == dates
+    assert receipt["confirmed_version"] == 1
+    replay = client.post(f"{dates_path}/apply", json=body, headers=headers)
+    assert replay.status_code == 200 and replay.json()["data"] == receipt
+
+    # Reload from the committed owner tables rather than the component's draft.
+    reopened = _connect(database)
+    try:
+        snapshot = _owner_snapshot(reopened, case_no)
+        assert len(snapshot["versions"]) == len(snapshot["receipts"]) == 1
+        assert tuple(row[2].isoformat() for row in snapshot["days"]) == tuple(dates)
+        assert snapshot["assignments"] == snapshot["schedule"] == ()
+        with reopened.cursor() as cursor:
+            cursor.execute("SELECT start_date,end_date FROM orders WHERE case_no=%s", (case_no,))
+            order = cursor.fetchone()
+        # Preserve #615: the negotiating order follows the min/max actual
+        # work dates, even when the chosen holiday is a day off.
+        assert order["start_date"].isoformat() == dates[0]
+        assert order["end_date"].isoformat() == dates[-1]
+    finally:
+        reopened.close()
+    observed = client.get(dates_path)
+    assert observed.status_code == 200, observed.text
+    assert observed.json()["data"]["current_dates"] == dates
+    assert observed.json()["data"]["current_version"] == receipt["confirmed_version"]
+    if holiday_worked:
+        assert "2027-05-01" in observed.json()["data"]["selectable_dates"]
+
+    confirmed = client.get(weekly_path)
+    assert confirmed.status_code == 200, confirmed.text
+    weekly = confirmed.json()["data"]
+    assert weekly["date_basis"] == "confirmed"
+    if holiday_worked:
+        assert weekly["rows"] == draft_weekly["rows"]
+        assert weekly["rows"][0]["week_start_date"] == "2027-04-26"
+        assert weekly["rows"][0]["weekly_work_days"] == 1
+    # A holiday explicitly selected as rest is not saved as a work date.
+    # Its pre-save interval start is not persisted as a separate fact; the
+    # committed weekly report therefore follows the existing #615 bounds.
+    assert sum(row["weekly_work_days"] for row in weekly["rows"]) == 14
+    assert sum(row["weekly_hours"] for row in weekly["rows"]) == 112
+
+    # This is the actual candidate information / LINE document projection;
+    # do not send a LINE message.
+    information = client.get(info_path)
+    assert information.status_code == 200, information.text
+    info = information.json()["data"]
+    assert info["start_date"] == dates[0]
+    assert info["send_allowed"]
+    if holiday_worked:
+        assert "2027-05-01 測試勞動節" in info["line_sections"][0]["rows"][0][1]

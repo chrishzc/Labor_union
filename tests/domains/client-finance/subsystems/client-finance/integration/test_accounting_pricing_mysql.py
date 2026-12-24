@@ -5007,3 +5007,113 @@ def test_historical_accounting_payout_preserves_unpaid_only_installment_guard(cl
         assert not sync_unpaid_installments_for_amount(cursor, identity, amount, amount + 100)
         cursor.execute("SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments WHERE obligation_identity=%s", (identity,))
         assert cursor.fetchall() == [{'funding_kind': 'client', 'amount_ntd': amount, 'due_date': None}]
+
+
+def test_general_citizen_identity_upgrade_real_registry_apply_persists_accounting_and_guards(client):
+    """Real registry HTTP + disposable MySQL, including replay and competing settlement."""
+    from api.dependencies.admin_auth import require_registry_writer
+    from api.routes.client_registry import router as registry_router
+
+    prefix = "identity-upgrade-" + uuid4().hex[:10]
+    configured = policy()
+    configured["effective_on"] = date.today().isoformat()
+    catalog = client.get("/api/v1/accounting-pricing").json()["data"]
+    post(client, "/api/v1/accounting-pricing/policies",
+         {"policy": configured, "expected_revision": catalog["revision"]}, prefix + ":policy")
+
+    def prepare_case(case_no, assigned=False):
+        seed_case(case_no, identity="一般市民")
+        bootstrap_case(client, case_no)
+        if assigned:
+            seed_assignment(case_no)
+            with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+                # The helper plants a service end for its other tests; this test is pre-service.
+                cursor.execute("UPDATE orders SET actual_end_date=NULL WHERE case_no=%s", (case_no,))
+                connection.commit()
+
+    def snapshot(case_no):
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT c.id,c.identity_status,c.client_profile_version,o.pricing_revision,"
+                           "o.pricing_override_event_id FROM clients c JOIN orders o ON o.client_id=c.id "
+                           "WHERE o.case_no=%s", (case_no,))
+            root = cursor.fetchone()
+            cursor.execute("SELECT COUNT(*) AS n FROM client_profile_admin_change_events WHERE client_id=%s", (root["id"],))
+            profile_events = cursor.fetchone()["n"]
+            cursor.execute("SELECT COUNT(*) AS n FROM case_pricing_events WHERE case_no=%s", (case_no,))
+            pricing_events = cursor.fetchone()["n"]
+            cursor.execute("SELECT deposit_service_days,client_hourly_rate_ntd,current_event_id "
+                           "FROM client_payment_terms WHERE case_no=%s", (case_no,))
+            payment_terms = cursor.fetchone()
+            cursor.execute("SELECT o.obligation_identity,o.current_event_id,e.after_amount_ntd "
+                           "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
+                           "WHERE o.case_no=%s AND o.obligation_type IN ('deposit','first','second') "
+                           "ORDER BY o.obligation_identity", (case_no,))
+            client_obligations = cursor.fetchall()
+            cursor.execute("SELECT o.obligation_identity,o.current_event_id,e.after_amount_ntd "
+                           "FROM staff_obligations o JOIN staff_obligation_events e ON e.id=o.current_event_id "
+                           "WHERE o.case_no=%s AND o.obligation_kind='service_pay' AND o.status<>'cancelled' "
+                           "ORDER BY o.obligation_identity", (case_no,))
+            staff_obligations = cursor.fetchall()
+            return root, profile_events, pricing_events, payment_terms, client_obligations, staff_obligations
+
+    app = FastAPI()
+    app.include_router(registry_router)
+    app.dependency_overrides[require_registry_writer] = lambda: AdminPrincipal(
+        id=None, username="identity-upgrade-test", display_name="Synthetic admin", role="system_admin")
+    with TestClient(app) as registry:
+        case_no = prefix + "-valid"
+        prepare_case(case_no, assigned=True)
+        path = f"/api/v1/admin/registries/clients/{case_no}/profile"
+        before = snapshot(case_no)
+        body = {"changes": {"identity_status": "補助市民"}, "expected_version": before[0]["client_profile_version"]}
+        preview = post(registry, path + "/preview", body, case_no + ":preview")
+        assert snapshot(case_no) == before
+        amounts = preview["identity_pricing_impact"]["after"]
+        assert amounts["client_amount"] < preview["identity_pricing_impact"]["before"]["client_amount"]
+        assert amounts["subsidy_amount"] > preview["identity_pricing_impact"]["before"]["subsidy_amount"]
+        apply_body = {**body, "preview_fingerprint": preview["preview_fingerprint"],
+                      "reason": "Synthetic manager confirms subsidy eligibility"}
+        receipt = post(registry, path + "/apply", apply_body, case_no + ":apply")
+        assert receipt["readback"]["identity_status"] == "補助市民"
+        after = snapshot(case_no)
+        assert after[0]["identity_status"] == "補助市民"
+        assert after[0]["client_profile_version"] == before[0]["client_profile_version"] + 1
+        assert after[0]["pricing_revision"] == before[0]["pricing_revision"] + 1
+        assert after[1:3] == (before[1] + 1, before[2] + 1)
+        assert after[3]["deposit_service_days"] == 0
+        assert sum(int(row["after_amount_ntd"]) for row in after[4]) == amounts["client_amount"]
+        assert after[5] and sum(int(row["after_amount_ntd"]) for row in after[5]) == amounts["staff_total_amount"]
+        pricing = client.get(f"/api/v1/accounting-pricing/cases/{case_no}").json()["data"]
+        assert pricing["terms"]["identity_name"] == "補助市民"
+        assert pricing["terms"]["rule"] == "social"
+        assert pricing["impact"]["subsidy_amount"] == amounts["subsidy_amount"]
+        assert post(registry, path + "/apply", apply_body, case_no + ":apply")["replayed"]
+        assert snapshot(case_no) == after
+
+        for blocker in ("settled", "historical"):
+            case_no = prefix + "-" + blocker
+            prepare_case(case_no)
+            path = f"/api/v1/admin/registries/clients/{case_no}/profile"
+            prospective = snapshot(case_no)
+            body = {"changes": {"identity_status": "補助市民"}, "expected_version": prospective[0]["client_profile_version"]}
+            preview = post(registry, path + "/preview", body, case_no + ":preview")
+            with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+                if blocker == "settled":
+                    cursor.execute("INSERT INTO finance_import_rows(dedup_fingerprint,format_id,direction,bank_references,warnings,raw_payload) "
+                                   "VALUES(%s,'taishin','incoming','{}','[]','{}')", (uuid4().hex + uuid4().hex,))
+                    cursor.execute("INSERT INTO government_subsidy_period_entries(period_unit,period_year,period_index,"
+                                   "period_start,period_end,finance_import_row_id,amount_ntd,paid_on,idempotency_key,actor) "
+                                   "VALUES('month',2026,10,'2026-10-01','2026-11-01',%s,12000,'2026-12-15',%s,'synthetic')",
+                                   (cursor.lastrowid, case_no + ":settled"))
+                    cursor.execute("INSERT INTO government_subsidy_period_members(receipt_id,case_no,service_end_date,amount_ntd) "
+                                   "VALUES(%s,%s,'2026-10-20',12000)", (cursor.lastrowid, case_no))
+                else:
+                    cursor.execute("UPDATE orders SET status='歷史訂單－帳務完成' WHERE case_no=%s", (case_no,))
+                connection.commit()
+            before_denial = snapshot(case_no)
+            response = registry.post(path + "/apply", json={**body, "preview_fingerprint": preview["preview_fingerprint"]},
+                headers={"Idempotency-Key": case_no + ":deny", "X-Correlation-ID": case_no + ":deny"})
+            assert response.status_code == 409, response.text
+            assert ("case_pricing_settled_subsidy_correction_required" if blocker == "settled"
+                    else "profile_identity_change_unavailable") in response.text
+            assert snapshot(case_no) == before_denial

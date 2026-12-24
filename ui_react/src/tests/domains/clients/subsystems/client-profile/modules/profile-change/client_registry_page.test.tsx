@@ -1417,6 +1417,54 @@ describe('Client registry owner editing', () => {
     expect(screen.getByText('第二案紀錄')).toBeInTheDocument();
   });
 
+  it('previews subsidy identity pricing before explicit manager confirmation and reloads the saved identity', async () => {
+    const base = ClientRegistryDetailSchema.parse(detail);
+    const citizen = {
+      ...base,
+      client: {
+        ...base.client,
+        values: { ...base.client.values, identity_status: '一般市民' },
+        field_capabilities: {
+          ...base.client.field_capabilities,
+          identity_status: { owner: 'client_profile', editable: true, reason: null, options: ['補助市民'] },
+        },
+      },
+    } satisfies typeof base;
+    const saved = {
+      ...citizen,
+      client: {
+        ...citizen.client, version: 3,
+        values: { ...citizen.client.values, identity_status: '補助市民' },
+        field_capabilities: {
+          ...citizen.client.field_capabilities,
+          identity_status: { ...citizen.client.field_capabilities.identity_status, options: ['一般市民'] },
+        },
+      },
+    };
+    const onRefresh = vi.fn().mockResolvedValue(saved);
+    mocks.preview.mockResolvedValue({
+      owner: 'client_profile', aggregate_identity: 'CASE-001', current_version: 2,
+      before: { identity_status: '一般市民' }, after: { identity_status: '補助市民' },
+      preview_fingerprint: 'a'.repeat(64),
+      identity_pricing_impact: {
+        before: { client_amount: 48000, staff_total_amount: 48000, subsidy_amount: 12000 },
+        after: { client_amount: 12000, staff_total_amount: 54000, subsidy_amount: 42000 },
+      },
+    });
+    mocks.apply.mockResolvedValue({ readback: { identity_status: '補助市民' } });
+    render(<ClientRegistryDetailEditor detail={citizen} onRefresh={onRefresh} onStateChange={() => undefined} />);
+    fireEvent.change(screen.getByLabelText(/補助身分/), { target: { value: '補助市民' } });
+    fireEvent.click(screen.getByRole('button', { name: '預覽身分轉換' }));
+    await screen.findByRole('button', { name: '確認補助資格並儲存' });
+    expect(mocks.preview).toHaveBeenCalledWith('CASE-001', 'profile', { identity_status: '補助市民' }, 2);
+    expect(mocks.apply).not.toHaveBeenCalled();
+    expect(screen.getByText('確認補助資格後才儲存')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '確認補助資格並儲存' }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mocks.apply).toHaveBeenCalledWith('CASE-001', 'profile', { identity_status: '補助市民' }, 2,
+      'a'.repeat(64), '管理員已確認補助市民資格', expect.any(String));
+  });
+
   it('shows disabled district field for read-only citizen detail and hides it for non-citizen', () => {
     const base = ClientRegistryDetailSchema.parse(detail);
     const readOnlyCitizen = {

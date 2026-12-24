@@ -90,12 +90,16 @@ def _week_starts(start: date, end: date) -> tuple[date, ...]:
     return tuple(result)
 
 
-def project_order_weekly_service(service_dates: frozenset[date], hours_per_day: float) -> tuple[dict[str, object], ...]:
+def project_order_weekly_service(
+    service_dates: frozenset[date], hours_per_day: float, *, service_start_date: date | None = None,
+) -> tuple[dict[str, object], ...]:
     """Project saved Orders dates without inventing a staff or segment identity."""
     if not service_dates:
         return ()
     if hours_per_day <= 0 or hours_per_day > 24 or hours_per_day * 2 != int(hours_per_day * 2):
         raise ValueError("order_service_hours_invalid")
+    first_work_date = min(service_dates)
+    start_date = min(service_start_date, first_work_date) if service_start_date is not None else first_work_date
     return tuple({
         "serial_number": index + 1,
         "week_start_date": start.isoformat(),
@@ -103,7 +107,7 @@ def project_order_weekly_service(service_dates: frozenset[date], hours_per_day: 
         "service_hours_per_day": hours_per_day,
         "weekly_work_days": sum(start <= value <= sunday_of(start) for value in service_dates),
         "weekly_hours": sum(start <= value <= sunday_of(start) for value in service_dates) * hours_per_day,
-    } for index, start in enumerate(_week_starts(min(service_dates), max(service_dates))))
+    } for index, start in enumerate(_week_starts(start_date, max(service_dates))))
 
 
 def _dates_between(start: date, end: date):

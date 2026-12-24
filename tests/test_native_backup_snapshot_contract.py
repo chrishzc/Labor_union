@@ -242,3 +242,75 @@ def test_storage_files_ignores_template_catalog_lock_and_rejects_other_hidden_or
     else:
         with pytest.raises(blocked, match="符號連結"):
             storage_files(sym_storage)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native capture and authenticated restore use POSIX file descriptors")
+def test_shared_shift_templates_capture_archive_manifest_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import zipfile
+
+    _, _, entry = _load_linux_modules(monkeypatch)
+    scope = runpy.run_path(str(LINUX / "bin" / "union-backup"))
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    templates = storage / ".shared-shift-templates.json"
+    payload = b'{"version":1,"templates":[{"name":"synthetic"}]}'
+    templates.write_bytes(payload)
+    (storage / ".shared-shift-templates.lock").write_bytes(b"")
+
+    capture = entry["Native"].capture_storage
+    monkeypatch.setitem(capture.__globals__, "STORAGE", storage)
+    captured = tmp_path / "captured"
+    capture(SimpleNamespace(local=scope), captured)
+    assert (captured / templates.name).read_bytes() == payload
+    assert not (captured / ".shared-shift-templates.lock").exists()
+
+    # The unrelated database snapshots are synthetic fixtures with fixed hashes;
+    # exercise the real archive, verification and staging logic without a DB or
+    # Redis instance or any live storage.
+    sql = tmp_path / "union_db_20261223_010203.zip"
+    with zipfile.ZipFile(sql, "w") as archive:
+        archive.writestr("union_db_20261223_010203.sql.gz", b"synthetic SQL")
+        archive.writestr("receipt.json", b"synthetic receipt")
+        archive.writestr("checksum.txt", b"synthetic checksum")
+    redis = tmp_path / "registration.rdb"
+    redis.write_bytes(b"REDIS0011synthetic")
+    sql_hash = hashlib.sha256(sql.read_bytes()).hexdigest()
+    redis_hash = hashlib.sha256(redis.read_bytes()).hexdigest()
+
+    def check_sql_fixture(path: Path):
+        assert path.name == sql.name
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == sql_hash
+        return "union_db", sql_hash
+
+    def check_rdb_fixture(path: Path):
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == redis_hash
+        return redis_hash
+
+    runtime = scope["create"].__globals__
+    monkeypatch.setitem(runtime, "check_sql", check_sql_fixture)
+    monkeypatch.setitem(runtime, "check_rdb", check_rdb_fixture)
+    root = tmp_path / "archives"
+    root.mkdir()
+    key = b"k" * 32
+    key_file = tmp_path / "synthetic-key"
+    key_file.write_bytes(key)
+    key_file.chmod(0o600)
+    args = SimpleNamespace(
+        key_file=key_file, mysql_backup=sql, storage=captured, redis_rdb=redis, quiesced=True
+    )
+
+    archive = scope["create"](args, root, key)
+    manifest = scope["verify"](archive, key)
+    assert set(manifest["files"]) == {"mysql.zip", "registration.rdb", "storage/.shared-shift-templates.json"}
+    assert manifest["files"]["storage/.shared-shift-templates.json"] == {
+        "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    with scope["staged_restore"](archive, key) as (restored, _, _, restored_storage):
+        assert restored == manifest
+        assert (restored_storage / templates.name).read_bytes() == payload
+        assert json.loads((restored_storage / templates.name).read_bytes()) == json.loads(payload)
+        assert not (restored_storage / ".shared-shift-templates.lock").exists()
+    assert not list(root.glob(".restore-*"))

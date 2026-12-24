@@ -237,3 +237,55 @@ def test_storage_files_ignores_contract_template_catalog_lock_only(tmp_path: Pat
     else:
         with pytest.raises(blocked, match="符號連結"):
             storage_files(sym_storage)
+
+
+def test_storage_snapshot_admits_only_root_shared_shift_template_files(tmp_path: Path):
+    import os
+    import runpy
+    import pytest
+
+    scope = runpy.run_path("deploy/linux/bin/union-backup")
+    storage_files = scope["storage_files"]
+    archive_name_is_safe = scope["archive_name_is_safe"]
+    blocked = scope["Blocked"]
+
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    template = storage / ".shared-shift-templates.json"
+    template.write_text('{"version":1}', encoding="utf-8")
+    (storage / ".shared-shift-templates.lock").write_bytes(b"")
+    assert storage_files(storage) == {"storage/.shared-shift-templates.json": template}
+
+    assert archive_name_is_safe("storage/.shared-shift-templates.json")
+    assert not archive_name_is_safe("storage/sub/.shared-shift-templates.json")
+    assert not archive_name_is_safe("storage/.shared-shift-templates.lock")
+    assert not archive_name_is_safe("storage/sub/.shared-shift-templates.lock")
+
+    subdir = storage / "sub"
+    subdir.mkdir()
+    for name in (".shared-shift-templates.json", ".shared-shift-templates.lock"):
+        unexpected = subdir / name
+        unexpected.write_bytes(b"synthetic")
+        with pytest.raises(blocked, match="隱藏或安全設定目錄"):
+            storage_files(storage)
+        unexpected.unlink()
+
+    # A normal lock file is ignored, not arbitrary links or special files.
+    lock = storage / ".shared-shift-templates.lock"
+    lock.unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(lock)
+        with pytest.raises(blocked, match="非普通檔"):
+            storage_files(storage)
+        lock.unlink()
+
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"synthetic")
+    try:
+        lock.symlink_to(outside)
+    except OSError:
+        if os.name != "nt":
+            raise
+    else:
+        with pytest.raises(blocked, match="符號連結"):
+            storage_files(storage)

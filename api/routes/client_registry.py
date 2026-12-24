@@ -295,7 +295,8 @@ def get_client_registry(
             }
         if detail.identity_change_available and has_required_capability(principal, "data_browser.write"):
             client_capabilities["identity_status"] = {
-                "owner": "client_profile", "editable": True, "reason": None, "options": ["一般市民"],
+                "owner": "client_profile", "editable": True, "reason": None,
+                "options": ["補助市民" if detail.client.values.get("identity_status") == "一般市民" else "一般市民"],
             }
         payload = {
             "case_no": detail.case_no,
@@ -365,6 +366,7 @@ def preview_client_profile(
             before=mask_beclass_values(preview.before),
             after=dict(preview.requested),
             preview_fingerprint=preview.preview_fingerprint.value,
+            identity_pricing_impact=preview.identity_pricing_impact,
         ), message="成功產生客戶主檔變更預覽")
     except Exception as error:
         _raise_owner_error(error, correlation, "客戶主檔變更無法預覽。")
@@ -555,7 +557,11 @@ def _registry_error(error: Exception, correlation: str) -> HTTPException:
 def _raise_owner_error(error: Exception, correlation: str, message: str) -> None:
     code = str(error) or "registry_mutation_failed"
     if code == "profile_identity_change_unavailable":
-        message = "只有尚未開始服務的補助市民或原住民案件可改為一般市民。"
+        message = "只有尚未開始服務且符合身分轉換規則的案件可修改補助身分。"
+    elif code == "profile_identity_bound_subsidy_policy_required":
+        message = "本案缺少適用的補助市民計價政策，無法變更身分。"
+    elif code in {"case_pricing_settled_subsidy_correction_required", "profile_identity_settled_financial_history"}:
+        message = "本案已有核銷或薪資支付紀錄，無法直接修改補助身分。"
     elif code.startswith("beclass_birth_date_invalid"):
         message = "出生日期格式不正確，請輸入 YYYY-MM-DD。"
     elif code.startswith("beclass_birth_date_in_future"):

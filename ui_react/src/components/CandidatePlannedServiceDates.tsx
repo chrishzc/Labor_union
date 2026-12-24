@@ -5,7 +5,7 @@ import type { OrderTerms, OrderCalendarDetail } from '../api/orders/order_query_
 import { ordersMutationClient } from '../api/orders/order_mutation_client';
 import type { ServiceDateConfirmationQueryView } from '../api/orders/order_mutation_schemas';
 import { candidateContactPoolClient, type CandidateWeeklyServicePreview, type CaseWeeklyServicePreview } from '../api/scheduling/candidate_contact_pool_client';
-import { schedulePrecisionClient } from '../api/scheduling/schedule_precision_client';
+import { schedulePrecisionClient, type SchedulePrecisionResult } from '../api/scheduling/schedule_precision_client';
 import { applyServiceDatesFlow, previewServiceDatesFlow, selectServiceDates, updateServiceDatesReason, retryServiceDatesApplyFlow, retryServiceDatesObservationFlow } from '../adapters/orders/order_mutation_adapter';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 
@@ -24,6 +24,8 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
 }) {
   const [facts, setFacts] = useState<{ terms: OrderTerms; mode: OrderCalendarDetail; dates: ServiceDateConfirmationQueryView } | null>(null);
   const [weekdays, setWeekdays] = useState<number[] | null>(null);
+  const [restingHolidays, setRestingHolidays] = useState<string[]>([]);
+  const [holidays, setHolidays] = useState<SchedulePrecisionResult['national_holidays_found']>([]);
   const [dates, setDates] = useState<string[]>([]);
   const [busy, setBusy] = useState<'load' | 'calculate' | 'save' | null>('load');
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +38,8 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
   const draft = orderMutationFlowStore.getServiceDatesDraft(caseNo);
   const unresolved = draft !== undefined && PENDING.has(draft.status);
   const formal = (facts?.terms.assignments?.length ?? 0) > 0 || (facts?.terms.scheduling_generation ?? 0) > 0;
+  // The existing terms projection supplies assignment official_service_dates as service_dates; never use these as planned dates.
+  const formalServiceDates = Array.from(new Set(facts?.terms.assignments?.flatMap(assignment => assignment.service_dates ?? []) ?? [])).sort();
   const unsaved = facts !== null && dates.length > 0 && !sameDates(dates, facts.dates.current_dates);
   useEffect(() => { onEditStateChange?.({ dirty: unsaved, busy: busy !== null || unresolved }); }, [unsaved, busy, unresolved, onEditStateChange]);
   useEffect(() => () => onEditStateChange?.({ dirty: false, busy: false }), [onEditStateChange]);
@@ -51,7 +55,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
     currentIdentity.current = identity;
     const controller = new AbortController();
     sequence.current += 1;
-    setFacts(null); setWeekdays(null); setDates([]); setError(null); setBusy('load'); emitPreview(null);
+    setFacts(null); setWeekdays(null); setRestingHolidays([]); setHolidays([]); setDates([]); setError(null); setBusy('load'); emitPreview(null);
     const unsubscribe = orderMutationFlowStore.subscribe(() => refreshRecovery(value => value + 1));
     void Promise.all([
       ordersQueryClient.getOrderTerms(caseNo, { signal: controller.signal }),
@@ -70,11 +74,11 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
     return () => { controller.abort(); currentIdentity.current = ''; sequence.current += 1; unsubscribe(); };
   }, [caseNo, candidateId, onPreview, onSharedPreview, identity]);
 
-  const recalculate = async (next: number[]) => {
+  const recalculate = async (next: number[], nextRestingHolidays = restingHolidays) => {
     if (!facts || saving.current || unresolved || formal) return;
     const request = ++sequence.current;
     const active = () => currentIdentity.current === identity && sequence.current === request;
-    setWeekdays(next); setDates([]); setError(null); emitPreview(null);
+    setWeekdays(next); setRestingHolidays(nextRestingHolidays); setDates([]); setError(null); emitPreview(null);
     if (next.length === 7) { setBusy(null); setError('請至少保留一天可服務的星期。'); return; }
     setBusy('calculate');
     try {
@@ -83,6 +87,9 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
         target_service_days: facts.dates.contracted_service_days,
         service_mode: facts.mode.original_service_type ?? facts.mode.service_mode ?? '人工排休',
         custom_rest_weekdays: next,
+        // Only this candidate editor defaults national holidays to work.
+        // Other callers that omit this field retain the calculator's original policy.
+        custom_holiday_rest_dates: nextRestingHolidays,
       });
       if (!active()) return;
       const proposed = result.day_by_day.filter(day => day.is_work_day).map(day => day.date);
@@ -93,7 +100,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
       }
       const preview = await loadWeekly({ serviceDates: proposed });
       if (!active()) return;
-      setDates(proposed); emitPreview(preview);
+      setHolidays(result.national_holidays_found); setDates(proposed); emitPreview(preview);
     } catch (reason) { if (active()) setError(message(reason)); }
     finally { if (active()) setBusy(null); }
   };
@@ -138,7 +145,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
 
 
   return <section aria-label="預計服務日期設定">
-    <p>如果是連續服務，請直接點擊「無固定週休」。</p>
+    {facts && !formal && <p>如果是連續服務，請直接點擊「無固定週休」。</p>}
     <p>原始匯入服務方式：<strong aria-label="原始匯入服務方式">{facts?.mode.original_service_type ?? facts?.mode.service_mode ?? '尚未提供'}</strong></p>
     <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal} aria-label="人工選定休假星期">
       <legend>人工選定休假星期</legend>
@@ -146,8 +153,32 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
         onChange={event => void recalculate(event.target.checked ? [...(weekdays ?? []), value].sort() : (weekdays ?? []).filter(day => day !== value))} />{label}</label>)}
       <button type="button" onClick={() => void recalculate([])}>無固定週休</button>
     </fieldset>
+    {weekdays !== null && holidays.length > 0 && <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal} aria-label="國定假日出勤設定" className="candidate-holiday-settings">
+      <legend>國定假日</legend>
+      {holidays.map(day => {
+        const rest = restingHolidays.includes(day.date);
+        const name = day.name ?? '國定假日';
+        const weekday = WEEKDAYS[(new Date(`${day.date}T00:00:00Z`).getUTCDay() + 6) % 7].slice(-1);
+        return <div className="candidate-holiday-day" key={day.date}>
+          <div><strong>{day.date}（{weekday}） {name}</strong>{!rest && !day.is_worked && <span>（依固定週休仍放假）</span>}</div>
+          <div className="candidate-holiday-choices" role="radiogroup" aria-label={`${day.date} ${name}出勤`}>
+            <label><input type="radio" name={`holiday-${identity}-${day.date}`} checked={!rest}
+              onChange={() => void recalculate(weekdays, restingHolidays.filter(value => value !== day.date))} /><span>上班</span></label>
+            <label><input type="radio" name={`holiday-${identity}-${day.date}`} checked={rest}
+              onChange={() => void recalculate(weekdays, [...restingHolidays, day.date])} /><span>休假</span></label>
+          </div>
+        </div>;
+      })}
+      <p>個別選擇國定假日是否服務。固定週休仍依上方設定。</p>
+    </fieldset>}
     {busy === 'load' && <p role="status">正在讀取預計日期…</p>}
-    {formal && <p role="status">目前已有正式安排，請到服務安排調整日期。</p>}
+    {formal && <p role="status">目前已有正式安排，這裡的預計日期不能修改。請到「服務安排」查看現行服務日期；尚未服務且需要更換已安排的月嫂，請使用「服務前更換月嫂」並確認預覽影響；服務中請核對「多月嫂排班」。若正式安排與月嫂資料不一致，請先核對案件資料，不要重新加入候選月嫂。</p>}
+    {formal && formalServiceDates.length > 0 && <section aria-label="正式服務日期（唯讀）">
+      <h4>已讀到的正式服務日期（唯讀）</h4>
+      <p>共 {formalServiceDates.length} 個日期：{formalServiceDates.join('、')}</p>
+    </section>}
+    {formal && (formalServiceDates.length === 0 || facts?.terms.assignments?.some(assignment => !assignment.service_dates?.length)) &&
+      <p role="status">尚未讀到完整的正式班表日期，請到「服務安排」核對。</p>}
     {busy === 'calculate' && <p role="status">正在重算每週服務時間…</p>}
     {error && <p role="alert">{error}</p>}
     {unresolved && <p role="status">保存結果尚未完成回讀，請先接續原操作。</p>}

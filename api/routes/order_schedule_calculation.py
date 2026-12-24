@@ -40,6 +40,7 @@ def calculate_schedule(
             actual_start_date=req.actual_start_date,
             target_service_days=req.target_service_days,
             service_mode=req.service_mode,
+            custom_holiday_rest_dates=req.custom_holiday_rest_dates,
             custom_leave_dates=req.custom_leave_dates,
             custom_work_dates=req.custom_work_dates,
             custom_rest_weekdays=req.custom_rest_weekdays,

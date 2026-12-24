@@ -14,6 +14,7 @@ export const SchedulePrecisionRequestSchema = z.strictObject({
   target_service_days: z.number().int().positive(),
   service_mode: z.string().min(1).max(100),
   custom_rest_weekdays: z.array(z.number().int().min(0).max(6)).max(6).optional(),
+  custom_holiday_rest_dates: z.array(DateText).optional(),
   custom_leave_dates: z.array(DateText).optional(),
   custom_work_dates: z.array(DateText).optional(),
 }).superRefine((value, context) => {
