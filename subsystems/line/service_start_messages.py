@@ -779,6 +779,7 @@ def case_information_card(
     title: str = '服務條件與費用約定',
     contract_completed: bool | None = None,
     client_verification: Any = None,
+    manual_signing_date: date | None = None,
 ) -> dict[str, Any]:
     """生成案件資訊（服務條件與費用約定）LINE Flex Bubble 卡片。"""
     body_contents: list[dict[str, Any]] = _build_client_verification_blocks(client_verification)
@@ -790,7 +791,8 @@ def case_information_card(
     }
 
     bank_box_added = False
-    bank_box = None if contract_completed is False else _build_bank_account_box(bank_account_info)
+    bank_box = (None if contract_completed is False and manual_signing_date is None
+                else _build_bank_account_box(bank_account_info))
 
     if not sections:
         body_contents.append({
@@ -945,12 +947,14 @@ def customer_case_information_card(
     bank_account_info: Any,
     contract_completed: bool | None = None,
     client_verification: Any = None,
+    manual_signing_date: date | None = None,
 ) -> dict[str, Any]:
     """Present current customer data as two cards without image URLs."""
-    effective_bank_account = None if contract_completed is False else bank_account_info
+    show_bank_account = contract_completed is not False or manual_signing_date is not None
+    effective_bank_account = bank_account_info if show_bank_account else None
     alt_text = (
         f'案件 {case_no} 的訂單資訊'
-        if contract_completed is False
+        if not show_bank_account
         else f'案件 {case_no} 的訂單資訊與匯款帳號'
     )
     return {
@@ -962,6 +966,7 @@ def customer_case_information_card(
                 client_name=client_name, bank_account_info=effective_bank_account,
                 title='訂單資訊－1｜服務條件與費用', contract_completed=contract_completed,
                 client_verification=client_verification,
+                manual_signing_date=manual_signing_date,
             )['contents'],
             case_information_card(
                 case_no, staff_name, information_two,
