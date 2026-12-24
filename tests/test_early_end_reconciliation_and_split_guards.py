@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -408,8 +408,8 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
     try:
         case_no = "115000128"
         db.execute(
-            "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES (?,?,?,?,?,?,?)",
-            (case_no, "訂單完成", "2026-11-01", "2026-11-26", "2026-11-26", 1, "2026-11-01"),
+            "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES (?,?,?,?,?,?,?,?)",
+            (case_no, "訂單完成", "2026-11-01", "2026-11-26", "2026-11-26", 1, "2026-11-01", 26),
         )
         db.execute("INSERT INTO clients(case_no) VALUES (?)", (case_no,))
         db.execute("INSERT INTO payroll_case_accounts VALUES (?,?)", (case_no, 1))
@@ -504,7 +504,16 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
         )
         monkeypatch.setattr(client_finance_terms_writer, "_persist_payment_terms", lambda *_a, **_kw: False)
         monkeypatch.setattr(client_payments_query_repository, "query_case_accounting", lambda *_a, **_kw: ((), ()))
-        monkeypatch.setattr(government_period_difference_repository, "synchronize_government_case_amount", lambda *_a, **_kw: None)
+        government_syncs = []
+
+        def _record_government_sync(_cursor, sync_case_no, key, actor, reason):
+            assert sync_case_no == case_no
+            order = dict(db.execute(
+                "SELECT service_days,actual_end_date FROM orders WHERE case_no=?", (sync_case_no,),
+            ).fetchone())
+            government_syncs.append((sync_case_no, key, order))
+
+        monkeypatch.setattr(government_period_difference_repository, "synchronize_government_case_amount", _record_government_sync)
         monkeypatch.setattr(
             client_difference_repository,
             "_amount_event",
@@ -577,8 +586,9 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
             actual_end_date=date(2026, 11, 26),
             generation_id=1,
             client_finance_version=1,
+            service_days=26,
             assignments=(
-                SimpleNamespace(assignment_id=10, service_dates=(date(2026, 11, 1), date(2026, 11, 26))),
+                SimpleNamespace(assignment_id=10, service_dates=tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(26))),
             ),
         )
         preview = SimpleNamespace(
@@ -596,7 +606,11 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
             candidate=SimpleNamespace(
                 case_no=case_no,
                 assignments=(
-                    SimpleNamespace(candidate_key="a-new", service_dates=(date(2026, 11, 1), date(2026, 11, 13))),
+                    SimpleNamespace(
+                        candidate_key="a-new",
+                        service_dates=tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(13)),
+                        service_hours_overrides=(),
+                    ),
                 ),
             ),
             idempotency_key=IdempotencyKey("idem-115000128"),
@@ -607,6 +621,9 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
 
         repo = MySqlOfficialServiceDateCorrectionRepository(adapter)
         repo.persist_attribution(command, preview)
+        assert government_syncs == [
+            (case_no, "idem-115000128", {"service_days": 13, "actual_end_date": "2026-11-13"}),
+        ]  # Orders CAS is visible and Client Finance did not double-write Government.
 
         # 1. Staff obligation updated to 26,000 with rebuilt event
         old_staff = dict(db.execute("SELECT status, amount_due_ntd FROM staff_obligations WHERE obligation_identity='staff:115000128:old'").fetchone())
@@ -683,7 +700,7 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         assert len(terms_calls) == 0
 
         # 2. Root-closed case is NOT mutated
-        db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-ROOT','訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01')")
+        db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES ('CASE-ROOT','訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01',26)")
         db.execute("INSERT INTO clients(case_no) VALUES ('CASE-ROOT')")
         db.execute("INSERT INTO finance_case_accounting_markers VALUES ('CASE-ROOT')")
         db.execute("INSERT INTO payroll_case_accounts VALUES ('CASE-ROOT', 1)")
@@ -693,7 +710,9 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         db.commit()
 
         client_called = []
+        government_called = []
         monkeypatch.setattr(ord_repo_mod, "persist_client_finance_terms_impact", lambda *_a, **_kw: client_called.append(True))
+        monkeypatch.setattr(government_period_difference_repository, "synchronize_government_case_amount", lambda *_a, **_kw: government_called.append(True))
         monkeypatch.setattr(
             ord_repo_mod,
             "persist_scheduling_replacement",
@@ -708,8 +727,8 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         root_preview = SimpleNamespace(
             facts=SimpleNamespace(
                 case_no="CASE-ROOT", order_version=1, order_status="訂單完成",
-                actual_end_date=date(2026, 11, 26), generation_id=1, client_finance_version=1,
-                assignments=(SimpleNamespace(assignment_id=10, service_dates=(date(2026, 11, 1), date(2026, 11, 26))),),
+                actual_end_date=date(2026, 11, 26), generation_id=1, client_finance_version=1, service_days=26,
+                assignments=(SimpleNamespace(assignment_id=10, service_dates=tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(26))),),
             ),
             payroll=SimpleNamespace(special_pay_events=(), actions=()),
             manual_amounts=(), funding=(), accounting_freeze_reminder=None,
@@ -719,7 +738,11 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         root_cmd = SimpleNamespace(
             candidate=SimpleNamespace(
                 case_no="CASE-ROOT",
-                assignments=(SimpleNamespace(candidate_key="a1", service_dates=(date(2026, 11, 1), date(2026, 11, 13))),),
+                assignments=(SimpleNamespace(
+                    candidate_key="a1",
+                    service_dates=tuple(date(2026, 11, 1) + timedelta(days=i) for i in range(13)),
+                    service_hours_overrides=(),
+                ),),
             ),
             idempotency_key=IdempotencyKey("k-root"), actor=ActorContext("admin"),
             reason="r", correlation_id=CorrelationId("c-root"),
@@ -727,6 +750,7 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         repo.persist_attribution(root_cmd, root_preview)
         assert len(terms_calls) == 0
         assert len(client_called) == 0
+        assert government_called == []
 
         # 3. Manual override in client_finance_amount_controls preserves effective_ntd
         db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-MAN','訂單完成','2026-11-01','2026-11-13','2026-11-13',1,'2026-11-01')")
