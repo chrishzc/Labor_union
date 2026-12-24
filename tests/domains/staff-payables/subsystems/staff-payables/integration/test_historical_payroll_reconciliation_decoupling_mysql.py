@@ -950,10 +950,10 @@ def test_historical_payroll_via_real_browser(mysql_connection, monkeypatch, tmp_
                     tab.click()
                 expect(tab).to_have_attribute("aria-current", "page")
                 expect(page.get_by_text("查未列入原因", exact=True)).to_be_visible(timeout=20000)
-                keyword = page.get_by_label("案號、月嫂完整姓名或公會編號")
+                keyword = page.get_by_label("案號、月嫂完整姓名或工會編號")
                 if not keyword.is_visible():
                     page.get_by_text("查未列入原因", exact=True).click()
-                page.get_by_label("案號、月嫂完整姓名或公會編號").fill(case_no)
+                keyword.fill(case_no)
                 page.get_by_role("button", name="查核歷史月嫂款").click()
                 entry = page.locator("strong", has_text=f"{case_no} · {recipient}").locator("..")
                 expect(entry.get_by_text(before_ready, exact=False)).to_be_visible(timeout=20000)

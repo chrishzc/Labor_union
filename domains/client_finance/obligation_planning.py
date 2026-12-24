@@ -20,6 +20,9 @@ from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
     FullSubsidyCashSettlement,
     FullSubsidyClientCash,
+    allocate_subsidy_hours,
+    default_daily_subsidy_hour_cap,
+    default_subsidy_hour_cap,
     derive_subsidy_coverage,
     normalize_subsidy_policy_identity,
 )
@@ -1110,10 +1113,16 @@ def _stage_plan(facts, payment_stage, charge_days, floor_fee, charges: dict[date
 
 def _full_subsidy(facts: ClientFinanceTermsFacts) -> bool:
     if facts.pricing is None:
+        if facts.client_service_charge_waived and facts.identity_status is not None and facts.charge_days:
+            # An aggregate waiver from a legacy reader cannot waive actual excess
+            # daily hours. Keep the fallback only when the daily facts are absent.
+            coverage = derive_subsidy_coverage(
+                facts.identity_status, facts.total_charge_hours, Decimal(facts.floor_fee.amount),
+                daily_hours_sequence=tuple(hours for hours, _ in facts.charge_volume.days),
+            )
+            return coverage.is_full_subsidy_order
         return facts.client_service_charge_waived
-    if any(day.service_hours is not None for day in facts.charge_days):
-        return facts.pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount) is True
-    return facts.pricing.is_full_subsidy(facts.total_charge_hours, floor_fee=facts.floor_fee.amount) is True
+    return facts.pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount) is True
 
 
 def _holiday_funding_pending(facts: ClientFinanceTermsFacts) -> bool:
@@ -1127,9 +1136,16 @@ def _daily_charges(facts: ClientFinanceTermsFacts) -> dict[date, MoneyNTD]:
     charges: dict[date, MoneyNTD] = {}
     consumed = Decimal(0)
     pricing = facts.pricing
-    unbound_social = pricing is None and normalize_subsidy_policy_identity(facts.identity_status or "") == "補助市民"
+    identity = normalize_subsidy_policy_identity(facts.identity_status or "")
+    unbound_social = pricing is None and identity == "補助市民"
+    unbound_allocation = (
+        allocate_subsidy_hours(
+            facts.charge_volume, subsidy_limit=default_subsidy_hour_cap(identity),
+            daily_subsidy_limit=default_daily_subsidy_hour_cap(identity),
+        ) if unbound_social else None
+    )
     skip_unbound_holiday_premium = pricing is None and _holiday_funding_pending(facts)
-    for day in facts.charge_days:
+    for index, day in enumerate(facts.charge_days):
         hours = day.hours(facts.service_hours_per_day)
         premium = hours if day.is_double_pay else day.holiday_hours
         if pricing is not None:
@@ -1142,10 +1158,7 @@ def _daily_charges(facts: ClientFinanceTermsFacts) -> dict[date, MoneyNTD]:
         else:
             if skip_unbound_holiday_premium:
                 premium = Decimal(0)
-            billed = hours
-            if unbound_social:
-                billed = max(Decimal(0), hours - max(Decimal(0), Decimal(120) - consumed))
-                consumed += hours
+            billed = unbound_allocation.segments[index].excess_hours if unbound_allocation is not None else hours
             amount = _whole_ntd((billed + premium) * facts.payment_terms.client_hourly_rate.amount)
         charges[day.service_date] = MoneyNTD(amount)
     return charges
