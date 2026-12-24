@@ -109,6 +109,7 @@ def test_shortened_completion_reuses_only_checked_unpaid_adjustment(monkeypatch,
         fill.assert_called_once()
         refund.assert_called_once()
         subsidy.assert_called_once()
+        assert subsidy.call_args.kwargs["defer_unestablished_full_subsidy_split"] is True
 
 
 @pytest.mark.parametrize("actual, planned, receipt, expected", [
@@ -418,3 +419,37 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         legacy.assert_not_called()
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("pending,scheme", [(True, "split"), (False, "split"), (True, "advance")])
+def test_terminal_early_end_assigns_only_established_full_subsidy_split(monkeypatch, pending, scheme):
+    from infrastructure.mysql import accounting_workspace_repository, payroll_installments, subsidy_confirmation_repository
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    cursor = Mock()
+    monkeypatch.setattr(automatic_client_accounting, "select_order", lambda *_a, **_k: {"status": "訂單完成"})
+    monkeypatch.setattr(accounting_workspace_repository.MySqlAccountingWorkspaceState, "subsidy_plan",
+                        lambda *_a, **_k: SimpleNamespace(selected_scheme=scheme, version=1))
+    funding_pending = Mock(return_value=pending)
+    monkeypatch.setattr(payroll_installments, "early_end_full_subsidy_funding_pending", funding_pending)
+    preview = Mock(return_value=SimpleNamespace(blocker=None, confirmation_only=False,
+                                                  installments=("split",), refund_plan=None))
+    persist = Mock()
+    monkeypatch.setattr(subsidy_confirmation_repository, "preview_manual_subsidy_plan", preview)
+    monkeypatch.setattr(subsidy_confirmation_repository, "persist_previewed_staff_installments", persist)
+    automatic_client_accounting.synchronize_terminal_subsidy_outcomes(
+        cursor, "SYNTHETIC", actor=ActorContext("test"), key=IdempotencyKey("test"),
+        correlation_id=CorrelationId("test"), source_family="service-completion", source_id=1,
+        defer_unestablished_full_subsidy_split=True,
+    )
+    if scheme == "split":
+        funding_pending.assert_called_once_with(cursor, "SYNTHETIC")
+        if pending:
+            preview.assert_not_called()
+            persist.assert_not_called()
+        else:
+            preview.assert_called_once()
+            persist.assert_called_once()
+    else:
+        funding_pending.assert_not_called()
+        preview.assert_called_once()
+        persist.assert_not_called()

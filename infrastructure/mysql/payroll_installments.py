@@ -63,6 +63,25 @@ def sync_unpaid_installments_for_amount(cursor, identity, old_total_ntd, new_tot
     return True
 
 
+def early_end_full_subsidy_funding_pending(cursor, case_no, *, mutability=None, lock=True, full_subsidy=None):
+    """Read the canonical full-subsidy eligibility and established funding, not scheme labels."""
+    from domains.payroll.installments import defer_unestablished_full_subsidy_funding
+    from infrastructure.mysql.accounting_freeze import classify_staff_obligation_mutability
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms
+
+    if mutability is None:
+        mutability = classify_staff_obligation_mutability(cursor, case_no, lock=lock)
+    subsidy_amounts = tuple(
+        part.amount_ntd for parts in mutability.installments.values() for part in parts
+        if part.funding_kind == "subsidy"
+    )
+    if any(amount > 0 for amount in subsidy_amounts):
+        return False
+    if full_subsidy is None:
+        full_subsidy = query_case_payment_terms(cursor.connection, case_no).full_subsidy_eligibility
+    return defer_unestablished_full_subsidy_funding(full_subsidy is True, subsidy_amounts)
+
+
 def has_confirmed_payroll_split(cursor, case_no):
     cursor.execute("SELECT scheme FROM finance_case_subsidy_plan_events "
                    "WHERE case_no=%s ORDER BY version DESC LIMIT 1", (case_no,))

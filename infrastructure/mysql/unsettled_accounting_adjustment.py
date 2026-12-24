@@ -29,7 +29,7 @@ from infrastructure.mysql.order_terms_read_model import (
     preflight_staff_ids, select_order, select_scheduling_aggregate,
 )
 from infrastructure.mysql.payroll_installments import (
-    query_subsidy_completion_date,
+    query_subsidy_completion_date, early_end_full_subsidy_funding_pending,
 )
 from infrastructure.mysql.payroll_rebuild_repository import MySqlPayrollRebuildRepository, lock_service_pay_owners
 from infrastructure.mysql.pricing_configuration_repository import (
@@ -404,6 +404,7 @@ class MySqlUnsettledAccountingAdjustment:
             payroll_rows=_payroll_preview_rows(payroll, staff_roots, root_evidence, mutability),
         )
         client = None
+        finance = None
         actions = ()
         holiday_correction = False
         basis = "payroll"
@@ -514,7 +515,16 @@ class MySqlUnsettledAccountingAdjustment:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
         confirmed_split = bool(scheme and scheme["scheme"] == "split")
         try:
-            funding = self._plan_installments(
+            pending_full_subsidy = bool(
+                actual_shortening is not None and confirmed_split
+                and early_end_full_subsidy_funding_pending(
+                    cursor, case_no, mutability=mutability, lock=lock,
+                    full_subsidy=_full_subsidy(finance) if finance is not None else None,
+                )
+            )
+            # Principal remains independently recalculable; an unestablished
+            # full-subsidy funding route remains a decision, not a split payment.
+            funding = _InstallmentPlan() if pending_full_subsidy else self._plan_installments(
                 cursor, case_no, payroll, changed_payroll, mutability,
                 confirmed_split=confirmed_split, lock=lock,
             )

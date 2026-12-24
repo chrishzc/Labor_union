@@ -224,6 +224,7 @@ class PayrollTermsImpactCandidate:
     early_end_split_amounts: tuple[tuple[str, int], ...] = ()
     early_end_funding_review_required: bool = False
     early_end_unallocated_subsidy_ntd: int = 0
+    early_end_funding_deferred: bool = False
 
 
 def build_payroll_terms_impact_candidate(facts: PayrollTermsImpactFacts, change_identity: str) -> PayrollTermsImpactCandidate:
@@ -265,6 +266,7 @@ def build_payroll_early_end_impact(
     protected_obligation_ids: frozenset[str] = frozenset(),
     reuse_existing_assignments: bool = False,
     split_subsidy_ntd: int | None = None,
+    full_subsidy: bool = False,
 ) -> PayrollTermsImpactCandidate:
     """Reprice only mutable obligation lineages, retaining protected rates.
 
@@ -274,6 +276,12 @@ def build_payroll_early_end_impact(
     facts = _impact_facts(source, scheduling, order_terms)
     payroll, rates = _calculate_payroll(facts)
     existing = facts.existing_obligations
+    from domains.payroll.installments import defer_unestablished_full_subsidy_funding
+    funding_deferred = defer_unestablished_full_subsidy_funding(
+        full_subsidy, (item.confirmed_subsidy_installment_ntd for item in existing),
+    )
+    if funding_deferred:
+        split_subsidy_ntd = None
     protected = {
         item.obligation_identity for item in existing
         if item.obligation_identity in protected_obligation_ids
@@ -362,12 +370,14 @@ def build_payroll_early_end_impact(
         early_end_split_amounts=split_amounts,
         early_end_funding_review_required=funding_delta != 0,
         early_end_unallocated_subsidy_ntd=funding_delta,
+        early_end_funding_deferred=funding_deferred,
         fingerprint=fingerprint_payload({
             "payroll": candidate.fingerprint.value,
             "early_end_protected": sorted(protected),
             "early_end_protected_assignments": sorted(protected_keys),
             "early_end_split_amounts": split_amounts,
             "early_end_unallocated_subsidy_ntd": funding_delta,
+            "early_end_funding_deferred": funding_deferred,
         }),
     )
 

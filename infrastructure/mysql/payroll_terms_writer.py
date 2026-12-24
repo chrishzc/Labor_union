@@ -78,7 +78,8 @@ def persist_payroll_terms_impact(cursor, command) -> None:
     from infrastructure.mysql.payroll_amount_correction_repository import controlled_payroll_terms,carry_payroll_amount_control
     controlled,carry=controlled_payroll_terms(cursor,command)
     split_amounts = dict(getattr(command.candidate, "early_end_split_amounts", ())) if early_end else {}
-    rebalanced = {} if split_amounts else _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
+    funding_deferred = early_end and command.candidate.early_end_funding_deferred
+    rebalanced = {} if split_amounts or funding_deferred else _rebalanced_successor_installments(cursor, command.candidate, controlled, carry)
     from infrastructure.mysql.payroll_installments import carry_rebalanced_installments
     for ordinal, action in enumerate(command.candidate.actions, start=1):
         if (action.source_obligation_identity or action.obligation_identity) in controlled:
@@ -126,8 +127,9 @@ def persist_payroll_terms_impact(cursor, command) -> None:
                               if item.candidate_assignment_key is not None}
         if early_end:
             frozen_assignments.update(command.candidate.early_end_protected_assignment_keys)
-        persist_payroll_installments(cursor, command.candidate.case_no, command.candidate.payroll, resolution,
-                                     unchanged_paid=frozen_assignments, staff_ids=command.installment_staff_ids)
+        if not funding_deferred:
+            persist_payroll_installments(cursor, command.candidate.case_no, command.candidate.payroll, resolution,
+                                         unchanged_paid=frozen_assignments, staff_ids=command.installment_staff_ids)
         projected_due = getattr(command.candidate, "projected_order_due_date", None)
         if projected_due is not None and not command.candidate.frozen_settlements:
             from infrastructure.mysql.accounting_due_date import sync_unpaid_case_due_dates

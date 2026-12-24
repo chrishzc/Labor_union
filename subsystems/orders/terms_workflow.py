@@ -632,6 +632,7 @@ class OrderTermsWorkflow:
                         facts.payroll, scheduling, effective_schedule_terms, change_identity,
                         protected_obligation_ids=facts.protected_payroll_obligation_ids,
                         split_subsidy_ntd=client_finance.early_end_split_subsidy_ntd,
+                        full_subsidy=client_finance.early_end_full_subsidy,
                         reuse_existing_assignments=reuses_assignments,
                     )
                     early_end_reconciled = True

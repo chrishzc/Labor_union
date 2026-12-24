@@ -248,7 +248,7 @@ class MySqlOrderAutoCompletionRepository:
             synchronize_terminal_subsidy_outcomes(
                 cursor, request.case_no, actor=request.actor, key=request.idempotency_key,
                 correlation_id=request.correlation_id, source_family="service-completion",
-                source_id=lifecycle_event_id,
+                source_id=lifecycle_event_id, defer_unestablished_full_subsidy_split=shortened,
             )
 
     def save_receipt(self, receipt: AutoCompletionReceipt) -> None:

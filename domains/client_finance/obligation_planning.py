@@ -289,6 +289,7 @@ class ClientFinanceTermsCandidate:
     early_end_split_self_pay_ntd: int | None = None
     early_end_non_split_payable_ntd: int | None = None
     early_end_split_scheme_version: int | None = None
+    early_end_full_subsidy: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -595,6 +596,7 @@ def build_client_finance_terms_impact(
     facts = _materialize_terms_facts(source_facts, order_terms, scheduling)
     candidate = build_client_finance_terms_candidate(facts, change_identity, settle_full_subsidy=settle_full_subsidy)
     if reconcile_early_end and not candidate.blockers:
+        candidate = replace(candidate, early_end_full_subsidy=_full_subsidy(facts))
         total = sum(stage.amount.amount for stage in candidate.stage_plans)
         cash = source_facts.full_subsidy_client_cash
         # Even before scheme selection, confirmed cash beyond the entire

@@ -245,6 +245,7 @@ def synchronize_terminal_subsidy_outcomes(
     source_id: int | str,
     advance_version: bool = True,
     allow_split: bool = True,
+    defer_unestablished_full_subsidy_split: bool = False,
 ) -> None:
     order = select_order(cursor, case_no, lock=True)
     if str(order['status']) not in (
@@ -266,6 +267,11 @@ def synchronize_terminal_subsidy_outcomes(
     scheme = current.selected_scheme
     if scheme != 'advance' and not (allow_split and scheme == 'split'):
         return
+    if scheme == 'split' and defer_unestablished_full_subsidy_split:
+        from infrastructure.mysql.payroll_installments import early_end_full_subsidy_funding_pending
+
+        if early_end_full_subsidy_funding_pending(cursor, case_no):
+            return
     preview = preview_manual_subsidy_plan(
         cursor.connection, case_no, scheme, current.version, for_update=True, require_effective_scheme=True,
     )

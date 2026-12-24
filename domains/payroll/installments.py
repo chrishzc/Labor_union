@@ -23,6 +23,11 @@ class ObsoleteSubsidyPortion:
     due_date: date | None
 
 
+def defer_unestablished_full_subsidy_funding(full_subsidy: bool, established_subsidy_amounts) -> bool:
+    """Keep full-subsidy entitlement unsplit until its funding arrangement is established."""
+    return full_subsidy is True and not any(amount > 0 for amount in established_subsidy_amounts)
+
+
 def unpaid_client_installment_amount(new_total: int, fixed_subsidy: int) -> int:
     if new_total < fixed_subsidy:
         raise ValueError("payroll_installment_amount_below_subsidy")

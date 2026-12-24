@@ -1555,6 +1555,7 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     assert preview.client_finance_impact is not None
     assert preview.payroll_impact is not None
     assert preview.early_end_accounting_reconciled
+    assert preview.payroll_impact.early_end_funding_deferred
     settlement = preview.client_finance_impact.full_subsidy_cash_settlement
     assert settlement is not None
     assert (settlement.before_unpaid_receivable_ntd, settlement.after_unpaid_receivable_ntd) == (9600, 0)
@@ -1604,6 +1605,17 @@ def test_early_end_settles_paid_deposit_on_full_subsidy(
     refund, = [item for item in confirmed.client_items if item.obligation_type == 'refund']
     assert refund.remaining_ntd == refund.expected_ntd == 6000
     assert cash_snapshot(connection) == cash_before
+    # Service completion must keep the corrected principal while the full
+    # subsidy route remains unassigned until a fresh explicit confirmation.
+    assert sum(item.expected_ntd for item in confirmed.staff_items
+               if item.direction == 'payable' and item.summary_included) == 6000
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) n FROM staff_obligation_installments i JOIN staff_obligations o "
+            "ON o.obligation_identity=i.obligation_identity WHERE o.case_no=%s AND o.status<>'cancelled' "
+            "AND i.funding_kind='subsidy' AND i.amount_ntd>0", (_CASE_NO,),
+        )
+        assert cursor.fetchone()['n'] == 0
     version = confirmed.subsidy_plan.version
     advance = workspace.preview_subsidy_plan(_CASE_NO, 'advance', version)
     assert advance.blocker == 'full_subsidy_advance_not_allowed'
