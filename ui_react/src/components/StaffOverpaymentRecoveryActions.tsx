@@ -113,6 +113,7 @@ export function StaffOverpaymentRecoveryActions({
   useEffect(() => {
     const controller = new AbortController();
     identities.current.clear();
+    setOperation('query');
     setQuery(null);
     setPreview(null);
     setError(null);

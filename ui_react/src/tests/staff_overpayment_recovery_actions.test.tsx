@@ -173,8 +173,13 @@ describe('StaffOverpaymentRecoveryActions', () => {
     expect(preview).toHaveBeenCalledOnce();
     rerender(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={next.recovery_identity} />);
     await screen.findByText(/目前狀態：待處理.*800/);
+    // The old request is still pending: the new identity must already be editable.
+    expect(screen.getByLabelText('佐證紀錄')).toBeEnabled();
+    fillExplanation();
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeEnabled();
     await act(async () => finishPreview(adjustmentPreview));
     expect(apply).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeEnabled();
   });
 
   it.each(['timeout', 'success'] as const)('ignores an old pending Apply %s after switching staff', async (result) => {
