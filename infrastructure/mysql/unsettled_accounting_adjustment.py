@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from datetime import date
 from decimal import Decimal
 import json
 from typing import Literal
@@ -21,6 +22,7 @@ from infrastructure.mysql.client_payments_query_repository import (
     ClientCoverageReconciliationRequired, query_case_accounting,
 )
 from infrastructure.mysql.formal_payroll_schedule import find_formal_payroll_generation
+from infrastructure.mysql.full_subsidy_client_cash import load_full_subsidy_client_cash
 from infrastructure.mysql.holiday_repricing import load_frozen_holiday_case_total
 from infrastructure.mysql.order_terms_read_model import (
     is_holiday_pricing_excluded, load_calculable_client_finance_facts, lock_staff_mutexes,
@@ -105,6 +107,8 @@ class _Plan:
     historical_preview: dict | None = None
     installment_updates: tuple[tuple[str, tuple[PayrollInstallment, ...]], ...] = ()
     staff_review_reasons: tuple[str, ...] = ()
+    verified_shortening: bool = False
+    completed_end: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,13 +162,14 @@ class MySqlUnsettledAccountingAdjustment:
     def refresh_in_transaction(
         self, cursor, case_no: str, *, actor: str, refresh_client: bool,
         staff_review_reasons: list[str] | None = None,
+        payroll_only: bool = False,
     ) -> bool:
         """Recalculate only eligible unpaid facts under the caller's case transaction."""
         from infrastructure.mysql.open_staff_payable_refresh import SettlementReviewRequired
 
         ids = preflight_staff_ids(cursor, case_no)
         schedule = self._lock_owners(cursor, case_no, ids)
-        plan = self._plan(case_no, lock=True, refresh_client=refresh_client)
+        plan = self._plan(case_no, lock=True, refresh_client=refresh_client, payroll_only=payroll_only)
         if staff_review_reasons is not None:
             staff_review_reasons.extend(plan.staff_review_reasons)
         if plan.view.status == "not_needed" or (
@@ -172,7 +177,8 @@ class MySqlUnsettledAccountingAdjustment:
         ):
             return False
         if (plan.view.status != "ready" or plan.holiday_default_facts
-                or (plan.client is not None and load_frozen_holiday_case_total(cursor, case_no) is not None)):
+                or (plan.client is not None and not plan.verified_shortening
+                    and load_frozen_holiday_case_total(cursor, case_no) is not None)):
             raise SettlementReviewRequired(plan.view.reason_code or "protected_principal_requires_review")
         # The current source version/fingerprint identifies the operation, including
         # repeat runs by a different administrator. Updating the facts consumes it.
@@ -219,7 +225,9 @@ class MySqlUnsettledAccountingAdjustment:
             persist_client_finance_terms_impact(cursor, ClientFinanceImpactPersistenceCommand(
                 plan.client, IdempotencyKey(receipt_key), context, reason,
                 correlation, "unsettled-adjustment", plan.basis or receipt_key,
-            ), synchronize_government=False, synchronize_payment_terms=False)
+                completion_correction_end_date=plan.completed_end,
+                defer_refund_until_completion=plan.verified_shortening and plan.completed_end is None,
+            ), synchronize_government=plan.verified_shortening, synchronize_payment_terms=False)
         if plan.historical_preview is not None:
             observed = synchronize_historical_payroll(
                 self.connection, case_no, actor=context, _include_review_sources=True,
@@ -290,11 +298,11 @@ class MySqlUnsettledAccountingAdjustment:
         )
         return result
 
-    def _plan(self, case_no: str, *, lock: bool, refresh_client: bool = False) -> _Plan:
+    def _plan(self, case_no: str, *, lock: bool, refresh_client: bool = False, payroll_only: bool = False) -> _Plan:
         try:
             with self.connection.cursor(DictCursor) as cursor:
                 order = select_order(cursor, case_no, lock=lock)
-                return self._plan_for_order(cursor, order, lock=lock, refresh_client=refresh_client)
+                return self._plan_for_order(cursor, order, lock=lock, refresh_client=refresh_client, payroll_only=payroll_only)
         except ClientCoverageReconciliationRequired:
             return _Plan(UnsettledAdjustmentView("blocked", "protected_principal_requires_review"))
         except ValueError as error:
@@ -302,7 +310,7 @@ class MySqlUnsettledAccountingAdjustment:
                 raise
             return _Plan(UnsettledAdjustmentView("blocked", str(error)))
 
-    def _plan_for_order(self, cursor, order, *, lock, refresh_client=False):
+    def _plan_for_order(self, cursor, order, *, lock, refresh_client=False, payroll_only=False):
         case_no = order["case_no"]
         suffix = " FOR UPDATE" if lock else ""
         historical = order["status"] in (
@@ -321,7 +329,7 @@ class MySqlUnsettledAccountingAdjustment:
             "WHERE case_no=%s ORDER BY version DESC LIMIT 1" + suffix, (case_no,),
         )
         scheme = cursor.fetchone()
-        actual_shortening = shortening if scheme and scheme["scheme"] in ("advance", "direct") else None
+        actual_shortening = shortening
         holiday_baseline = None if historical else load_frozen_holiday_case_total(cursor, case_no, shortening=shortening)
         general_payroll = historical or order["status"] in (OrderLifecycleStatus.IN_SERVICE, OrderLifecycleStatus.COMPLETED)
         if not general_payroll and holiday_baseline is None:
@@ -386,7 +394,9 @@ class MySqlUnsettledAccountingAdjustment:
         basis = "payroll"
         holiday_defaults = ()
         ledger = ()
-        if not historical and (actual_shortening is not None or holiday_baseline is not None or refresh_client):
+        verified_shortening = False
+        completed_end = None
+        if not historical and not payroll_only and (actual_shortening is not None or holiday_baseline is not None or refresh_client):
             finance, _ = load_calculable_client_finance_facts(
                 cursor, order, lock=lock, allow_planned=False, preserve_payment_due_dates=True,
             )
@@ -397,7 +407,23 @@ class MySqlUnsettledAccountingAdjustment:
             stage_ids = {row.obligation_identity for row in finance.existing_obligations}
             stage_items = {item.identity: item for item in items if item.identity in stage_ids}
             holiday_correction = holiday_baseline is not None and _only_deposit(ledger, stage_map)
-            if (actual_shortening or holiday_correction or (refresh_client and holiday_baseline is None)) and not _full_subsidy(finance):
+            if actual_shortening is not None:
+                cash = finance.full_subsidy_client_cash or load_full_subsidy_client_cash(cursor, (case_no,)).get(case_no)
+                if cash is not None:
+                    finance = replace(finance, full_subsidy_client_cash=cash)
+                    client_mutability = classify_client_obligation_mutability(cursor, case_no, lock=lock)
+                    basis = f"shortening:{actual_shortening.receipt_id}"
+                    client, view = _verified_shortening_client_plan(
+                        finance, basis, stage_map, stage_items, ledger, view, client_mutability,
+                    )
+                    if view.status == "blocked":
+                        return _Plan(view)
+                    verified_shortening = True
+                    actions = client.actions if client is not None else ()
+                    if order["status"] == OrderLifecycleStatus.COMPLETED:
+                        completed_end = order.get("actual_end_date")
+            if not verified_shortening and (actual_shortening or holiday_correction or
+                                            (refresh_client and holiday_baseline is None)) and not _full_subsidy(finance):
                 basis = (f"shortening:{actual_shortening.receipt_id}" if actual_shortening
                          else "holiday" if holiday_correction else "unpaid-refresh")
                 client_mutability = classify_client_obligation_mutability(cursor, case_no, lock=lock)
@@ -407,7 +433,7 @@ class MySqlUnsettledAccountingAdjustment:
                 actions = client.actions if client is not None else ()
                 holiday_defaults = (_holiday_default_facts(cursor, finance.charge_days, lock=lock)
                                     if holiday_baseline is not None else ())
-            elif holiday_baseline is not None and changed_payroll:
+            elif not verified_shortening and holiday_baseline is not None and changed_payroll:
                 return _Plan(replace(view, status="blocked", reason_code="protected_principal_requires_review"))
             elif not general_payroll:
                 return _Plan(UnsettledAdjustmentView("not_needed"))
@@ -470,6 +496,10 @@ class MySqlUnsettledAccountingAdjustment:
             if not (first_establishment and confirmed_split and self._can_defer_partial_split(case_no)):
                 return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
             funding = _InstallmentPlan(review=("payroll_funding_requires_review",))
+        if confirmed_split and client is not None and funding.held_ids:
+            # A conflicting split allocation cannot be represented as a
+            # completed client-side shortening while its funding is unresolved.
+            return _Plan(replace(view, status="blocked", reason_code="payroll_funding_requires_review"))
         if first_establishment and confirmed_split and funding.held_ids and self._can_defer_partial_split(case_no):
             # A partial split without funding rows cannot produce a bank
             # export. No prior principal or split can be stranded here.
@@ -489,7 +519,8 @@ class MySqlUnsettledAccountingAdjustment:
         fingerprint = fingerprint_payload({
             "case": case_no, "order_version": order["lifecycle_version"], "basis": basis,
             "scheme": scheme, "holiday_baseline": holiday_baseline, "holiday_defaults": holiday_defaults,
-            "amounts": asdict(view),
+            "amounts": asdict(view), "verified_shortening": verified_shortening,
+            "completed_end": completed_end.isoformat() if completed_end is not None else None,
             "client": client.fingerprint.value if client is not None else None, "payroll": payroll.fingerprint.value,
             "ledger": tuple((tx.identity, tx.amount_ntd) for tx in ledger),
             "installments": tuple((identity, tuple((p.funding_kind, p.amount, p.due_date.isoformat() if p.due_date else None)
@@ -504,7 +535,8 @@ class MySqlUnsettledAccountingAdjustment:
                                           review[0] if review else "payroll_entitlement_mismatch")),
                      client if actions else None, payroll if changed_payroll else None, basis,
                      shortening.receipt_id if shortening is not None else None, holiday_defaults,
-                     installment_updates=installment_updates, staff_review_reasons=review)
+                     installment_updates=installment_updates, staff_review_reasons=review,
+                     verified_shortening=verified_shortening, completed_end=completed_end)
 
     def _plan_installments(self, cursor, case_no, payroll, changed, mutability, *, confirmed_split, lock):
         changed_ids = {action.obligation_identity for action in changed}
@@ -685,6 +717,77 @@ class MySqlUnsettledAccountingAdjustment:
         return _Plan(replace(view, status="ready", reason_code=review[0] if review else "payroll_entitlement_mismatch",
                              preview_fingerprint=fingerprint), historical_preview=historical,
                      staff_review_reasons=review)
+
+
+def _verified_shortening_client_plan(finance, basis, stage_map, stage_items, ledger, view, mutability):
+    """A formal shortening may correct effective principal, never the posted cash.
+
+    The canonical terms writer owns settled-stage controls and case-level refunds.
+    Keep due dates on existing stages; reject ambiguous or noncash histories.
+    """
+    cash = finance.full_subsidy_client_cash
+    if (cash is None or cash.unsupported_history or mutability.root_closed
+            or not 0 <= cash.net_general_refunded_ntd <= cash.net_received_ntd
+            or any(row.manual_amount is not None for row in finance.existing_obligations)
+            or any(tx.item_identity == "unallocated" for tx in ledger)):
+        return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
+    if any(
+        (item.subsidy_covered_ntd or item.recognized_ntd or item.root_settled_ntd
+         or item.actual_ntd < 0 or source.net_receipt_amount is None
+         or item.actual_ntd != source.net_receipt_amount.amount
+         or item.actual_ntd != source.net_settled_amount.amount
+         or source.obligation_identity not in mutability.reasons
+         or mutability.reasons.get(source.obligation_identity) not in
+         (None, "detail_not_open", "posted_cash_history", "separate_correction"))
+        for source in stage_map.values()
+        if (item := stage_items.get(source.obligation_identity)) is not None
+    ) or any(source.obligation_identity not in stage_items and not (
+        source.is_cancelled and not source.formal_history_exists and source.net_settled_amount.is_zero
+    ) for source in stage_map.values()):
+        return None, replace(view, status="blocked", reason_code="protected_principal_requires_review")
+    client = build_client_finance_terms_candidate(finance, basis, settle_full_subsidy=True)
+    if client.blockers:
+        return None, replace(view, status="blocked", reason_code=client.blockers[0])
+    def effective_before(source):
+        # A settled obligation may retain its original nominal and immutable
+        # allocations even after the automatic effective principal is reduced.
+        # Comparing nominal again would reprice it on every refresh.
+        if source is None:
+            return 0
+        return (source.automatic_amount if source.automatic_amount is not None
+                else source.contracted_amount).amount
+
+    changes = {stage.payment_stage for stage in client.stage_plans
+               if stage.amount.amount != effective_before(stage_map.get(stage.payment_stage))}
+    rows = []
+    for stage, action in zip(client.stage_plans, client.actions, strict=True):
+        source = stage_map.get(stage.payment_stage)
+        identity = source.obligation_identity if source is not None else action.obligation_identity
+        item = stage_items.get(identity)
+        before = effective_before(source)
+        after = stage.amount.amount
+        paid = item.actual_ntd if item is not None else 0
+        if before or after or paid:
+            rows.append(ClientAdjustmentRow(identity, before, after, paid,
+                        item.remaining_ntd if item is not None else None, max(0, after-paid),
+                        stage.payment_stage.value,
+                        "adjust_unpaid" if stage.payment_stage in changes else "unchanged"))
+    view = replace(view, client_before_ntd=sum(row.before_ntd for row in rows),
+                   client_after_ntd=sum(row.after_ntd for row in rows),
+                   client_paid_ntd=sum(row.paid_ntd for row in rows), client_rows=tuple(rows))
+    if not changes:
+        return None, view
+    def due(stage):
+        source = stage_map.get(stage.payment_stage)
+        return source.due_date if source is not None else stage.due_date
+    return replace(
+        client, payment_terms=None, subsidy_return_plan=None,
+        actions=tuple(replace(action, after_due_date=stage_map[action.payment_stage].due_date)
+                      if action.payment_stage in stage_map and action.action is not ClientObligationActionKind.CREATE_REFUND
+                      else action for action in client.actions if action.payment_stage in changes),
+        stage_plans=tuple(replace(stage, due_date=due(stage)) for stage in client.stage_plans
+                          if stage.payment_stage in changes),
+    ), view
 
 
 def _client_plan(finance, basis, stage_map, stage_items, ledger, view, mutability):

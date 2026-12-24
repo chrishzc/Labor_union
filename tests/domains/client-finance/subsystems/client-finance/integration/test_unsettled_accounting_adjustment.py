@@ -91,6 +91,7 @@ def situation(monkeypatch):
     conn.scheme = {"scheme": "advance", "version": 4}
     conn.order = {"case_no": CASE, "status": "訂單完成", "lifecycle_version": 27}
     conn.shortening = SimpleNamespace(receipt_id=41, scheduling_version=10)
+    conn.cash_evidence = None
     conn.holiday = None
     conn.holiday_default = 1
     conn.payroll_paid = 0
@@ -145,6 +146,7 @@ def situation(monkeypatch):
     monkeypatch.setattr(adjustment, "lock_staff_mutexes", lambda *_args: None)
     monkeypatch.setattr(adjustment, "is_holiday_pricing_excluded", lambda *_args, **_kw: False)
     monkeypatch.setattr(adjustment, "find_service_shortening_pricing_basis", lambda *_args, **_kw: conn.shortening)
+    monkeypatch.setattr(adjustment, "load_full_subsidy_client_cash", lambda *_args: {CASE: conn.cash_evidence} if conn.cash_evidence else {}, raising=False)
     monkeypatch.setattr(adjustment, "load_frozen_holiday_case_total", lambda *_args, **_kw: conn.holiday)
     monkeypatch.setattr(adjustment, "load_calculable_client_finance_facts", lambda *_args, **_kw: (conn.finance, None))
     monkeypatch.setattr(adjustment, "query_case_accounting", items)
@@ -831,3 +833,92 @@ def test_client_adjustment_preserves_protected_stage_in_preview_apply_and_replay
     replay = service.apply(CASE, fingerprint, reason, actor, key)
     assert [row.action for row in replay.client_rows] == ["unchanged", "unchanged"]
     assert len(conn.changed) == 1
+
+
+@pytest.mark.parametrize("scheme", [None, "split", "advance"])
+@pytest.mark.parametrize("completed", [True, False])
+def test_verified_shortening_accepts_cash_overage_and_reuses_owner_writer(situation, scheme, completed):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None if scheme is None else {"scheme": scheme, "version": 4}
+    conn.split_subsidy_ntd = 8_000
+    conn.order["status"] = "訂單完成" if completed else "服務中"
+    if completed:
+        conn.order["actual_end_date"] = DAYS[-1]
+    conn.cash_evidence = FullSubsidyClientCash(14_000,22_000,0,0,False)
+    deposit, first = conn.finance.existing_obligations
+    conn.finance = replace(conn.finance, existing_obligations=(
+        deposit, replace(first, net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000)),
+    ))
+    before = conn.finance.existing_obligations
+    preview = service.query(CASE)
+    assert preview.status == "ready"
+    assert (preview.client_before_ntd, preview.client_after_ntd, preview.client_paid_ntd) == (36000,19200,22000)
+    assert preview.client_rows[1].remaining_after_ntd == 0
+    result = service.apply(CASE, preview.preview_fingerprint, "shortening repair", "clerk", "verified-key")
+    assert conn.finance.existing_obligations == before
+    _, command, options = next(item for item in conn.changed if item[0] == "client")
+    assert command.completion_correction_end_date == (DAYS[-1] if completed else None)
+    assert command.defer_refund_until_completion is not completed
+    assert options == {"synchronize_government": True, "synchronize_payment_terms": False}
+    assert command.candidate.stage_plans[0].amount.amount == 7200
+    assert command.candidate.actions[0].action.value == "create_refund"
+    assert [action.after_amount.amount for action in next(item for item in conn.changed if item[0] == "payroll")[1].actions] == [9600,9600]
+    former_writes = len(conn.changed)
+    assert service.apply(CASE, preview.preview_fingerprint, "shortening repair", "clerk", "verified-key") == result
+    assert len(conn.changed) == former_writes
+
+
+@pytest.mark.parametrize("boundary", ["manual", "unsupported", "root", "coverage"])
+def test_verified_shortening_still_rejects_protected_client_history(situation, boundary):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None
+    conn.cash_evidence = FullSubsidyClientCash(22000,14000,0,0,False, boundary == "unsupported")
+    if boundary == "manual":
+        deposit, first = conn.finance.existing_obligations
+        conn.finance = replace(conn.finance, existing_obligations=(deposit, replace(first, manual_amount=MoneyNTD(24000))))
+    elif boundary == "root":
+        conn.accounting_closed = True
+    elif boundary == "coverage":
+        conn.items_extra["first"] = {"subsidy_covered_ntd": 100}
+    preview = service.query(CASE)
+    assert preview.status == "blocked"
+    assert not conn.changed and not conn.receipts
+
+
+def test_auto_completion_payroll_only_skips_protected_client_history(situation):
+    conn, service = situation
+    conn.finance = None
+    conn.payroll_paid = 100
+    first, second = conn.payroll.existing_obligations
+    conn.payroll = replace(conn.payroll, existing_obligations=(replace(first, payout_history_exists=True), second))
+    reasons = []
+    assert service.refresh_in_transaction(conn, CASE, actor="completion", refresh_client=False,
+                                          payroll_only=True, staff_review_reasons=reasons)
+    assert reasons == ["payroll_frozen_difference_requires_review"]
+    _, preview, _ = next(item for item in conn.changed if item[0] == "payroll")
+    assert [action.obligation_identity for action in preview.actions] == ["staff:2"]
+    assert not any(item[0] == "client" for item in conn.changed)
+
+
+def test_verified_shortening_effective_control_and_cancelled_stage_do_not_reprice_on_replay(situation):
+    from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
+
+    conn, service = situation
+    conn.scheme = None
+    conn.cash_evidence = FullSubsidyClientCash(0,22000,2800,0,False)
+    deposit, first = conn.finance.existing_obligations
+    # Nominal remains >= immutable allocation, while the automatic effective
+    # amount was already corrected by the owner transaction.
+    first = replace(first, contracted_amount=MoneyNTD(10000), automatic_amount=MoneyNTD(7200),
+                    net_settled_amount=MoneyNTD(10000), net_receipt_amount=MoneyNTD(10000))
+    conn.finance = replace(conn.finance, existing_obligations=(deposit, first))
+    conn.payroll = replace(conn.payroll, existing_obligations=tuple(
+        replace(root, amount_due=MoneyNTD(9600)) for root in conn.payroll.existing_obligations))
+    result = service.query(CASE)
+    assert result.status == "not_needed"
+    assert result.client_after_ntd == result.client_before_ntd == 19200
+    assert not conn.changed
