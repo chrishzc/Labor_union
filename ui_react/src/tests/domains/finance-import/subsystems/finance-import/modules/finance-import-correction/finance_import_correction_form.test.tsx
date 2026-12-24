@@ -433,24 +433,28 @@ it('reuses the subsidy command key after an unknown result but rotates on a defi
 it('binds unknown subsidy commands to the operation and period rather than reusing a stale key', async () => {
   vi.mocked(subsidyPeriodClient.difference)
     .mockRejectedValueOnce(new Error('timeout'))
-    .mockRejectedValueOnce(new ApiHttpError(429, 'retryable', 'retry later', true))
+    .mockRejectedValueOnce(new ApiHttpError(429, 'rate_limited', 'rate limited'))
+    .mockRejectedValueOnce(new ApiHttpError(409, 'retryable', 'retry later', true))
     .mockRejectedValueOnce(new Error('timeout'));
   const { button } = await renderSubsidy();
   fireEvent.click(button);
   await screen.findByText('timeout');
   fireEvent.click(button);
+  await screen.findByText('rate limited');
+  fireEvent.click(button);
   await screen.findByText('retry later');
   const calls = vi.mocked(subsidyPeriodClient.difference).mock.calls;
   expect(calls[1][0].key).toBe(calls[0][0].key);
+  expect(calls[2][0].key).toBe(calls[0][0].key);
   fireEvent.change(screen.getByLabelText('核銷備註（選填）'), { target: { value: 'synthetic change' } });
   fireEvent.click(button);
   await screen.findByText('timeout');
-  expect(calls[2][0].key).not.toBe(calls[1][0].key);
+  expect(calls[3][0].key).not.toBe(calls[2][0].key);
   fireEvent.change(screen.getByLabelText('彙總單位'), { target: { value: 'month' } });
   await screen.findByText('115年第1季');
   fireEvent.click(screen.getByRole('checkbox', { name: /我已確認整期期別/ }));
   fireEvent.click(screen.getByRole('button', { name: '確認核銷本期政府入款' }));
   await screen.findByText('政府補助整期入款核銷完成！已確認核銷收據。');
-  expect(calls[3][0]).toMatchObject({ unit: 'month', index: 1 });
-  expect(calls[3][0].key).not.toBe(calls[2][0].key);
+  expect(calls[4][0]).toMatchObject({ unit: 'month', index: 1 });
+  expect(calls[4][0].key).not.toBe(calls[3][0].key);
 });

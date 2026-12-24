@@ -173,7 +173,10 @@ export function LineUnboundPairingWorkbench({
       onPairSuccess?.();
     } catch (err) {
       if (err instanceof LineIdentityClientError) {
-        if (err.status !== undefined && err.status >= 400 && err.status < 500 && err.status !== 408 && !err.outcomeUnknown) {
+        if (
+          err.status !== undefined && err.status >= 400 && err.status < 500 &&
+          ![408, 429].includes(err.status) && !err.retryable && !err.outcomeUnknown
+        ) {
           clearIntent();
         }
         setActionError(err.message);

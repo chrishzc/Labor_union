@@ -7,7 +7,7 @@ import { useUnsavedDraft } from './UnsavedChanges';
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { financeImportCorrectionClient, financeRefundBlockerMessage, type FinanceImportCorrectionPreview, type FinanceImportCorrectionSelection } from '../api/finance_import/finance_import_correction_client';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import { FinanceImportQueryError } from '../api/finance_import/finance_import_query_errors';
 import { clientReceiptQueryClient } from '../api/client_finance/client_receipt_query_client';
 import { StaffPayoutRemediationWorkbench, type StaffPayoutRemediationTarget } from './StaffPayoutRemediationWorkbench';
@@ -208,7 +208,9 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
       setCompleted(true);
       onPosted?.();
     } catch (err) {
-      if (err instanceof ApiHttpError && !err.retryable && err.status >= 400 && err.status < 500 && err.status !== 408) {
+      if (err instanceof ApiHttpError && !err.retryable && err.status >= 400 && err.status < 500
+        && err.status !== 408 && err.status !== 429
+        && (!err.typedError || isBusinessRejection(err.status, err.typedError.category))) {
         clearSubsidyCommand();
       }
       setSubsidyError(err instanceof Error ? err.message : `${subsidyLabel}核銷失敗，請重新整理後重試。`);

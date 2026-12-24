@@ -8,7 +8,7 @@ import {
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import type { ClientRegistryDetail } from '../api/client_registry/client_registry_schemas';
 import type { RegistryEditState } from './ClientRegistryDetailEditor';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import './RegistrationApplications.css';
 
 const fieldLabels: Record<string, string> = {
@@ -299,7 +299,12 @@ export function RegistrationApplications({ onEditStateChange, initialId, sourceC
       }
       await onCommitted?.();
     } catch (caught) {
-      if (caught instanceof ApiHttpError && ([400, 422].includes(caught.status) || caught.code === 'non_citizen_case_sequence_exhausted')) {
+      if (caught instanceof ApiHttpError && caught.typedError
+        && !caught.retryable && !caught.typedError.retryable
+        && isBusinessRejection(caught.status, caught.typedError.category)
+        && caught.typedError.category !== 'idempotency_mismatch'
+        && ([400, 422].includes(caught.status)
+          || (caught.status === 409 && caught.code === 'non_citizen_case_sequence_exhausted'))) {
         manualOperation.current = null;
       }
       setManualError(caught instanceof Error ? caught.message : '非市民案件建立失敗');

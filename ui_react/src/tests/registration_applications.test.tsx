@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RegistrationApplications } from '../components/RegistrationApplications';
 import { registrationApplicationsClient as client } from '../api/registration_applications/client';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiHttpError, type GlobalTypedError } from '../api/shared/typed_errors';
 import { sessionClient } from '../api/auth/session_client';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
 import type { ClientRegistryDetail } from '../api/client_registry/client_registry_schemas';
@@ -10,6 +10,12 @@ import type { ClientRegistryDetail } from '../api/client_registry/client_registr
 const application = { registration_id: 5, version: 1, name: '測試申請人', phone: '0900000000',
   approved: false, status: 'pending' as const, submitted_at_utc: '2026-11-05T00:00:00Z', expires_at_utc: '2026-11-19T00:00:00Z', registration_kind: 'subsidy' as const, case_no: null, approved_at_utc: null,
   fields: [{ label: '服務地址', value: '測試地址' }] };
+function manualError(status: number, category: GlobalTypedError['category'], code: string, retryable = false) {
+  return new ApiHttpError(status, code, '資料不符', retryable, undefined, {
+    category, code, message: '資料不符', field_errors: [], domain_blockers: [],
+    retryable, correlation_id: 'synthetic-correlation', current_version: null,
+  });
+}
 const envelope = (data: unknown) => ({ success: true, message: '', data, error: null });
 const response = (data: unknown) => ({ ok: true, status: 200, statusText: 'OK',
   headers: new Headers({ 'content-type': 'application/json' }), json: async () => envelope(data) });
@@ -145,12 +151,15 @@ describe('saved demand application review', () => {
     expect(create.mock.calls[1][0]).toEqual(create.mock.calls[0][0]);
   });
 
-  it('starts a fresh operation after an explicit validation rejection', async () => {
+  it.each([
+    manualError(422, 'validation', 'manual_non_citizen_invalid'),
+    manualError(409, 'conflict', 'non_citizen_case_sequence_exhausted'),
+  ])('starts a fresh operation after an explicit rejection ($code)', async (rejection) => {
     vi.spyOn(client, 'pending').mockResolvedValue([]);
     vi.spyOn(client, 'nextNonCitizenNumber').mockResolvedValue({ case_no: 'A115001', virtual_account: '99781699115501' });
     vi.spyOn(clientRegistryClient, 'query').mockResolvedValue(sourceDetail);
     const create = vi.spyOn(client, 'createManualNonCitizen')
-      .mockRejectedValueOnce(new ApiHttpError(422, 'manual_non_citizen_invalid', '資料不符'))
+      .mockRejectedValueOnce(rejection)
       .mockResolvedValueOnce({ case_no: 'A115001', virtual_account: '99781699115501', client_id: 21, message: '新案已建立' });
     render(<RegistrationApplications sourceCaseNo="115000001" onEditStateChange={vi.fn()} />);
     await screen.findByText('A115001');
@@ -160,6 +169,28 @@ describe('saved demand application review', () => {
     fireEvent.click(screen.getByRole('button', { name: '確認建立新案' }));
     await screen.findByText(/新案已建立/);
     expect(create.mock.calls[0][0].idempotency_key).not.toEqual(create.mock.calls[1][0].idempotency_key);
+  });
+
+  it.each([
+    manualError(422, 'validation', 'temporary_conflict', true),
+    manualError(409, 'conflict', 'non_citizen_case_sequence_exhausted', true),
+    manualError(409, 'idempotency_mismatch', 'idempotency_mismatch'),
+    manualError(422, 'unavailable', 'outcome_unknown'),
+    new ApiHttpError(422, 'http_422', '資料不符'),
+  ])('retains the same operation after a retryable or uncertain rejection ($code)', async (rejection) => {
+    vi.spyOn(client, 'pending').mockResolvedValue([]);
+    vi.spyOn(client, 'nextNonCitizenNumber').mockResolvedValue({ case_no: 'A115001', virtual_account: '99781699115501' });
+    vi.spyOn(clientRegistryClient, 'query').mockResolvedValue(sourceDetail);
+    const create = vi.spyOn(client, 'createManualNonCitizen')
+      .mockRejectedValueOnce(rejection)
+      .mockResolvedValueOnce({ case_no: 'A115001', virtual_account: '99781699115501', client_id: 21, message: '新案已建立' });
+    render(<RegistrationApplications sourceCaseNo="115000001" onEditStateChange={vi.fn()} />);
+    await screen.findByText('A115001');
+    fireEvent.click(screen.getByRole('button', { name: '確認建立新案' }));
+    await screen.findByText('資料不符');
+    fireEvent.click(screen.getByRole('button', { name: '確認建立新案' }));
+    await screen.findByText(/新案已建立/);
+    expect(create.mock.calls[1][0]).toEqual(create.mock.calls[0][0]);
   });
 
   it.each([

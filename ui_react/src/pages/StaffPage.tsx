@@ -29,7 +29,7 @@ import {
   staffDirectoryClient,
 } from '../api/staff_directory/staff_directory_client';
 import { StaffDirectoryAbortedError } from '../api/staff_directory/staff_directory_errors';
-import { ApiHttpError } from '../api/shared/typed_errors';
+import { ApiHttpError, isBusinessRejection } from '../api/shared/typed_errors';
 import { staffCasePreferenceManualClient } from '../api/staff_case_preferences/staff_case_preferences_client';
 import type { StaffCasePreferenceManualSnapshot, StaffCasePreferenceRelations, StaffCasePreferenceOptions } from '../api/staff_case_preferences/staff_case_preferences_schemas';
 import { staffAvailabilityClient } from '../api/staff_availability/staff_availability_client';
@@ -461,7 +461,9 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
       if (await load() && applyInFlightRef.current === flight) { setStatus('服務偏好已儲存。'); await onUpdated?.(); }
     } catch (error) {
       if (epoch === loadEpoch.current) {
-        if (error instanceof ApiHttpError && [400, 401, 403, 404, 409, 422].includes(error.status)) {
+        if (error instanceof ApiHttpError && !error.retryable
+          && [400, 401, 403, 404, 409, 422].includes(error.status)
+          && (!error.typedError || isBusinessRejection(error.status, error.typedError.category))) {
           applyIntentRef.current = null;
           setPreview(null);
         }

@@ -101,6 +101,23 @@ describe('配對請求生命週期', () => {
     expect(pairProvisionalRegistration.mock.calls[2][0].correlation_id).not.toEqual(pairProvisionalRegistration.mock.calls[0][0].correlation_id);
   });
 
+  it.each([
+    { status: 409, retryable: true },
+    { status: 408 },
+    { status: 429 },
+    { status: 409, outcomeUnknown: true },
+  ])('非確定拒絕 $status 保留原配對識別碼', async (options) => {
+    const pairProvisionalRegistration = vi.fn()
+      .mockRejectedValueOnce(new LineIdentityClientError('BACKEND_REJECTED', '請求暫未確認', options))
+      .mockResolvedValueOnce(success);
+    render(<LineUnboundPairingWorkbench client={{ listUnboundCandidates: vi.fn().mockResolvedValue(candidates), pairProvisionalRegistration }} />);
+    fireEvent.click(await selectPair());
+    await screen.findByText('請求暫未確認');
+    fireEvent.click(screen.getByRole('button', { name: '手動配對並綁定' }));
+    await screen.findByText(/配對成功/);
+    expect(pairProvisionalRegistration.mock.calls[1][0]).toEqual(pairProvisionalRegistration.mock.calls[0][0]);
+  });
+
   it('刷新後清除不再存在的候選，禁止送出舊選取', async () => {
     const pairProvisionalRegistration = vi.fn();
     const listUnboundCandidates = vi.fn().mockResolvedValueOnce(candidates).mockResolvedValueOnce({ orders: [], provisional_registrations: [] });
