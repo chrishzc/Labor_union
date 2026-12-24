@@ -6,6 +6,7 @@ Description: 實作 Orders Terms transaction 與 typed borrowed owner read adapt
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 import json
 from typing import Any, cast
 
@@ -386,6 +387,14 @@ def _receipt_insert_values(command) -> tuple[object, ...]:
     payload = _receipt_payload(receipt)
     if command.early_end_accounting_reconciled:
         payload["early_end_accounting_reconciled"] = True
+    if command.early_end_funding_review_ntd is not None:
+        payload["early_end_funding_review_ntd"] = command.early_end_funding_review_ntd
+    if command.early_end_split_basis is not None:
+        self_pay, subsidy, gross, end, scheme_version = command.early_end_split_basis
+        payload["early_end_split_basis"] = {
+            "self_pay_ntd": self_pay, "subsidy_ntd": subsidy,
+            "gross_ntd": gross, "formal_end_date": end.isoformat(), "scheme_version": scheme_version,
+        }
     if command.split_shortening_coverage_target is not None:
         identity, amount, self_pay = command.split_shortening_coverage_target
         payload["split_shortening_coverage_target"] = {
@@ -509,11 +518,33 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     keys = set(payload)
-    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target", "early_end_accounting_reconciled"}
+    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target",
+                "early_end_accounting_reconciled", "early_end_split_basis", "early_end_funding_review_ntd"}
     if not _RECEIPT_PAYLOAD_KEYS <= keys <= (_RECEIPT_PAYLOAD_KEYS | optional):
         raise ValueError("order_terms_receipt_integrity_violation")
     if "early_end_accounting_reconciled" in keys and payload["early_end_accounting_reconciled"] is not True:
         raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_funding_review_ntd" in keys and (
+        payload.get("early_end_accounting_reconciled") is not True
+        or type(payload["early_end_funding_review_ntd"]) is not int
+        or payload["early_end_funding_review_ntd"] == 0
+    ):
+        raise ValueError("order_terms_receipt_integrity_violation")
+    if "early_end_split_basis" in keys:
+        basis = payload["early_end_split_basis"]
+        if (payload.get("early_end_accounting_reconciled") is not True
+                or not isinstance(basis, Mapping)
+                or set(basis) != {"self_pay_ntd", "subsidy_ntd", "gross_ntd", "formal_end_date", "scheme_version"}
+                or any(_required_integer(basis, key) < 0 for key in ("self_pay_ntd", "subsidy_ntd", "gross_ntd"))
+                or _required_integer(basis, "scheme_version") <= 0
+                or _required_integer(basis, "self_pay_ntd") > _required_integer(basis, "gross_ntd")):
+            raise ValueError("order_terms_receipt_integrity_violation")
+        try:
+            end = _required_text(basis, "formal_end_date")
+            if date.fromisoformat(end).isoformat() != end:
+                raise ValueError("noncanonical date")
+        except ValueError as exc:
+            raise ValueError("order_terms_receipt_integrity_violation") from exc
     if "split_shortening_coverage_target" in keys:
         target = payload["split_shortening_coverage_target"]
         if (not isinstance(target, Mapping) or set(target) != {"obligation_identity", "remaining_ntd", "self_pay_ntd"}

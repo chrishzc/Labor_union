@@ -289,6 +289,8 @@ class OrderTermsReceiptPersistenceCommand:
     correlation_id: Any
     split_shortening_coverage_target: tuple[str, int, int] | None = None
     early_end_accounting_reconciled: bool = False
+    early_end_split_basis: tuple[int, int, int, date, int] | None = None
+    early_end_funding_review_ntd: int | None = None
 
 
 class CommandClaimState(StrEnum):
@@ -637,6 +639,11 @@ class OrderTermsWorkflow:
                         "已保留受保護帳務；未收期款、未付月嫂薪資及補助依本次縮短重算，退款依正式完工時刻結算。"
                         if facts.accounting_frozen or facts.protected_payroll_obligation_ids else None
                     )
+                    if payroll.early_end_funding_review_required:
+                        accounting_freeze_reminder = (
+                            "已重算可安全調整的未結帳務；受保護月嫂款項的補助分攤仍有差額，"
+                            "請人工核對，不改已付或人工金額。"
+                        )
                     settlement = client_finance.settlement
                 else:
                     # Unsupported downstream history remains protected.
@@ -799,6 +806,12 @@ class OrderTermsWorkflow:
                     preview.client_finance_impact, "split_shortening_coverage_target", None,
                 ),
                 early_end_accounting_reconciled=preview.early_end_accounting_reconciled,
+                early_end_split_basis=_early_end_split_basis(preview),
+                early_end_funding_review_ntd=(
+                    preview.payroll_impact.early_end_unallocated_subsidy_ntd
+                    if preview.early_end_accounting_reconciled and preview.payroll_impact is not None
+                    and preview.payroll_impact.early_end_funding_review_required else None
+                ),
             )
         )
 
@@ -834,6 +847,23 @@ class OrderTermsWorkflow:
                     early_end_unpaid_only=preview.early_end_accounting_reconciled,
                 )
             )
+
+def _early_end_split_basis(preview):
+    finance = preview.client_finance_impact
+    end = preview.lifecycle_impact.actual_end_date
+    if (not preview.early_end_accounting_reconciled or finance is None or end is None
+            or finance.early_end_split_self_pay_ntd is None
+            or finance.early_end_split_subsidy_ntd is None
+            or finance.early_end_split_scheme_version is None):
+        return None
+    return (
+        finance.early_end_split_self_pay_ntd,
+        finance.early_end_split_subsidy_ntd,
+        sum(stage.amount.amount for stage in finance.stage_plans),
+        end,
+        finance.early_end_split_scheme_version,
+    )
+
 
 def service_quantity_lock_reason(service_started, status):
     if not service_started:

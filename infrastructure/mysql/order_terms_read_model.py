@@ -1086,10 +1086,26 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
 def load_confirmed_split_cash_for_service_change(
     cursor: Any, source: ClientFinanceTermsSourceFacts, *, lock: bool, early_end: bool = False,
 ) -> ClientFinanceTermsSourceFacts:
-    """Only an unfrozen, formally confirmed split can narrow the cash freeze."""
+    """Read the selected scheme without mistaking an inferred scheme for a decision."""
+    if early_end:
+        from infrastructure.mysql.accounting_workspace_repository import MySqlAccountingWorkspaceState
+        from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+        plan = MySqlAccountingWorkspaceState(cursor.connection).subsidy_plan(
+            source.case_no, for_update=lock,
+        )
+        selected = plan.selected_scheme
+        source = replace(source, early_end_scheme=selected, early_end_scheme_version=plan.version)
+        if selected != "split" or source.pricing is None or source.existing_subsidy_return_count:
+            return source
+        # Cash and root protection were checked in the Terms snapshot.
+        # A protected staff installment does not make client history unsafe.
+        subsidy = query_case_subsidy_amount(cursor.connection, source.case_no, lock=lock)
+        return replace(source, confirmed_split_subsidy_ntd=subsidy.amount_ntd,
+                       early_end_subsidy_manually_controlled=subsidy.manually_controlled)
     if (source.pricing is None or source.existing_subsidy_return_count
             or any(item.manual_amount is not None for item in source.existing_obligations)
-            or (not early_end and not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations))):
+            or not any(item.net_receipt_amount and item.net_receipt_amount.amount > 0 for item in source.existing_obligations)):
         return source
     from infrastructure.mysql.accounting_freeze import (
         is_staff_payroll_accounting_frozen, is_subsidy_plan_accounting_frozen,
@@ -1104,11 +1120,6 @@ def load_confirmed_split_cash_for_service_change(
     state = MySqlAccountingWorkspaceState(cursor.connection)
     if state.subsidy_plan(case_no, for_update=lock).selected_scheme != "split":
         return source
-    if early_end:
-        # Cash and root protection were checked under the Terms snapshot. A
-        # protected staff installment does not make the client's history unsafe.
-        subsidy = query_case_subsidy_amount(cursor.connection, case_no, lock=lock).amount_ntd
-        return replace(source, confirmed_split_subsidy_ntd=subsidy)
     cursor.execute("SELECT 1 FROM finance_case_accounting_markers WHERE case_no=%s"
                    + (" FOR UPDATE" if lock else ""), (case_no,))
     if (cursor.fetchone() is not None or is_staff_payroll_accounting_frozen(cursor, case_no, lock=lock)

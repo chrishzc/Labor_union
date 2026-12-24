@@ -222,6 +222,8 @@ class PayrollTermsImpactCandidate:
     projected_order_due_date: date | None = None
     early_end_protected_assignment_keys: frozenset[str] = frozenset()
     early_end_split_amounts: tuple[tuple[str, int], ...] = ()
+    early_end_funding_review_required: bool = False
+    early_end_unallocated_subsidy_ntd: int = 0
 
 
 def build_payroll_terms_impact_candidate(facts: PayrollTermsImpactFacts, change_identity: str) -> PayrollTermsImpactCandidate:
@@ -319,14 +321,16 @@ def build_payroll_early_end_impact(
             actions.append(_close_unpaid_action(root))
 
     split_amounts = ()
+    funding_delta = 0
     if split_subsidy_ntd is not None:
         # The confirmed split follows primary staff service ownership. A
         # historical paid share cannot be reassigned to another unpaid root.
         from domains.payroll.installments import allocate_primary_staff_subsidy
-        available = max(0, split_subsidy_ntd - sum(
+        protected_share = sum(
             root.confirmed_subsidy_installment_ntd for root in roots.values()
             if root.obligation_identity in protected
-        ))
+        )
+        available = max(0, split_subsidy_ntd - protected_share)
         eligible = [a for a in payroll.assignments if a.assignment_identity not in protected_keys
                     and a.total_payable.amount > 0]
         service = {}
@@ -335,7 +339,17 @@ def build_payroll_early_end_impact(
             hours, days = service.get(a.staff_id, (Decimal(0), 0))
             service[a.staff_id] = (hours + Decimal(str(a.actual_hours)), days + a.official_service_day_count)
             amounts[a.staff_id] = amounts.get(a.staff_id, 0) + a.total_payable.amount
-        shares = allocate_primary_staff_subsidy(min(available, sum(amounts.values())), service, amounts)
+        # A protected share may exceed the new claim, or the remaining
+        # claim may not fit an unpaid primary owner's entitlement. Never
+        # reassign to a secondary owner to hide that funding discrepancy.
+        # Persist the allocatable unpaid portions and surface the difference
+        # for review; the original protected cash and funding remain intact.
+        allocatable = min(available, sum(amounts.values()))
+        if 0 < allocatable < sum(amounts.values()):
+            primary = min(service, key=lambda staff_id: (-service[staff_id][0], -service[staff_id][1], staff_id))
+            allocatable = min(allocatable, amounts[primary])
+        shares = allocate_primary_staff_subsidy(allocatable, service, amounts)
+        funding_delta = split_subsidy_ntd - protected_share - allocatable
         splits = []
         for a in sorted(eligible, key=lambda a: (a.staff_id, -a.actual_hours, -a.official_service_day_count, a.assignment_identity)):
             amount = min(shares[a.staff_id], a.total_payable.amount)
@@ -346,11 +360,14 @@ def build_payroll_early_end_impact(
     return replace(candidate,
         early_end_protected_assignment_keys=frozenset(protected_keys),
         early_end_split_amounts=split_amounts,
+        early_end_funding_review_required=funding_delta != 0,
+        early_end_unallocated_subsidy_ntd=funding_delta,
         fingerprint=fingerprint_payload({
             "payroll": candidate.fingerprint.value,
             "early_end_protected": sorted(protected),
             "early_end_protected_assignments": sorted(protected_keys),
             "early_end_split_amounts": split_amounts,
+            "early_end_unallocated_subsidy_ntd": funding_delta,
         }),
     )
 

@@ -504,6 +504,7 @@ def reconcile_completed_case_refund(
     cursor, case_no, *, before_effective, frozen_identities, key, actor, reason, version,
     formal_end_date, require_amount_change=False, force_zero_client_payable: bool = False,
     verified_split_self_pay_ntd: int | None = None,
+    verified_non_split_payable_ntd: int | None = None,
 ):
     """Once-per-case general refund reconciliation for completed cases.
 
@@ -514,6 +515,11 @@ def reconcile_completed_case_refund(
     refunded principal is preserved; only the unrefunded remainder is
     created or reduced. Original allocations are never moved.
     """
+    if verified_non_split_payable_ntd is not None and (
+        type(verified_non_split_payable_ntd) is not int or verified_non_split_payable_ntd < 0
+        or force_zero_client_payable or verified_split_self_pay_ntd is not None
+    ):
+        raise ValueError("early_end_non_split_payable_conflict")
     if formal_end_date is None:
         return False
     cursor.execute('SELECT o.*,e.after_amount_ntd nominal,c.effective_ntd control_effective '
@@ -584,10 +590,15 @@ def reconcile_completed_case_refund(
     zero_client_payable = force_zero_client_payable and sum(stage[0] for stage in after_stages) == 0
     if force_zero_client_payable and not zero_client_payable:
         return False
+    billed_ntd = sum(stage[0] for stage in after_stages)
+    if verified_non_split_payable_ntd is not None and billed_ntd != verified_non_split_payable_ntd:
+        raise ValueError("early_end_non_split_payable_changed")
     payable = (
         CompletedRefundPayable(verified_split_self_pay_ntd, uses_split_self_pay=True)
         if verified_split_self_pay_ntd is not None
-        else query_completed_refund_payable(cursor, case_no, sum(stage[0] for stage in after_stages))
+        else CompletedRefundPayable(verified_non_split_payable_ntd)
+        if verified_non_split_payable_ntd is not None
+        else query_completed_refund_payable(cursor, case_no, billed_ntd)
         if not zero_client_payable and cash_received > 0 else None
     )
     split_refund = payable is not None and payable.uses_split_self_pay
@@ -808,6 +819,7 @@ def query_subsidy_return_obligations(cursor, case_no, *, include_cancelled=False
 def reconcile_refund_at_service_completion(
     cursor, case_no, *, key, actor, reason, force_zero_client_payable: bool = False,
     verified_split_self_pay_ntd: int | None = None,
+    verified_non_split_payable_ntd: int | None = None,
 ):
     """Reconcile the general refund when the completion owner persists.
 
@@ -831,6 +843,7 @@ def reconcile_refund_at_service_completion(
         frozen_identities=frozen_identities, key=key, actor=actor, reason=reason,
         version=version, formal_end_date=formal_end, force_zero_client_payable=force_zero_client_payable,
         verified_split_self_pay_ntd=verified_split_self_pay_ntd,
+        **({"verified_non_split_payable_ntd": verified_non_split_payable_ntd} if verified_non_split_payable_ntd is not None else {}),
     )
     if not reconciled:
         return False
