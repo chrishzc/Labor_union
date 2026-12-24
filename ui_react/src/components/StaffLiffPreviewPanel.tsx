@@ -219,7 +219,7 @@ export const StaffLiffPreviewPanel: React.FC<StaffLiffPreviewPanelProps> = ({
           </select>
         </div>
         <div className="staff-liff-preview-field">
-          <label htmlFor="staff-liff-preview-search">快速篩選（公會編號或姓名，選填）</label>
+          <label htmlFor="staff-liff-preview-search">快速篩選（工會編號或姓名，選填）</label>
           <input
             id="staff-liff-preview-search"
             type="search"

@@ -80,12 +80,12 @@ export function ClientRegistryServiceStaff({ caseNo, revision, disabled, onCommi
       const person = people[segment.staff_id];
       return <dl className="registry-information-fields" key={segment.assignment_id ?? `${segment.sequence}-${segment.staff_id}`} aria-label={`第 ${segment.sequence} 段服務月嫂`}>
         <div><dt>月嫂姓名</dt><dd>{person ? staffDisplayLabel(person.union_no, person.name ?? '姓名未設定') : '月嫂資料待確認'}</dd></div>
-        <div><dt>公會編號</dt><dd>{person?.union_no ?? '未登錄'}</dd></div>
+        <div><dt>工會編號</dt><dd>{person?.union_no ?? '未登錄'}</dd></div>
         <div><dt>服務期間</dt><dd>{segment.assigned_start_date} ～ {segment.assigned_end_date}</dd></div>
         <div><dt>正式服務天數</dt><dd>{segment.official_service_dates.length > 0 ? `${segment.official_service_dates.length} 天` : '未建立逐日排班'}</dd></div>
       </dl>;
     })}</div>)}
-    {nameError && <p role="alert">部分月嫂姓名或公會編號無法讀取，目前保留服務指派資料。</p>}
+    {nameError && <p role="alert">部分月嫂姓名或工會編號無法讀取，目前保留服務指派資料。</p>}
     {(error || nameError) && <button type="button" disabled={loading} onClick={() => setRetry((value) => value + 1)}>重新讀取服務月嫂</button>}
     {completedHistoricalOrder && (
       <a aria-disabled={disabled || undefined} onClick={event => {

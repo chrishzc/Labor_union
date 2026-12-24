@@ -14,7 +14,7 @@ export function CancellationSettlementAccounting({ data, registry = false }: { d
     <dl className="finance-compact-facts">
       <div><dt>服務應付</dt><dd>{money(settlement.service_due_ntd)}</dd></div>
       <div><dt>取消違約金</dt><dd>{money(settlement.fee_ntd)}</dd></div>
-      <div><dt>已收違約金／公會營收</dt><dd>{money(settlement.fee_received_ntd)}</dd></div>
+      <div><dt>已收違約金／工會營收</dt><dd>{money(settlement.fee_received_ntd)}</dd></div>
       <div><dt>取消時淨實收</dt><dd>{money(settlement.net_received_ntd)}</dd></div>
       <div><dt>{refund ? '原應退款' : '原應補收'}</dt><dd>{money(refund ? settlement.refund_due_ntd : settlement.additional_charge_due_ntd)}</dd></div>
       {item && <>

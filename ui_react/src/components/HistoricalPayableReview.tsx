@@ -42,7 +42,7 @@ export function HistoricalPayableLookup({ month, revision, onCase, caseNo }: {
   return <details className="case-accounting-card">
     <summary>查未列入原因</summary>
     <form className="finance-filter-bar" onSubmit={submit}>
-      {!caseNo && <label>案號、月嫂完整姓名或公會編號
+      {!caseNo && <label>案號、月嫂完整姓名或工會編號
         <input className="finance-input" value={keyword} maxLength={50}
           onChange={event => setKeyword(event.target.value)} required />
       </label>}

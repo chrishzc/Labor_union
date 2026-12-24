@@ -525,7 +525,7 @@ export const OrderCancellationPanel: FC<Props> = ({ caseNo, onObserved, onBusyCh
               <dt>服務應付</dt><dd>NT$ {settlement.service_due_ntd}</dd>
               <dt>取消違約金</dt><dd>NT$ {settlement.fee_ntd.toLocaleString('zh-TW')}</dd>
               <dt>客戶淨實收</dt><dd>NT$ {settlement.net_received_ntd}</dd>
-              <dt>已收違約金／公會營收</dt><dd>NT$ {settlement.fee_received_ntd}</dd>
+              <dt>已收違約金／工會營收</dt><dd>NT$ {settlement.fee_received_ntd}</dd>
               <dt>應退款</dt><dd>NT$ {settlement.refund_due_ntd}</dd>
               <dt>應補收</dt><dd>NT$ {settlement.additional_charge_due_ntd}</dd>
             </dl>}

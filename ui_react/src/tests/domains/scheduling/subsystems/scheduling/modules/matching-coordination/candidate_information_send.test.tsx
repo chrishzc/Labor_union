@@ -155,7 +155,7 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
   expect(card.getByText('七天緩衝期重疊，僅提醒：2026-10-03')).toBeInTheDocument();
   expect(card.queryByText('有日期警示', { exact: true })).not.toBeInTheDocument();
   expect(card.queryByText('七天緩衝期重疊，僅提醒', { exact: true })).not.toBeInTheDocument();
-  expect(card.getByText('有檔期衝突，待公會協調')).toHaveClass('candidate-date-badge', 'conflict');
+  expect(card.getByText('有檔期衝突，待工會協調')).toHaveClass('candidate-date-badge', 'conflict');
   expect(card.getByText(/案件 CASE-2，.*重疊日 2026-10-02，排班期間 2026-09-25 ～ 2026-10-10/)).toBeInTheDocument();
   expect(card.getByText(/案件 CASE-3，2026-10-01 20:00 至 2026-10-02 04:00，重疊日 2026-10-02/)).toBeInTheDocument();
   expect(card.queryByText('其他案件等待訂金保留，僅提醒。')).not.toBeInTheDocument();
@@ -246,7 +246,7 @@ it('shows review dates in the joined candidate without treating unverified servi
   const card = within(await screen.findByRole('article'));
   fireEvent.click(await card.findByText('查看檔期日期與原因'));
   expect(card.getByText('既有排程的生效來源或服務時段待核對：2026-10-02')).toBeVisible();
-  expect(card.queryByText(/所需服務日未覆蓋|有檔期衝突，待公會協調|無日期衝突|空閒/)).not.toBeInTheDocument();
+  expect(card.queryByText(/所需服務日未覆蓋|有檔期衝突，待工會協調|無日期衝突|空閒/)).not.toBeInTheDocument();
 });
 
 it('offers a retry when the current availability cannot be checked', async () => {

@@ -53,7 +53,7 @@ describe('Staff registry owner editing', () => {
     expect(screen.getByLabelText('工會編號')).toHaveValue('Ab0007');
   });
 
-  it.each(['', '   ', '設定公會編號'])('saves the profile in one click with optional notes %j', async (note) => {
+  it.each(['', '   ', '設定工會編號'])('saves the profile in one click with optional notes %j', async (note) => {
     mocks.previewProfile.mockResolvedValue({ staff_id: 11, current_version: 2, before: { union_no: 'A001' }, after: { union_no: 'Ab0007' }, preview_fingerprint: 'a'.repeat(64) });
     mocks.applyProfile.mockResolvedValue({});
     const onUpdated = vi.fn();

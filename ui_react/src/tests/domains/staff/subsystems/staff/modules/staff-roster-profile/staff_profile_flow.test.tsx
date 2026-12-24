@@ -1,6 +1,6 @@
 /**
  * File: staff_profile_flow.test.tsx
- * Description: 驗證月嫂名冊讀取、公會編號排序、抽屜未儲存防護與共用 Excel 式欄寬顯示凍結排版。
+ * Description: 驗證月嫂名冊讀取、工會編號排序、抽屜未儲存防護與共用 Excel 式欄寬顯示凍結排版。
  */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { UnsavedChangesProvider } from '../../../../../../../components/UnsavedChanges';
@@ -260,7 +260,7 @@ describe('Staff roster profile flow', () => {
 
     const initialHeaders = within(table).getAllByRole('columnheader');
     expect(initialHeaders).toHaveLength(31);
-    expect(initialHeaders[0]).toHaveTextContent('公會編號');
+    expect(initialHeaders[0]).toHaveTextContent('工會編號');
     expect(initialHeaders[0]).toHaveClass('is-sticky-col');
     expect(initialHeaders[0].style.left).toBe('0px');
 
@@ -270,7 +270,7 @@ describe('Staff roster profile flow', () => {
     fireEvent.click(within(picker).getByRole('button', { name: '取消全選' }));
     const lockedOnlyHeaders = within(table).getAllByRole('columnheader');
     expect(lockedOnlyHeaders).toHaveLength(2);
-    expect(lockedOnlyHeaders[0]).toHaveTextContent('公會編號');
+    expect(lockedOnlyHeaders[0]).toHaveTextContent('工會編號');
     expect(lockedOnlyHeaders[1]).toHaveTextContent('操作');
 
     fireEvent.click(within(picker).getByRole('button', { name: '全選' }));
@@ -278,7 +278,7 @@ describe('Staff roster profile flow', () => {
 
     fireEvent.click(within(picker).getByRole('button', { name: '凍結姓名' }));
     const frozenHeaders = within(table).getAllByRole('columnheader');
-    expect(frozenHeaders[0]).toHaveTextContent('公會編號');
+    expect(frozenHeaders[0]).toHaveTextContent('工會編號');
     expect(frozenHeaders[1]).toHaveTextContent('姓名');
     expect(frozenHeaders[1]).toHaveClass('is-sticky-col');
     expect(frozenHeaders[1].style.left).toBe('115px');
