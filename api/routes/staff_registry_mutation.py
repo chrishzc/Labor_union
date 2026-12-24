@@ -208,7 +208,7 @@ def _raise_staff_error(error: Exception, correlation: str, message: str) -> None
     if isinstance(error, (StaffBankAccountConflict, StaffBankAccountNotFound, StaffBankAccountValidationError)):
         message = _BANK_ERROR_MESSAGES.get(code, message)
     if code == "staff_union_no_collision":
-        message = "此公會編號已被使用，請輸入其他編號。"
+        message = "此工會編號已被使用，請輸入其他編號。"
     elif code == "staff_profile_concurrent_conflict":
         message = "資料同時被變更，請重新查詢後再試。"
     if isinstance(error, (StaffProfileMutationNotFound, StaffBankAccountNotFound)):

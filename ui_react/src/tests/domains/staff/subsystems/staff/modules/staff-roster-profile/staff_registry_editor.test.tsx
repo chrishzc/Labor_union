@@ -126,12 +126,12 @@ describe('Staff registry owner editing', () => {
   });
 
   it('keeps the draft and prevents apply when the union number is duplicated', async () => {
-    mocks.previewProfile.mockRejectedValue(new Error('此公會編號已被使用，請輸入其他編號。'));
+    mocks.previewProfile.mockRejectedValue(new Error('此工會編號已被使用，請輸入其他編號。'));
     render(<StaffRegistryEditor profile={STAFF_PROFILE} onUpdated={vi.fn()} />);
     const section = screen.getByRole('heading', { name: /編輯個人與聯絡資料/ }).closest('section')!;
     fireEvent.change(within(section).getByLabelText('工會編號'), { target: { value: 'B002' } });
     fireEvent.click(within(section).getByRole('button', { name: '儲存' }));
-    await within(section).findByText('此公會編號已被使用，請輸入其他編號。');
+    await within(section).findByText('此工會編號已被使用，請輸入其他編號。');
     expect(within(section).getByLabelText('工會編號')).toHaveValue('B002');
     expect(within(section).getByRole('button', { name: '儲存' })).toBeEnabled();
     expect(mocks.applyProfile).not.toHaveBeenCalled();
@@ -261,6 +261,25 @@ describe('Staff registry owner editing', () => {
     await bank.findByText(/銀行帳戶已儲存/);
     expect(mocks.previewBank).toHaveBeenCalledWith(profile.staff_id, command, profile.bank_accounts_version);
     expect(mocks.applyBank).toHaveBeenCalledWith(profile.staff_id, command, profile.bank_accounts_version, 'b'.repeat(64), '', expect.any(String));
+  });
+
+  it('clears target and successor after a successful deactivation and disables repeated save', async () => {
+    mocks.applyBank.mockResolvedValue({});
+    const profile = { ...STAFF_PROFILE, bank_accounts: STAFF_PROFILE.bank_accounts.map(account => ({ ...account, is_active: true })) };
+    render(<StaffRegistryEditor profile={profile} onUpdated={vi.fn()} />);
+    const bank = within(screen.getByRole('heading', { name: /管理銀行帳戶/ }).closest('section')!);
+    fireEvent.change(bank.getByLabelText('動作'), { target: { value: 'deactivate' } });
+    fireEvent.change(bank.getByLabelText('帳戶'), { target: { value: '3' } });
+    fireEvent.change(bank.getByLabelText('主要帳戶接替者（需要時）'), { target: { value: '4' } });
+    const save = bank.getByRole('button', { name: '儲存' });
+    fireEvent.click(save);
+    await bank.findByText(/銀行帳戶已儲存/);
+    expect(mocks.applyBank).toHaveBeenCalledOnce();
+    expect(bank.getByLabelText('帳戶')).toHaveValue('');
+    expect(bank.getByLabelText('主要帳戶接替者（需要時）')).toHaveValue('');
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(mocks.applyBank).toHaveBeenCalledOnce();
   });
 
   it('retains same-staff bank and personal drafts but resets bank data when changing staff', () => {

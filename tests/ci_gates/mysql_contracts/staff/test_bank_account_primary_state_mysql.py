@@ -11,7 +11,7 @@ import pytest
 from infrastructure.mysql.staff_bank_account_repository import MySqlStaffBankAccountRepository
 from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
-from subsystems.staff.bank_account_workflow import StaffBankAccountWorkflow
+from subsystems.staff.bank_account_workflow import StaffBankAccountConflict, StaffBankAccountWorkflow
 
 # Reuse the existing canonical fresh-schema localhost-only bootstrap and cleanup.
 _DISPOSABLE = runpy.run_path(
@@ -24,7 +24,8 @@ disposable_database = _DISPOSABLE["disposable_database"]
     ((1, 0, 0), "deactivate_nonprimary", 0),
     ((1, 0, 0), "deactivate_with_successor", 2),
     ((0, 0, 0), "add", 3),
-    ((1, 1, 0), "add", 3),
+    ((1, 1, 0), "add_explicit_primary", 3),
+    ((1, 1, 0), "add_requires_explicit_primary", None),
     ((1, 0, 0), "add", 0),
 ])
 def test_bank_account_apply_preserves_exactly_one_active_primary_in_real_mysql(
@@ -58,20 +59,31 @@ def test_bank_account_apply_preserves_exactly_one_active_primary_in_real_mysql(
         workflow = StaffBankAccountWorkflow(
             MySqlStaffBankAccountRepository(connection), lambda: MySqlUnitOfWork(connection)
         )
-        if operation == "add":
+        if operation.startswith("add"):
             command = {"operation": "add", "bank_code": "004", "branch_code": "0001",
-                       "account_no": prefix + "3", "is_primary": False}
+                       "account_no": prefix + "3", "is_primary": operation == "add_explicit_primary"}
         else:
             command = {"operation": "deactivate", "account_id": account_ids[1]}
             if operation == "deactivate_with_successor":
                 command["successor_account_id"] = account_ids[2]
+        if operation == "add_requires_explicit_primary":
+            with pytest.raises(StaffBankAccountConflict, match="staff_bank_single_primary_required"):
+                workflow.preview(staff_id, command, ExpectedVersion(0))
+            with closing(pymysql.connect(**disposable_database)) as readback, readback.cursor() as cursor:
+                cursor.execute("SELECT id,is_primary,is_active FROM staff_bank_accounts WHERE staff_id=%s", (staff_id,))
+                assert {row["id"]: (row["is_primary"], row["is_active"]) for row in cursor.fetchall()} == {
+                    account: (flag, 1) for account, flag in zip(account_ids, flags)
+                }
+                cursor.execute("SELECT COUNT(*) AS n FROM staff_bank_account_events WHERE staff_id=%s", (staff_id,))
+                assert cursor.fetchone()["n"] == 0
+            return
         preview = workflow.preview(staff_id, command, ExpectedVersion(0))
         receipt = workflow.apply(
             staff_id, command, ExpectedVersion(0), preview.preview_fingerprint,
             IdempotencyKey("synthetic-bank-state-" + token), ActorContext("synthetic-bank-admin"),
             "", CorrelationId("synthetic-" + token),
         )
-        if operation == "add":
+        if operation.startswith("add"):
             account_ids.append(receipt.account_id)
             inactive_ids = set()
         else:

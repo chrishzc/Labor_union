@@ -129,6 +129,7 @@ export const StaffRegistryEditor: React.FC<Props> = ({ profile, onUpdated }) => 
       const key = bankApplyKey ?? mutationKey('staff-bank');
       setBankPreview(approved); setBankApplyKey(key);
       await staffRegistryClient.applyBank(profile.staff_id, command(), profile.bank_accounts_version, approved.preview_fingerprint, bankReason.trim(), key);
+      if (operation === 'deactivate') { setAccountId(''); setSuccessorId(''); }
       setAccountNo(''); setBankReason(''); setBankPreview(null); setBankApplyKey(null);
       await onUpdated(); setBankMessage('銀行帳戶已儲存，完整帳號已從輸入欄清除。');
     } catch (error) {
