@@ -65,28 +65,56 @@ describe('Finance case list server-page generation and notice authority', () => 
     expect(screen.queryByRole('button', { name: 'CASE-021' })).not.toBeInTheDocument();
   });
 
-  it('retains a final-page cursor on failure, and falls back only after a complete empty page', async () => {
-    const ids = Array.from({length: 20}, (_, i) => 'CASE-' + String(i + 1).padStart(3, '0'));
-    const first = result(ids, 21, 'CASE-020');
-    const last = result(['CASE-021'], 21, null);
-    const read = query(first).mockResolvedValueOnce(first).mockResolvedValueOnce(last)
-      .mockRejectedValueOnce(new Error('Read failed')).mockResolvedValueOnce(last)
-      .mockResolvedValueOnce(result([], 20, null))
-      .mockResolvedValueOnce(result(ids, 20, null));
+  it('renders the first page, appends automatically, preserves data on failure and retries', async () => {
+    const first = result(['CASE-020'], 2, 'CASE-020');
+    const last = result(['CASE-021'], 2, null);
+    const pending = deferred<FinanceCaseListPage>();
+    const read = query(first).mockResolvedValueOnce(first).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(last);
     render(<FinanceCaseList onCase={vi.fn()} />);
-    await waitFor(() => expect(screen.getByRole('button', { name: '下一頁' })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
-    await screen.findByRole('button', { name: 'CASE-021' });
-    await waitFor(() => expect(search()).toBeEnabled());
-    fireEvent.click(search());
+    await screen.findByRole('button', { name: 'CASE-020' });
+    expect(search()).toBeEnabled();
+    expect(screen.getByText(/已載入 1 \/ 2 案/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'CASE-021' })).not.toBeInTheDocument();
+    await waitFor(() => expect(read.mock.calls[1]?.[0].after_case_no).toBe('CASE-020'));
+    await act(async () => pending.reject(new Error('Read failed')));
     expect(await screen.findByRole('alert')).toBeVisible();
-    fireEvent.click(search());
+    expect(row('CASE-020')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name: '重試載入其餘資料'}));
+    expect(row('CASE-020')).toBeVisible();
     await screen.findByRole('button', { name: 'CASE-021' });
-    await waitFor(() => expect(search()).toBeEnabled());
+    expect(row('CASE-020')).toBeVisible();
+    expect(screen.queryByText(/已載入 2 \/ 2 案/)).not.toBeInTheDocument();
     expect(read.mock.calls[3]?.[0].after_case_no).toBe('CASE-020');
-    fireEvent.click(search());
-    expect(await screen.findByRole('button', { name: 'CASE-020' })).toBeVisible();
-    expect(read.mock.lastCall?.[0].after_case_no).toBeUndefined();
+  });
+
+  it('rejects a repeated cursor even when intermediate pages are empty', async () => {
+    const read = query(result([], 2, 'A'))
+      .mockResolvedValueOnce(result(['CASE-001'], 2, 'A'))
+      .mockResolvedValueOnce(result([], 2, 'B'))
+      .mockResolvedValueOnce(result([], 2, 'A'));
+    render(<FinanceCaseList onCase={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(row('CASE-001')).toBeVisible();
+    expect(screen.getByRole('button', {name:'重試載入其餘資料'})).toBeEnabled();
+  });
+
+  it('aborts background paging on a tab change and ignores a late response', async () => {
+    const pending = deferred<FinanceCaseListPage>();
+    const read = query(result(['NEW-TAB'], 1, null))
+      .mockResolvedValueOnce(result(['OLD-1'], 2, 'OLD-1')).mockReturnValueOnce(pending.promise);
+    const view = render(<FinanceCaseList onCase={vi.fn()} />);
+    await screen.findByRole('button', { name: 'OLD-1' });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    const signal = read.mock.calls[1][1]!;
+    fireEvent.click(screen.getByRole('tab', {name: '所有案件'}));
+    await screen.findByRole('button', {name: 'NEW-TAB'});
+    expect(signal.aborted).toBe(true);
+    await act(async () => pending.resolve(result(['OLD-2'], 2, null)));
+    expect(screen.queryByRole('button', {name: 'OLD-2'})).not.toBeInTheDocument();
+    view.unmount();
+    expect(read.mock.lastCall?.[1]?.aborted).toBe(true);
   });
 
   it('shows accounting rows without querying retired reminder notices or showing send authority', async () => {

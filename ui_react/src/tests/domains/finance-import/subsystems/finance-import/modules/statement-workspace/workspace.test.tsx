@@ -1,6 +1,6 @@
 import {ClientReceiptReconciliationPanel} from '../../../../../../../components/ClientReceiptReconciliationPanel';
 import {AccountingDifferencePanel} from '../../../../../../../components/AccountingDifferencePanel';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FinanceCaseAccounting, FinanceAccountingWarnings, AccountingWarningList } from '../../../../../../../components/FinanceCaseAccounting';
 import { FinanceCaseList } from '../../../../../../../components/FinanceCaseList';
@@ -217,35 +217,48 @@ describe('正式案件與政府清單',()=>{
 });
 
 
-it('filters the complete ongoing scope before displaying a cursor page with six columns',async()=>{
+it('filters the complete ongoing scope and progressively displays all cursor pages with the existing columns',async()=>{
  const cases=Array.from({length:21},(_,i)=>'115'+String(i+1).padStart(6,'0'));
+ let finishSecondPage!: (page: FinanceCaseListPage)=>void;
+ const secondPage = new Promise<FinanceCaseListPage>(resolve=>{finishSecondPage=resolve;});
+ const pageWithScheme = listPage(cases.slice(20));
+ pageWithScheme.items[0].accounting = listAccounting('scheme');
  const read = vi.mocked(financeAccountingClient.queryCaseList).mockImplementation(async request => {
-  if (request.stage === 'scheme' || request.after_case_no) {
-   const page = listPage(cases.slice(20));
-   page.items[0].accounting = listAccounting('scheme');
-   return {...page, total_count: request.stage === 'scheme' ? 1 : 21};
-  }
+  if (request.stage === 'scheme') return {...pageWithScheme, total_count: 1};
+  if (request.after_case_no === cases[19]) return secondPage;
+  if (request.after_case_no) throw new Error('Unexpected cursor');
   const page = listPage(cases.slice(0,20));
   return {...page, total_count: request.timing === 'future' ? 20 : 21,
     next_cursor: request.timing === 'future' ? null : cases[19]};
  });
  render(<FinanceCaseList onCase={vi.fn()}/>);
- await screen.findByText(/搜尋範圍共 21 案/);
+ await screen.findByRole('button',{name:cases[0]});
  expect(screen.getAllByRole('columnheader').map(cell=>cell.textContent)).toEqual(['案件／客戶','案件狀態','服務開始／結束日','相關月嫂','案件總額','應操作／目前狀態','操作']);
  expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
  expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
- fireEvent.click(screen.getByRole('button',{name:'下一頁'}));
+ expect(screen.queryByRole('button',{name:'下一頁'})).not.toBeInTheDocument();
+ expect(read).toHaveBeenCalledTimes(2);
+ expect(read).toHaveBeenLastCalledWith(expect.objectContaining({after_case_no:cases[19]}),expect.any(AbortSignal));
+ await act(async()=>finishSecondPage({...pageWithScheme,total_count:21}));
  expect(await screen.findByRole('button',{name:cases[20]})).toBeInTheDocument();
+ expect(await screen.findByText(/搜尋範圍共 21 案/)).toBeInTheDocument();
+ expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(21);
  fireEvent.change(screen.getByLabelText('目前階段'),{target:{value:'scheme'}});
  expect(await screen.findByRole('button',{name:cases[20]})).toBeInTheDocument();
  expect(await screen.findByText(/搜尋範圍共 1 案/)).toBeInTheDocument();
+ expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(1);
  expect(read).toHaveBeenLastCalledWith(expect.objectContaining({stage:'scheme'}), expect.any(AbortSignal));
+ expect(read.mock.lastCall?.[0]).not.toHaveProperty('after_case_no');
  const actions=within(screen.getByRole('row',{name:new RegExp(cases[20])})).getAllByRole('button');
  expect(actions.slice(-1).map(button=>button.textContent)).toEqual(['查看案件']);
  expect(screen.queryByRole('button',{name:'發出提醒'})).not.toBeInTheDocument();
  fireEvent.change(screen.getByLabelText('目前階段'),{target:{value:'all'}});
  fireEvent.change(screen.getByLabelText('時效篩選'),{target:{value:'future'}});
  expect(await screen.findByText(/搜尋範圍共 20 案/)).toBeInTheDocument();
+ expect(screen.getAllByRole('button',{name:/^115\d{6}$/})).toHaveLength(20);
+ expect(screen.queryByRole('button',{name:cases[20]})).not.toBeInTheDocument();
+ expect(read.mock.lastCall?.[0]).toMatchObject({timing:'future'});
+ expect(read.mock.lastCall?.[0]).not.toHaveProperty('after_case_no');
 });
 
 

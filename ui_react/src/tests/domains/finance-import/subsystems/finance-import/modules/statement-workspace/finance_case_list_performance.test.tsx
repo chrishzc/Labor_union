@@ -168,6 +168,7 @@ async function syntheticFetch(input: RequestInfo | URL, init?: RequestInit): Pro
 function rowIds(): string[] { return Array.from(document.querySelectorAll('[data-accounting-case]')).map(row => row.getAttribute('data-accounting-case') ?? ''); }
 async function loaded(): Promise<void> {
   await waitFor(() => expect(screen.getByRole('button', { name: '查詢案件' })).toBeEnabled(), { timeout: 15000, interval: 5 });
+  await waitFor(() => expect(screen.queryByText(/已載入 .*更新中/)).not.toBeInTheDocument(), { timeout: 15000 });
   expect(fixtureErrors).toEqual([]);
 }
 type VisibleRow = { caseNo: string; amount: string | null; status: (string | null)[]; actions: (string | null)[] };
@@ -200,48 +201,13 @@ function visibleRows(): VisibleRow[] {
   }));
 }
 async function allPageRows(): Promise<VisibleRow[]> {
-  const requestCount = traces.length;
-  const pages: string[][] = [];
-  const cases = new Set<string>();
-  const rows: VisibleRow[] = [];
-  const previous = screen.queryByRole('button', { name: '上一頁' });
-  if (previous) expect(previous).toBeDisabled();
-  while (true) {
-    const current = visibleRows();
-    const ids = current.map(row => row.caseNo);
-    expect(pages).not.toContainEqual(ids);
-    pages.push(ids);
-    for (const row of current) {
-      expect(row.caseNo).not.toBe('');
-      expect(cases.has(row.caseNo)).toBe(false);
-      cases.add(row.caseNo);
-      rows.push(row);
-    }
-    expect(rows.length).toBeLessThanOrEqual(fixture.orders.length);
-    const next = screen.queryByRole('button', { name: '下一頁' });
-    if (!next || next.hasAttribute('disabled')) break;
-    expect(current.length).toBeGreaterThan(0);
-    fireEvent.click(next);
-    await loaded();
-    await waitFor(() => expect(rowIds()).not.toEqual(ids));
-  }
-  const forwardRequests = traces.slice(requestCount).filter(trace => trace.path.startsWith(listPath)).length;
-  const backwardRequestCount = traces.length;
-  for (const ids of pages.slice(0, -1).reverse()) {
-    const previous = screen.getByRole('button', { name: '上一頁' });
-    expect(previous).toBeEnabled();
-    fireEvent.click(previous);
-    await loaded();
-    await waitFor(() => expect(rowIds()).toEqual(ids));
-  }
-  const firstPrevious = screen.queryByRole('button', { name: '上一頁' });
-  if (firstPrevious) expect(firstPrevious).toBeDisabled();
-  if (usesList) {
-    expect(forwardRequests).toBeLessThanOrEqual(pages.length - 1);
-    expect(traces.slice(backwardRequestCount).filter(trace => trace.path.startsWith(listPath))).toHaveLength(0);
-  }
-  if (!usesList) expect(traces).toHaveLength(requestCount);
-  expect(active).toBe(0);
+  await loaded();
+  await waitFor(() => expect(active).toBe(0), { timeout: 15000 });
+  await waitFor(() => expect(screen.queryByText(/已載入 .*更新中/)).not.toBeInTheDocument(), { timeout: 15000 });
+  const rows = visibleRows();
+  expect(new Set(rows.map(row => row.caseNo)).size).toBe(rows.length);
+  expect(rows.length).toBeLessThanOrEqual(fixture.orders.length);
+  expect(screen.queryByRole('button', { name: '下一頁' })).not.toBeInTheDocument();
   return rows;
 }
 async function measure(scenario: string, size: number, action: () => void, updatedAmount?: number): Promise<void> {
@@ -273,7 +239,8 @@ async function measure(scenario: string, size: number, action: () => void, updat
     fixture.orders.slice(1).map(order => `${reminderPath}${order.case_no}`).sort(),
   );
   if (usesList) {
-    expect(completionTrace.filter(trace => !trace.path.startsWith(reminderPath))).toHaveLength(1);
+    expect(completionTrace.filter(trace => !trace.path.startsWith(reminderPath))).toHaveLength(Math.max(1, Math.ceil((size - 2) / 20)));
+    expect(maxConcurrent).toBe(1);
     expect(completionTrace[0]?.path).toContain(listPath);
   }
   const rows = await allPageRows();

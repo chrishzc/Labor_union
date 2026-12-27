@@ -45,8 +45,6 @@ describe('original finance case list with the backend page', () => {
     const reminders = vi.spyOn(paymentOverdueReminderClient, 'cases').mockResolvedValue([]);
     render(<FinanceCaseList onCase={vi.fn()}/>);
     await screen.findByRole('button', { name: 'CASE-020' });
-    expect(screen.queryByRole('button', { name: 'CASE-021' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
     const last = await screen.findByRole('button', { name: 'CASE-021' });
     const row = last.closest('tr');
     if (!row) throw new Error('case 21 is missing');
@@ -174,7 +172,6 @@ describe('original finance case list with the backend page', () => {
     });
     render(<FinanceCaseList onCase={vi.fn()} />);
     await screen.findByRole('button', {name: 'CASE-020'});
-    fireEvent.click(screen.getByRole('button', {name: '下一頁'}));
     await screen.findByRole('button', {name: 'CASE-021'});
 
     const filters = within(screen.getByRole('group', {name: '案件狀態快速篩選'}));
@@ -249,7 +246,7 @@ describe('original finance case list with the backend page', () => {
     const data = result(['CASE-001'], 24, 'CASE-001', 21);
     const caseNos = Array.from({ length: 20 }, (_, index) => `CASE-${String(index + 2).padStart(3, '0')}`);
     data.unresolved_accounting_case_nos = caseNos;
-    const readPage = vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValue(data);
+    const readPage = vi.spyOn(financeAccountingClient, 'queryCaseList').mockResolvedValueOnce(data).mockImplementationOnce(() => new Promise(() => {}));
     const onCase = vi.fn();
     render(<FinanceCaseList onCase={onCase}/>);
 
@@ -259,7 +256,7 @@ describe('original finance case list with the backend page', () => {
     expect(screen.getByText('…等共 21 案')).toBeVisible();
     fireEvent.click(link);
     expect(onCase).toHaveBeenCalledExactlyOnceWith('CASE-021');
-    expect(readPage).toHaveBeenCalledTimes(1);
+    expect(readPage).toHaveBeenCalledTimes(2);
   });
 
   it('defaults missing accounting anomaly IDs while decoding older wire responses', () => {

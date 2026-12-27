@@ -165,7 +165,7 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(3));
   });
 
-  it('preserves finance subtab filters and page across tab remount, while explicit subtab resets cursor', async () => {
+  it('preserves finance subtab filters and loaded rows across remount, while explicit subtab resets query', async () => {
     const pageFor = (caseNo: string, nextCursor: string | null): FinanceCaseListPage => {
       const item = sampleCaseListPage.items[0];
       if (!item) throw new Error('sample case missing');
@@ -199,36 +199,35 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     expect(querySpy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('tab', { name: '所有案件' }));
-    await screen.findByText('CASE-CACHE-001');
-    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'first' } });
-    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(3));
-    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
-    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(4));
-    fireEvent.click(screen.getByRole('button', { name: '下一頁' }));
     await screen.findByText('CASE-CACHE-002');
-    expect(querySpy).toHaveBeenCalledTimes(5);
+    fireEvent.change(screen.getByLabelText('目前階段'), { target: { value: 'first' } });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(5));
+    fireEvent.change(screen.getByLabelText('時效篩選'), { target: { value: 'action' } });
+    await waitFor(() => expect(querySpy).toHaveBeenCalledTimes(7));
+    await screen.findByText('CASE-CACHE-002');
+    expect(querySpy).toHaveBeenCalledTimes(7);
 
     view.rerender(renderHarness(false));
     view.rerender(renderHarness(true));
     expect(screen.getByText('CASE-CACHE-002')).toBeInTheDocument();
-    expect(querySpy).toHaveBeenCalledTimes(5);
+    expect(querySpy).toHaveBeenCalledTimes(7);
     expect(screen.getByRole('tab', { name: '所有案件' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByLabelText('目前階段')).toHaveValue('first');
     expect(screen.getByLabelText('時效篩選')).toHaveValue('action');
-    expect(screen.getByRole('button', { name: '上一頁' })).toBeEnabled();
+    expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
 
     view.rerender(renderHarness(false));
     view.rerender(renderHarness(true, 'ongoing'));
     await screen.findByText('CASE-CACHE-009');
-    expect(querySpy).toHaveBeenCalledTimes(6);
-    expect(querySpy.mock.calls[5]?.[0]).toMatchObject({ sub_tab: 'ongoing', stage: 'first', timing: 'action' });
-    expect(querySpy.mock.calls[5]?.[0]).not.toHaveProperty('after_case_no');
+    expect(querySpy).toHaveBeenCalledTimes(8);
+    expect(querySpy.mock.calls[7]?.[0]).toMatchObject({ sub_tab: 'ongoing', stage: 'first', timing: 'action' });
+    expect(querySpy.mock.calls[7]?.[0]).not.toHaveProperty('after_case_no');
 
     view.rerender(renderHarness(false));
     view.rerender(renderHarness(true, 'all'));
     expect(screen.getByText('CASE-CACHE-001')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '上一頁' })).toBeDisabled();
-    expect(querySpy).toHaveBeenCalledTimes(6);
+    expect(screen.getByText('CASE-CACHE-002')).toBeInTheDocument();
+    expect(querySpy).toHaveBeenCalledTimes(8);
   });
 
   it('keeps twenty finance case-list pages before evicting the oldest', () => {
@@ -256,7 +255,7 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     expect(cache.read('page-21')).toBeDefined();
   });
 
-  it('always refetches NotificationTasksPage on mount and focus (stale-while-revalidate, never 30s skip)', async () => {
+  it('keeps fresh notifications on focus or same-scope remount, then revalidates stale snapshots', async () => {
     window.location.hash = '#notifications';
     const catalogSpy = vi.spyOn(notificationTasksClient, 'catalog').mockResolvedValue([
       {
@@ -308,25 +307,27 @@ describe('AdminOperationsViewProvider cache & SWR behavior', () => {
     expect(initialCatalogCalls).toBeGreaterThanOrEqual(1);
     expect(initialListCalls).toBeGreaterThanOrEqual(1);
 
-    // Focus event must trigger immediate refetch (never skipped)
-    act(() => {
-      window.dispatchEvent(new Event('focus'));
-    });
-    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(initialCatalogCalls));
-    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(initialListCalls));
-    const afterFocusCatalogCalls = catalogSpy.mock.calls.length;
-    const afterFocusListCalls = listSpy.mock.calls.length;
+    // Fresh focus does not refetch or blank the existing list.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(catalogSpy.mock.calls.length).toBe(initialCatalogCalls);
+    expect(listSpy.mock.calls.length).toBe(initialListCalls);
+    expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
 
-    // Remounting within 30s renders cached snapshot immediately AND still refetches
-    view.unmount();
-    render(
-      <UnsavedChangesProvider>
-        <AdminOperationsViewProvider>
-          <NotificationTasksPage />
-        </AdminOperationsViewProvider>
-      </UnsavedChangesProvider>,
-    );
-    await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(afterFocusCatalogCalls));
-    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(afterFocusListCalls));
+    // Returning to the page under the same provider retains the fresh snapshot.
+    view.rerender(<UnsavedChangesProvider><AdminOperationsViewProvider>{null}</AdminOperationsViewProvider></UnsavedChangesProvider>);
+    view.rerender(<UnsavedChangesProvider><AdminOperationsViewProvider><NotificationTasksPage /></AdminOperationsViewProvider></UnsavedChangesProvider>);
+    expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
+    expect(catalogSpy.mock.calls.length).toBe(initialCatalogCalls);
+    expect(listSpy.mock.calls.length).toBe(initialListCalls);
+
+    // After the freshness window, focus silently revalidates without clearing the list.
+    const afterExpiry = Date.now() + 31_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(afterExpiry);
+    try {
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.getAllByText('CASE-NOTIF-001').length).toBeGreaterThan(0);
+      await waitFor(() => expect(catalogSpy.mock.calls.length).toBeGreaterThan(initialCatalogCalls));
+      await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(initialListCalls));
+    } finally { now.mockRestore(); }
   });
 });
