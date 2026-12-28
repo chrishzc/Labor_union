@@ -8,16 +8,20 @@ from shared_kernel.clock import SystemBusinessClock
 
 # Continuation is a case-local lineage, not merely a newer global generation id.
 # The anchor's immutable generation/version is verified by each receipt path.
-def _generation_continuation_sql(anchor_id: str, anchor_number: str, anchor_version: str, event_time: str) -> str:
+def _generation_continuation_sql(
+    anchor_id: str, anchor_number: str, anchor_version: str, event_time: str,
+    *, order_alias: str = "orders", aggregate_alias: str = "aggregate",
+    generation_alias: str = "generation",
+) -> str:
     return f"""
-        (generation.id IS NOT NULL
-          AND generation.resulting_aggregate_version=aggregate.aggregate_version
-          AND generation.id>={anchor_id}
-          AND generation.generation_number>={anchor_number}
-          AND aggregate.aggregate_version>={anchor_version})
+        ({generation_alias}.id IS NOT NULL
+          AND {generation_alias}.resulting_aggregate_version={aggregate_alias}.aggregate_version
+          AND {generation_alias}.id>={anchor_id}
+          AND {generation_alias}.generation_number>={anchor_number}
+          AND {aggregate_alias}.aggregate_version>={anchor_version})
         AND NOT EXISTS (
             SELECT 1 FROM case_staff_assignments AS history
-            WHERE history.case_no=orders.case_no
+            WHERE history.case_no={order_alias}.case_no
               AND (
                   history.generation_id>={anchor_id}
                   OR (history.generation_id IS NULL AND
@@ -28,14 +32,14 @@ def _generation_continuation_sql(anchor_id: str, anchor_number: str, anchor_vers
         )
         AND NOT EXISTS (
             SELECT 1 FROM order_lifecycle_control_events AS later_control
-            WHERE later_control.case_no=orders.case_no
+            WHERE later_control.case_no={order_alias}.case_no
               AND later_control.control_type='cancellation'
               AND later_control.control_key='order_cancelled' AND later_control.action='activate'
               AND later_control.created_at>={event_time}
         )
         AND NOT EXISTS (
             SELECT 1 FROM order_lifecycle_state_events AS later_state
-            WHERE later_state.case_no=orders.case_no
+            WHERE later_state.case_no={order_alias}.case_no
               AND later_state.created_at>={event_time}
               AND later_state.after_status NOT IN ('待補件','洽談中','訂單成立')
         )
@@ -75,6 +79,51 @@ def _empty_anchor_continuation_sql(event_time: str, anchor_version: str = "0") -
     """
 
 
+def r04_successor_continuation_sql(
+    *, order_alias: str, aggregate_alias: str, generation_alias: str,
+    anchor_id: str, anchor_number: str, anchor_version: str, event_time: str,
+    event_id: str, as_of_date: str,
+) -> str:
+    """An R-04 successor still owns the pre-service matching continuation.
+
+    Callers bind the immutable event/anchor and effective generation by case.
+    Both read models use the same history predicate as the candidate gate.
+    """
+    lineage = _generation_continuation_sql(
+        anchor_id, anchor_number, anchor_version, event_time,
+        order_alias=order_alias, aggregate_alias=aggregate_alias,
+        generation_alias=generation_alias,
+    )
+    return f"""
+        ({order_alias}.status IN ('待補件','洽談中','訂單成立')
+         AND ({order_alias}.actual_start_date IS NULL OR {order_alias}.actual_start_date>{as_of_date})
+         AND {order_alias}.actual_end_date IS NULL
+         AND {generation_alias}.case_no={order_alias}.case_no
+         AND {generation_alias}.status='effective' AND {generation_alias}.effective_marker=1
+         AND NOT EXISTS (
+             SELECT 1 FROM order_service_data_locks AS service_lock
+             WHERE service_lock.case_no={order_alias}.case_no
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM order_lifecycle_control_state AS current_control
+             WHERE current_control.case_no={order_alias}.case_no
+               AND current_control.control_type='cancellation'
+               AND current_control.control_key='order_cancelled' AND current_control.state='active'
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM case_staff_assignments AS current_assignment
+             WHERE current_assignment.case_no={order_alias}.case_no
+               AND current_assignment.generation_id={generation_alias}.id
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM scheduling_service_before_replacement_events AS later_replacement
+             WHERE later_replacement.case_no={order_alias}.case_no
+               AND later_replacement.id>{event_id}
+         )
+         AND {lineage})
+    """
+
+
 _CURRENT_R04_MATCHING_SQL = f"""
     EXISTS (
         SELECT 1 FROM scheduling_service_before_replacement_events AS event
@@ -84,6 +133,10 @@ _CURRENT_R04_MATCHING_SQL = f"""
           ON anchor.id=event.replacement_generation_id AND anchor.case_no=event.case_no
           AND anchor.resulting_aggregate_version=event.resulting_aggregate_version
         WHERE event.case_no=orders.case_no AND event.scenario='R-04'
+          AND NOT EXISTS (
+              SELECT 1 FROM scheduling_service_before_replacement_events AS later_replacement
+              WHERE later_replacement.case_no=event.case_no AND later_replacement.id>event.id
+          )
           AND {_generation_continuation_sql("anchor.id", "anchor.generation_number", "anchor.resulting_aggregate_version", "event.created_at")}
     )
 """

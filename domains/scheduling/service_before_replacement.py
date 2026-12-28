@@ -186,6 +186,7 @@ class SuccessorRoundFact:
     candidate_count: int
     zero_candidate_disposition: str | None = None
     resume_step: ReplacementResumeStep | None = None
+    scenario: ReplacementScenario | None = None
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "successor round case number", _CASE_MAX)
@@ -194,7 +195,19 @@ class SuccessorRoundFact:
         require_nonnegative_integer(self.generation_version, "successor round generation version")
         require_nonnegative_integer(self.event_version, "successor round event version")
         require_nonnegative_integer(self.candidate_count, "successor round candidate count")
-        if self.candidate_count == 0:
+        if self.scenario is not None and not isinstance(self.scenario, ReplacementScenario):
+            raise TypeError("successor round scenario is invalid")
+        if self.scenario is ReplacementScenario.R04:
+            # R-04 deliberately opens a fresh recommendation round without a
+            # candidate. Only R-07 owns the separate blocked-no-candidate fact.
+            if self.zero_candidate_disposition is not None or (
+                self.candidate_count == 0 and self.resume_step is not ReplacementResumeStep.STEP_2
+            ):
+                raise ServiceBeforeReplacementError("successor_round_zero_candidate_disposition_invalid")
+        elif self.scenario is ReplacementScenario.R07:
+            if self.candidate_count != 0 or self.zero_candidate_disposition != "blocked_no_candidate" or self.resume_step is not ReplacementResumeStep.STEP_2:
+                raise ServiceBeforeReplacementError("successor_round_zero_candidate_disposition_invalid")
+        elif self.candidate_count == 0:
             require_canonical_text(self.zero_candidate_disposition, "zero candidate disposition", _REASON_MAX)
         elif self.zero_candidate_disposition is not None:
             raise ServiceBeforeReplacementError("successor_round_zero_candidate_disposition_invalid")
@@ -380,6 +393,8 @@ class ServiceBeforeReplacementFacts:
                 raise TypeError("successor round fact is invalid")
             if self.successor_round.case_no != self.case_no:
                 raise ServiceBeforeReplacementError("successor_round_case_mismatch")
+            if self.successor_round.scenario is not None and self.successor_round.scenario is not self.scenario:
+                raise ServiceBeforeReplacementError("successor_round_scenario_mismatch")
         if self.candidate_pool_round_identity is not None:
             require_canonical_text(self.candidate_pool_round_identity, "candidate pool successor round identity", _IDENTITY_MAX)
         if self.candidate_identity is not None:

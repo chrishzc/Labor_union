@@ -37,7 +37,8 @@ def test_service_completion_projection_reads_the_canonical_orders_receipt() -> N
     assert "o.status AS lifecycle_status" in _PAGE_SQL
     assert "scheduling_service_before_replacement_successors" in _PAGE_SQL
     assert "replacement.replacement_generation_id = scheduling.effective_generation_id" in _PAGE_SQL
-    assert "GROUP BY case_no, replacement_generation_id" in _PAGE_SQL
+    assert "GROUP BY case_no" in _PAGE_SQL
+    assert "replacement_current.id>=replacement.replacement_generation_id" in _PAGE_SQL
     assert "FROM order_auto_completion_apply_receipts" in _PAGE_SQL
     assert "orders-auto-completion-receipt:" in _PAGE_SQL
     assert "'orders_historical_restart_arrangement'" in _PAGE_SQL

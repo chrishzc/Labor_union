@@ -447,3 +447,10 @@ def test_positive_anchor_blocks_new_legacy_assignments_but_preserves_old_ones(st
     store.db.execute("INSERT INTO case_staff_assignments(case_no,generation_id,status,created_at) VALUES (?,NULL,?,'2026-10-22 05:00:00')", (CASE, status))
     with store.cursor() as cursor:
         assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"
+
+
+def test_r04_older_receipt_cannot_reopen_matching_after_a_newer_replacement(store):
+    _seed_advanced_matching_anchor(store, "r04")
+    store.db.execute("INSERT INTO scheduling_service_before_replacement_events(id,case_no,replacement_generation_id,scenario,resulting_aggregate_version) VALUES (10,?,245,'R-07',8)", (CASE,))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"

@@ -799,3 +799,126 @@ def _external_signback_row():
             "command_type": "record_external_staff_signing_report",
         },
     }
+
+
+@pytest.fixture
+def r04_lineage_store():
+    """Run the production loader SQL against relational synthetic owner facts."""
+    import sqlite3
+    from contextlib import contextmanager
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE orders(case_no TEXT,status TEXT,actual_start_date TEXT,actual_end_date TEXT,service_start_time TEXT,service_days INT);
+      CREATE TABLE scheduling_aggregates(case_no TEXT,effective_generation_id INT,generation_counter INT,aggregate_version INT);
+      CREATE TABLE scheduling_generations(id INT,case_no TEXT,generation_number INT,resulting_aggregate_version INT,status TEXT,effective_marker INT);
+      CREATE TABLE scheduling_rebuild_events(id INT,case_no TEXT,new_generation_id INT,previous_generation_id INT,expected_scheduling_version INT,resulting_scheduling_version INT);
+      CREATE TABLE scheduling_service_before_replacement_events(id INT,case_no TEXT,scenario TEXT,replacement_generation_id INT,
+        resulting_aggregate_version INT,resulting_generation_version INT,resulting_event_version INT,created_at TEXT,
+        replacement_generation_identity TEXT,replacement_event_identity TEXT,prior_generation_identity TEXT,prior_event_identity TEXT,
+        expected_aggregate_version INT,expected_generation_version INT,expected_event_version INT);
+      CREATE TABLE scheduling_service_before_replacement_receipts(replacement_event_id INT,case_no TEXT);
+      CREATE TABLE scheduling_service_before_replacement_successors(id INT,case_no TEXT,replacement_event_id INT,replacement_generation_id INT,
+        scenario TEXT,resume_step TEXT,successor_round_identity TEXT,candidate_count INT,zero_candidate_disposition TEXT);
+      CREATE TABLE scheduling_service_before_replacement_roots(root_identity TEXT,root_kind TEXT,disposition TEXT,
+        case_no TEXT,replacement_event_id INT,canonical_ordinal INT);
+      CREATE TABLE case_staff_assignments(id INT,case_no TEXT,generation_id INT,staff_id INT,assignment_sequence INT,status TEXT,created_at TEXT);
+      CREATE TABLE staff_schedule(id INT,assignment_id INT,generation_id INT,work_date TEXT,is_work_day INT,effective_marker INT);
+      CREATE TABLE order_service_data_locks(case_no TEXT);
+      CREATE TABLE order_lifecycle_control_state(case_no TEXT,control_type TEXT,control_key TEXT,state TEXT);
+      CREATE TABLE order_lifecycle_control_events(case_no TEXT,control_type TEXT,control_key TEXT,action TEXT,created_at TEXT);
+      CREATE TABLE order_lifecycle_state_events(case_no TEXT,after_status TEXT,created_at TEXT);
+      INSERT INTO orders VALUES ('CASE-1','訂單成立',NULL,NULL,'08:00:00',10);
+      INSERT INTO scheduling_aggregates VALUES ('CASE-1',245,7,7);
+      INSERT INTO scheduling_generations VALUES (241,'CASE-1',3,3,'cancelled',NULL),(245,'CASE-1',7,7,'effective',1);
+      INSERT INTO scheduling_service_before_replacement_events VALUES
+        (5,'CASE-1','R-04',241,3,3,5,'2026-08-21 01:00:00','replacement-generation:CASE-1:3','replacement-event:CASE-1:5',
+        'scheduling-generation:CASE-1:240:2','scheduling-rebuild-event:CASE-1:7',2,2,4);
+      INSERT INTO scheduling_service_before_replacement_receipts VALUES (5,'CASE-1');
+      INSERT INTO scheduling_service_before_replacement_successors VALUES
+        (5,'CASE-1',5,241,'R-04','step_2','successor-round:CASE-1:3',0,NULL);
+    """)
+    root_rows = [(f"historical:{kind.value}",kind.value,"superseded","CASE-1",5,idx)
+                 for idx,kind in enumerate((ReplacementRootKind.EFFECTIVE_GENERATION,ReplacementRootKind.ASSIGNMENT,ReplacementRootKind.OFFICIAL_SCHEDULE))]
+    root_rows.append(("successor-round:CASE-1:3",ReplacementRootKind.SUCCESSOR_ROUND.value,"created","CASE-1",5,3))
+    db.executemany("INSERT INTO scheduling_service_before_replacement_roots VALUES (?,?,?,?,?,?)", root_rows)
+
+    class Cursor:
+        def execute(self, sql, params):
+            self.cursor = db.execute(sql.replace(" FOR UPDATE","").replace("%s","?"), params)
+        def fetchall(self):
+            rows = tuple(dict(row) for row in self.cursor.fetchall())
+            for row in rows:
+                if 'service_start_time' in row:
+                    row['service_start_time'] = time.fromisoformat(row['service_start_time'])
+            return rows
+
+    class Connection:
+        @contextmanager
+        def cursor(self):
+            yield Cursor()
+
+    yield db, MySqlServiceBeforeReplacementLoader(Connection(), object(), FixedBusinessClock(datetime(2026,8,21,4,tzinfo=timezone.utc)))
+    db.close()
+
+
+def _project_r04_resume(db):
+    from infrastructure.mysql.orders_stage_projection_repository import _REPLACEMENT_SUCCESSOR_JOIN_SQL
+    sql = _REPLACEMENT_SUCCESSOR_JOIN_SQL.replace("DATE(UTC_TIMESTAMP() + INTERVAL 8 HOUR)", "'2026-08-21'")
+    return db.execute("SELECT replacement.resume_step FROM orders o JOIN scheduling_aggregates scheduling ON scheduling.case_no=o.case_no " + sql).fetchone()[0]
+
+
+@pytest.mark.parametrize("for_update", [False, True])
+def test_r04_successor_survives_empty_generation_advance_in_both_read_paths(r04_lineage_store, for_update):
+    db, loader = r04_lineage_store
+    facts = loader.load_facts(SimpleNamespace(case_no="CASE-1",scenario=ReplacementScenario.R04),for_update=for_update)
+    assert facts.successor_round.round_identity == "successor-round:CASE-1:3"
+    assert facts.successor_round.generation_version == 3
+    assert facts.actual_service_proof.source_version == 7
+    assert facts.generation_version == 2  # original predecessor, never rewritten
+    assert _project_r04_resume(db) == "step_2"
+
+
+@pytest.mark.parametrize("mutation", [
+    "INSERT INTO case_staff_assignments VALUES (1,'CASE-1',242,3,1,'planned','2026-08-21 02:00:00')",
+    "INSERT INTO case_staff_assignments VALUES (1,'CASE-1',245,3,1,'active','2026-08-21 02:00:00')",
+    "INSERT INTO case_staff_assignments VALUES (1,'CASE-1',NULL,3,1,'completed','2026-08-21 02:00:00')",
+    "INSERT INTO order_lifecycle_control_events VALUES ('CASE-1','cancellation','order_cancelled','activate','2026-08-21 02:00:00')",
+    "INSERT INTO order_lifecycle_control_state VALUES ('CASE-1','cancellation','order_cancelled','active')",
+    "INSERT INTO order_lifecycle_state_events VALUES ('CASE-1','服務中','2026-08-21 02:00:00')",
+    "INSERT INTO order_service_data_locks VALUES ('CASE-1')",
+    "UPDATE orders SET actual_start_date='2026-08-21'",
+    "UPDATE orders SET actual_end_date='2026-08-22'",
+    "UPDATE scheduling_generations SET case_no='CASE-2' WHERE id=241",
+    "UPDATE scheduling_aggregates SET aggregate_version=8",
+    "UPDATE scheduling_service_before_replacement_events SET replacement_generation_id=246",
+    "DELETE FROM scheduling_service_before_replacement_receipts",
+    "INSERT INTO scheduling_service_before_replacement_events SELECT 6,case_no,'R-07',242,4,4,6,'2026-08-21 02:00:00',replacement_generation_identity,replacement_event_identity,prior_generation_identity,prior_event_identity,expected_aggregate_version,expected_generation_version,expected_event_version FROM scheduling_service_before_replacement_events WHERE id=5",
+])
+def test_r04_successor_rejects_invalid_advanced_generation_in_both_read_paths(r04_lineage_store,mutation):
+    db,loader=r04_lineage_store
+    db.execute(mutation)
+    with pytest.raises(ServiceBeforeReplacementSourceUnavailable):
+        loader.load_facts(SimpleNamespace(case_no="CASE-1",scenario=ReplacementScenario.R04),for_update=False)
+    assert _project_r04_resume(db) is None
+
+
+@pytest.mark.parametrize("scenario,count,disposition,resume,valid", [
+    (ReplacementScenario.R04,0,None,ReplacementResumeStep.STEP_2,True),
+    (ReplacementScenario.R04,0,None,ReplacementResumeStep.STEP_3,False),
+    (ReplacementScenario.R04,0,"blocked_no_candidate",ReplacementResumeStep.STEP_2,False),
+    (ReplacementScenario.R07,0,None,ReplacementResumeStep.STEP_2,False),
+    (ReplacementScenario.R07,0,"blocked_no_candidate",ReplacementResumeStep.STEP_2,True),
+    (ReplacementScenario.R07,0,"unknown",ReplacementResumeStep.STEP_2,False),
+    (ReplacementScenario.R07,1,"blocked_no_candidate",ReplacementResumeStep.STEP_2,False),
+    (ReplacementScenario.R01,0,None,ReplacementResumeStep.STEP_2,False),
+    (None,0,None,ReplacementResumeStep.STEP_2,False),
+])
+def test_successor_round_empty_r04_is_distinct_from_r07(scenario,count,disposition,resume,valid):
+    args = ("CASE-1","round:1","generation:1","event:1",1,1,count,disposition,resume,scenario)
+    if valid:
+        assert SuccessorRoundFact(*args).candidate_count == 0
+    else:
+        with pytest.raises(ValueError):
+            SuccessorRoundFact(*args)
