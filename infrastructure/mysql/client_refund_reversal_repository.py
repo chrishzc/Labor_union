@@ -5,6 +5,7 @@ Description: 客戶退款、沖正與超額追償的 MySQL 原子持久化與 ou
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -22,7 +23,12 @@ from domains.client_finance.client_refund_reversal import (
     ClientRefundPurpose,
     ClientRefundReturnBankFact,
     ClientReversalTarget,
+    is_deposit_only_receipt,
 )
+from domains.client_finance.deposit_lifecycle import (
+    DepositLifecycleEvent, DepositLifecycleFacts, decide_deposit_lifecycle_impact,
+)
+from infrastructure.mysql.client_receipt_reconciliation_repository import _effective_receipt_allocations
 from domains.finance_import.cancellation_code import extract_sinopac_account_reference, sinopac_memo_case_suffixes
 from domains.finance_import.transaction_classifier import (
     ORDINARY_REFUND_MEMO_MARKERS, extract_name_from_row_text,
@@ -72,6 +78,7 @@ class MySqlClientRefundReversalRepository:
         self._entry_ids: dict[str, int] = {}
         self._refund_row_metadata: dict[str, tuple[int, date]] = {}
         self.refund_account_matches: bool | None = None
+        self._composite_deposit: _CompositeDepositReversal | None = None
 
     def bind_apply_request(self, request) -> None:
         self._request = request
@@ -80,11 +87,13 @@ class MySqlClientRefundReversalRepository:
         self._request = None
         self._entry_ids.clear()
         self._refund_row_metadata.clear()
+        self._composite_deposit = None
 
     def load(self, selection, *, for_update):
         if for_update and (self._preview_refund_classification is not None or self._proposed_subsidy_return is not None):
             raise ValueError("preview_only_repository")
         self.refund_account_matches = None
+        self._composite_deposit = None
         with _mysql_cursor(self._connection) as cursor:
             if not _case_exists(cursor, selection.case_no):
                 raise ValueError("client_finance_case_not_found")
@@ -154,6 +163,12 @@ class MySqlClientRefundReversalRepository:
                 )
             elif candidate.reversal_entry_type in {"refund", "subsidy_return", "subsidy_advance"}:
                 _reopen_payable_obligations(cursor, candidate, totals, resulting_version)
+            elif self._composite_deposit is not None:
+                _reopen_composite_receivables(cursor, request, candidate, totals, resulting_version)
+                _reverse_composite_deposit_projection(
+                    cursor, request, candidate, self._composite_deposit,
+                    self._entry_ids, totals, resulting_version,
+                )
             else:
                 _reopen_receivable_obligations(cursor, candidate, totals, resulting_version)
             _advance_account_version(cursor, request, resulting_version)
@@ -389,6 +404,9 @@ class MySqlClientRefundReversalRepository:
 
     def _load_reversal(self, cursor, selection, lock):
         targets = _load_reversal_target_rows(cursor, selection, lock)
+        if any(is_deposit_only_receipt(item) for item in targets):
+            raise ValueError("deposit_receipt_requires_deposit_reversal_workflow")
+        self._composite_deposit = _load_composite_deposit_reversal(cursor, selection.case_no, targets, lock)
         return {"reversal_targets": targets}
 
     def _load_refund_return(self, cursor, selection, lock):
@@ -782,6 +800,62 @@ def _load_reversal_target_rows(cursor, selection, lock):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CompositeDepositReversal:
+    obligation_identity: str
+    contracted_amount: int
+    reversed_amount: int
+    settlement_identity: str
+    projection_version: int
+    latest_ledger_entry_id: int
+    order_status: str
+    actual_start_exists: bool
+
+
+def _load_composite_deposit_reversal(cursor, case_no, targets, lock):
+    deposits = tuple(a for t in targets if t.entry_type == "receipt"
+                     for a in t.allocations if a.obligation_type == "deposit")
+    if not deposits:
+        return None
+    suffix = " FOR UPDATE" if lock else ""
+    identity = deposits[0].obligation_identity
+    reversed_amount = sum(a.amount.amount for a in deposits)
+    if any(a.obligation_identity != identity for a in deposits):
+        raise ValueError("composite_deposit_reversal_requires_review")
+    # An existing canonical settlement is required. Partial/legacy receipt
+    # history without a settled projection cannot authorize a new one here.
+    cursor.execute(
+        "SELECT p.contracted_amount_ntd,p.allocated_net_amount_ntd,p.settlement_identity,"
+        "p.projection_version,p.latest_ledger_entry_id,p.settlement_state,"
+        "o.status AS deposit_status,o.amount_due_ntd,oe.after_amount_ntd AS nominal_amount,"
+        "ord.status AS order_status,ord.actual_start_date "
+        "FROM client_deposit_settlement_projection p "
+        "JOIN client_obligations o ON o.case_no=p.case_no AND o.obligation_identity=p.deposit_obligation_identity "
+        "JOIN client_obligation_events oe ON oe.id=o.current_event_id "
+        "JOIN client_ledger_entries current_receipt ON current_receipt.id=p.latest_ledger_entry_id "
+        "AND current_receipt.case_no=p.case_no AND current_receipt.entry_type='receipt' "
+        "AND current_receipt.reconciliation_reference=p.settlement_identity "
+        "JOIN orders ord ON ord.case_no=p.case_no "
+        "WHERE p.case_no=%s AND p.deposit_obligation_identity=%s" + suffix,
+        (case_no, identity),
+    )
+    row = cursor.fetchone()
+    if row is None or row["settlement_state"] != "settled" or row["deposit_status"] != "settled":
+        raise ValueError("composite_deposit_reversal_requires_review")
+    contracted = int(row["contracted_amount_ntd"])
+    cash = _effective_receipt_allocations(cursor, (identity,)).get(identity, 0)
+    if (int(row["amount_due_ntd"]) != 0 or int(row["nominal_amount"]) != contracted
+            or cash != contracted or int(row["allocated_net_amount_ntd"]) != cash
+            or not 0 < reversed_amount <= contracted or not row["settlement_identity"]
+            or not row["latest_ledger_entry_id"]):
+        raise ValueError("composite_deposit_reversal_requires_review")
+    return _CompositeDepositReversal(
+        identity, contracted, reversed_amount, str(row["settlement_identity"]),
+        int(row["projection_version"]), int(row["latest_ledger_entry_id"]),
+        str(row["order_status"]), row["actual_start_date"] is not None,
+    )
+
+
 def _source_ledger_rows(cursor, target_ids, case_no, lock):
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
@@ -798,7 +872,7 @@ def _source_allocations(cursor, target_ids, lock):
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT allocation.ledger_entry_id,allocation.obligation_identity,"
-        "allocation.amount_ntd FROM client_ledger_obligation_allocations allocation "
+        "allocation.amount_ntd,obligation.obligation_type FROM client_ledger_obligation_allocations allocation "
         "JOIN client_obligations obligation "
         "ON obligation.obligation_identity=allocation.obligation_identity "
         f"WHERE allocation.ledger_entry_id IN ({_placeholders(target_ids)}) "
@@ -811,6 +885,7 @@ def _source_allocations(cursor, target_ids, lock):
             ClientLedgerAllocationFact(
                 str(row["obligation_identity"]),
                 MoneyNTD(int(row["amount_ntd"])),
+                str(row["obligation_type"]),
             )
         )
     return grouped
@@ -946,6 +1021,97 @@ def _refund_remaining_amounts(cursor, candidate):
 
 def _refund_remaining_total(cursor, candidate):
     return sum(_refund_remaining_amounts(cursor, candidate).values())
+
+
+def _reopen_composite_receivables(cursor, request, candidate, totals, version):
+    """Reversal changes receipt balances, not the established nominal amounts."""
+    for ordinal, identity in enumerate(candidate.affected_obligations, start=1):
+        cursor.execute(
+            "SELECT o.obligation_type,o.direction,o.status,o.amount_due_ntd,o.due_date,"
+            "o.source_obligation_identity,e.after_amount_ntd AS nominal_amount "
+            "FROM client_obligations o JOIN client_obligation_events e ON e.id=o.current_event_id "
+            "WHERE o.case_no=%s AND o.obligation_identity=%s FOR UPDATE",
+            (candidate.case_no, identity),
+        )
+        row = cursor.fetchone()
+        delta = totals.get(identity, 0)
+        if (not row or row["direction"] != "receivable_from_client"
+                or row["status"] not in {"open", "settled"} or delta <= 0):
+            raise ValueError("reversal_target_invalid")
+        prior = int(row["amount_due_ntd"])
+        nominal = int(row["nominal_amount"])
+        if ((row["status"] == "settled" and prior != 0) or (row["status"] == "open" and prior <= 0)
+                or prior + delta > nominal):
+            raise ValueError("reversal_target_invalid")
+        # Current event's after_amount is the nominal charge used by all
+        # readers. Keep it intact even if other valid receipts remain.
+        cursor.execute(
+            "INSERT INTO client_obligation_events (obligation_identity,case_no,obligation_type,direction,"
+            "event_type,before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,"
+            "source_event_identity,source_obligation_identity,expected_account_version,idempotency_key,actor,reason) "
+            "VALUES (%s,%s,%s,%s,'reversed',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (identity, candidate.case_no, row["obligation_type"], row["direction"], prior, nominal,
+             row["due_date"], row["due_date"], f"client-reversal:{candidate.fingerprint.value}",
+             row["source_obligation_identity"], request.expected_account_version.value,
+             _child_key(request, "composite-reversal-obligation", ordinal), request.actor.actor_id, request.reason),
+        )
+        event_id = int(cursor.lastrowid or 0)
+        if not event_id:
+            raise RuntimeError("client_reversal_obligation_event_missing")
+        ClientObligationWriter(cursor).replace_terms_detail(
+            (prior + delta, row["due_date"], "open", event_id, version, identity, candidate.case_no),
+        )
+        if int(cursor.rowcount) != 1:
+            raise RuntimeError("reversal_target_invalid")
+
+
+def _reverse_composite_deposit_projection(cursor, request, candidate, deposit, entry_ids, totals, version):
+    remaining_cash = _effective_receipt_allocations(cursor, (deposit.obligation_identity,)).get(
+        deposit.obligation_identity, 0
+    )
+    if (totals.get(deposit.obligation_identity) != deposit.reversed_amount
+            or remaining_cash != deposit.contracted_amount - deposit.reversed_amount):
+        raise ValueError("composite_deposit_reversal_requires_review")
+    reversal_id = max(entry_ids[a.entry_identity] for a in candidate.allocations
+                      if a.obligation_identity == deposit.obligation_identity)
+    cursor.execute(
+        "UPDATE client_deposit_settlement_projection SET settlement_state='unsettled',"
+        "allocated_net_amount_ntd=%s,settlement_identity=NULL,source_fingerprint=%s,"
+        "projection_version=%s,latest_ledger_entry_id=%s "
+        "WHERE case_no=%s AND deposit_obligation_identity=%s AND settlement_state='settled' "
+        "AND settlement_identity=%s AND projection_version=%s AND latest_ledger_entry_id=%s",
+        (remaining_cash, candidate.fingerprint.value, version, reversal_id, candidate.case_no,
+         deposit.obligation_identity, deposit.settlement_identity, deposit.projection_version,
+         deposit.latest_ledger_entry_id),
+    )
+    if int(cursor.rowcount) != 1:
+        raise ValueError("composite_deposit_reversal_requires_review")
+    impact = decide_deposit_lifecycle_impact(DepositLifecycleFacts(
+        candidate.case_no, DepositLifecycleEvent.REVERSAL, False, None,
+        deposit.actual_start_exists, deposit.order_status in {"服務中", "訂單完成"},
+        deposit.order_status == "訂單完成", None,
+    ))
+    payload = {
+        "case_no": candidate.case_no,
+        "reversed_settlement_identity": deposit.settlement_identity,
+        "reversal_occurred_on": candidate.entries[0].occurred_on,
+        "resulting_account_version": version,
+        "preserve_service_state": impact.preserve_service_state,
+        "require_actual_start_reconfirmation": impact.require_actual_start_reconfirmation,
+    }
+    cursor.execute(
+        "INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) "
+        "VALUES (%s,%s,%s,%s)",
+        (candidate.case_no, "orders_deposit_reversed", _child_key(request, "deposit-reversal", 0),
+         _canonical_json(payload)),
+    )
+    if impact.anomaly_code is not None:
+        cursor.execute(
+            "INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) "
+            "VALUES (%s,%s,%s,%s)",
+            (candidate.case_no, "anomaly_review_required", _child_key(request, "deposit-reversal-anomaly", 0),
+             _canonical_json({"case_no": candidate.case_no, "code": impact.anomaly_code})),
+        )
 
 
 def _reopen_receivable_obligations(cursor, candidate, totals, version):
@@ -1112,6 +1278,13 @@ def _query_reversal_targets(cursor, case_no, entry_type):
         "LEFT JOIN client_ledger_entries reversal "
         "ON reversal.reversal_of_entry_id=ledger.id "
         "WHERE ledger.case_no=%s AND ledger.entry_type=%s "
+        "AND (ledger.entry_type<>'receipt' OR NOT EXISTS("
+        "SELECT 1 FROM client_ledger_obligation_allocations a JOIN client_obligations o "
+        "ON o.obligation_identity=a.obligation_identity "
+        "WHERE a.ledger_entry_id=ledger.id AND o.obligation_type='deposit') OR EXISTS("
+        "SELECT 1 FROM client_ledger_obligation_allocations a JOIN client_obligations o "
+        "ON o.obligation_identity=a.obligation_identity "
+        "WHERE a.ledger_entry_id=ledger.id AND o.obligation_type<>'deposit')) "
         "GROUP BY ledger.id,ledger.amount_ntd,ledger.occurred_on "
         "HAVING reversed_ntd=0 ORDER BY ledger.occurred_on,ledger.id",
         (case_no, entry_type),

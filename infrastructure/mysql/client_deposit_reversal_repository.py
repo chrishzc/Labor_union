@@ -62,13 +62,44 @@ class MySqlClientDepositReversalRepository:
     def load(self, selection, *, for_update):
         suffix = " FOR UPDATE" if for_update else ""
         with _mysql_cursor(self._connection) as cursor:
+            if for_update:
+                # Explicit owner-first locking keeps the dedicated and general
+                # receipt reversals in the same Orders → Finance → detail order.
+                cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (selection.case_no,))
+                cursor.fetchone()
+                cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE",
+                               (selection.case_no,))
+                cursor.fetchone()
             cursor.execute(_FACTS_SELECT_SQL + suffix, (selection.case_no,))
             row = cursor.fetchone()
             if row is None:
                 raise ValueError("deposit settlement is not available")
             cursor.execute(_CONTROL_SELECT_SQL + suffix, (selection.case_no,))
             control = cursor.fetchone()
-        facts = _facts(row, control)
+            facts = _facts(row, control)
+            cursor.execute(
+                "SELECT obligation_identity,amount_ntd FROM client_ledger_obligation_allocations "
+                "WHERE ledger_entry_id=%s ORDER BY allocation_ordinal" + suffix,
+                (facts.original_ledger_entry_id,),
+            )
+            allocations = tuple(cursor.fetchall())
+            if len(allocations) != 1 or (
+                str(allocations[0]["obligation_identity"]) != facts.deposit_obligation_identity
+                or int(allocations[0]["amount_ntd"]) != facts.contracted_amount_ntd
+            ):
+                raise ValueError("deposit_reversal_source_allocation_requires_review")
+            cursor.execute(
+                "SELECT id FROM client_ledger_entries WHERE reversal_of_entry_id=%s "
+                "AND case_no=%s AND entry_type='reversal' LIMIT 1" + suffix,
+                (facts.original_ledger_entry_id, facts.case_no),
+            )
+            if cursor.fetchone() is not None:
+                raise ValueError("deposit_reversal_source_allocation_requires_review")
+            from infrastructure.mysql.client_receipt_reconciliation_repository import _effective_receipt_allocations
+            if _effective_receipt_allocations(cursor, (facts.deposit_obligation_identity,)).get(
+                facts.deposit_obligation_identity
+            ) != facts.contracted_amount_ntd:
+                raise ValueError("deposit_reversal_source_allocation_requires_review")
         self._deposit_due_date = facts.deposit_due_date
         return facts
 
@@ -95,8 +126,15 @@ class MySqlClientDepositReversalRepository:
                 ),
             )
             self._reversal_ledger_entry_id = int(cursor.lastrowid or 0)
-        if self._reversal_ledger_entry_id < 1:
-            raise RuntimeError("deposit reversal ledger identity was not generated")
+            if self._reversal_ledger_entry_id < 1:
+                raise RuntimeError("deposit reversal ledger identity was not generated")
+            # Allocations are unsigned; the canonical reversal type supplies
+            # the negative sign at every balance reader.
+            cursor.execute(
+                _REVERSAL_ALLOCATION_INSERT_SQL,
+                (self._reversal_ledger_entry_id, candidate.deposit_obligation_identity,
+                 candidate.reversal_amount_ntd, 1),
+            )
 
     def reopen_deposit_obligation(self, candidate) -> None:
         request = self._require_request()
@@ -349,6 +387,11 @@ _REVERSAL_LEDGER_INSERT_SQL = (
     "(case_no,finance_import_row_id,entry_type,amount_ntd,occurred_on,"
     "reconciliation_reference,reversal_of_entry_id,idempotency_key,actor,reason) "
     "VALUES (%s,NULL,'reversal',%s,%s,%s,%s,%s,%s,%s)"
+)
+_REVERSAL_ALLOCATION_INSERT_SQL = (
+    "INSERT INTO client_ledger_obligation_allocations "
+    "(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+    "VALUES (%s,%s,%s,%s)"
 )
 _OBLIGATION_EVENT_INSERT_SQL = (
     "INSERT INTO client_obligation_events "
