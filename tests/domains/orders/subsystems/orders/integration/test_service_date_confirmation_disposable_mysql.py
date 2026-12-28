@@ -645,3 +645,159 @@ def test_accepted_matching_date_confirmation_preserves_or_rebuilds_real_locks(co
         assert status.staff_segments[0].segment_id == (old_segment if conflict else result.matching_segment_id)
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("month_day,rest_day,explicit_alignment", [
+    ("2027-05-29", "2027-06-09", True),
+    ("2027-01-28", "2027-02-01", False),
+])
+def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
+    month_day, rest_day, explicit_alignment,
+):
+    from datetime import timedelta
+    from domains.orders.actual_start import calculate_service_dates
+    from infrastructure.mysql.contract_context_repository import MySqlContractContextRepository
+    from infrastructure.mysql.contract_full_preview_repository import (
+        FullContractPreviewError, _load_precontract_plan,
+    )
+    from infrastructure.mysql.precontract_matching_plan_sync import (
+        query_precontract_matching_plan,
+        read_prior_matching_confirmation,
+        sync_precontract_matching_plan_on_order_dates_change,
+    )
+
+    database = f"{DATABASE}_mc_{int(explicit_alignment)}"
+    bootstrap(_arguments(database))
+    connection = _connect(database)
+    case_no = "SYN-CALENDAR-ALIGN"
+    start = date.fromisoformat(month_day)
+    holiday = date.fromisoformat(rest_day)
+    # Fixture dates are explicit Orders confirmation; do not reuse the new
+    # resolver to derive expected values for its own acceptance test.
+    confirmed_dates = tuple(
+        day for i in range(40)
+        if (day := start + timedelta(days=i)).weekday() != 6 and day != holiday
+    )[:20]
+    formula_dates = calculate_service_dates(start, 20, "休周日", ())
+    assert confirmed_dates != formula_dates
+    assert holiday in formula_dates and holiday not in confirmed_dates
+    if explicit_alignment:
+        assert (formula_dates[-1], confirmed_dates[-1]) == (
+            date(2027,6,21), date(2027,6,22),
+        )
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE clients SET service_type='休周日' WHERE case_no=%s", (case_no,),
+            )
+            cursor.execute(
+                "UPDATE orders SET start_date=%s,end_date=%s,service_days=20,custom_rest_dates=NULL "
+                "WHERE case_no=%s", (start,formula_dates[-1],case_no),
+            )
+            cursor.execute(
+                "INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
+                "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id,reason) "
+                "VALUES (%s,3,1,0,20,%s,1,'fixture','holiday confirmation')",
+                (case_no, "2"*64),
+            )
+            confirmation_id = cursor.lastrowid
+            cursor.executemany(
+                "INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) "
+                "VALUES (%s,%s,%s)",
+                [(confirmation_id,i,day) for i,day in enumerate(confirmed_dates,1)],
+            )
+            cursor.execute("INSERT INTO staff(name,status) VALUES ('合成驗收月嫂','active')")
+            staff_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
+                "VALUES (%s,1,'accepted',1,%s,%s,'fixture')",
+                (case_no,start,formula_dates[-1]),
+            )
+            predecessor_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+                "VALUES (%s,1,%s,%s,%s)", (predecessor_id,staff_id,start,formula_dates[-1]),
+            )
+            segment_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO matching_response_events(plan_id,segment_id,response_type,response_value,response_source,"
+                "actor_id,idempotency_key,payload_fingerprint,occurred_at_utc) "
+                "VALUES (%s,NULL,'customer_decision','accepted','admin','fixture',%s,%s,UTC_TIMESTAMP(6))",
+                (predecessor_id,f"{case_no}:accepted","3"*64),
+            )
+            cursor.execute(
+                "INSERT INTO caregiver_availability_locks(plan_id,status,is_active,created_by) "
+                "VALUES (%s,'active',1,'fixture')", (predecessor_id,),
+            )
+            old_lock = cursor.lastrowid
+            cursor.executemany(
+                "INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
+                "VALUES (%s,%s,%s,%s,1)",
+                [(old_lock,segment_id,staff_id,day) for day in formula_dates],
+            )
+            cursor.execute(
+                "INSERT INTO matching_line_interactions(token_hash,plan_id,segment_id,action_scope,"
+                "recipient_line_user_id,interaction_status,expires_at_utc) "
+                "VALUES (%s,%s,NULL,'customer_decision','fixture-line-synthetic','active','2035-01-01')",
+                ("4"*64,predecessor_id),
+            )
+        connection.commit()
+
+        with connection.cursor() as cursor:
+            stale = query_precontract_matching_plan(cursor,case_no)
+        assert stale.status == "stale" and stale.can_align
+        assert stale.expected_service_dates == tuple(map(str,confirmed_dates))
+        with pytest.raises(FullContractPreviewError) as error:
+            _load_precontract_plan(
+                connection,case_no,MySqlContractContextRepository(connection).load_case_facts(case_no),
+            )
+        assert error.value.code == "contract_preview_service_dates_stale"
+
+        guard = dict(expected_order_version=1,expected_plan_id=predecessor_id,expected_plan_version=1) if explicit_alignment else {}
+        result = sync_precontract_matching_plan_on_order_dates_change(connection,case_no,actor="fixture",**guard)
+        assert result.status == "synced" and result.plan_version == 2
+        assert result.expected_service_dates == tuple(map(str,confirmed_dates))
+        connection.commit()
+
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT start_date,end_date FROM orders WHERE case_no=%s",(case_no,))
+            assert cursor.fetchone() == {"start_date":confirmed_dates[0],"end_date":confirmed_dates[-1]}
+            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s",(predecessor_id,))
+            assert cursor.fetchone() == {"status":"superseded","is_active":None}
+            cursor.execute("SELECT interaction_status FROM matching_line_interactions WHERE plan_id=%s",(predecessor_id,))
+            assert cursor.fetchone()["interaction_status"] == "revoked"
+            cursor.execute(
+                "SELECT assigned_start_date,assigned_end_date FROM caregiver_matching_plan_segments WHERE id=%s",
+                (segment_id,),
+            )
+            assert cursor.fetchone() == {"assigned_start_date":start,"assigned_end_date":formula_dates[-1]}
+            cursor.execute(
+                "SELECT l.plan_id,d.segment_id,d.lock_date FROM caregiver_availability_lock_days d "
+                "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
+                "WHERE l.is_active=1 AND d.active_marker=1 ORDER BY d.lock_date",
+            )
+            rows = cursor.fetchall()
+            assert [row["lock_date"] for row in rows] == list(confirmed_dates)
+            assert {row["plan_id"] for row in rows} == {result.plan_id}
+            assert {row["segment_id"] for row in rows} == {result.matching_segment_id}
+            cursor.execute(
+                "SELECT service_date FROM confirmed_service_date_days WHERE confirmed_version_id=%s ORDER BY ordinal",
+                (confirmation_id,),
+            )
+            assert tuple(row["service_date"] for row in cursor.fetchall()) == confirmed_dates
+            assert read_prior_matching_confirmation(cursor,case_no,result.plan_id)["prior_customer_decision"] == "accepted"
+            assert query_precontract_matching_plan(cursor,case_no).status == "unchanged"
+        projected = _load_precontract_plan(
+            connection,case_no,MySqlContractContextRepository(connection).load_case_facts(case_no),
+        )
+        assert projected["segments"][0]["assigned_end_date"] == confirmed_dates[-1]
+        assert tuple(day for _,day in projected["allocations"]) == confirmed_dates
+        replay = sync_precontract_matching_plan_on_order_dates_change(connection,case_no,actor="fixture")
+        assert replay.status == "unchanged" and replay.plan_id == result.plan_id
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS n FROM caregiver_matching_plans WHERE case_no=%s",(case_no,))
+            assert cursor.fetchone()["n"] == 2
+    finally:
+        connection.close()

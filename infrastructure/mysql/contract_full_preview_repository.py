@@ -109,12 +109,12 @@ class MySqlFullContractProjectionRepository:
                 {"multi_birth_count": facts.get("multi_birth_count")}
             ),
         }
-        expected_dates = _expected_service_dates(case) if not current else ()
-        if use_current_order_payments and not current:
+        expected_dates = ()
+        if not current:
             with self._connection.cursor() as cursor:
-                confirmed_version, confirmed_dates = _select_confirmed_service_dates(cursor, case_no, False)
-            if confirmed_version is not None:
-                expected_dates = confirmed_dates
+                expected_dates = resolve_authoritative_precontract_service_dates(
+                    cursor, case, lock=False,
+                )
         _extend_owner_facts(
             self._connection,
             case_no,
@@ -262,7 +262,7 @@ def _load_precontract_plan(connection, case_no, case):
     """Read the current plan and project expected dates from current Orders facts."""
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT plan.id FROM caregiver_matching_plans plan "
+            "SELECT plan.id,plan.status FROM caregiver_matching_plans plan "
             "WHERE plan.case_no=%s AND plan.is_active=1 "
             "AND plan.status IN ('proposed','accepted') ORDER BY plan.version DESC LIMIT 2",
             (case_no,),
@@ -276,14 +276,24 @@ def _load_precontract_plan(connection, case_no, case):
         segments = tuple(cursor.fetchall() or ())
         if not segments:
             return None
-    expected_service_dates = _expected_service_dates(case)
-    from subsystems.scheduling.precontract_matching_plan_sync_contracts import (
-        MatchingPlanDatesStale, allocate_expected_service_dates,
-    )
-    try:
-        allocations = allocate_expected_service_dates(expected_service_dates, segments)
-    except MatchingPlanDatesStale as error:
-        raise FullContractPreviewError("contract_preview_service_dates_stale", str(error)) from error
+        expected_service_dates = resolve_authoritative_precontract_service_dates(
+            cursor, {**case, "case_no": case_no},
+        )
+        from subsystems.scheduling.precontract_matching_plan_sync_contracts import (
+            MatchingPlanDatesStale, allocate_expected_service_dates,
+        )
+        try:
+            allocations = allocate_expected_service_dates(expected_service_dates, segments)
+            if expected_service_dates and plans[0]["status"] == "accepted":
+                from infrastructure.mysql.precontract_matching_plan_sync import accepted_alignment
+                covered, reason = accepted_alignment(
+                    cursor, case_no, plans[0]["id"], expected_service_dates,
+                    covered=True, lock=False,
+                )
+                if not covered:
+                    raise MatchingPlanDatesStale(reason or "預期服務日期與目前月嫂檔期鎖不一致。")
+        except MatchingPlanDatesStale as error:
+            raise FullContractPreviewError("contract_preview_service_dates_stale", str(error)) from error
     return {"id": plans[0]["id"], "segments": segments, "allocations": allocations}
 
 
@@ -601,6 +611,27 @@ def _assignment_staff_summary(
             details.append(f"{days}天")
         labels.append(f"{name}（{'，'.join(details)}）" if details else name)
     return "\n".join(labels) or None
+
+
+def resolve_authoritative_precontract_service_dates(
+    cursor, order, *, lock: bool = False, prefer_confirmed_dates: bool = True,
+) -> tuple[date, ...]:
+    """Read valid Orders-owned confirmed dates before deriving a calendar.
+
+    An old stored end date does not invalidate the confirmed daily list.
+    A changed first day or day count does invalidate it. Explicit rest-policy
+    changes may opt out for a candidate calculation, not rewrite confirmation.
+    """
+    try:
+        service_days = int(order.get("service_days") or 0)
+    except (TypeError, ValueError):
+        return ()
+    if prefer_confirmed_dates and type(order.get("start_date")) is date and service_days > 0:
+        _, confirmed_dates = _select_confirmed_service_dates(cursor, order["case_no"], lock)
+        if (confirmed_dates and len(confirmed_dates) == service_days
+                and confirmed_dates[0] == order["start_date"]):
+            return confirmed_dates
+    return _expected_service_dates(order)
 
 
 def _expected_service_dates(case: dict[str, object]) -> tuple[date, ...]:
