@@ -5221,6 +5221,8 @@ def test_ordered_plans_real_terms_preview_apply_readback_and_replay(client, reve
         connection.commit()
         before = select_order(cursor, case_no, lock=False)
         before_revision = int(before["pricing_revision"])
+        cursor.execute("SELECT COUNT(*) AS total FROM case_pricing_events WHERE case_no=%s", (case_no,))
+        before_event_count = int(cursor.fetchone()["total"])
 
     with mysql_adapter.get_connection() as connection, _client(connection) as terms_client:
         path = f"/api/v1/orders/{case_no}/terms"
@@ -5274,4 +5276,4 @@ def test_ordered_plans_real_terms_preview_apply_readback_and_replay(client, reve
         assert order.terms.service_day_quotas == tuple(plan.quota for plan in plans)
         assert [p.terms.identity_name for p in plans] == [c["identity_name"] for c in choices]
         cursor.execute("SELECT COUNT(*) AS total FROM case_pricing_events WHERE case_no=%s", (case_no,))
-        assert int(cursor.fetchone()["total"]) == 1
+        assert int(cursor.fetchone()["total"]) == before_event_count + 1
