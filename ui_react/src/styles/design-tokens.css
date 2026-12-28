@@ -139,3 +139,65 @@ body.modal-open {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Compact, inline guidance for existing forms and action rows. */
+.field-label-inline,
+.project-field-label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  justify-self: start;
+  min-width: 0;
+}
+
+.req-pill {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: fit-content;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface);
+  border: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.4;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+summary > .req-pill {
+  margin-inline-start: var(--space-1);
+}
+
+.inline-reason {
+  color: var(--md-sys-color-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.inline-reason.is-error {
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.inline-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--md-sys-color-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.inline-alert-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
