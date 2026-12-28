@@ -971,7 +971,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
             </div>}
             {canCommunicate && current.contact.all_willing && <>
               <details><summary>調整寄送訊息{missingResumeNote && <span className="req-pill">必填</span>}</summary><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></details>
-              <div className="inline-alert-row">
+              <div className="formal-recommendation-actions">
                 <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || confirmationPreview.status !== 'ready' || !confirmationPreview.data.send_allowed || missingResumeNote} onClick={() => void sendProfiles()}>{current.contact.customer_profiles_status === null ? '寄送確認資訊給客戶' : '重新寄送確認資訊給客戶'}</button>
                 {missingResumeNote && <span className="inline-reason">請先填寫備註</span>}
               </div>
