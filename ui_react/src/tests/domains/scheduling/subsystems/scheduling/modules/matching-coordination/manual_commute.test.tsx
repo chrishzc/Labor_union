@@ -107,6 +107,9 @@ it('refreshes saved history after one manual route query', async () => {
   await waitFor(() => expect(screen.getByRole('button', { name: '查詢機車通勤' })).toBeEnabled());
   fireEvent.click(screen.getByRole('button', { name: '查詢機車通勤' }));
   await screen.findByText('月嫂乙');
+  expect(screen.getByRole('table').parentElement).toHaveClass('commute-history-scroll');
+  expect(screen.getByRole('table')).toHaveClass('commute-history-table');
+  expect(screen.getByRole('button', { name: '重新讀取紀錄' })).toHaveClass('commute-secondary-action');
   expect(mocks.query).toHaveBeenCalledTimes(1);
   expect(mocks.history).toHaveBeenCalledTimes(2);
 });

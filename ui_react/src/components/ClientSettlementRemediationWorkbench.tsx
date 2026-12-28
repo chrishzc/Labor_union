@@ -1,3 +1,4 @@
+import './FinanceRemediationForms.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: ClientSettlementRemediationWorkbench.tsx
@@ -138,19 +139,19 @@ export const ClientSettlementRemediationWorkbench: React.FC<Props> = ({
   useUnsavedDraft('客戶款項核銷', { '期別': stage, '款項項目': obligationIds, '銀行交易資料列': bankIds, '部分退款': partialRefund, '原因': reason }, { busy: busy !== null || unknownOutcome, resetKey: query });
 
 
-  if (!query) return <section aria-label={`${title(target.kind)}人工處理`}><h3>{title(target.kind)}人工處理</h3>{busy === 'query' && <p role="status">正在讀取客戶帳務資料…</p>}{error && <div role="alert">{error}</div>}<button type="button" disabled={busy !== null || unknownOutcome} onClick={() => void reload(true)}>重新查詢</button></section>;
-  return <section aria-label={`${title(target.kind)}人工處理`} data-surface-id="client-settlement-remediation" style={{ border: '1px solid #fed7aa', borderRadius: 12, padding: 16, marginTop: 12 }}>
+  if (!query) return <section className="finance-remediation-workbench" aria-label={`${title(target.kind)}人工處理`}><h3>{title(target.kind)}人工處理</h3>{busy === 'query' && <p role="status">正在讀取客戶帳務資料…</p>}{error && <div role="alert">{error}</div>}<button className="finance-btn-secondary remediation-action" type="button" disabled={busy !== null || unknownOutcome} onClick={() => void reload(true)}>重新查詢</button></section>;
+  return <section className="finance-remediation-workbench" aria-label={`${title(target.kind)}人工處理`} data-surface-id="client-settlement-remediation">
     <h3>{title(target.kind)}人工處理</h3><p>案件：{query.case_no}｜帳務資料日期：{query.as_of}</p>
     <p><strong>解除條件：</strong>這類逾期義務餘額全部歸零；電話、LINE 或追蹤狀態都不能代替正式核銷。</p>
 
     {target.kind === 'receivable' && <label>核銷期別 <select value={stage} disabled={busy !== null || unknownOutcome} onChange={(event) => { setStage(event.target.value as ClientPaymentStage); setObligationIds([]); invalidate(); }}><option value="deposit">訂金</option><option value="first">第一期</option><option value="second">第二期</option><option value="adjustment">調整款</option></select></label>}
     {target.kind === 'refund' && <label>退款核銷方式<select value={partialRefund ? 'partial' : 'exact'} disabled={busy !== null || unknownOutcome} onChange={(event) => { setPartialRefund(event.target.value === 'partial'); invalidate(); }}><option value="exact">足額核銷待退款</option><option value="partial">退款不足，先核銷實退</option></select></label>}
-    <fieldset disabled={busy !== null || unknownOutcome}><legend>具體逾期義務</legend>{visibleObligations.map((item, index) => <div key={item.obligation_identity}><label style={{ display: 'block' }}><input type="checkbox" checked={obligationIds.includes(item.obligation_identity)} onChange={() => toggleObligation(item.obligation_identity)} /> 第 {index + 1} 筆｜{'payment_stage' in item ? paymentStageLabel(item.payment_stage) : obligationTypeLabel(item.obligation_type)}｜到期 {item.due_date ?? '待確認'}｜NT$ {item.amount_due_ntd.toLocaleString('zh-TW')}</label></div>)}{!visibleObligations.length && <p>目前沒有此分支的逾期義務。</p>}</fieldset>
-    <fieldset disabled={busy !== null || unknownOutcome}><legend>可核對的銀行流水</legend>{banks.map((item, index) => <div key={item.finance_import_row_id}><label style={{ display: 'block' }}><input type="checkbox" checked={bankIds.includes(item.finance_import_row_id)} onChange={() => toggleBank(item.finance_import_row_id)} /> 第 {index + 1} 筆｜{item.transaction_date}｜NT$ {item.amount_ntd.toLocaleString('zh-TW')}</label></div>)}{!banks.length && <p role="alert">尚無符合方向、分類、對方帳戶與未核銷條件的銀行流水；提醒保留。</p>}</fieldset>
-    <label style={{ display: 'block' }}>人工核對理由（選填）<textarea value={reason} disabled={busy !== null || unknownOutcome} maxLength={500} onChange={(event) => { setReason(event.target.value); invalidate(); }} /></label>
-    <button type="button" disabled={busy !== null || unknownOutcome || !obligationIds.length || !bankIds.length} onClick={() => void previewAction()}>{busy === 'preview' ? '檢查中…' : '儲存核銷'}</button>
+    <fieldset disabled={busy !== null || unknownOutcome}><legend>具體逾期義務</legend>{visibleObligations.map((item, index) => <div key={item.obligation_identity}><label><input type="checkbox" checked={obligationIds.includes(item.obligation_identity)} onChange={() => toggleObligation(item.obligation_identity)} /> 第 {index + 1} 筆｜{'payment_stage' in item ? paymentStageLabel(item.payment_stage) : obligationTypeLabel(item.obligation_type)}｜到期 {item.due_date ?? '待確認'}｜NT$ {item.amount_due_ntd.toLocaleString('zh-TW')}</label></div>)}{!visibleObligations.length && <p>目前沒有此分支的逾期義務。</p>}</fieldset>
+    <fieldset disabled={busy !== null || unknownOutcome}><legend>可核對的銀行流水</legend>{banks.map((item, index) => <div key={item.finance_import_row_id}><label><input type="checkbox" checked={bankIds.includes(item.finance_import_row_id)} onChange={() => toggleBank(item.finance_import_row_id)} /> 第 {index + 1} 筆｜{item.transaction_date}｜NT$ {item.amount_ntd.toLocaleString('zh-TW')}</label></div>)}{!banks.length && <p role="alert">尚無符合方向、分類、對方帳戶與未核銷條件的銀行流水；提醒保留。</p>}</fieldset>
+    <label>人工核對理由（選填）<textarea value={reason} disabled={busy !== null || unknownOutcome} maxLength={500} onChange={(event) => { setReason(event.target.value); invalidate(); }} /></label>
+    <button className="finance-btn-primary remediation-action" type="button" disabled={busy !== null || unknownOutcome || !obligationIds.length || !bankIds.length} onClick={() => void previewAction()}>{busy === 'preview' ? '檢查中…' : '儲存核銷'}</button>
     {preview && <div data-surface-id="client-settlement-preview"><p>本次核銷金額：NT$ {previewAmount(preview).toLocaleString('zh-TW')}</p></div>}
-    {unknownOutcome && <div role="alert">套用結果尚未確認；原操作已保留，不會建立第二筆操作。<button type="button" disabled={busy !== null} onClick={() => void reload(false)}>重新查詢結果</button>{preview && <button type="button" disabled={busy !== null} onClick={() => void applyAction()}>安全重試原操作</button>}</div>}
+    {unknownOutcome && <div role="alert">套用結果尚未確認；原操作已保留，不會建立第二筆操作。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy !== null} onClick={() => void reload(false)}>重新查詢結果</button>{preview && <button className="finance-btn-primary remediation-action" type="button" disabled={busy !== null} onClick={() => void applyAction()}>安全重試原操作</button>}</div>}
     {notice && <div role="status">{notice}</div>}{error && <div role="alert">{error}</div>}
   </section>;
 };

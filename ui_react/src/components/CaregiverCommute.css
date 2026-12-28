@@ -15,8 +15,45 @@
 .order-multi-selectors > fieldset { align-content: start; }
 .commute-history { margin-block: 12px; padding: 12px; border: 1px solid var(--md-sys-color-outline, #b5b5b5); border-radius: 8px; text-align: left; font-size: .9rem; }
 .commute-history p { margin-block: 6px; }
-.commute-history-scroll { max-height: 280px; overflow: auto; }
-.commute-history table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-.commute-history th, .commute-history td { padding: 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--md-sys-color-outline, #b5b5b5); }
-.commute-history th:first-child { width: 30%; }
-.commute-history th:nth-child(2) { width: 25%; }
+.commute-history-scroll { max-width: 100%; min-width: 0; max-height: 280px; overflow: auto; border: 1px solid var(--md-sys-color-outline-variant); border-radius: var(--radius-sm); }
+.commute-history-scroll .commute-history-table { width: 100%; min-width: 28rem; background: var(--md-sys-color-surface-container); border-collapse: collapse; table-layout: fixed; }
+.commute-history-table th, .commute-history-table td { padding: 10px 12px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
+.commute-history-table th { background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface-variant); font-weight: 700; white-space: nowrap; }
+.commute-history-table tbody tr:last-child td { border-bottom: 0; }
+.commute-history-table th:first-child { width: 30%; }
+.commute-history-table th:nth-child(2) { width: 25%; }
+
+:is(.commute-usage, .commute-history, .caregiver-commute) .commute-action {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+:is(.commute-usage, .commute-history, .caregiver-commute) .commute-secondary-action {
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface-container);
+}
+:is(.commute-usage, .commute-history, .caregiver-commute) .commute-secondary-action:hover:not(:disabled) {
+  color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-primary);
+}
+.commute-usage .commute-primary-action {
+  color: var(--md-sys-color-on-primary);
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+}
+.commute-usage .commute-primary-action:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-hover);
+}
+:is(.commute-usage, .commute-history, .caregiver-commute) .commute-action:disabled {
+  color: var(--md-sys-color-disabled);
+  background: var(--md-sys-color-disabled-container);
+  border-color: var(--md-sys-color-outline);
+  cursor: not-allowed;
+}

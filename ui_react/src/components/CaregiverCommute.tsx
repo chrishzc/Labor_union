@@ -86,13 +86,13 @@ function HistoryForCase({ caseNo }: { caseNo: string }) {
   }, [caseNo, current.historyRevision, refresh]);
   return <section className="commute-history" aria-label="本案機車通勤查詢紀錄">
     <div className="commute-usage-heading"><strong>本案機車通勤查詢紀錄</strong>
-      <button type="button" disabled={state.status === 'loading'} onClick={() => setRefresh(value => value + 1)}>重新讀取紀錄</button>
+      <button className="commute-action commute-secondary-action" type="button" disabled={state.status === 'loading'} onClick={() => setRefresh(value => value + 1)}>重新讀取紀錄</button>
     </div>
     <p>最近 50 筆，最新在前；時間為台灣時間。讀取紀錄不增加 Google 用量。</p>
     {state.status === 'loading' ? <p role="status">正在讀取查詢紀錄…</p>
       : state.status === 'failed' ? <p role="alert">查詢紀錄讀取失敗，請重新讀取；無法確認是否曾經查詢，請勿立即重查。</p>
       : !state.data?.records.length ? <p>本案尚無機車通勤查詢紀錄。</p>
-      : <div className="commute-history-scroll"><table>
+      : <div className="commute-history-scroll" tabIndex={0}><table className="commute-history-table">
         <thead><tr><th scope="col">查詢時間</th><th scope="col">月嫂</th><th scope="col">結果</th></tr></thead>
         <tbody>{state.data.records.map(record => <tr key={record.record_id}>
           <td><time dateTime={record.queried_at}>{time(record.queried_at)}</time></td>
@@ -125,7 +125,7 @@ export function CommuteUsagePanel() {
   };
   const data = current.usage;
   return <aside className="commute-usage" aria-label="本月機車通勤查詢用量">
-    <div className="commute-usage-heading"><strong>本月機車通勤查詢用量</strong><button type="button" onClick={() => { void refreshUsage(); }}>重新讀取用量</button></div>
+    <div className="commute-usage-heading"><strong>本月機車通勤查詢用量</strong><button className="commute-action commute-secondary-action" type="button" onClick={() => { void refreshUsage(); }}>重新讀取用量</button></div>
     {current.error ? <p role="alert">{current.error}</p> : !data ? <p role="status">正在讀取用量…</p> : <>
       <p>{data.billing_month} · 免費額度已用 <strong>{data.free_used.toLocaleString()} / {data.free_limit.toLocaleString()}</strong> 次 · 剩餘 <strong>{data.free_remaining.toLocaleString()}</strong> 次（保守估算）</p>
       {data.uncertain_requests > 0 && <p>另有 {data.uncertain_requests.toLocaleString()} 次計費待確認，已保守扣除可用次數。</p>}
@@ -139,7 +139,7 @@ export function CommuteUsagePanel() {
         <form onSubmit={event => { void reconcile(event); }}>
           <label>Google 本月累計用量（次）<input type="number" min="0" step="1" required value={count} disabled={saving} onChange={event => setCount(event.target.value)} /></label>
           <label>報表統計截止時間（台灣時間）<input type="datetime-local" required value={through} disabled={saving} onChange={event => setThrough(event.target.value)} /></label>
-          <button type="submit" disabled={saving}>{saving ? '保存中…' : '保存核對用量'}</button>
+          <button className="commute-action commute-primary-action" type="submit" disabled={saving}>{saving ? '保存中…' : '保存核對用量'}</button>
         </form>
         {message && <p role="status">{message}</p>}
       </details>
@@ -169,7 +169,7 @@ function SingleCommuteQuery({ caseNo, staffId, staffName, compact = false }: Car
       <strong role="status">{minutes !== null ? <>預估 {minutes} 分鐘{distance !== null && ` · ${distance} 公里`}</>
         : result?.message || (busy ? '查詢中…' : error ? '查詢未完成' : '未查詢')}</strong>
     </div>}
-    <button type="button" disabled={busy || current.usage?.configured === false} onClick={() => { void queryCommute(caseNo, staffId); }}>
+    <button className="commute-action commute-secondary-action" type="button" disabled={busy || current.usage?.configured === false} onClick={() => { void queryCommute(caseNo, staffId); }}>
       {busy ? '查詢機車通勤中…' : pendingKey ? '確認原查詢操作' : result ? '重新查詢機車通勤（增加用量）' : '查詢機車通勤'}
     </button>
     {error && <p role="alert">{error}</p>}

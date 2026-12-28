@@ -88,6 +88,7 @@ describe('client settlement anomaly remediation', () => {
     const checkboxes = screen.getAllByRole('checkbox');
     fireEvent.click(checkboxes[0]); fireEvent.click(checkboxes[2]);
     fireEvent.change(screen.getByLabelText('人工核對理由（選填）'), { target: { value: '客戶以電話確認退款帳戶，已核對銀行流水' } });
+    expect(screen.getByRole('button', { name: '儲存核銷' })).toHaveClass('finance-btn-primary');
     fireEvent.click(screen.getByRole('button', { name: '儲存核銷' }));
     await waitFor(() => expect(screen.getByText(/第 1 筆｜調整款/)).toBeInTheDocument());
     expect(onResolved).not.toHaveBeenCalled();

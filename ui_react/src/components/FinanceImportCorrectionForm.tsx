@@ -1,3 +1,4 @@
+import './FinanceRemediationForms.css';
 import { taipeiDate } from '../shared/taipeiTime';
 /**
  * File: FinanceImportCorrectionForm.tsx
@@ -363,7 +364,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
   };
   useUnsavedDraft('匯入帳務修正', { '款項類別': kind, '指定對象': target, '選取項目': selected, '退款核銷方式': refundModes[refundMode], '原因': reason }, { enabled: !groupOpen && (kind !== 'staff_payout' || !payoutTarget) && kind !== 'government_subsidy', busy: closeLocked, resetKey: completed, discard: () => { setSelected([]); setTarget(''); setReason(''); setRefundMode('exact'); invalidate(); } });
 
-  return <section aria-label="銀行款項更正" className="order-case-review-note finance-correction-form">
+  return <section aria-label="銀行款項更正" className="finance-remediation-workbench order-case-review-note finance-correction-form">
     {serviceEndCaseNo && <p>確認原永豐入款與案件 {serviceEndCaseNo}，差額列為待退款，不會送出退款。</p>}
     {!serviceEndCaseNo && !lockedObligations && <p>將這筆銀行紀錄對應至正確的客戶收款、客戶退款、月嫂付款或政府整期入款。金額由後端核對，不可手動標記已付。</p>}
     <fieldset disabled={busy || payoutBusy || groupOpen || submitted || retryCommand !== null || (kind === 'government_subsidy' && completed)}>
@@ -390,7 +391,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
                 </select>
               </label>
             )}
-            <button type="button" disabled={subsidyLoading} onClick={() => void loadSubsidyPeriod()}>
+            <button className="finance-btn-secondary remediation-action" type="button" disabled={subsidyLoading} onClick={() => void loadSubsidyPeriod()}>
               {subsidyLoading ? '查詢中…' : '重新查詢本期補助'}
             </button>
           </div>
@@ -490,9 +491,8 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
               </div>
 
               <div style={{ marginTop: '0.75rem' }}>
-                <button
+                <button className="finance-btn-primary remediation-action"
                   type="button"
-                  className="finance-btn-primary"
                   disabled={completed || !subsidyConfirmed || busy || subsidyLoading || (governmentRefund && !canRefund)}
                   onClick={() => void applySubsidyPeriod()}
                 >
@@ -508,20 +508,20 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
             <label>搜尋案件<input type="search" maxLength={50} placeholder="輸入部分案件編號或客戶姓名" value={caseSearch} onChange={(event) => { caseRequest.current?.abort(); setCaseSearch(event.target.value); setCaseSearching(true); setCases([]); setCaseCursor(null); setTarget(''); setOptions([]); setSelected([]); invalidate(); }} /></label>
             <label><span className="field-label-inline">案件編號{!target && <span className="req-pill" aria-hidden="true">先選案件</span>}</span><select aria-label="案件編號" value={target} disabled={caseSearching} onChange={(event) => { setTarget(event.target.value); setOptions([]); setSelected([]); invalidate(); }}><option value="">請選擇案件</option>{cases.map(item => <option key={item.case_no} value={item.case_no}>{item.case_no}｜{item.client_name}</option>)}</select></label>
             {caseSearching && <p role="status">正在搜尋案件…</p>}
-            {caseError && <div role="alert">{caseError}<button type="button" onClick={() => void loadCases(caseSearch.trim())}>重新載入案件</button></div>}
+            {caseError && <div role="alert">{caseError}<button className="finance-btn-secondary remediation-action" type="button" onClick={() => void loadCases(caseSearch.trim())}>重新載入案件</button></div>}
             {!caseSearching && !caseError && !cases.length && <p role="status">找不到符合的案件，請改用其他編號或客戶姓名搜尋。</p>}
-            {caseCursor && <button type="button" disabled={caseSearching} onClick={() => void loadCases(caseSearch.trim(), caseCursor)}>載入更多案件</button>}
+            {caseCursor && <button className="finance-btn-secondary remediation-action" type="button" disabled={caseSearching} onClick={() => void loadCases(caseSearch.trim(), caseCursor)}>載入更多案件</button>}
           </> : <label>月嫂<select aria-label="月嫂" value={target} onChange={(event) => { if (retryCommand) return; setTarget(event.target.value); setOptions([]); setSelected([]); invalidate(); }}><option value="">請選擇</option>{staff.map((person) => <option key={person.id} value={person.id}>{person.label}</option>)}</select></label>}
-          <button type="button" className={target.trim() ? "finance-btn-primary" : undefined} disabled={!target.trim()} onClick={() => void load()}>查詢待核銷款項</button>
+          <button className={options.length ? "finance-btn-secondary remediation-action" : "finance-btn-primary remediation-action"} type="button" disabled={!target.trim()} onClick={() => void load()}>查詢待核銷款項</button>
           {kind === 'client_receipt' && target && bankRow && (
-            <button type="button" onClick={() => { invalidate(); setGroupOpen(true); }}>核對同案多筆入款</button>
+            <button className="finance-btn-secondary remediation-action" type="button" onClick={() => { invalidate(); setGroupOpen(true); }}>核對同案多筆入款</button>
           )}
           </>}
           {options.map((item) => <label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={!!lockedObligations} onChange={() => { if (retryCommand) return; setSelected((items) => items.includes(item.id) ? items.filter((id) => id !== item.id) : [...items, item.id]); invalidate(); }} />{item.label}</label>)}
           {(serviceEndCaseNo || options.length > 0) && <>
           {(kind === 'client_refund' || kind === 'client_subsidy_return') && <><label>退款核銷方式<select value={refundMode} onChange={(event) => { setRefundMode(event.target.value as keyof typeof refundModes); invalidate(); }}>{Object.entries(refundModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>{refundMode === 'overage' && <p>銀行多退的金額會另列待追回款；原銀行支出保留全額。</p>}</>}
           <label>更正原因（選填）<input maxLength={500} value={reason} onChange={(event) => { if (retryCommand) return; setReason(event.target.value); invalidate(); }} /></label>
-          <div className="inline-alert-row">{!serviceEndCaseNo && !selected.length && <span className="inline-reason is-error" id="correction-selection-reason">請勾選款項</span>}{kind === 'staff_payout' && bankRow && <button aria-describedby={!selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!selected.length} onClick={() => setPayoutTarget({ staffId: Number(target), obligationIdentity: selected[0], obligationIdentities: selected })}>處理付款不足或超額</button>}<button aria-describedby={!serviceEndCaseNo && !selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!serviceEndCaseNo && !selected.length} onClick={() => void review()}>預覽核銷</button></div>
+          <div className="inline-alert-row">{!serviceEndCaseNo && !selected.length && <span className="inline-reason is-error" id="correction-selection-reason">請勾選款項</span>}{kind === 'staff_payout' && bankRow && <button className="finance-btn-secondary remediation-action" aria-describedby={!selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!selected.length} onClick={() => setPayoutTarget({ staffId: Number(target), obligationIdentity: selected[0], obligationIdentities: selected })}>處理付款不足或超額</button>}<button className={preview ? "finance-btn-secondary remediation-action" : "finance-btn-primary remediation-action"} aria-describedby={!serviceEndCaseNo && !selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!serviceEndCaseNo && !selected.length} onClick={() => void review()}>預覽核銷</button></div>
           </>}
         </>
       )}
@@ -534,10 +534,10 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
           onBusyChange={setGroupBusy}
           onChanged={() => { setGroupOpen(false); setCompleted(true); onPosted?.(); }}
         />
-        <button type="button" disabled={groupBusy} onClick={() => setGroupOpen(false)}>返回單筆核對</button>
+        <button className="finance-btn-secondary remediation-action" type="button" disabled={groupBusy} onClick={() => setGroupOpen(false)}>返回單筆核對</button>
       </>
     )}
-    {payoutTarget && bankRow && <div><StaffPayoutRemediationWorkbench target={payoutTarget} financeImportRowId={Number(bankRow[1])} onBusyChange={setPayoutBusy} onPosted={() => setSubmitted(true)}/><button type="button" disabled={payoutBusy} onClick={() => setPayoutTarget(null)}>關閉差額核銷</button></div>}
+    {payoutTarget && bankRow && <div><StaffPayoutRemediationWorkbench target={payoutTarget} financeImportRowId={Number(bankRow[1])} onBusyChange={setPayoutBusy} onPosted={() => setSubmitted(true)}/><button className="finance-btn-secondary remediation-action" type="button" disabled={payoutBusy} onClick={() => setPayoutTarget(null)}>關閉差額核銷</button></div>}
     {preview && <div>
       {preview.candidate.service_end_receipt ? <dl aria-label="永豐入款結算預覽">
         {(preview.candidate.service_end_receipt.original_deposit_ntd != null) && <>
@@ -558,10 +558,10 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
       <ul>{preview.candidate.allocations.map((item) => <li key={item.obligation_identity}>{options.find((option) => option.id === item.obligation_identity)?.label ?? '待確認款項'}：本次核銷 NT$ {item.amount_ntd.toLocaleString()}</li>)}</ul>
     </div>}
     {preview && selection && !retryCommand && !submitted && (
-      <button type="button" disabled={busy} onClick={() => void apply()}>確認核銷</button>
+      <button className="finance-btn-primary remediation-action" type="button" disabled={busy} onClick={() => void apply()}>確認核銷</button>
     )}
-    {retryCommand && <button type="button" disabled={busy || submitted} onClick={() => void apply()}>以原操作確認更正結果</button>}
-    {jobId && <button type="button" disabled={busy} onClick={() => void querySubmittedCorrection()}>重新查詢更正結果</button>}
+    {retryCommand && <button className="finance-btn-primary remediation-action" type="button" disabled={busy || submitted} onClick={() => void apply()}>以原操作確認更正結果</button>}
+    {jobId && <button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void querySubmittedCorrection()}>重新查詢更正結果</button>}
     {message && <p role="status">{message}</p>}
   </section>;
 }

@@ -776,6 +776,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     const editor = within(screen.getByRole('region', { name: '更正排班與薪資' }));
     const calendar = within(editor.getByRole('region', { name: /陳月嫂/ }));
     const previewButton = editor.getByRole('button', { name: '預覽班表與薪資' });
+    expect(previewButton).toHaveClass('btn-primary-action');
     expect(editor.queryByText(/此入口需至少兩位月嫂/)).not.toBeInTheDocument();
     fireEvent.change(editor.getByLabelText('服務日期依據'), { target: { value: command.evidence } });
     fireEvent.change(editor.getByLabelText('更正原因（選填）'), { target: { value: '補登逐日班表' } });

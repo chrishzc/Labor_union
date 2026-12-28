@@ -72,6 +72,9 @@ it('previews before confirmation and requires a matching terminal receipt before
   await preview();
   expect(await screen.findByText(/本次核銷 NT\$/)).toHaveTextContent('100');
   expect(corrections.apply).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: '確認核銷' })).toHaveClass('finance-btn-primary');
+  expect(screen.getByRole('button', { name: '預覽核銷' })).toHaveClass('finance-btn-secondary');
+  expect(screen.getByRole('button', { name: '查詢待核銷款項' })).toHaveClass('finance-btn-secondary');
   fireEvent.click(screen.getByRole('button', { name: '確認核銷' }));
   await waitFor(() => expect(corrections.apply).toHaveBeenCalledOnce());
   expect(await screen.findByText('更正收據尚未確認，不能判定完成。 請重新查詢更正結果。')).toBeInTheDocument();
