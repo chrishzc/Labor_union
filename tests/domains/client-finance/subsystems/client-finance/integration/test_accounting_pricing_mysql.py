@@ -5194,3 +5194,84 @@ def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(d
             assert order.terms.agreed_service_hours == 208
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["self-pay-first", "subsidy-first"])
+def test_ordered_plans_real_terms_preview_apply_readback_and_replay(client, reverse):
+    """Exercise the original HTTP mutation and its transaction, not a direct event insert."""
+    from infrastructure.mysql.order_terms_read_model import load_order_facts, select_order
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+    from tests.domains.orders.subsystems.orders.integration.test_order_terms_empty_service_time_disposable_mysql import (
+        _client, _seed,
+    )
+
+    case_no = "SYNTH-TERMS-PLANS-" + uuid4().hex[:12]
+    revision = client.get("/api/v1/accounting-pricing").json()["data"]["revision"]
+    bound = post(client, "/api/v1/accounting-pricing/policies", {
+        "policy": policy(), "expected_revision": revision,
+    }, case_no + ":policy")["revision"]
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        _seed(connection, service_days=7, empty_service_time=False, case_no=case_no)
+        cursor.execute("UPDATE clients SET identity_status='補助市民',service_type='連續服務' WHERE case_no=%s", (case_no,))
+        cursor.execute("UPDATE orders SET pricing_policy_id=%s WHERE case_no=%s", (bound, case_no))
+        cursor.execute(
+            "INSERT INTO beclass_records(bound_case_no,record_origin,survey_details) VALUES(%s,'admin_manual',%s)",
+            (case_no, json.dumps({"特殊計費:胎數": "單胞胎"})),
+        )
+        connection.commit()
+        before = select_order(cursor, case_no, lock=False)
+        before_revision = int(before["pricing_revision"])
+
+    with mysql_adapter.get_connection() as connection, _client(connection) as terms_client:
+        path = f"/api/v1/orders/{case_no}/terms"
+        response = terms_client.get(path)
+        assert response.status_code == 200, response.text
+        query = response.json()["data"]
+        assert query["service_mode"] == "連續服務"
+        assert {option["identity_name"] for option in query["ordered_pricing_options"]} == {"非市民", "補助市民"}
+        choices = [
+            {"identity_name": "非市民", "service_days": 3, "daily_hours": "24",
+             "client": {"covered": 350, "excess": 350}, "payroll": {"covered": 320, "excess": 320}},
+            {"identity_name": "補助市民", "service_days": 4, "daily_hours": "8"},
+        ]
+        if reverse:
+            choices.reverse()
+        first_hours = int(choices[0]["daily_hours"])
+        proposed = {
+            **query["terms"], "service_days": 7, "service_hours_per_day": first_hours,
+            "service_time": {"start_time": "09:00:00", "end_time": ("09:00:00" if first_hours == 24 else "17:00:00"),
+                             "end_day_offset": 1 if first_hours == 24 else 0},
+            "ordered_pricing_choices": choices,
+        }
+        preview = post(terms_client, path + "/preview", {"proposed_terms": proposed}, case_no + ":preview")
+        assert preview["requires_formal_apply"] is True
+        command = {
+            "proposed_terms": proposed,
+            "expected_order_version": query["order_version"],
+            "expected_scheduling_version": query["scheduling_version"],
+            "expected_client_finance_version": preview["client_finance_version"],
+            "expected_payroll_version": preview["payroll_version"],
+            "preview_fingerprint": preview["preview_fingerprint"],
+            "requires_formal_apply": True,
+            "reason": "Synthetic ordered plans transaction",
+        }
+        receipt = post(terms_client, path + "/apply", command, case_no + ":apply")
+        assert receipt["order_version"] == query["order_version"] + 1
+        assert post(terms_client, path + "/apply", command, case_no + ":apply") == receipt
+        readback = terms_client.get(path).json()["data"]
+        assert readback["order_version"] == receipt["order_version"]
+        assert [(c["identity_name"], c["service_days"], Decimal(str(c["daily_hours"])))
+                for c in readback["terms"]["ordered_pricing_choices"]] == [
+                    (c["identity_name"], c["service_days"], Decimal(c["daily_hours"])) for c in choices
+                ]
+
+    with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+        saved = select_order(cursor, case_no, lock=False)
+        assert int(saved["pricing_revision"]) == before_revision + 1
+        plans = load_case_ordered_service_plans(cursor, saved)
+        order = load_order_facts(cursor, case_no, for_update=False)
+        assert order.terms.agreed_service_hours == 104
+        assert order.terms.service_day_quotas == tuple(plan.quota for plan in plans)
+        assert [p.terms.identity_name for p in plans] == [c["identity_name"] for c in choices]
+        cursor.execute("SELECT COUNT(*) AS total FROM case_pricing_events WHERE case_no=%s", (case_no,))
+        assert int(cursor.fetchone()["total"]) == 1
