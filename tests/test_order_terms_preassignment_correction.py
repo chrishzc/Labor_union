@@ -1150,3 +1150,78 @@ def test_existing_schedule_floor_fee_change_uses_formal_schedule_days_when_contr
     assert preview.payroll_impact is not None
     assert sum(stage.amount.amount for stage in preview.client_finance_impact.stage_plans) == 5 * 8 * 350 + 300
     assert preview.payroll_impact.payroll.total_payable == MoneyNTD(5 * 8 * 300 + 300)
+
+
+@pytest.mark.parametrize("stale_end", [True, False])
+def test_terms_apply_syncs_only_when_derived_end_date_changes(stale_end):
+    facts = _assigned_facts()
+    if not stale_end:
+        facts = replace(facts, planned_end_date=facts.planned_service_dates[-1])
+    repository = _AssignedPersistenceRepository(facts)
+    def sync_matching_plan(_case_no, *, actor):
+        repository.writes.append("matching_sync")
+        return None
+    repository.sync_matching_plan = sync_matching_plan
+    workflow = terms_workflow.OrderTermsWorkflow(repository, object(), _Clock())
+    proposed = replace(facts.order.terms, requires_cooking=False)
+    preview = workflow.preview(facts.order.case_no, proposed)
+    assert preview.before.planned_start_date == preview.after.planned_start_date
+    assert preview.before.service_days == preview.after.service_days
+    assert preview.confirmed_service_date_candidate is None
+    assert (preview.planned_end_date != facts.planned_end_date) is stale_end
+    request = terms_workflow.OrderTermsApplyRequest(
+        facts.order.case_no, proposed,
+        ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+        ExpectedVersion(preview.client_finance_version), ExpectedVersion(preview.payroll_version),
+        preview.fingerprint, IdempotencyKey("derived-end-sync"),
+        ActorContext("internal-admin"), None, CorrelationId("derived-end-sync"),
+        requires_formal_apply=preview.requires_formal_apply,
+    )
+    workflow.apply_in_current_uow(request)
+    assert ("matching_sync" in repository.writes) is stale_end
+    if stale_end:
+        assert repository.writes.index("order_terms") < repository.writes.index("matching_sync")
+
+
+def test_terms_same_bounds_rest_change_syncs_after_confirmation_and_replays():
+    from subsystems.scheduling.precontract_matching_plan_sync_contracts import MatchingPlanSyncResult
+    before = tuple(date(2026, 9, n) for n in (10, 11, 12, 14, 16))
+    after = tuple(date(2026, 9, n) for n in (10, 11, 13, 14, 16))
+    facts = replace(_facts(), confirmed_service_date_version=3,
+                    confirmed_service_dates=before, planned_service_dates=before)
+    class Repository(_AssignedPersistenceRepository):
+        def replace_confirmed_service_dates(self, candidate, request, fingerprint):
+            super().replace_confirmed_service_dates(candidate, request, fingerprint)
+            self.confirmed_dates = candidate.service_dates
+
+        def sync_matching_plan(self, case_no, *, actor):
+            assert case_no == facts.order.case_no
+            assert self.writes[-1] == "confirmed_service_dates"
+            assert self.confirmed_dates == after
+            self.writes.append("matching_sync")
+            return MatchingPlanSyncResult(status="synced")
+
+    repository = Repository(facts)
+    workflow = terms_workflow.OrderTermsWorkflow(repository, object(), _Clock())
+    proposed = facts.order.terms
+    preview = workflow.preview(facts.order.case_no, proposed, replacement_service_dates=after)
+    assert preview.before == preview.after
+    assert preview.planned_end_date == facts.planned_end_date
+    assert preview.confirmed_service_date_candidate.service_dates == after
+    request = terms_workflow.OrderTermsApplyRequest(
+        facts.order.case_no, proposed,
+        ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+        ExpectedVersion(preview.client_finance_version), ExpectedVersion(preview.payroll_version),
+        preview.fingerprint, IdempotencyKey("rest-only-sync"),
+        ActorContext("internal-admin"), None, CorrelationId("rest-only-sync"),
+        requires_formal_apply=preview.requires_formal_apply,
+        replacement_service_dates=after,
+    )
+    receipt = workflow.apply_in_current_uow(request)
+    assert receipt.matching_plan_sync.status == "synced"
+    assert repository.writes.index("order_terms") < repository.writes.index("confirmed_service_dates")
+    assert repository.writes.index("confirmed_service_dates") < repository.writes.index("matching_sync")
+    assert repository.writes.index("matching_sync") < repository.writes.index("receipt")
+    writes = list(repository.writes)
+    assert workflow.apply_in_current_uow(request) == receipt
+    assert repository.writes == writes

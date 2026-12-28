@@ -192,6 +192,7 @@ class OrderTermsPreview:
     early_end_accounting_reconciled: bool = False
     started_service_accounting_reconciled: bool = False
     ordered_pricing_change: OrderedPricingChange | None = None
+    previous_planned_end_date: date | None = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,6 +496,7 @@ class OrderTermsWorkflow:
                 fingerprint_payload({'cooking': proposed_terms.canonical_payload(),
                     'order_version': facts.order.version,
                     'scheduling_version': facts.scheduling.aggregate_version}), False,
+                previous_planned_end_date=facts.planned_end_date,
             )
         historical_contract = facts.order.historical_terms_correction_available and not floor_fee_correction
         if not historical_contract:
@@ -533,7 +535,8 @@ class OrderTermsWorkflow:
                 fingerprint_payload({('historical_terms_correction' if historical_contract else 'historical_floor_fee_correction'):
                     asdict(plan) if plan is not None else None, 'before': facts.order.terms.canonical_payload(),
                     'after': proposed_terms.canonical_payload(), 'order_version': facts.order.version,
-                    'scheduling_version': facts.scheduling.aggregate_version}), True, plan)
+                    'scheduling_version': facts.scheduling.aggregate_version}), True, plan,
+                previous_planned_end_date=facts.planned_end_date)
         schedule_days = sum(
             len(segment.official_service_dates) or segment.service_day_count
             for segment in facts.scheduling.segments
@@ -781,6 +784,7 @@ class OrderTermsWorkflow:
     def _sync_matching_plan(self, request, preview, receipt):
         if (preview.before.planned_start_date == preview.after.planned_start_date
                 and preview.before.service_days == preview.after.service_days
+                and preview.previous_planned_end_date == preview.planned_end_date
                 and preview.confirmed_service_date_candidate is None):
             return receipt
         sync = getattr(self._repository, "sync_matching_plan", None)
@@ -1253,6 +1257,7 @@ def _preview_result(
         payroll_impact=payroll,
         lifecycle_impact=lifecycle,
         planned_end_date=planned_end_date,
+        previous_planned_end_date=facts.planned_end_date,
         confirmed_service_date_candidate=confirmed_service_date_candidate,
         confirmed_service_date_current_version=facts.confirmed_service_date_version,
         scheduling_replacement_required=scheduling_replacement_required,
