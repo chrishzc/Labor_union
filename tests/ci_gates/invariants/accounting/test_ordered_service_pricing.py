@@ -121,3 +121,66 @@ def test_no_subsidy_section_never_creates_a_government_period():
     result = project_ordered_subsidy(allocate_ordered_pricing_days(plans, _days(plans), SELF_PAY))
     assert result.service_start is result.service_end is result.claim_schedule is None
     assert result.service_days == result.service_hours == result.covered_hours == result.amount_ntd == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_pricing_uses_real_client_payroll_and_case_charge_kernels(reverse):
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, PricingServiceDay, ordered_pricing_impact
+
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY), ServicePricingPlan(4, D(8), SOCIAL))
+    if reverse:
+        plans = plans[::-1]
+    facts = CasePricingFacts("synthetic-order", 0, (), SOCIAL, "policy",
+        tuple(PricingServiceDay(day.occurred_on, day.hours) for day in _days(plans)), 0)
+    impact = ordered_pricing_impact(plans, facts)
+    assert (impact.covered_hours, impact.excess_hours) == (32, 72)
+    assert (impact.client_amount, impact.staff_total_amount, impact.subsidy_amount,
+            impact.case_total_amount, impact.union_income_amount) == (25200, 32640, 9600, 34800, 2160)
+
+
+@pytest.mark.parametrize("terms", [SOCIAL, SELF_PAY])
+def test_ordered_price_single_plan_matches_existing_case_pricing(terms):
+    from subsystems.client_finance.pricing_configuration import (
+        CasePricingFacts, PricingServiceDay, ordered_pricing_impact, pricing_impact,
+    )
+
+    plans = (ServicePricingPlan(3, D(8), terms),)
+    facts = CasePricingFacts("synthetic-order", 0, (), terms, "policy",
+        tuple(PricingServiceDay(day.occurred_on, day.hours, holiday_hours=D(4) if i == 1 else D(0))
+              for i, day in enumerate(_days(plans))), 100, payroll_adjustment=50)
+    assert ordered_pricing_impact(plans, facts) == pricing_impact(terms, facts)
+
+
+def test_ordered_projection_does_not_replace_frozen_amounts():
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, PricingServiceDay, ordered_pricing_impact
+
+    plans = (ServicePricingPlan(2, D(8), SOCIAL),)
+    facts = CasePricingFacts("synthetic-order", 0, (), SOCIAL, "policy",
+        tuple(PricingServiceDay(day.occurred_on, day.hours) for day in _days(plans)),
+        0, frozen_amounts=(0, 4800))
+    with pytest.raises(ValueError, match="pricing_ordered_plan_requires_unprotected_projection"):
+        ordered_pricing_impact(plans, facts)
+
+
+def test_ordered_full_subsidy_single_plan_keeps_holiday_funding_semantics():
+    from subsystems.client_finance.pricing_configuration import (
+        CasePricingFacts, PricingServiceDay, ordered_pricing_impact, pricing_impact,
+    )
+    plans = (ServicePricingPlan(2, D(8), SOCIAL),)
+    facts = CasePricingFacts("synthetic-order", 0, (), SOCIAL, "policy",
+        tuple(PricingServiceDay(day.occurred_on, day.hours, holiday_hours=D(4)) for day in _days(plans)), 0)
+    assert ordered_pricing_impact(plans, facts) == pricing_impact(SOCIAL, facts)
+
+
+def test_ordered_pricing_carries_consumed_subsidy_and_charges_floor_only_once():
+    from subsystems.client_finance.pricing_configuration import CasePricingFacts, PricingServiceDay, ordered_pricing_impact
+    terms = replace(SOCIAL, subsidy_hours=D(12))
+    plans = (ServicePricingPlan(1, D(8), terms), ServicePricingPlan(1, D(24), SELF_PAY),
+             ServicePricingPlan(1, D(8), terms))
+    facts = CasePricingFacts("synthetic-order", 0, (), terms, "policy",
+        tuple(PricingServiceDay(day.occurred_on, day.hours) for day in _days(plans)), 1000)
+    result = ordered_pricing_impact(plans, facts)
+    assert (result.covered_hours, result.excess_hours, result.subsidy_amount) == (12, 28, 3600)
+    assert result.client_amount == 10800
+    assert result.staff_total_amount == 13560
+    assert result.case_total_amount == 14400
