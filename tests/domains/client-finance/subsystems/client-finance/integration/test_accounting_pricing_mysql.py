@@ -5185,5 +5185,9 @@ def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(d
             assert saved["pricing_revision"] == row["pricing_revision"] + 1
             assert load_case_ordered_service_plans(cursor, saved) == plans
             assert load_case_pricing(cursor, saved).identity_name == entitlement.identity_name
+            from infrastructure.mysql.order_terms_read_model import load_order_facts
+            order = load_order_facts(cursor, case_no, for_update=False)
+            assert order.terms.service_day_quotas == tuple(plan.quota for plan in plans)
+            assert order.terms.agreed_service_hours == 208
     finally:
         connection.close()

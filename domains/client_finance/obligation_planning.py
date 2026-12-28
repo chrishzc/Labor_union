@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
+from itertools import groupby
 
 from domains.client_finance.difference_resolution import client_stage_balance
 from domains.client_finance.reconciliation import PaymentStage
@@ -16,6 +17,11 @@ from domains.orders.terms import OrderTerms
 from domains.orders.floor_fee import prorate_floor_fee
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.client_finance.pricing_policy import CasePricingTerms, calculate_holiday_premium
+from domains.client_finance.ordered_service_pricing import (
+    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days,
+)
+from domains.orders.service_day_quota import assign_service_day_quotas
+from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
     FullSubsidyCashSettlement,
@@ -149,9 +155,32 @@ class ClientFinanceTermsFacts:
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
     actual_end_date: date | None = None
     formal_correction_net: MoneyNTD | None = None
+    ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
+    confirmed_plan_shortening: bool = False
+
+    @property
+    def ordered_allocations(self):
+        if not self.ordered_pricing_plans:
+            return ()
+        if self.pricing is None:
+            raise ValueError("pricing_service_plan_entitlement_mismatch")
+        membership = assign_service_day_quotas(
+            tuple(plan.quota for plan in self.ordered_pricing_plans),
+            tuple(day.service_date for day in self.charge_days),
+            confirmed_shortening=self.confirmed_plan_shortening,
+        )
+        effective = tuple(EffectivePricingDay(
+            day.service_date, day.hours(row.nominal_hours), day.is_double_pay
+        ) for day, row in zip(self.charge_days, membership, strict=True))
+        return allocate_ordered_pricing_days(
+            self.ordered_pricing_plans, effective, self.pricing,
+            confirmed_shortening=self.confirmed_plan_shortening,
+        )
 
     @property
     def charge_volume(self) -> DailyScheduleVolume:
+        if self.ordered_pricing_plans:
+            return DailyScheduleVolume(tuple((row.hours, row.double_pay) for row in self.ordered_allocations))
         return DailyScheduleVolume(tuple((day.hours(self.service_hours_per_day), day.is_double_pay)
                                          for day in self.charge_days))
 
@@ -204,6 +233,8 @@ class ClientFinanceTermsSourceFacts:
     early_end_subsidy_manually_controlled: bool = False
     early_end_scheme_version: int | None = None
     unestablished_split_funding_deferred: bool = False
+    ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
+    confirmed_plan_shortening: bool = False
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -631,13 +662,16 @@ def build_client_finance_terms_impact(
         if facts.pricing is not None:
             from domains.client_finance.subsidy_coverage import allocate_subsidy_hours
             from domains.government_subsidy.pricing import subsidy_claim_amount
-            allocation = allocate_subsidy_hours(
-                facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
-                daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
-            )
-            calculated_subsidy = subsidy_claim_amount(
-                allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
-            )
+            if facts.ordered_pricing_plans:
+                calculated_subsidy = project_ordered_subsidy(facts.ordered_allocations).amount_ntd
+            else:
+                allocation = allocate_subsidy_hours(
+                    facts.charge_volume, subsidy_limit=facts.pricing.subsidy_hours,
+                    daily_subsidy_limit=facts.pricing.daily_subsidy_hours,
+                )
+                calculated_subsidy = subsidy_claim_amount(
+                    allocation.covered_hours, facts.pricing.subsidy_hours, facts.pricing.payroll.covered,
+                )
             earned = (
                 confirmed if source_facts.early_end_subsidy_manually_controlled else
                 calculated_subsidy if reconcile_started_service_change else min(confirmed, calculated_subsidy)
@@ -817,9 +851,9 @@ def build_client_finance_cancellation_impact(
         len(service_dates),
     )
     cancellation_terms = replace(order_terms, floor_fee=earned_floor_fee)
-    cancellation_source = _cancellation_source_facts(
+    cancellation_source = replace(_cancellation_source_facts(
         source_facts, service_dates
-    )
+    ), confirmed_plan_shortening=True)
     facts = (
         _materialize_terms_facts(cancellation_source, cancellation_terms, scheduling)
         if scheduling is not None
@@ -852,12 +886,24 @@ def build_client_finance_cancellation_impact(
     )
 
 
+def _earned_subsidy_return(facts: ClientFinanceTermsFacts) -> int:
+    if facts.ordered_pricing_plans:
+        # Each covered slice uses its original citizen refund rate; the shared
+        # allocator has already consumed the entitlement across all plans.
+        amount = 0
+        for _, members in groupby(facts.ordered_allocations, key=lambda row: row.plan_index):
+            group = tuple(members)
+            amount += group[0].terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
+        return amount
+    return facts.pricing.subsidy_return_for_volume(facts.charge_volume)
+
+
 def _earned_confirmed_split_subsidy(source: ClientFinanceTermsSourceFacts, facts: ClientFinanceTermsFacts) -> int | None:
     confirmed = source.confirmed_split_subsidy_ntd
     if (confirmed is None or confirmed <= 0 or not facts.charge_days
             or facts.pricing is None or any(day.is_double_pay for day in facts.charge_days)):
         return None
-    earned = facts.pricing.subsidy_return_for_volume(facts.charge_volume)
+    earned = _earned_subsidy_return(facts)
     return min(confirmed, earned) if earned > 0 else None
 
 
@@ -966,7 +1012,7 @@ def _cancellation_subsidy_return_plan(
                 subsidy_advance_due_date(order_terms.planned_start_date))
         return None
     if source_facts.pricing is not None:
-        amount = source_facts.pricing.subsidy_return_for_volume(facts.charge_volume)
+        amount = _earned_subsidy_return(facts)
         return ClientSubsidyReturnPlan(
             f"client-subsidy-return:{source_facts.case_no}:terminal",
             MoneyNTD(amount), subsidy_advance_due_date(max(service_dates)),
@@ -1060,6 +1106,8 @@ def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *,
         source_facts.existing_subsidy_return_count,
         full_subsidy_client_cash=source_facts.full_subsidy_client_cash,
         actual_end_date=source_facts.actual_end_date,
+        ordered_pricing_plans=source_facts.ordered_pricing_plans,
+        confirmed_plan_shortening=source_facts.confirmed_plan_shortening,
     )
 
 
@@ -1156,7 +1204,7 @@ def _split_charge_days(facts, charges: dict[date, MoneyNTD]):
     ) or (facts.pricing is not None and facts.pricing.deposit_service_days is not None)
     if uses_payable_days:
         charge_days = tuple(day for day in charge_days if not charges[day.service_date].is_zero)
-    if any(day.service_hours is not None for day in facts.charge_days):
+    if not facts.ordered_pricing_plans and any(day.service_hours is not None for day in facts.charge_days):
         # Date adjustments can split one contracted service day across multiple
         # calendar dates. Keep the original stage capacity in service hours.
         agreed_daily_hours = Decimal(str(facts.service_hours_per_day))
@@ -1205,6 +1253,10 @@ def _full_subsidy(facts: ClientFinanceTermsFacts) -> bool:
             )
             return coverage.is_full_subsidy_order
         return facts.client_service_charge_waived
+    if facts.ordered_pricing_plans:
+        rows = facts.ordered_allocations
+        return facts.pricing.is_full_subsidy(facts.total_charge_hours, floor_fee=facts.floor_fee.amount,
+            customer_self_pay_ntd=int(any(row.excess_hours > 0 for row in rows))) is True
     return facts.pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount) is True
 
 
@@ -1228,16 +1280,21 @@ def _daily_charges(facts: ClientFinanceTermsFacts) -> dict[date, MoneyNTD]:
         ) if unbound_social else None
     )
     skip_unbound_holiday_premium = pricing is None and _holiday_funding_pending(facts)
+    allocated = facts.ordered_allocations
     for index, day in enumerate(facts.charge_days):
-        hours = day.hours(facts.service_hours_per_day)
+        row = allocated[index] if allocated else None
+        day_pricing = row.terms if row is not None else pricing
+        hours = row.hours if row is not None else day.hours(facts.service_hours_per_day)
         premium = hours if day.is_double_pay else day.holiday_hours
-        if pricing is not None:
+        if day_pricing is not None:
             segments = day.holiday_hour_segments or ((Decimal(0), premium),)
-            amount = pricing.client_charge(hours, consumed) + calculate_holiday_premium(
-                pricing, ((hours, segments),), consumed=consumed,
+            consumed_before = row.consumed_before if row is not None else consumed
+            amount = day_pricing.client_charge(hours, consumed_before) + calculate_holiday_premium(
+                day_pricing, ((hours, segments),), consumed=consumed_before,
             )
-            daily_cap = pricing.daily_subsidy_hours if pricing.daily_subsidy_hours is not None else hours
-            consumed = min(pricing.subsidy_hours, consumed + min(hours, daily_cap))
+            if row is None:
+                daily_cap = pricing.daily_subsidy_hours if pricing.daily_subsidy_hours is not None else hours
+                consumed = min(pricing.subsidy_hours, consumed + min(hours, daily_cap))
         else:
             if skip_unbound_holiday_premium:
                 premium = Decimal(0)

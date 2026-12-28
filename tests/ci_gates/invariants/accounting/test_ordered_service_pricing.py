@@ -246,3 +246,47 @@ def test_existing_pricing_event_snapshot_roundtrip_and_legacy_format_unchanged()
         ordered_plans_payload(SELF_PAY, plans)
     with pytest.raises(ValueError, match="pricing_covered_rates_must_match"):
         ordered_plans_payload(SOCIAL, (replace(plans[1], terms=replace(SOCIAL, payroll=HourlyRates(310, 320))),))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_existing_client_obligation_planner_bills_only_self_pay_and_preserves_stage_total(reverse):
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms, build_client_finance_terms_candidate,
+    )
+    from shared_kernel.money import MoneyNTD
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY), ServicePricingPlan(4, D(8), SOCIAL))
+    if reverse:
+        plans = plans[::-1]
+    dates = tuple(day.occurred_on for day in _days(plans))
+    facts = ClientFinanceTermsFacts(
+        "synthetic-case", 0, 24, MoneyNTD(0), tuple(ClientChargeDay(day, False) for day in dates),
+        ClientPaymentTerms(0, MoneyNTD(300), dates[0], dates[0], dates[-1]), (),
+        identity_status=SOCIAL.identity_name, pricing=SOCIAL, ordered_pricing_plans=plans,
+    )
+    preview = build_client_finance_terms_candidate(facts, "synthetic-ordered-preview")
+    assert facts.total_charge_hours == 104
+    assert not preview.blockers
+    assert sum(stage.amount.amount for stage in preview.stage_plans) == 25200
+    paid_dates = preview.stage_plans[1].service_dates
+    assert paid_dates == (dates[-3:] if reverse else dates[:3])
+
+
+def test_existing_client_obligation_planner_confirmed_shortening_retains_surviving_plan_prefix():
+    from domains.client_finance.obligation_planning import (
+        ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms, build_client_finance_terms_candidate,
+    )
+    from shared_kernel.money import MoneyNTD
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY), ServicePricingPlan(4, D(8), SOCIAL))
+    dates = tuple(day.occurred_on for day in _days(plans))[:2]
+    facts = ClientFinanceTermsFacts(
+        "synthetic-case", 0, 24, MoneyNTD(0), tuple(ClientChargeDay(day, False) for day in dates),
+        ClientPaymentTerms(0, MoneyNTD(300), dates[0], dates[0], dates[-1]), (),
+        identity_status=SOCIAL.identity_name, pricing=SOCIAL, ordered_pricing_plans=plans,
+        confirmed_plan_shortening=True,
+    )
+    assert facts.total_charge_hours == 48
+    preview = build_client_finance_terms_candidate(facts, "synthetic-shortening")
+    assert sum(stage.amount.amount for stage in preview.stage_plans) == 16800
+    with pytest.raises(ValueError, match="pricing_service_plan_days_mismatch"):
+        build_client_finance_terms_candidate(replace(facts, confirmed_plan_shortening=False),
+                                             "unconfirmed-shortening")

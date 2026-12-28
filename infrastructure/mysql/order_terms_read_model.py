@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, time, timedelta
 from decimal import Decimal
+import json
 from typing import Any, Callable, TYPE_CHECKING
 
 from pymysql.cursors import DictCursor
@@ -225,6 +226,8 @@ def _materialize_contract_client_finance_facts(
         full_subsidy_client_cash=source.full_subsidy_client_cash,
         actual_end_date=source.actual_end_date,
         formal_correction_net=(source.formal_correction_net if order_row.get("status") == "訂單完成" else None),
+        ordered_pricing_plans=source.ordered_pricing_plans or _order_plans_from_row(order_row),
+        confirmed_plan_shortening=source.confirmed_plan_shortening,
     )
 
 
@@ -528,6 +531,12 @@ def select_order(cursor: Any, case_no: str, *, lock: bool) -> Mapping[str, Any]:
     order_row = cursor.fetchone()
     if not isinstance(order_row, Mapping):
         raise ValueError("order_not_found")
+    if order_row.get("pricing_override_event_id") is not None:
+        from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+
+        plans = load_case_ordered_service_plans(cursor, order_row, lock=lock)
+        if plans:
+            return dict(order_row, ordered_service_plans=plans)
     return order_row
 
 
@@ -1078,6 +1087,7 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
     pricing = load_case_pricing(cursor, order_row, lock=lock)
     source = _with_client_pricing(source, pricing)
+    source = replace(source, ordered_pricing_plans=_order_plans_from_row(order_row))
     if source.identity_status in {'補助市民', '原住民'} and any(
         item.formal_history_exists for item in source.existing_obligations
     ):
@@ -1772,6 +1782,20 @@ def _segment(row, service_dates_by_assignment, overrides=(), date_adjusted=False
     )
 
 
+def _order_plans_from_row(row: Mapping[str, Any]):
+    # The selected event is the authority, not an independently mutable
+    # date/volume table. Absent field is the unsegmented legacy path.
+    if "ordered_service_plans" in row:
+        return row["ordered_service_plans"]
+    raw = row.get("ordered_service_plans_json")
+    if raw is None:
+        return ()
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_from_payload
+
+    rows = raw if isinstance(raw, list) else json.loads(raw)
+    return ordered_plans_from_payload({"ordered_service_plans": rows})
+
+
 def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
     for field in ("start_date", "service_days", "service_hours_per_day", "floor_fee"):
         if row[field] is None:
@@ -1791,6 +1815,7 @@ def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
             if row.get("requires_cooking") is None
             else bool(row["requires_cooking"])
         ),
+        service_day_quotas=tuple(plan.quota for plan in _order_plans_from_row(row)),
     )
     return OrderAggregateFacts(
         str(row["case_no"]),
