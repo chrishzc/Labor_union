@@ -435,3 +435,15 @@ def test_rematch_no_generation_can_retain_positive_aggregate_version(store):
     store.db.execute("UPDATE order_lifecycle_state_events SET facts_snapshot=?", (json.dumps({"scheduling_generation_id": None, "scheduling_version": 9}),))
     with store.cursor() as cursor:
         assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"
+
+
+@pytest.mark.parametrize("lane", ["r04", "reopen"])
+@pytest.mark.parametrize("status", ["planned", "active", "completed"])
+def test_positive_anchor_blocks_new_legacy_assignments_but_preserves_old_ones(store, lane, status):
+    _seed_advanced_matching_anchor(store, lane)
+    store.db.execute("INSERT INTO case_staff_assignments(case_no,generation_id,status,created_at) VALUES (?,NULL,?,'2026-10-21 12:00:00')", (CASE, status))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) is None
+    store.db.execute("INSERT INTO case_staff_assignments(case_no,generation_id,status,created_at) VALUES (?,NULL,?,'2026-10-22 05:00:00')", (CASE, status))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE) == "candidate_contact_order_not_negotiating"

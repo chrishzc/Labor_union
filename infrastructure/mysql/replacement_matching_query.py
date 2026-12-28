@@ -17,7 +17,13 @@ def _generation_continuation_sql(anchor_id: str, anchor_number: str, anchor_vers
           AND aggregate.aggregate_version>={anchor_version})
         AND NOT EXISTS (
             SELECT 1 FROM case_staff_assignments AS history
-            WHERE history.case_no=orders.case_no AND history.generation_id>={anchor_id}
+            WHERE history.case_no=orders.case_no
+              AND (
+                  history.generation_id>={anchor_id}
+                  OR (history.generation_id IS NULL AND
+                      (history.created_at IS NULL OR
+                       SUBSTR(CAST(history.created_at AS CHAR),1,19)>=SUBSTR(CAST({event_time} AS CHAR),1,19)))
+              )
               AND history.status IN ('planned','active','completed')
         )
         AND NOT EXISTS (
