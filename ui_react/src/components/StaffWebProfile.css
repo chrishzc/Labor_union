@@ -183,3 +183,71 @@
 .staff-web-crop-fields { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; padding: .5rem; border: 1px solid var(--border-color, #e3e0de); }
 .staff-web-crop-fields label { display: grid; }
 .staff-web-crop-fields input { width: 6rem; }
+
+/* Review comparison cards share the existing staff web table's scroll container. */
+.staff-web-change-review {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.staff-web-review-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-3);
+  min-width: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container);
+}
+.staff-web-review-section h3 {
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+.staff-web-review-section .staff-web-table-wrap {
+  min-width: 0;
+  margin-top: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-sm);
+}
+.staff-web-review-section .staff-web-table {
+  table-layout: auto;
+  font-size: 0.875rem;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.staff-web-review-section .staff-web-table :is(th, td) {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  vertical-align: top;
+}
+.staff-web-review-section .staff-web-table thead th {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.staff-web-review-section .staff-web-table tr:last-child > :is(th, td) {
+  border-bottom: 0;
+}
+.staff-web-review-section .staff-web-table th:first-child {
+  min-width: 7rem;
+  width: 24%;
+  white-space: nowrap;
+}
+.staff-web-review-section .staff-web-table td {
+  width: 38%;
+  min-width: 7rem;
+  overflow-wrap: anywhere;
+}
+.staff-web-review-section .staff-web-table .staff-web-review-changed {
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-primary-container);
+  font-weight: 700;
+}
+.staff-web-change-review .staff-op-actions {
+  flex-wrap: wrap;
+}
+.staff-web-change-review > .staff-secondary-btn,
+.staff-web-review-section > .staff-secondary-btn {
+  justify-self: start;
+}

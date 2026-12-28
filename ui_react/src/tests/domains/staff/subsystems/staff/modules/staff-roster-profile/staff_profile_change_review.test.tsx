@@ -22,10 +22,13 @@ it('requires a fresh read after an approval error and hides actions on a termina
 
   render(<StaffProfileChangeReview requestId={3} />);
   expect(await screen.findByText('0002')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '核准整張申請' })).toHaveClass('staff-primary-btn');
+  expect(screen.getByRole('button', { name: '退回整張申請' })).toHaveClass('staff-secondary-btn');
   fireEvent.click(screen.getByRole('button', { name: '核准整張申請' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('請重新讀取');
   expect(screen.getByRole('button', { name: '核准整張申請' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '退回整張申請' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '重新讀取' })).toHaveClass('staff-secondary-btn');
   fireEvent.click(screen.getByRole('button', { name: '重新讀取' }));
   expect(await screen.findByText(/正式資料已變更/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '核准整張申請' })).not.toBeInTheDocument();
@@ -155,4 +158,34 @@ it('renders pending web profile applications with union badge, name and styled r
     'href',
     '#staff?profile_request=12&return=web',
   );
+});
+
+it('groups review fields in scrollable comparison tables and highlights only changed values', async () => {
+  get.mockResolvedValueOnce({ data: {
+    id: 17, staff_id: 2, version: 1, status: 'pending',
+    changes: {
+      profile: {
+        before: { city: '測試市', address: '測試地址甲' },
+        after: { city: '測試市', address: '測試地址乙' },
+      },
+      bank: { before: null, after: { account_last4: '0002' } },
+    },
+  } });
+
+  render(<StaffProfileChangeReview requestId={17} />);
+  const tables = await screen.findAllByRole('table');
+  expect(tables).toHaveLength(2);
+  for (const table of tables) {
+    expect(table).toHaveClass('staff-web-table');
+    expect(table.parentElement).toHaveClass('staff-web-table-wrap');
+    expect(table.closest('section')).toHaveClass('staff-web-review-section');
+  }
+  const addressRow = screen.getByRole('rowheader', { name: '詳細地址' }).closest('tr')!;
+  const [oldAddress, newAddress] = within(addressRow).getAllByRole('cell');
+  expect(oldAddress).not.toHaveClass('staff-web-review-changed');
+  expect(newAddress).toHaveClass('staff-web-review-changed');
+  expect(newAddress).toHaveTextContent('測試地址乙');
+  const cityRow = screen.getByRole('rowheader', { name: '縣市' }).closest('tr')!;
+  expect(within(cityRow).getAllByRole('cell')[1]).not.toHaveClass('staff-web-review-changed');
+  expect(screen.getByText('0002')).toHaveClass('staff-web-review-changed');
 });
