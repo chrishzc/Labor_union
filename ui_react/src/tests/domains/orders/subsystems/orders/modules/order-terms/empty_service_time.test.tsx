@@ -657,3 +657,30 @@ it('keeps saved plans on ordinary edits and does not allow the started or closed
   expect(terms.ordered_pricing_choices).toEqual(choices);
   expect(terms.service_time).toEqual({start_time: '09:00:00', end_time: '09:00:00', end_day_offset: 1});
 });
+
+it.each(['synced','conflict','manual_required'] as const)('surfaces %s in the terms apply result immediately and preserves legacy payload', async status=>{
+  const current = queryFixture();
+  const sync = {status, reason: status === 'synced' ? null : '原媒合區段未改寫，須人工處理',
+    expected_service_dates:['2026-10-01','2026-10-02','2026-10-03','2026-10-04'],
+    matching_service_dates:status==='synced' ? ['2026-10-01','2026-10-02','2026-10-03','2026-10-04'] : ['2026-10-01','2026-10-02','2026-10-03','2026-10-04','2026-10-05'],
+    can_align:false,plan_id:8,plan_version:2,matching_segment_id:17};
+  const fresh = OrderTermsQuerySchema.parse({...current, order_version:4,
+    terms:{...current.terms,service_days:4}, matching_plan_sync: {...sync,status: status==='synced'?'unchanged':'stale'}});
+  vi.mocked(orderTermsMutationClient.query).mockResolvedValue(fresh);
+  vi.mocked(orderTermsMutationClient.apply).mockResolvedValue(OrderTermsReceiptSchema.parse({
+    case_no:current.case_no,order_version:4,scheduling_version:2,scheduling_generation:1,client_finance_version:4,payroll_version:5,
+    lifecycle_status:'洽談中',service_data_lock_formed:false,cancelled_assignment_ids:[],created_assignment_keys:[],
+    official_service_day_count:0,official_service_hours:0,preview_fingerprint:'a'.repeat(64),matching_plan_sync:sync
+  }));
+  render(<OrderTermsMutationPanel caseNo={current.case_no} query={current}/>);
+  fireEvent.change(screen.getByLabelText('服務天數'), {target:{value:'4'}});
+  fireEvent.click(previewButton());
+  await screen.findByText(/服務條件已儲存並重新讀取確認/);
+  if(status==='synced') expect(screen.getByText(/已同步更新媒合方案區段至/)).toHaveTextContent('2026-10-01 ～ 2026-10-04');
+  else {
+    expect(screen.getByRole('alert',{name:'媒合方案日期同步'})).toHaveTextContent('原媒合區段未改寫');
+    expect(screen.getByRole('button',{name:'前往調整媒合方案'})).toBeEnabled();
+  }
+  expect(await submittedTerms()).not.toHaveProperty('ordered_pricing_choices');
+  expect(vi.mocked(orderTermsMutationClient.apply).mock.calls[0][1].proposed_terms.service_days).toBe(4);
+});

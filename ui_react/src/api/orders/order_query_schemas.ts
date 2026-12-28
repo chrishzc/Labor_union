@@ -3,6 +3,7 @@
  * Description: 嚴格解碼八個核准的 Orders 唯讀查詢回應。
  */
 import { z } from 'zod';
+import { MatchingPlanSyncSchema } from './matching_plan_sync_schemas';
 import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
 const DateOnlySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -109,6 +110,7 @@ export const OrderTermsSchema = z.strictObject({
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsDetailSchema,
   ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
   confirmed_service_dates: z.array(DateOnlySchema).optional(),
   confirmed_service_date_version: z.number().int().nonnegative().nullable().optional(),
   assignments: z.array(z.strictObject({

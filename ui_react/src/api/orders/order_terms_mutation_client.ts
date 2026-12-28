@@ -11,6 +11,7 @@ import { transport, type RequestOptions } from '../shared/transport';
 import { ApiHttpError } from '../shared/typed_errors';
 import { decodeMutationError } from './order_mutation_errors';
 import { OrderServiceModeSchema } from './order_query_schemas';
+import { MatchingPlanSyncSchema, MatchingPlanSyncPayloadSchema, type MatchingPlanSync, type MatchingPlanSyncPayload } from './matching_plan_sync_schemas';
 import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
 const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -67,6 +68,7 @@ export const OrderTermsQuerySchema = z.strictObject({
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsViewSchema,
   ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
   confirmed_service_dates: z.array(DateSchema).optional(),
   confirmed_service_date_version: VersionSchema.nullable().optional(),
   assignments: z.array(z.strictObject({
@@ -108,6 +110,7 @@ export const OrderTermsReceiptSchema = z.strictObject({
   official_service_hours: z.number().nonnegative().multipleOf(0.5),
   preview_fingerprint: FingerprintSchema,
   accounting_freeze_reminder: z.string().nullable().optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
 });
 
 export const OrderTermsPreviewPayloadSchema = z.strictObject({
@@ -212,6 +215,23 @@ export const orderTermsMutationClient = {
       if (result.case_no !== canonical) throw new Error('訂單條款案件識別不一致。');
       return result;
     });
+  },
+
+  async syncMatchingPlan(
+    caseNo: string,
+    payload: MatchingPlanSyncPayload,
+    source: OrderTermsApplyOptions & { idempotencyKey: string },
+  ): Promise<MatchingPlanSync> {
+    const canonical = caseIdentity(caseNo);
+    const parsed = MatchingPlanSyncPayloadSchema.parse(payload);
+    const endpoint = `/api/v1/orders/${encodeURIComponent(canonical)}/terms/sync-matching-plan`;
+    return run(canonical, endpoint, async () => decode(
+      MatchingPlanSyncSchema,
+      await transport.post(endpoint, parsed, options(source, {
+        'Idempotency-Key': commandKey(source.idempotencyKey),
+        'X-Correlation-ID': source.correlationId ?? `orders-matching-plan-sync-${canonical}-${Date.now()}`,
+      })),
+    ));
   },
 
   async preview(

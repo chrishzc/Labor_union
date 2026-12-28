@@ -1,5 +1,7 @@
 import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
-import { useUnsavedDraft } from './UnsavedChanges';
+import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
+import { MatchingPlanSyncNotice } from './MatchingPlanSyncNotice';
+import { matchingPlanSyncRevision } from '../api/orders/matching_plan_sync_schemas';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 import { OrderServiceDateCalendar } from './OrderServiceDateCalendar';
@@ -287,7 +289,7 @@ export const OrderTermsMutationPanel: FC<OrderTermsMutationPanelProps> = (props)
 
 const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, ...editorProps }) => {
   const revision = [query.order_version, query.scheduling_version, query.scheduling_generation,
-    query.client_finance_version, query.payroll_version].join(':');
+    query.client_finance_version, query.payroll_version, matchingPlanSyncRevision(query.matching_plan_sync)].join(':');
   const [loaded, setLoaded] = useState<{ revision: string; query: OrderTerms } | null>(null);
   const [failure, setFailure] = useState<{ revision: string; message: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -336,6 +338,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const [scheduleRetry, setScheduleRetry] = useState(0);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const [allocations, setAllocations] = useState<Record<number, string>>({});
+  const [matchingSyncBusy, setMatchingSyncBusy] = useState(false);
+  const { requestLeave } = useUnsavedNavigation();
   const [status, setStatus] = useState<'idle' | 'previewing' | 'applying' | 'reading'>('idle');
   const [error, setError] = useState<string | null>(null);
   const submittedTarget = useRef<OrderTermsApplyPayload | null>(null);
@@ -369,6 +373,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     query.scheduling_generation,
     query.client_finance_version,
     query.payroll_version,
+    matchingPlanSyncRevision(query.matching_plan_sync),
   ].join(':');
   const observedRevision = readback === null ? null : [
     readback.case_no,
@@ -377,6 +382,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     readback.scheduling_generation,
     readback.client_finance_version,
     readback.payroll_version,
+    matchingPlanSyncRevision(readback.matching_plan_sync),
   ].join(':');
   const previousQueryRevision = useRef(queryRevision);
 
@@ -607,8 +613,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const termsDirty = orderedPlansDirty || Object.entries(draft).some(([field, value]) => value !== draftFromQuery(currentQuery)[field as keyof OrderTermsDraft]);
   const hasDateDraft = startedServiceUnlocked && needsReplacement && !!replacementDates;
   useEffect(() => {
-    onEditStateChange?.({ dirty: termsDirty || hasDateDraft, busy: status !== 'idle' });
-  }, [termsDirty, hasDateDraft, status, onEditStateChange]);
+    onEditStateChange?.({ dirty: termsDirty || hasDateDraft, busy: status !== 'idle' || matchingSyncBusy });
+  }, [termsDirty, hasDateDraft, status, matchingSyncBusy, onEditStateChange]);
 
   const proposedTermsPayload = (dates = replacementDates) => ({
     ...(floorCorrection ? { floor_fee_correction: true } : {}),
@@ -657,7 +663,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     ? replacementDates?.length === targetDays && replacementDates.every(date => effectiveAllocation[date] !== undefined)
       && assignments.every(assignment => datesForAssignment(assignment.assignment_id).length > 0)
     : automaticDates !== null && allocationReady);
-  const savingLocked = status !== 'idle' || (receipt !== null && readback === null) || outcomeUnknown;
+  const savingLocked = matchingSyncBusy || status !== 'idle' || (receipt !== null && readback === null) || outcomeUnknown;
   const closedService = !historicalTermsCorrection
     && (currentQuery.service_data_locked || currentQuery.floor_fee_correction_available === true);
   const locked = closedService || savingLocked;
@@ -860,7 +866,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     }
   };
   useUnsavedDraft('訂單條件', termsDraftValues(draft, hasDateDraft, orderedChoices),
-    { baseline: termsDraftValues(draftFromQuery(currentQuery), false, persistedChoices), busy: status !== 'idle' });
+    { baseline: termsDraftValues(draftFromQuery(currentQuery), false, persistedChoices), busy: status !== 'idle' || matchingSyncBusy });
 
   return (
     <section className="order-v2-drawer-section order-terms-editor" aria-labelledby="order-v2-terms-mutation-heading">
@@ -868,6 +874,16 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       <p className="order-v2-drawer-note">{historicalTermsCorrection
         ? '儲存後會依更正的服務條件重新計算帳務。'
         : '調整服務條件後即可儲存。調整日期或總天數時，預設沿用案件原排休方式，自動試算服務日期。'}</p>
+      <MatchingPlanSyncNotice key={caseNo} caseNo={caseNo} orderVersion={currentQuery.order_version}
+        sync={currentQuery.matching_plan_sync} applyResult={receipt?.matching_plan_sync}
+        disabled={savingLocked || termsDirty || hasDateDraft}
+        onBusyChange={setMatchingSyncBusy}
+        onRefreshed={async refreshed => {
+          if (!mounted.current || activeCase.current !== caseNo) return;
+          setReadback(refreshed); setReceipt(null); setPreview(null);
+          await onObserved?.();
+        }}
+        onOpenMatching={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=recommendation`; })} />
       <p className="order-v2-drawer-note">原條件：{currentQuery.terms.service_days} 天・{persistedChoices ? `分段合計 ${orderedPlanSummary(persistedChoices).serviceHours} 小時` : `每日 ${currentQuery.terms.service_hours_per_day} 小時`}・{currentQuery.service_mode ?? '排休尚未設定'}</p>
       {closedService && (
         <div><p role="status">目前鎖定原因：本案服務已完成。漏填或誤填樓層費可正式更正，差額由帳務承接。</p>

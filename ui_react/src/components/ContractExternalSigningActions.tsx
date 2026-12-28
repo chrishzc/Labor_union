@@ -40,6 +40,7 @@ export interface ContractExternalSigningActionsProps {
   onOpenFinance?: () => void;
   onOpenServiceDates?: () => void;
   onOpenRecommendation?: () => void;
+  matchingPlanBlocked?: boolean;
 }
 
 type WorkingOperation = 'query' | 'download' | 'handoff' | 'final_preview' | 'final_apply' | 'receipt' | 'readback';
@@ -221,7 +222,7 @@ function handoffReceiptMatches(
       || receipt.resulting_status_version === command.expectedStatusVersion + 1);
 }
 
-export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitted, onOpenFinance, onOpenServiceDates, onOpenRecommendation }: ContractExternalSigningActionsProps) {
+export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitted, onOpenFinance, onOpenServiceDates, onOpenRecommendation, matchingPlanBlocked = false }: ContractExternalSigningActionsProps) {
   const staffIdentity = useStaffIdentityLabels();
   const observedRevision = useRef(revision);
   const identities = useRef(new Map<string, ExternalSigningCommandIdentity>());
@@ -254,7 +255,11 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   const [bootstrapReasons, setBootstrapReasons] = useState<string[]>([]);
   const [testingFiles, setTestingFiles] = useState<string[]>([]);
   const [completedReadback, setCompletedReadback] = useState<FinalDocumentReadback | null>(null);
-  const [reviewTarget, setReviewTarget] = useState<{ scope: 'client' | 'staff'; segmentId: number | null } | null>(null);
+  const [reviewTarget, setReviewTarget] = useState<{ scope: 'client' | 'staff'; segmentId: number | null; revision: number; caseNo: string } | null>(null);
+  const matchingBlockedRef = useRef(matchingPlanBlocked);
+  const skippedMetadata = useRef(false);
+  matchingBlockedRef.current = matchingPlanBlocked;
+  const metadataController = useRef<AbortController | null>(null);
   const [signingDateState, setSigningDateState] = useState<ContractSigningDateState | null>(null);
   const [draftSigningDate, setDraftSigningDate] = useState('');
   const [syncDepositChecked, setSyncDepositChecked] = useState(true);
@@ -358,10 +363,13 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   }, [caseNo, revision]);
 
   const reloadMetadataPreview = useCallback(async () => {
+    if (matchingBlockedRef.current || query && query.case_no !== caseNo || preparation && preparation.case_no !== caseNo) return;
     const segments = query
       ? query.staff_targets.map(row => row.matching_segment_id)
       : preparationSegments;
+    metadataController.current?.abort();
     const controller = new AbortController();
+    metadataController.current = controller;
     const results = await Promise.allSettled([
       previewContractFields(caseNo, 'client', null, controller.signal),
       ...segments.map(segmentId => previewContractFields(caseNo, 'staff', segmentId, controller.signal)),
@@ -514,11 +522,14 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
 
   const loadQuery = useCallback(async (signal?: AbortSignal): Promise<ContractExternalSigningQuery | null> => {
     const generation = ++requestGeneration.current;
+    skippedMetadata.current = false;
     setUiState({ type: 'querying' });
     const value = await contractExternalSigningClient.query(caseNo, { signal });
+    if (signal?.aborted || generation !== requestGeneration.current) return null;
     const segments = value.state === 'preparing' ? value.staff_segments.map(row => row.segment_id) : value.staff_targets.map(row => row.matching_segment_id);
     const metadataSignal = signal ?? new AbortController().signal;
-    const metadataResults = await Promise.allSettled([
+    skippedMetadata.current = matchingBlockedRef.current;
+    const metadataResults = skippedMetadata.current ? [] : await Promise.allSettled([
       previewContractFields(caseNo, 'client', null, metadataSignal),
       ...segments.map(segmentId => previewContractFields(caseNo, 'staff', segmentId, metadataSignal)),
     ]);
@@ -615,10 +626,17 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   }, [caseNo, loadQuery]);
 
   useEffect(() => {
+    setReviewTarget(null);
+    printController.current?.abort();
+    metadataController.current?.abort();
+    setUiState(current => current.type === 'working' && current.operation === 'download' ? {type:'ready'} : current);
+  }, [caseNo, revision, matchingPlanBlocked]);
+
+  useEffect(() => {
     if (observedRevision.current === revision || archiveBusy || handoffFlow || Object.values(fileReturns).some(Boolean)
       || !['ready', 'error'].includes(uiState.type)) return;
     observedRevision.current = revision;
-    setQuery(null); setPreparationSegments([]); setNotice(null);
+    setQuery(null); setPreparation(null); setPreparationSegments([]); setNotice(null);
     identities.current.clear();
     const pending = loadQuery();
     const generation = requestGeneration.current;
@@ -626,6 +644,14 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
       if (generation === requestGeneration.current) setUiState({ type: 'error', message: safeErrorMessage(error) });
     });
   }, [revision, loadQuery, archiveBusy, handoffFlow, fileReturns, uiState.type]);
+
+  useEffect(() => {
+    if (!matchingPlanBlocked && skippedMetadata.current && observedRevision.current === revision
+      && uiState.type === 'ready' && (query || preparation)) {
+      skippedMetadata.current = false;
+      void reloadMetadataPreview();
+    }
+  }, [matchingPlanBlocked, revision, uiState.type, query, preparation, reloadMetadataPreview]);
 
   const ownsHandoffOperation = (caseNumber: string, operationToken: number): boolean => {
     const active = activeHandoffOperation.current;
@@ -798,6 +824,8 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   };
 
   const printContract = async (scope: 'client' | 'staff', segmentId: number | null) => {
+    if (matchingBlockedRef.current || observedRevision.current !== revision || query && query.case_no !== caseNo || preparation && preparation.case_no !== caseNo) return;
+    if (scope === 'staff' && !(query?.staff_targets.some(target => target.matching_segment_id === segmentId) || preparationSegments.includes(segmentId ?? -1))) return;
     printController.current?.abort();
     const controller = new AbortController();
     printController.current = controller;
@@ -966,6 +994,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   };
 
   const busy = uiState.type === 'working' || uiState.type === 'querying';
+  const contractPreviewLocked = matchingPlanBlocked || observedRevision.current !== revision || !!(query && query.case_no !== caseNo) || !!(preparation && preparation.case_no !== caseNo);
   const finalProtected = uiState.type === 'outcome_unknown' || uiState.type === 'receipt_committed';
   const signingBlockers = query?.signing_blockers ?? preparation?.signing_blockers ?? [];
   const signingBlocked = signingBlockers.length > 0;
@@ -1193,11 +1222,12 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
             <p>目前編輯中的日期尚未儲存，列印與「核對資料」仍會帶入原先已儲存的簽約日期。</p>
           </div>
         )}
-        {metadataError && <p role="alert">{metadataError}</p>}
+        {matchingPlanBlocked && <p role="status">請先依上方媒合方案日期同步提示完成處理，再核對或列印新版契約。</p>}
+        {metadataError && !matchingPlanBlocked && <p role="alert">{metadataError}</p>}
         {!query && uiState.type === 'ready' && preparationSegments.length === 0 && <p role="status">目前尚未選定可列印契約的月嫂，請先建立推薦方案。</p>}
         <div className="contract-documents-list">{documentRows.map(row => <article className="contract-document-row" key={row.key}>
           <div><strong>{row.title}{metadataLabel(row.key) ? ` · ${metadataLabel(row.key)}` : ''}</strong><p>{contractMetadata[row.key]?.period || '服務期間待核對'}</p></div>
-          <div className="contract-document-actions"><button type="button" aria-label={`瀏覽器列印 · ${row.title}${metadataLabel(row.key) ? ` · ${metadataLabel(row.key)}` : ''}`} disabled={busy} onClick={() => void printContract(row.scope, row.segmentId)}>瀏覽器列印</button><button type="button" disabled={busy || finalProtected} onClick={() => setReviewTarget({ scope: row.scope, segmentId: row.segmentId })}>核對資料</button>
+          <div className="contract-document-actions"><button type="button" aria-label={`瀏覽器列印 · ${row.title}${metadataLabel(row.key) ? ` · ${metadataLabel(row.key)}` : ''}`} disabled={busy || contractPreviewLocked} onClick={() => void printContract(row.scope, row.segmentId)}>瀏覽器列印</button><button type="button" disabled={busy || finalProtected || contractPreviewLocked} onClick={() => setReviewTarget({ scope: row.scope, segmentId: row.segmentId, revision, caseNo })}>核對資料</button>
           </div>
         </article>)}</div>
       </section>
@@ -1212,9 +1242,9 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
         </div>}
         <div className="contract-platform-action-row"><div><strong>外部平台交接</strong><p>{handoffRecorded
           ? '交接已記錄。'
-          : '可記錄已送交外部簽署平台。'}</p></div><div className="contract-signing-action-controls"><span className={`contract-document-status ${handoffRecorded ? 'complete' : ''}`}>{handoffRecorded ? '交接已記錄' : '待記錄'}</span>{!handoffFlow && <button className="formal-recommendation-primary" type="button" disabled={busy || finalProtected || (!query && !preparation) || signingBlocked} onClick={() => void recordHandoff()}>記錄已送交簽署平台</button>}</div></div>
+          : '可記錄已送交外部簽署平台。'}</p></div><div className="contract-signing-action-controls"><span className={`contract-document-status ${handoffRecorded ? 'complete' : ''}`}>{handoffRecorded ? '交接已記錄' : '待記錄'}</span>{!handoffFlow && <button className="formal-recommendation-primary" type="button" disabled={busy || finalProtected || (!query && !preparation) || signingBlocked || contractPreviewLocked} onClick={() => void recordHandoff()}>記錄已送交簽署平台</button>}</div></div>
       </section>
-      {reviewTarget && <CandidateInquiryDialog title={`核對資料 · ${reviewTarget.scope === 'client' ? '客戶服務契約' : '月嫂委任契約'}`} side onClose={() => setReviewTarget(null)}><div className="contract-review-body"><OrderContractPreview key={`${caseNo}:${reviewTarget.scope}:${reviewTarget.segmentId}`} caseNo={caseNo} revision={revision + signingDateRevision} initialScope={reviewTarget.scope} targetSegmentId={reviewTarget.segmentId} targetStaffId={contractMetadata[`staff:${reviewTarget.segmentId}`]?.staffId} staffLabels={documentRows.filter(row => row.scope === 'staff').map(row => metadataLabel(row.key) || '月嫂資料待確認')} showScopeControls={false} /></div><footer className="contract-review-footer"><small>完整條文可透過瀏覽器列印查看，並另存為 PDF。</small><button className="formal-recommendation-primary" type="button" disabled={busy} onClick={() => void printContract(reviewTarget.scope, reviewTarget.segmentId)}>瀏覽器列印</button></footer></CandidateInquiryDialog>}
+      {reviewTarget && reviewTarget.caseNo === caseNo && reviewTarget.revision === revision && !contractPreviewLocked && <CandidateInquiryDialog title={`核對資料 · ${reviewTarget.scope === 'client' ? '客戶服務契約' : '月嫂委任契約'}`} side onClose={() => setReviewTarget(null)}><div className="contract-review-body"><OrderContractPreview key={`${caseNo}:${reviewTarget.scope}:${reviewTarget.segmentId}`} caseNo={caseNo} revision={revision + signingDateRevision} initialScope={reviewTarget.scope} targetSegmentId={reviewTarget.segmentId} targetStaffId={contractMetadata[`staff:${reviewTarget.segmentId}`]?.staffId} staffLabels={documentRows.filter(row => row.scope === 'staff').map(row => metadataLabel(row.key) || '月嫂資料待確認')} showScopeControls={false} /></div><footer className="contract-review-footer"><small>完整條文可透過瀏覽器列印查看，並另存為 PDF。</small><button className="formal-recommendation-primary" type="button" disabled={busy || contractPreviewLocked} onClick={() => void printContract(reviewTarget.scope, reviewTarget.segmentId)}>瀏覽器列印</button></footer></CandidateInquiryDialog>}
       {versionListTarget && (() => {
         const versions = versionsForTarget(versionListTarget);
         const latestVer = versions[0]?.version_number;

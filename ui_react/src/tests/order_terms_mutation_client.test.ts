@@ -195,3 +195,13 @@ describe('orderTermsMutationClient', () => {
       .resolves.toMatchObject({ accounting_freeze_reminder: reminder });
   });
 });
+
+it('posts the exact matching-plan alignment command and idempotency header', async () => {
+  const data = {status:'synced', reason:null, expected_service_dates:['2026-08-10'], matching_service_dates:['2026-08-10'],can_align:false,plan_id:3,plan_version:2,matching_segment_id:7};
+  const post = vi.spyOn(transport,'post').mockResolvedValue({success:true,message:'ok',data,error:null});
+  const body = {expected_order_version:2,expected_plan_id:1,expected_plan_version:1};
+  await expect(orderTermsMutationClient.syncMatchingPlan('CASE-1',body,{idempotencyKey:'plan-sync-1',correlationId:'correlation-1'})).resolves.toEqual(data);
+  expect(post).toHaveBeenCalledWith('/api/v1/orders/CASE-1/terms/sync-matching-plan',body,
+    expect.objectContaining({headers:{'Idempotency-Key':'plan-sync-1','X-Correlation-ID':'correlation-1'}}));
+  post.mockRestore();
+});

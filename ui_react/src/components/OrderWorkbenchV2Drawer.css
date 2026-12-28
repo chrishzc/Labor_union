@@ -1393,3 +1393,7 @@
 .order-terms-segment-fields input, .order-terms-segment-fields select, .order-terms-segment-item table input { width: 100%; min-width: 0; box-sizing: border-box; }
 .order-terms-segment-item table { width: 100%; }
 .order-terms-segment-summary { font-weight: 600; }
+
+.matching-plan-sync-notice { margin: 12px 0; padding: 12px 16px; border-radius: 6px; }
+.matching-plan-sync-notice p { margin: 5px 0; }
+.matching-plan-sync-notice .order-case-action-row { margin-top: 8px; }

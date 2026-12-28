@@ -1,3 +1,4 @@
+import { matchingPlanSyncResultText, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { useUnsavedChanges } from './UnsavedChanges';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
@@ -40,7 +41,7 @@ const canConfirmRefundBlank = (detail: ClientRegistryDetail, field: RefundField,
   detail.beclass.status === 'ready' && detail.beclass.source_kind === 'imported' &&
   detail.beclass.field_capabilities[field]?.editable === true && (value === '' || value == null) &&
   (detail.import_field_issues ?? []).some(issue => issue.owner === 'client_beclass' && issue.source === 'client_beclass' && issue.field === field);
-type Action = { preview: RegistryMutationPreview | null; changes: Draft; message: string; loading: boolean; key: string | null; applied: boolean; unknown: boolean; accountingPending: readonly string[] };
+type Action = { preview: RegistryMutationPreview | null; changes: Draft; message: string; loading: boolean; key: string | null; applied: boolean; unknown: boolean; accountingPending: readonly string[]; matchingPlanSynces?: ReadonlyArray<MatchingPlanSync & {case_no:string}> };
 const idle = (): Action => ({ preview: null, changes: {}, message: '', loading: false, key: null, applied: false, unknown: false, accountingPending: [] });
 const labels = { profile: profileLabels, identity: identityLabels, beclass: beclassLabels, care: careLabels };
 const title = { profile: '客戶主檔', identity: '身分證字號', beclass: '報名問卷資料（BeClass）', care: 'BeClass 照護與特殊計費' };
@@ -202,6 +203,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
         [section]: {
           ...idle(),
           accountingPending: current[section].accountingPending,
+          matchingPlanSynces: current[section].matchingPlanSynces,
           message: historicalBirth === undefined ? `${title[section]}已儲存。`
             : values.multi_birth_count === historicalBirth ? `正式胎數已更新為${display(values.multi_birth_count)}。`
               : `正式胎數現為${display(values.multi_birth_count)}，請核對最新資料。`,
@@ -245,7 +247,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       if (!alive.current || sequence !== request.current) return;
       setActions((current) => ({ ...current, [section]: {
         ...current[section], applied: true, unknown: false,
-        accountingPending: approved.preview?.historical_impact ? receipt.accounting_pending ?? [] : [], message: '已儲存，正在讀取最新資料…',
+        accountingPending: approved.preview?.historical_impact ? receipt.accounting_pending ?? [] : [], matchingPlanSynces: receipt?.matching_plan_synces, message: '已儲存，正在讀取最新資料…',
       } }));
       return await refresh(section, sequence, approved.preview);
     } catch (error) {
@@ -360,6 +362,10 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
         </div>}
         {action.preview?.historical_impact && <HistoricalCorrectionAccounting impact={action.preview.historical_impact} />}
         {action.message && <p role="status">{action.message}</p>}
+        {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=><p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
+          案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
+          {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=recommendation`}>前往調整媒合方案</a>}
+        </p>)}
         {!action.preview?.historical_impact && <HistoricalAccountingPending pending={action.accountingPending} />}
         {section === 'profile' && <>
           {actions.identity.message && <p role="status">{actions.identity.message}</p>}
@@ -377,6 +383,11 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     try { await onRefresh(); setRefreshError(''); setProfileReadbackRequired(false); }
     catch (error) { setRefreshError(`最新案件資料讀取失敗：${errorText(error)}`); }
   };
+  const refreshTerms = async () => {
+    views.invalidateWorkbench();
+    views.invalidateSchedulingMonths();
+    await refreshRelated();
+  };
   const refreshIntake = async () => {
     views.invalidateWorkbench();
     await onRefresh();
@@ -388,7 +399,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     {renderSection('beclass')}{renderSection('care')}
     <section id="registry-order-terms" className="registry-editor"><h3>目前訂單條件</h3><dl className="registry-information-fields">{Object.entries({planned_start_date: '整案預計開始日', planned_end_date: '整案預計結束日', actual_start_date: '整案實際開始日', actual_end_date: '整案實際結束日'}).map(([field, label]) => <div key={field}><dt>{label}</dt><dd>{detail.order_dates?.[field as keyof NonNullable<typeof detail.order_dates>] ?? '尚未登錄'}</dd></div>)}</dl><p>服務方式（排班參考）：{detail.service_type ?? '尚未登錄'}</p>
       <fieldset disabled={pending && !intakeState.busy} className="registry-terms-fieldset">{intakeOpened ? <OrderIntakeRepairPanel caseNo={detail.case_no} repairServiceTime registry issues={orderTermsIssues} focusMissing={focusField === 'intake'} onChanged={refreshIntake} onEditStateChange={setIntakeState} onNeedsRepair={setIntakeNeeded} /> : editableTerms
-        ? <OrderTermsMutationPanel caseNo={detail.case_no} query={editableTerms} fromRegistry onObserved={refreshRelated} onEditStateChange={setTermsState} onOrderedPricingActiveChange={setOrderedPricingActive} segmentationDisabled={pricingState.dirty || pricingState.busy} focusField={focusField} />
+        ? <OrderTermsMutationPanel caseNo={detail.case_no} query={editableTerms} fromRegistry onObserved={refreshTerms} onEditStateChange={setTermsState} onOrderedPricingActiveChange={setOrderedPricingActive} segmentationDisabled={pricingState.dirty || pricingState.busy} focusField={focusField} />
         : <OrderTermsUnavailableNote caseNo={detail.case_no} code={detail.order_terms.code} />}
       </fieldset>{bootstrapRequired && (!intakeOpened || !intakeNeeded) && <fieldset disabled={Object.values(actions).some((action) => action.loading || action.applied || action.unknown) || termsState.busy || intakeState.busy || accountState.busy || pricingState.busy} className="registry-terms-fieldset"><CaseArchitectureBootstrapRepairPanel caseNo={detail.case_no} onCompleted={async () => {
         views.invalidateWorkbench();

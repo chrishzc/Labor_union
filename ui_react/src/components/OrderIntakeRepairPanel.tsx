@@ -1,3 +1,4 @@
+import { matchingPlanSyncResultText } from '../api/orders/matching_plan_sync_schemas';
 import type { ImportFieldIssue } from '../api/case_import/import_field_issues';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -350,7 +351,8 @@ export function OrderIntakeRepairPanel({
       orderMutationFlowStore.clearIntakeRepair(caseNo, command.operation);
       setNamePreview(null);
       setTermsPreview(null);
-      setNotice(command.operation === 'terms' && command.preview.after_service_time ? '服務時間與每日時數已儲存並完成回讀。' : successMessage(command.operation));
+      const matchingSummary = 'matching_plan_sync' in receipt ? matchingPlanSyncResultText(receipt.matching_plan_sync) : '';
+      setNotice((command.operation === 'terms' && command.preview.after_service_time ? '服務時間與每日時數已儲存並完成回讀。' : successMessage(command.operation)) + (matchingSummary ? ` ${matchingSummary}` : ''));
       if (registry && command.operation !== 'completion' && readback.completion.apply_allowed
         && readback.completion.current_service_time
         && Object.values(readback.completion.current_service_time).every((value) => value !== null)) {

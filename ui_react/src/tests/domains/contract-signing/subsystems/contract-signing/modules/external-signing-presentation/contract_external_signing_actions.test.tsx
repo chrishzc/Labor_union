@@ -3,6 +3,10 @@
  * Description: 驗證外部簽約 closed-state UI、單擊儲存最終 PDF、receipt reconciliation 與隱私不變量。
  */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { MatchingPlanSyncNotice } from '../../../../../../../components/MatchingPlanSyncNotice';
+import { matchingPlanNeedsAttention, MatchingPlanSyncSchema } from '../../../../../../../api/orders/matching_plan_sync_schemas';
+import { OrderTermsQuerySchema, orderTermsMutationClient } from '../../../../../../../api/orders/order_terms_mutation_client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiHttpError, ApiTimeoutError } from '../../../../../../../api/shared/typed_errors';
 import { ContractExternalSigningActions } from '../../../../../../../components/ContractExternalSigningActions';
@@ -396,6 +400,65 @@ describe('ContractExternalSigningActions', () => {
   afterEach(() => {
     sessionClient.clearSession();
     act(() => { orderMutationFlowStore.clearAll(); });
+  });
+
+  it('aligns stale single-caregiver terms once and reloads the new contract segment before previewing or printing', async () => {
+    const stale = MatchingPlanSyncSchema.parse({status:'stale', reason:'舊媒合服務日期需要對齊',
+      expected_service_dates:['2026-11-01','2026-11-02'], matching_service_dates:['2026-11-03','2026-11-04'],
+      can_align:true, plan_id:8, plan_version:2, matching_segment_id:41});
+    const synced = MatchingPlanSyncSchema.parse({...stale, status:'synced', reason:null,
+      matching_service_dates:stale.expected_service_dates, can_align:false, plan_id:9, plan_version:3, matching_segment_id:42});
+    const initial = OrderTermsQuerySchema.parse({case_no:'CASE-001', order_version:4,
+      scheduling_version:1, scheduling_generation:0, client_finance_version:null, payroll_version:null, service_data_locked:false,
+      terms:{planned_start_date:'2026-11-01', service_days:2, service_hours_per_day:8, requires_cooking:null,
+        floor_fee_ntd:0, service_time:{start_time:'08:00:00',end_time:'16:00:00',end_day_offset:0}}, matching_plan_sync:stale});
+    const readback = {...initial, matching_plan_sync:{...synced,status:'unchanged' as const}};
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValueOnce(preparing)
+      .mockResolvedValue({...preparing, staff_segments:[{segment_id:42,staff_id:9}]});
+    vi.mocked(openContractPrintView).mockResolvedValue();
+    const submit = vi.spyOn(orderTermsMutationClient, 'syncMatchingPlan').mockResolvedValue(synced);
+    vi.spyOn(orderTermsMutationClient, 'query').mockResolvedValue(readback);
+    function Harness() {
+      const [facts, setFacts] = useState(initial);
+      const [revision, setRevision] = useState(0);
+      return <>
+        <MatchingPlanSyncNotice caseNo={facts.case_no} orderVersion={facts.order_version} sync={facts.matching_plan_sync}
+          onOpenMatching={()=>undefined} onRefreshed={observed=>{setFacts(observed);setRevision(value=>value+1);}} />
+        <ContractExternalSigningActions caseNo={facts.case_no} revision={revision} matchingPlanBlocked={matchingPlanNeedsAttention(facts.matching_plan_sync)} />
+      </>;
+    }
+    render(<Harness/>);
+    const banner = screen.getByRole('alert', {name:'媒合方案日期同步'});
+    expect(banner).toHaveTextContent('2026-11-01 ～ 2026-11-02');
+    expect(banner).toHaveTextContent('2026-11-03 ～ 2026-11-04');
+    const documents = screen.getByRole('region', {name:'契約文件'});
+    await waitFor(()=>expect(contractExternalSigningClient.query).toHaveBeenCalledTimes(1));
+    expect(within(documents).getAllByRole('button',{name:'核對資料'})[0]).toBeDisabled();
+    expect(previewContractFields).not.toHaveBeenCalledWith('CASE-001','staff',41,expect.any(AbortSignal));
+    fireEvent.click(within(banner).getByRole('button',{name:'一鍵對齊媒合方案區段'}));
+    await waitFor(()=>expect(submit).toHaveBeenCalledWith('CASE-001',
+      {expected_order_version:4,expected_plan_id:8,expected_plan_version:2},expect.objectContaining({idempotencyKey:'matching-plan-sync:CASE-001:4:8:2'})));
+    await screen.findByText(/已同步更新媒合方案區段至/);
+    await waitFor(()=>expect(previewContractFields).toHaveBeenCalledWith('CASE-001','staff',42,expect.any(AbortSignal)));
+    expect(previewContractFields).not.toHaveBeenCalledWith('CASE-001','staff',41,expect.any(AbortSignal));
+    const staffPrint = await within(documents).findByRole('button',{name:/瀏覽器列印 · 月嫂委任契約/});
+    await waitFor(()=>expect(staffPrint).toBeEnabled());
+    fireEvent.click(staffPrint);
+    await waitFor(()=>expect(openContractPrintView).toHaveBeenCalledWith('CASE-001','staff',42,expect.any(AbortSignal)));
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['manual_required','conflict'] as const)('shows the %s reason and navigates without invoking automatic alignment', status=>{
+    const open = vi.fn(), submit = vi.spyOn(orderTermsMutationClient,'syncMatchingPlan');
+    const sync = MatchingPlanSyncSchema.parse({status, reason:status==='conflict'?'月嫂新日期已有檔期':'多月嫂須人工分配區段',
+      expected_service_dates:['2026-11-01'],matching_service_dates:['2026-11-02'],can_align:false,
+      plan_id:8,plan_version:2,matching_segment_id:null});
+    render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={sync} onOpenMatching={open} onRefreshed={()=>undefined}/>);
+    expect(screen.getByRole('alert',{name:'媒合方案日期同步'})).toHaveTextContent(sync.reason!);
+    expect(screen.queryByRole('button',{name:'一鍵對齊媒合方案區段'})).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button',{name:'前往調整媒合方案'}));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it('aborts a pending print when the case is remounted', async () => {

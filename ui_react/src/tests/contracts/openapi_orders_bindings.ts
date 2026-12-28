@@ -67,6 +67,8 @@ import {
 } from '../../api/scheduling/waiting_deposit_lock_client';
 import { OrderCancellationReceiptSchema } from '../../api/orders/order_cancellation_client';
 
+import { MatchingPlanSyncSchema } from '../../api/orders/matching_plan_sync_schemas';
+
 function response(
   method: 'get' | 'post' | 'put',
   path: string,
@@ -77,6 +79,7 @@ function response(
 }
 
 export const orderContractBindings = [
+  response('post','/api/v1/orders/{case_no}/terms/sync-matching-plan','MatchingPlanSyncSchema',MatchingPlanSyncSchema),
   {
     method: 'post',
     path: '/api/v1/orders/{case_no}/actual-start/preview',
