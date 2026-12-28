@@ -228,3 +228,21 @@ def test_existing_generation_uses_quota_hours_across_caregivers_without_second_c
         {"service_days": 3, "daily_hours": "24"}, {"service_days": 4, "daily_hours": "8"},
     ]
     assert "service_day_quotas" not in replace(terms, service_day_quotas=()).canonical_payload()
+
+
+def test_existing_pricing_event_snapshot_roundtrip_and_legacy_format_unchanged():
+    from infrastructure.mysql.pricing_configuration_repository import (
+        ordered_plans_from_payload, ordered_plans_payload, terms_from_payload, _json,
+    )
+    from subsystems.client_finance.pricing_configuration import pricing_payload
+
+    plans = (ServicePricingPlan(3, D(24), replace(SELF_PAY, deposit_service_days=5)),
+             ServicePricingPlan(4, D(8), replace(SOCIAL, deposit_service_days=0)))
+    payload = ordered_plans_payload(SOCIAL, plans)
+    assert terms_from_payload(_json(payload)) == SOCIAL
+    assert ordered_plans_from_payload(_json(payload)) == plans
+    assert ordered_plans_from_payload(_json(pricing_payload(SOCIAL))) == ()
+    with pytest.raises(ValueError, match="pricing_service_plan_entitlement_mismatch"):
+        ordered_plans_payload(SELF_PAY, plans)
+    with pytest.raises(ValueError, match="pricing_covered_rates_must_match"):
+        ordered_plans_payload(SOCIAL, (replace(plans[1], terms=replace(SOCIAL, payroll=HourlyRates(310, 320))),))

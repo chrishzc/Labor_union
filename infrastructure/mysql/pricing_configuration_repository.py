@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+from domains.client_finance.ordered_service_pricing import ServicePricingPlan, allocate_ordered_pricing_days
 from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from domains.orders.floor_fee import allocate_largest_remainder, historical_pricing_floor_fee, prorate_historical_floor_fee
@@ -94,6 +95,37 @@ def terms_from_payload(value):
     return CasePricingTerms(value["identity_name"], IdentityRule(value["rule"]), Decimal(str(value["subsidy_hours"])),
         HourlyRates(**value["client"]), HourlyRates(**value["payroll"]), value.get("deposit_service_days"),
         Decimal(str(daily)) if daily is not None else None)
+
+
+def ordered_plans_from_payload(value) -> tuple[ServicePricingPlan, ...]:
+    """Decode optional immutable plan snapshots without changing legacy events."""
+    payload = _object(value)
+    if "ordered_service_plans" not in payload:
+        return ()
+    rows = payload["ordered_service_plans"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("pricing_service_plans_required")
+    plans = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"service_days", "daily_hours", "terms"}:
+            raise ValueError("pricing_service_plan_snapshot_invalid")
+        plans.append(ServicePricingPlan(row["service_days"], Decimal(str(row["daily_hours"])),
+                                        terms_from_payload(row["terms"])))
+    return tuple(plans)
+
+
+def ordered_plans_payload(entitlement: CasePricingTerms, plans: tuple[ServicePricingPlan, ...]) -> dict:
+    # Validate the same shared entitlement even without choosing service dates.
+    allocate_ordered_pricing_days(plans, (), entitlement, confirmed_shortening=True)
+    for plan in plans:
+        plan.terms.validate_subsidy_rates()
+    payload = pricing_payload(entitlement)
+    payload["ordered_service_plans"] = [
+        {"service_days": plan.service_days, "daily_hours": str(plan.daily_hours),
+         "terms": {**pricing_payload(plan.terms), "deposit_service_days": plan.terms.deposit_service_days}}
+        for plan in plans
+    ]
+    return payload
 
 
 def policy_from_payload(value):
@@ -236,6 +268,37 @@ def load_case_pricing(cursor, order_row, *, lock=False):
         return cursor.fetchone()
 
     return _bound_case_pricing(order_row, event, policy, lambda: _is_twins(cursor, order_row["case_no"], lock))
+
+
+def load_case_ordered_service_plans(cursor, order_row, *, lock=False) -> tuple[ServicePricingPlan, ...]:
+    """Read only the case's currently bound pricing event, not latest policy."""
+    event_id = order_row.get("pricing_override_event_id")
+    if event_id is None:
+        return ()
+    cursor.execute("SELECT pricing_json FROM case_pricing_events WHERE id=%s AND case_no=%s" +
+                   (" FOR UPDATE" if lock else ""), (event_id, order_row["case_no"]))
+    row = cursor.fetchone()
+    if row is None:
+        raise ValueError("case_pricing_override_missing")
+    payload = _object(row["pricing_json"])
+    plans = ordered_plans_from_payload(payload)
+    if plans:
+        if _event_rate_authority(payload) == "legacy":
+            raise ValueError("pricing_service_plan_snapshot_invalid")
+        allocate_ordered_pricing_days(plans, (), terms_from_payload(payload), confirmed_shortening=True)
+    return plans
+
+
+def _append_case_pricing_event(cursor, case_no, revision, payload, actor, reason) -> int:
+    """Shared event+pointer writer; caller owns the same transaction and guards."""
+    cursor.execute("INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) VALUES(%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))",
+        (case_no, revision + 1, _json(payload), actor, reason))
+    event_id = int(cursor.lastrowid)
+    cursor.execute("UPDATE orders SET pricing_override_event_id=%s,pricing_revision=pricing_revision+1,lifecycle_version=lifecycle_version+1 WHERE case_no=%s AND pricing_revision=%s",
+        (event_id, case_no, revision))
+    if cursor.rowcount != 1:
+        raise PricingConflict("case_pricing_stale")
+    return event_id
 
 
 def _bound_case_pricing(
@@ -1803,13 +1866,7 @@ class MySqlPricingConfigurationRepository:
             payload = pricing_payload(terms)
             if plan is not None:
                 payload['historical_accounting'] = pricing_payload(plan)
-            cursor.execute("INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) VALUES(%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))",
-                (facts.case_no, facts.revision+1, _json(payload), actor, reason))
-            event_id = int(cursor.lastrowid)
-            cursor.execute("UPDATE orders SET pricing_override_event_id=%s,pricing_revision=pricing_revision+1,lifecycle_version=lifecycle_version+1 WHERE case_no=%s AND pricing_revision=%s",
-                (event_id, facts.case_no, facts.revision))
-            if cursor.rowcount != 1:
-                raise PricingConflict("case_pricing_stale")
+            event_id = _append_case_pricing_event(cursor, facts.case_no, facts.revision, payload, actor, reason)
             if facts.historical or facts.historical_service_hours is not None:
                 plan = plan or historical_repricing_plan(self.connection, facts, terms)
                 persist_historical_repricing(self.connection, plan, actor, reason, key)

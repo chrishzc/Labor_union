@@ -5147,3 +5147,43 @@ def test_general_citizen_identity_upgrade_real_registry_apply_persists_accountin
             assert ("case_pricing_settled_subsidy_correction_required" if blocker == "settled"
                     else "profile_identity_change_unavailable") in response.text
             assert snapshot(case_no) == before_denial
+
+
+def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(database):
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import (
+        _append_case_pricing_event, load_case_ordered_service_plans, load_case_pricing,
+        ordered_plans_payload,
+    )
+    case_no = "SYNTH-ORDERED-PLANS-" + uuid4().hex[:8]
+    seed_case(case_no)
+    connection = mysql_adapter.get_connection()
+    try:
+        entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+                                      HourlyRates(300, 350), HourlyRates(300, 320),
+                                      daily_subsidy_hours=Decimal(8))
+        self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                                    HourlyRates(0, 350), HourlyRates(0, 320))
+        plans = (ServicePricingPlan(3, Decimal(24), self_pay),
+                 ServicePricingPlan(17, Decimal(8), entitlement))
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,"
+                           "'補助市民' AS client_identity_status FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
+            row = cursor.fetchone()
+            assert load_case_ordered_service_plans(cursor, row) == ()
+            event_id = _append_case_pricing_event(
+                cursor, case_no, row["pricing_revision"], ordered_plans_payload(entitlement, plans),
+                "synthetic-test", "ordered snapshot qualification",
+            )
+        connection.commit()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,"
+                           "'補助市民' AS client_identity_status FROM orders WHERE case_no=%s", (case_no,))
+            saved = cursor.fetchone()
+            assert saved["pricing_override_event_id"] == event_id
+            assert saved["pricing_revision"] == row["pricing_revision"] + 1
+            assert load_case_ordered_service_plans(cursor, saved) == plans
+            assert load_case_pricing(cursor, saved).identity_name == entitlement.identity_name
+    finally:
+        connection.close()
