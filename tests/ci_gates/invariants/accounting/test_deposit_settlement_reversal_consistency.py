@@ -19,8 +19,10 @@ class Cursor:
     lastrowid = 15
     rowcount = 1
 
-    def __init__(self):
+    def __init__(self, nominal=2600, cash=2600):
         self.writes = []
+        self.nominal = nominal
+        self.cash = cash
 
     def __enter__(self):
         return self
@@ -32,7 +34,11 @@ class Cursor:
         self.writes.append((sql, args))
 
     def fetchall(self):
-        return [{"obligation_identity": "case:deposit", "amount_ntd": 2600}]
+        return [{"obligation_identity": "case:deposit", "amount_ntd": self.cash}]
+
+    def fetchone(self):
+        return ({"nominal": self.nominal} if "client_obligation_events" in self.writes[-1][0]
+                else {"amount_ntd": self.cash})
 
 
 def test_deposit_reversal_appends_exact_original_allocation():
@@ -82,6 +88,28 @@ def test_terminal_receipt_updates_deposit_projection_only_when_fully_settled(mon
     else:
         assert projections == []
 
+
+
+def test_terminal_receipt_rejects_legacy_missing_reversal_allocation_not_double_nominal(monkeypatch):
+    # Legacy reversal had no allocation. The ledger cash is 0 before this
+    # receipt, but two positive allocations would incorrectly total 4000.
+    cursor = Cursor(nominal=2000, cash=4000)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    preview = ClientServiceEndReceiptPreview(
+        32, "case", date(2026, 8, 15), 2000, 2000, 0, 2,
+        build_late_service_end_receipt_balance(
+            service_due=MoneyNTD(2000), authorized_fee=MoneyNTD(0), net_cash_before=MoneyNTD(0),
+            confirmed_bank_receipt=MoneyNTD(2000), existing_pending_refund=MoneyNTD(0),
+        ),
+        (LateReceiptOpenBalance("case:deposit", "deposit", "receivable_from_client", 2000, 8),),
+        PreviewFingerprint("a"*64),
+    )
+    monkeypatch.setattr(terminal, "preview_client_service_end_receipt", lambda *_args, **kwargs: preview)
+    with pytest.raises(ValueError, match="late_service_end_receipt_deposit_projection_requires_review"):
+        terminal.apply_client_service_end_receipt(
+            connection, expected=preview, key=IdempotencyKey("late-legacy"), actor=ActorContext("synthetic"), reason="verified",
+        )
+    assert not any(sql.startswith("INSERT INTO client_deposit_settlement_projection") for sql, _ in cursor.writes)
 
 def test_general_receipt_query_and_preview_exclude_pure_deposit():
     import sqlite3
@@ -203,3 +231,36 @@ def test_composite_deposit_reversal_keeps_current_nominal_and_remaining_cash(ear
     assert set(outbound) == {"orders_deposit_reversed", "anomaly_review_required"}
     assert outbound["orders_deposit_reversed"]["preserve_service_state"] is True
     db.close()
+
+
+def test_receipt_allocation_total_rejects_foreign_or_mismatched_reversal_evidence():
+    import sqlite3
+    from infrastructure.mysql.client_ledger_allocation_sql import current_receipt_allocation_total
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE client_ledger_entries(id INTEGER,case_no TEXT,entry_type TEXT,reversal_of_entry_id INT);
+        CREATE TABLE client_ledger_obligation_allocations(ledger_entry_id INT,obligation_identity TEXT,amount_ntd INT);
+        INSERT INTO client_ledger_entries VALUES
+          (1,'case','receipt',NULL),
+          (2,'case','reversal',1),
+          (3,'other','receipt',NULL),
+          (4,'case','reversal',3),
+          (5,'case','receipt',NULL),
+          (6,'case','reversal',5),
+          (7,'case','refund',NULL);
+        INSERT INTO client_ledger_obligation_allocations VALUES
+          (1,'dep',2000),(2,'dep',600),(3,'dep',7000),(4,'dep',7000),
+          (5,'first',3000),(6,'dep',3000),(7,'dep',500);
+    """)
+    class Adapter:
+        def execute(self, sql, args):
+            self.cursor = db.execute(sql.replace("%s", "?"), args)
+        def fetchone(self):
+            return self.cursor.fetchone()
+    try:
+        # Only the case's own receipt and its valid source allocation reverse.
+        assert current_receipt_allocation_total(Adapter(), "case", "dep") == 1400
+    finally:
+        db.close()

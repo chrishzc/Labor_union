@@ -326,3 +326,69 @@ def test_late_receipt_settles_deposit_projection_with_prior_partial_money(databa
         assert cursor.fetchone() == {"status": "settled", "amount_due_ntd": 0}
         cursor.execute("SELECT status FROM orders WHERE case_no=%s", (CASE,))
         assert cursor.fetchone()["status"] == "訂單完成"
+
+
+def test_late_receipt_legacy_missing_reversal_allocation_rolls_back_entire_transaction(database, monkeypatch):
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+
+    connection = database
+    with connection.cursor() as cursor:
+        _order(cursor, "訂單完成")
+        event = _obligation(cursor, DEPOSIT, "deposit", 2000, 2000)
+        original = _receipt(cursor, ((DEPOSIT, 2000),), "legacy-original")
+        cursor.execute(
+            "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+            "idempotency_key,actor,reason,reversal_of_entry_id) "
+            "VALUES(%s,'reversal',2000,'2026-08-02',%s,'legacy-reversal','synthetic','missing allocation',%s)",
+            (CASE, "a"*64, original),
+        )
+        reversal = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO client_deposit_settlement_projection(case_no,deposit_obligation_identity,settlement_state,"
+            "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,projection_version,"
+            "latest_ledger_entry_id) VALUES(%s,%s,'unsettled',2000,0,NULL,%s,1,%s)",
+            (CASE, DEPOSIT, "b"*64, reversal),
+        )
+        cursor.execute(
+            "INSERT INTO finance_import_rows(dedup_fingerprint,format_id,transaction_date,direction,credit,debit,currency,"
+            "bank_references,warnings,raw_payload,classification_type) "
+            "VALUES(%s,'sinopac','2026-08-04','incoming',2000,0,'TWD','{}','[]','{}','client_receipt')",
+            ("d"*64,),
+        )
+        bank_row = cursor.lastrowid
+    connection.commit()
+    preview = ClientServiceEndReceiptPreview(
+        bank_row, CASE, date(2026, 8, 4), 2000, 2000, 0, 1,
+        build_late_service_end_receipt_balance(
+            service_due=MoneyNTD(2000), authorized_fee=MoneyNTD(0), net_cash_before=MoneyNTD(0),
+            confirmed_bank_receipt=MoneyNTD(2000), existing_pending_refund=MoneyNTD(0),
+        ),
+        (LateReceiptOpenBalance(DEPOSIT, "deposit", "receivable_from_client", 2000, event),),
+        PreviewFingerprint("b"*64),
+    )
+    monkeypatch.setattr(terminal, "preview_client_service_end_receipt", lambda *_args, **kwargs: preview)
+    with pytest.raises(ValueError, match="late_service_end_receipt_deposit_projection_requires_review"):
+        with MySqlUnitOfWork(connection) as unit:
+            terminal.apply_client_service_end_receipt(
+                connection, expected=preview, key=IdempotencyKey("late-legacy"),
+                actor=ACTOR, reason="verified",
+            )
+            unit.commit()
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM client_ledger_entries")
+        assert cursor.fetchone()["n"] == 2
+        cursor.execute("SELECT COUNT(*) AS n FROM client_ledger_obligation_allocations")
+        assert cursor.fetchone()["n"] == 1
+        cursor.execute("SELECT status,amount_due_ntd,projection_version FROM client_obligations WHERE obligation_identity=%s",
+                       (DEPOSIT,))
+        assert cursor.fetchone() == {"status": "open", "amount_due_ntd": 2000, "projection_version": 1}
+        cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s", (CASE,))
+        assert cursor.fetchone()["aggregate_version"] == 1
+        cursor.execute("SELECT reconciliation_status FROM finance_import_rows WHERE id=%s", (bank_row,))
+        assert cursor.fetchone()["reconciliation_status"] == "pending"
+        assert _read_projection(cursor) == {
+            "settlement_state": "unsettled", "allocated_net_amount_ntd": 0, "settlement_identity": None,
+            "projection_version": 1, "latest_ledger_entry_id": reversal,
+        }
+        cursor.execute("SELECT COUNT(*) AS n FROM client_finance_outbox")
+        assert cursor.fetchone()["n"] == 0

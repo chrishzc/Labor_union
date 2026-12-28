@@ -31,6 +31,28 @@ def valid_allocation_entry_sql(entry: str, original: str) -> str:
     )
 
 
+def current_receipt_allocation_total(cursor, case_no, obligation_identity):
+    """Net valid receipt allocations scoped to one case and one obligation.
+
+    Reversals have to refer to a same-case original receipt allocating the
+    same obligation. Do not infer a missing historic reversal allocation.
+    """
+    cursor.execute(
+        "SELECT COALESCE(SUM(CASE WHEN ledger.entry_type='receipt' THEN allocation.amount_ntd "
+        "ELSE -allocation.amount_ntd END),0) AS amount_ntd "
+        "FROM client_ledger_obligation_allocations allocation "
+        "JOIN client_ledger_entries ledger ON ledger.id=allocation.ledger_entry_id "
+        "LEFT JOIN client_ledger_entries original ON original.id=ledger.reversal_of_entry_id "
+        "WHERE allocation.obligation_identity=%s AND ledger.case_no=%s "
+        "AND (ledger.entry_type='receipt' OR (ledger.entry_type='reversal' "
+        "AND original.case_no=ledger.case_no AND original.entry_type='receipt' "
+        "AND EXISTS(SELECT 1 FROM client_ledger_obligation_allocations source "
+        "WHERE source.ledger_entry_id=original.id AND source.obligation_identity=allocation.obligation_identity)))",
+        (obligation_identity, case_no),
+    )
+    return int(cursor.fetchone()["amount_ntd"])
+
+
 def current_stage_receipt_total(cursor, case_no, obligation_identity, settlement_identity, *, suffix):
     """Return notification evidence only while the exact stage receipt remains current."""
     cursor.execute(
