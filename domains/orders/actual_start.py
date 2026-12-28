@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
+from decimal import Decimal
 
 from domains.orders.terms import ServiceTimeTerms
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
 from domains.scheduling.generation import (
     AssignmentCandidate,
     BufferCandidate,
@@ -191,6 +193,7 @@ class ActualStartAssignmentCandidate:
     actual_hours: float | int
     service_hours_overrides: tuple[tuple[date, int], ...] = ()
     lineage_source_assignment_ids: tuple[int, ...] = ()
+    nominal_service_hours_by_date: tuple[tuple[date, Decimal], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +245,7 @@ def build_actual_start_candidate(
     service_hours_per_day: float | int,
     recalculated_service_dates: tuple[date, ...] | None = None,
     date_staff_overrides: tuple[tuple[date, int], ...] = (),
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (),
 ) -> ActualStartCandidate:
     _validate_candidate_roots(order, scheduling, new_actual_start_date)
     require_positive_half_hour(service_hours_per_day, "service hours per day")
@@ -262,6 +266,15 @@ def build_actual_start_candidate(
             date_staff_overrides,
         )
     service_dates = _official_service_dates(assignments)
+    if service_day_quotas:
+        nominal = {row.occurred_on: row.nominal_hours
+                   for row in assign_service_day_quotas(service_day_quotas, service_dates)}
+        assignments = tuple(replace(
+            item,
+            actual_hours=float(sum((dict(item.service_hours_overrides).get(day, nominal[day])
+                                    for day in item.service_dates), Decimal(0))),
+            nominal_service_hours_by_date=tuple((day, nominal[day]) for day in item.service_dates),
+        ) for item in assignments)
     return _build_candidate(
         order, scheduling, new_actual_start_date,
         shift_days, assignments, service_dates,
@@ -384,6 +397,7 @@ def _to_scheduling_assignment(
         actual_hours=assignment.actual_hours,
         lineage_source_assignment_ids=assignment.lineage_source_assignment_ids,
         service_hours_overrides=assignment.service_hours_overrides,
+        nominal_service_hours_by_date=assignment.nominal_service_hours_by_date,
     )
 
 
@@ -842,6 +856,8 @@ def _assignment_payload(
             service_date.isoformat() for service_date in assignment.service_dates
         ),
         "actual_hours": assignment.actual_hours,
+        **({"nominal_service_hours_by_date": tuple((day.isoformat(), hours) for day, hours in assignment.nominal_service_hours_by_date)}
+           if assignment.nominal_service_hours_by_date else {}),
         **({"service_hours_overrides": tuple((day.isoformat(), hours) for day, hours in assignment.service_hours_overrides)}
            if assignment.service_hours_overrides else {}),
         **({"lineage_source_assignment_ids": assignment.lineage_source_assignment_ids}

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pymysql.err import OperationalError
 
+from api.scheduling_preview_projection import scheduling_preview_payload
 from api.dependencies.admin_auth import require_system_admin
 from api.dependencies.order_cancellation import (
     OrderCancellationApplication,
@@ -331,7 +332,7 @@ def _preview_payload(preview) -> dict[str, Any]:
     return {
         **_preview_business_payload(candidate),
         **_preview_version_payload(preview),
-        "scheduling": _materialize(candidate.scheduling),
+        "scheduling": scheduling_preview_payload(candidate.scheduling, _materialize),
         "client_finance_impact": _client_finance_impact_payload(preview.client_finance_impact),
         "payroll_impact": _payroll_impact_payload(preview.payroll_impact),
         "lifecycle_impact": _materialize(preview.lifecycle_impact),

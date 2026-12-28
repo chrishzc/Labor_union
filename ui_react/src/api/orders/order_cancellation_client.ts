@@ -30,6 +30,7 @@ const SchedulingAssignmentSchema = z.strictObject({
   actual_hours: z.number().nonnegative().multipleOf(0.5),
   lineage_source_assignment_ids: z.array(z.number().int().positive()),
   double_pay_dates: z.array(DateOnlySchema),
+  service_hours_overrides: z.array(z.tuple([DateOnlySchema, z.union([z.literal(4), z.literal(8)])])).optional(),
 });
 const SchedulingBufferSchema = z.strictObject({
   candidate_key: z.string().min(1),

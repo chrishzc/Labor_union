@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pymysql.err import OperationalError
 
+from api.scheduling_preview_projection import scheduling_preview_payload
 from api.dependencies.admin_auth import require_line_matching_override
 from api.dependencies.order_actual_start import (
     ActualStartApplication,
@@ -258,6 +259,7 @@ def _preview_payload(preview) -> dict[str, Any]:
     actual_start_payload = _materialize(preview.actual_start)
     for item in actual_start_payload.get("assignments", ()):
         item.pop("lineage_source_assignment_ids", None)
+        item.pop("nominal_service_hours_by_date", None)
     return {
         "operation": "reschedule",
         "before_actual_start_date": preview.before_actual_start_date,
@@ -267,7 +269,7 @@ def _preview_payload(preview) -> dict[str, Any]:
         "scheduling_version": preview.scheduling_version,
         "scheduling_generation": preview.scheduling_generation,
         "actual_start": actual_start_payload,
-        "scheduling": _materialize(preview.scheduling),
+        "scheduling": scheduling_preview_payload(preview.scheduling, _materialize),
         "lifecycle_impact": _materialize(preview.lifecycle_impact),
         "can_apply": getattr(preview, "can_apply", True),
         "conflicts": _materialize(getattr(preview, "conflicts", ())),
