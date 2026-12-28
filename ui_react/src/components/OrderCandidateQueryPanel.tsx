@@ -75,7 +75,7 @@ function CandidateServicePreferences({ candidate }: { candidate: MatchingCandida
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiHttpError) {
     if (error.code === 'candidate_contact_order_not_negotiating') return '本案目前無法繼續媒合，請重新讀取案件進度並確認後續作業。';
-    if (error.code === 'candidate_matching_assignment_present') return '本案已有正式指派，請依案件情況辦理正式換人或代班。';
+    if (error.code === 'candidate_matching_assignment_present') return '本案已有正式指派。若尚未開始服務，請先辦理「服務前更換月嫂」再新增候選月嫂；若已開始服務，請辦理代班。';
     if (error.code === 'candidate_matching_data_needs_review') return '目前排班資料待核對，請先確認排班紀錄。';
     if (error.code === 'candidate_matching_service_started') return '本案已有正式服務紀錄，請依案件情況辦理代班。';
     if (error.code === 'candidate_inquiry_dates_missing') return '預計服務日期尚未完整，請先保存案件日期後再重新查詢。';

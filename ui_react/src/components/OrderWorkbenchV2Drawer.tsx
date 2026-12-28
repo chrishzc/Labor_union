@@ -4,6 +4,7 @@ import type { OrderWorkbenchScope } from '../api/orders/order_core_stage_project
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { serviceDatesNeedCompletion } from '../adapters/orders/service_date_start_flow';
+import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
 import './OrderWorkbenchV2Drawer.css';
 import '../pages/OrdersPage.css';
 import { historicalAdoptionEvidenceClient } from '../api/orders/historical_adoption_evidence_client';
@@ -592,9 +593,15 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
 
   const hasOfficialSchedule = assignmentPlan.status === 'ready'
     && assignmentPlan.data.assignments.some(segment => segment.official_service_dates.length > 0);
+  const todayTaipeiDate = taipeiDate();
   const actualStartReached = detail.status === 'ready'
     && detail.data.actual_start_date !== null
-    && detail.data.actual_start_date <= taipeiDate();
+    && detail.data.actual_start_date <= todayTaipeiDate;
+  const actualServiceRecorded = hasActualServiceRecord(
+    detail.status === 'ready' ? detail.data : null,
+    assignmentPlan.status === 'ready' && assignmentPlan.data.service_started === true,
+    todayTaipeiDate,
+  );
   const canStartHandover = assignmentPlan.status === 'ready'
     && currentServiceSegments.length > 0
     && (assignmentPlan.data.service_started || actualStartReached);
@@ -794,8 +801,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                   caseNo={caseNo}
                   revision={refreshRevision}
                   assignmentExists={assignmentPlan.status === 'ready' && assignmentPlan.data.assignments.length > 0}
-                  actualServiceRecorded={(detail.status === 'ready' && Boolean(detail.data.actual_start_date || detail.data.actual_end_date))
-                    || (assignmentPlan.status === 'ready' && assignmentPlan.data.service_started)}
+                  actualServiceRecorded={actualServiceRecorded}
                   initialCandidateId={recommendedCandidateId}
                   onOpenCandidates={() => openGroup('matching')}
                   onEditStateChange={setRecommendationState}

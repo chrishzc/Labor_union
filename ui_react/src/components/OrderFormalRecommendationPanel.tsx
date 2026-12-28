@@ -1,4 +1,5 @@
 import { taipeiDate } from '../shared/taipeiTime';
+import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useSaveValidation } from './useSaveValidation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
@@ -597,8 +598,8 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     ]);
     if (activeCase.current !== caseNo || sequence.current !== request) return;
     if (detail.case_no !== caseNo) throw new Error('案件識別不一致。');
-    if (detail.actual_start_date || detail.actual_end_date || detail.order_status === '服務中'
-      || detail.order_status === '訂單完成' || assignment.service_started) {
+    const todayTaipeiDate = taipeiDate();
+    if (hasActualServiceRecord(detail, assignment.service_started === true, todayTaipeiDate)) {
       throw new Error(serviceRecordedMessage);
     }
     if (assignment.assignments.length > 0) throw new Error(assignmentPresentMessage);
@@ -623,7 +624,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       caseNo,
       kind: 'single',
       actor: sessionClient.getUser()?.username.trim() ?? '',
-      asOf: taipeiDate(),
+      asOf: todayTaipeiDate,
       key: `orders-single-plan-${crypto.randomUUID()}`,
       segments,
     };
