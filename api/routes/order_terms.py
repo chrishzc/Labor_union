@@ -22,9 +22,11 @@ from api.schemas.base import BaseResponse
 from api.schemas.order_terms import (
     OrderTermsPreviewView,
     OrderTermsQueryView,
-    OrderTermsReceiptView,
+    OrderTermsReceiptView, ServicePricingChoiceView,
 )
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
+from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
+from domains.client_finance.pricing_policy import HourlyRates
 from subsystems.access.authentication_session import AdminPrincipal, has_required_capability
 from api.schemas.shift_templates import SaveSharedShiftTemplates, SharedShiftTemplatesView
 from infrastructure.file.storage_layout import StorageLayoutError
@@ -108,20 +110,37 @@ class OrderTermsInput(BaseModel):
     requires_cooking: bool | None
     floor_fee_ntd: int = Field(ge=0)
     service_time: ServiceTimeTermsInput
+    ordered_pricing_choices: list[ServicePricingChoiceView] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_pricing_plan_volume(self):
+        if self.ordered_pricing_choices and sum(choice.service_days for choice in self.ordered_pricing_choices) != self.service_days:
+            raise ValueError("pricing_service_plan_days_mismatch")
+        return self
 
     def to_domain(self) -> OrderTerms:
-        service_time = self.service_time
+        service_time = ServiceTimeTerms(self.service_time.start_time, self.service_time.end_time,
+                                        self.service_time.end_day_offset)
+        def rates(value):
+            return None if value is None else HourlyRates(value.covered, value.excess)
+        choices = tuple(ServicePricingPlanChoice(row.service_days, row.daily_hours, row.identity_name,
+                                                  rates(row.client), rates(row.payroll))
+                        for row in self.ordered_pricing_choices)
+        # Scalar hours remain compatibility data for the first plan; actual days
+        # use the existing chronological quota resolver in Scheduling.
+        if choices:
+            first_hours = float(choices[0].daily_hours)
+            service_time = service_time.for_daily_hours(choices[0].daily_hours)
+        else:
+            first_hours = self.service_hours_per_day
         return OrderTerms(
             self.planned_start_date,
             self.service_days,
-            self.service_hours_per_day,
+            first_hours,
             MoneyNTD(self.floor_fee_ntd),
-            ServiceTimeTerms(
-                service_time.start_time,
-                service_time.end_time,
-                service_time.end_day_offset,
-            ),
+            service_time,
             self.requires_cooking,
+            ordered_pricing_choices=choices,
         )
 
 
@@ -289,6 +308,12 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
         "service_mode": facts.service_mode,
+        "ordered_pricing_options": [
+            {"identity_name": item.identity_name, "client": _materialize(item.client),
+             "payroll": _materialize(item.payroll), "subsidy_hours": str(item.subsidy_hours),
+             "daily_subsidy_hours": str(item.daily_subsidy_hours)}
+            for item in facts.ordered_pricing_options
+        ],
         "floor_fee_correction_available": registry.order.service_data_locked or registry.order.historical_service_completed,
         "historical_terms_correction_available": registry.order.historical_terms_correction_available,
         "historical_accounting_pending": registry.historical_accounting_pending,

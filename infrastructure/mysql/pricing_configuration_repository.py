@@ -14,7 +14,10 @@ from zoneinfo import ZoneInfo
 from pymysql.cursors import DictCursor
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
-from domains.client_finance.ordered_service_pricing import ServicePricingPlan, allocate_ordered_pricing_days
+from domains.client_finance.ordered_service_pricing import (
+    ServicePricingPlan, ServicePricingPlanChoice, allocate_ordered_pricing_days,
+    resolve_ordered_pricing_plan_choices,
+)
 from domains.client_finance.subsidy_coverage import AgreedVolume, HistoricalAggregateVolume, normalize_subsidy_policy_identity
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash
 from domains.orders.floor_fee import allocate_largest_remainder, historical_pricing_floor_fee, prorate_historical_floor_fee
@@ -268,6 +271,32 @@ def load_case_pricing(cursor, order_row, *, lock=False):
         return cursor.fetchone()
 
     return _bound_case_pricing(order_row, event, policy, lambda: _is_twins(cursor, order_row["case_no"], lock))
+
+
+def load_ordered_plan_authorities(cursor, order_row, *, lock=False):
+    """Only the case's bound policy and actual entitlement authorize plan choices."""
+    if order_row.get("pricing_policy_id") is None and order_row.get("pricing_override_event_id") is None:
+        return None, None, False
+    entitlement = load_case_pricing(cursor, order_row, lock=lock)
+    policy_id = order_row.get("pricing_policy_id")
+    if policy_id is None:
+        return entitlement, None, False
+    cursor.execute("SELECT policy_json FROM accounting_pricing_policies WHERE id=%s" +
+                   (" FOR UPDATE" if lock else ""), (policy_id,))
+    row = cursor.fetchone()
+    if row is None:
+        raise ValueError("case_pricing_bound_policy_missing")
+    return entitlement, policy_from_payload(row["policy_json"]), _is_twins(cursor, order_row["case_no"], lock)
+
+
+def load_ordered_plan_options(cursor, order_row, *, lock=False) -> tuple[CasePricingTerms, ...]:
+    entitlement, policy, twins = load_ordered_plan_authorities(cursor, order_row, lock=lock)
+    if entitlement is None:
+        return ()
+    options = [entitlement]
+    if policy is not None and entitlement.rule is not IdentityRule.NON_CITIZEN:
+        options.insert(0, policy.for_case("非市民", twins=twins))
+    return tuple(options)
 
 
 def load_case_ordered_service_plans(cursor, order_row, *, lock=False) -> tuple[ServicePricingPlan, ...]:

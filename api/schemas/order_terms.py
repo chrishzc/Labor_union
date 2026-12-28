@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,6 +37,33 @@ class ConfirmedServiceTimeTermsView(BaseModel):
 ServiceTimeTermsView = UnconfirmedServiceTimeTermsView | ConfirmedServiceTimeTermsView
 
 
+class ServicePricingRateView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    covered: int = Field(ge=0, strict=True)
+    excess: int = Field(gt=0, strict=True)
+
+
+class ServicePricingQuotaView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service_days: int = Field(gt=0, strict=True)
+    daily_hours: Decimal = Field(gt=0, le=24, multiple_of=Decimal("0.5"))
+
+
+class ServicePricingChoiceView(ServicePricingQuotaView):
+    identity_name: str = Field(min_length=1, max_length=100)
+    client: ServicePricingRateView | None = None
+    payroll: ServicePricingRateView | None = None
+
+
+class ServicePricingOptionView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identity_name: str = Field(min_length=1, max_length=100)
+    client: ServicePricingRateView
+    payroll: ServicePricingRateView
+    subsidy_hours: Decimal = Field(ge=0)
+    daily_subsidy_hours: Decimal = Field(ge=0, le=24)
+
+
 class OrderTermsView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -45,6 +73,8 @@ class OrderTermsView(BaseModel):
     requires_cooking: bool | None
     floor_fee_ntd: int = Field(ge=0)
     service_time: ServiceTimeTermsView
+    service_day_quotas: list[ServicePricingQuotaView] = Field(default_factory=list)
+    ordered_pricing_choices: list[ServicePricingChoiceView] = Field(default_factory=list)
 
 
 class TermsAssignmentView(BaseModel):
@@ -67,6 +97,7 @@ class OrderTermsQueryView(BaseModel):
     service_quantity_lock_reason: Literal["service_started", "service_started_replacement_blocked"] | None = None
     actual_start_date: date | None = None
     service_mode: Literal["休周六", "休周日", "週休2日", "連續服務"] | None = None
+    ordered_pricing_options: list[ServicePricingOptionView] = Field(default_factory=list)
     floor_fee_correction_available: bool = False
     historical_terms_correction_available: bool = False
     historical_accounting_pending: list[str] = Field(default_factory=list)

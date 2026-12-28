@@ -185,6 +185,21 @@ class MySqlOrderTermsRepository:
             )
             return int(cursor.lastrowid)
 
+    def persist_ordered_pricing_change(self, request: OrderTermsApplyRequest, preview: OrderTermsPreview) -> int:
+        """Write the companion pricing event in the same locked Terms Apply UOW."""
+        from infrastructure.mysql.pricing_configuration_repository import (
+            _append_case_pricing_event, ordered_plans_payload,
+        )
+        change = preview.ordered_pricing_change
+        if change is None:
+            raise ValueError("pricing_service_plans_required")
+        with self._connection.cursor() as cursor:
+            return _append_case_pricing_event(
+                cursor, request.case_no, change.revision,
+                ordered_plans_payload(change.entitlement, change.plans),
+                request.actor.actor_id, request.reason or "", terms_order_version=preview.order_version,
+            )
+
     def replace_scheduling_generation(
         self,
         command: SchedulingReplacementCommand,
