@@ -3,7 +3,7 @@
  * Description: 驗證 ReportsPage 週報三分頁、季度／年度 regression、XLSX 與 stale 狀態清除。
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subsidyReportQueryClient } from '../api/reports/subsidy_report_query_client';
 import { subsidyReportExportClient } from '../api/reports/subsidy_report_export_client';
 import { weeklyOperationsReportExportClient } from '../api/reports/weekly_operations_report_export_client';
@@ -35,7 +35,10 @@ describe('ReportsPage query-only presentation', () => {
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
   });
+  afterEach(() => { vi.useRealTimers(); });
+
   it('營運只留兩分頁，帳務唯一入口保留三種補助欄位與完整 XLSX', async () => {
+    vi.setSystemTime(new Date('2026-08-19T04:00:00Z'));
     render(<ReportsPage />);
     await screen.findByRole('table', { name: '週報案件受理總表' });
     expect(screen.getByRole('region', { name: '營運報表查詢工作區' })).toBeInTheDocument();
@@ -97,6 +100,17 @@ describe('ReportsPage query-only presentation', () => {
     expect(within(annualTable).getByText('未設定 陳**')).toBeInTheDocument();
     expect(document.querySelector('[data-control-id="reports.export.annual-xlsx"]')).toBeEnabled();
     expect(screen.queryByText(/未開放|後端尚未提供/)).not.toBeInTheDocument();
+  });
+
+  it('跨年週補助統計依查詢迄日年度，與後端口徑一致', async () => {
+    vi.setSystemTime(new Date('2026-12-28T04:00:00Z'));
+    render(<FinanceGovernmentSubsidyList onCase={vi.fn()} />);
+    await screen.findByRole('table', { name: '一般市民補助案件統計明細' });
+    expect(weeklyOperationsReportQueryClient.query).toHaveBeenCalledWith(
+      '2026-12-28', '2027-01-03', expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(screen.getByText('2027-01-01～2027-12-31')).toBeInTheDocument();
+    expect(screen.queryByText('2026-01-01～2026-12-31')).not.toBeInTheDocument();
   });
 
   it('WEEKLY-SUB-01 顯示未結案為空白、成立後未服務為結案與零補助，分區為 3 筆與 NT$ 24,000', async () => {
