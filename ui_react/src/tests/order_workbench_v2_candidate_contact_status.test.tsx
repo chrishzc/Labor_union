@@ -239,7 +239,7 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
     expect(add).toBeDisabled();
     fireEvent.click(add);
     expect(onAddCandidates).not.toHaveBeenCalled();
-    expect(screen.getByText(/目前尚未具備新增候選月嫂所需的服務日期/)).toBeVisible();
+    expect(screen.getByText('需先存步驟 1 日期')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '展開案件資訊預覽' }));
     expect(screen.getByText(/服務日期尚未備妥/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '保存預計日期' }));
@@ -266,6 +266,7 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
     expect(screen.getByRole('group', { name: '人工選定休假星期' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存預計日期' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新增候選月嫂' })).toBeDisabled();
+    expect(screen.getByText('需先存步驟 1 日期')).toBeVisible();
     expect(mocks.addCandidates).not.toHaveBeenCalled();
   });
 
@@ -314,6 +315,7 @@ describe('待辦看板 Beta 第 3～4 階候選聯絡狀態', () => {
       service_dates: planned, expected_order_version: 1, expected_scheduling_version: 1, preview_fingerprint: fingerprint,
     }), expect.objectContaining({ idempotencyKey: expect.any(String) }));
     await waitFor(() => expect(screen.getByRole('button', { name: '新增候選月嫂' })).toBeEnabled());
+    expect(screen.queryByText('需先存步驟 1 日期')).not.toBeInTheDocument();
     expect(stored).toEqual(planned);
     expect(mocks.getServiceDates.mock.calls.length).toBeGreaterThanOrEqual(3);
     expect(save).toBeDisabled();

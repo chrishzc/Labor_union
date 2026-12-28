@@ -697,6 +697,29 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(screen.queryByRole('button', { name: '寄送確認資訊給客戶' })).not.toBeInTheDocument();
   });
 
+  it('空白寄送備註在收合標題與按鈕旁清楚標示必填，填妥後可寄送', async () => {
+    contact.customer_profiles_status = null;
+    await openExisting();
+    await prepareSending();
+    const region = within(screen.getByRole('region', { name: '客戶確認資訊' }));
+    const send = region.getByRole('button', { name: '寄送確認資訊給客戶' });
+    const note = region.getByLabelText('方案 51 確認資訊備註');
+    expect(region.getByText('可寄送')).toBeVisible();
+    fireEvent.change(note, { target: { value: '  ' } });
+    expect(send).toBeDisabled();
+    expect(region.getByText('待填備註')).toBeVisible();
+    expect(region.getByText('必填').closest('summary')).toHaveTextContent('調整寄送訊息');
+    expect(region.getByText('請先填寫備註')).toBeVisible();
+    expect(region.queryByRole('button', { name: /展開並填寫備註/ })).not.toBeInTheDocument();
+    fireEvent.click(send);
+    expect(mocks.sendCustomerConfirmation).not.toHaveBeenCalled();
+    fireEvent.change(note, { target: { value: '已核對確認資訊' } });
+    expect(send).toBeEnabled();
+    expect(region.getByText('可寄送')).toBeVisible();
+    expect(region.queryByText('必填')).not.toBeInTheDocument();
+    expect(region.queryByText('請先填寫備註')).not.toBeInTheDocument();
+  });
+
   it('第五步可保存並清除 F41 契約備註，且預覽顯示分期與特殊休假提醒', async () => {
     await openExisting();
     const note = await screen.findByLabelText('契約備註');

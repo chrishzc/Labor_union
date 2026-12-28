@@ -767,8 +767,10 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
         hidden={workbench && !selectionOpen}>
       <header className="order-candidate-list-heading">{!workbench && <h3>候選月嫂</h3>}
       <div className="order-case-action-row">
-      {presentation === 'workbench' && onAddCandidates && <button type="button" className="btn-primary-action"
-        disabled={!canUseDates} onClick={onAddCandidates}>新增候選月嫂</button>}
+      {presentation === 'workbench' && onAddCandidates && <>
+        <button type="button" className="btn-primary-action" disabled={!canUseDates} onClick={onAddCandidates}>新增候選月嫂</button>
+        {(datesReady === false || datesDirty) && <span className="inline-reason">需先存步驟 1 日期</span>}
+      </>}
       {(presentation !== 'workbench' || state.status === 'error') &&
       <button
         type="button"
@@ -826,7 +828,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
         <button type="button" onClick={recoverPeriodRefresh}>以原操作重新確認期間更新</button>}
       {workbench && refreshFlow?.status === 'observation_failed' &&
         <button type="button" onClick={recoverPeriodRefresh}>只重新讀取詢問期間</button>}
-      {presentation === 'workbench' && datesReady === false &&
+      {presentation === 'workbench' && !onAddCandidates && datesReady === false &&
         <p>目前尚未具備新增候選月嫂所需的服務日期。未有正式安排時，請先保存每週服務說明；已有正式安排時，請依「服務安排」中的現行日期及月嫂安排核對處理。</p>}
       {presentation === 'workbench' && state.status === 'loading' && <p role="status">正在讀取人選…</p>}
       {workbench && visible && hasActiveCandidates && (availability === 'error'
@@ -852,24 +854,23 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
               );
               if (presentation === 'workbench') return <article className="order-candidate-card compact" key={candidate.id} id={`candidate-inquiry-${caseNo}-${candidate.id}`} tabIndex={-1}>
                 <div className="candidate-card-identity"><h4>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</h4><p>
-                  {inquiryPeriodChanged && plannedPeriod ? `原詢問期間：${candidate.service_start_date} ～ ${candidate.service_end_date}`
+                  {inquiryPeriodChanged && plannedPeriod ? `期間變更：${candidate.service_start_date}–${candidate.service_end_date} → ${plannedPeriod.planned_start_date}–${plannedPeriod.planned_end_date}`
                     : plannedPeriod ? `預計服務期間：${plannedPeriod.planned_start_date} ～ ${plannedPeriod.planned_end_date}`
                     : `詢問期間：${candidate.service_start_date} ～ ${candidate.service_end_date}`}
                 </p>
-                  {inquiryPeriodChanged && plannedPeriod &&
-                    <p>案件最新期間：{plannedPeriod.planned_start_date} ～ {plannedPeriod.planned_end_date}</p>}
                   <div className="candidate-card-actions">
-                  {inquiryPeriodChanged && <button type="button" disabled={protectedOperation}
-                    onClick={() => refreshInquiryPeriod(candidate)}>更新詢問期間</button>}
-
-                  <button type="button" aria-label={`手動記錄接案意願（${candidate.staff_name}）`} aria-expanded={responseTarget?.id === candidate.id}
+                  {inquiryPeriodChanged ? <>
+                    <button type="button" className="btn-primary-action" disabled={protectedOperation}
+                      onClick={() => refreshInquiryPeriod(candidate)}>更新詢問期間</button>
+                    <span className="inline-reason">更新後可記錄意願與確認</span>
+                  </> : <button type="button" aria-label={`手動記錄接案意願（${candidate.staff_name}）`} aria-expanded={responseTarget?.id === candidate.id}
                     aria-controls={`candidate-willingness-${caseNo}-${candidate.id}`} disabled={candidate.status !== 'active' || protectedOperation || inquiryPeriodChanged} onClick={() => {
                     if (responseTarget?.id === candidate.id) { setResponseTarget(null); return; }
                     setResponseTarget({ id: candidate.id, name: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name) });
                     setResponseChoice(candidate.willingness === 'pending' ? '' : candidate.willingness);
                     setReasonDrafts(drafts => ({ ...drafts, [candidate.id]: drafts[candidate.id] ?? (candidate.willingness === 'pending' ? '' : candidate.reason ?? '') }));
                     setMutationError(null);
-                  }}>手動記錄接案意願</button>
+                  }}>手動記錄接案意願</button>}
                   <span className={`order-candidate-willingness ${candidate.willingness}`}>{inquiryPeriodChanged && candidate.willingness !== 'pending' && '原期間・'}{candidate.status === 'withdrawn' ? '已退出' : candidate.status === 'selected' ? '已選定' : candidate.willingness === 'pending' && candidate.latest_willingness_event_id == null && !candidate.information.package && !candidate.information['1'] && !candidate.information['2'] ? '尚未詢問' : ({ pending: '待回覆', willing: '願意承接', unwilling: '無意願' })[candidate.willingness]}</span>
                   </div>
                 </div>
@@ -878,7 +879,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                   <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} compact />
                   <div className="candidate-card-footer">
                     {candidate.information.package && <p>{deliveryStatus(candidate.information.package)}</p>}
-                    {candidate.status === 'active' && candidate.willingness === 'willing' && (
+                    {candidate.status === 'active' && candidate.willingness === 'willing' && !inquiryPeriodChanged && (
                       <button type="button" className="candidate-confirmation-link" disabled={protectedOperation || !plannedPeriod || inquiryPeriodChanged} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
                     )}
                     {candidate.information.package?.status !== 'failed' && renderSendButton(candidate)}
@@ -890,7 +891,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                 {renderDeliveryAlert(candidate)}
                 {renderInformationHistory(candidate)}
                 {candidate.reason && <p>詢問備註：{candidate.reason}</p>}
-                {responseTarget?.id === candidate.id && <form noValidate className="candidate-willingness-form" id={`candidate-willingness-${caseNo}-${candidate.id}`}
+                {responseTarget?.id === candidate.id && !inquiryPeriodChanged && <form noValidate className="candidate-willingness-form" id={`candidate-willingness-${caseNo}-${candidate.id}`}
                   aria-label={`手動記錄接案意願（${candidate.staff_name}）`} onSubmit={event => {
                     event.preventDefault();
                     if (protectedOperation || inquiryPeriodChanged || !saveValidation.validate([
