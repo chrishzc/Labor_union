@@ -7,6 +7,7 @@ import { DataImportPage } from '../../../../../../../pages/DataImportPage';
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   sessionClient.clearSession();
 });
 
@@ -64,6 +65,15 @@ it('groups shared cases in a drawer, retains links across groups and closing, an
   const cases = within(drawer.getByRole('region', { name: '候選案件' }));
   const check = screen.getByRole('button', { name: '檢查配對' });
   expect(check).toBeDisabled();
+  expect(drawer.getByRole('status')).toHaveTextContent('尚餘 3 筆待配對（第 1、2 組）');
+  const scrollIntoView = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
+  fireEvent.click(drawer.getByRole('button', { name: '前往第 2 組待配對' }));
+  expect(sources.getByRole('button', { name: /BC-THIRD/ })).toHaveAttribute('aria-pressed', 'true');
+  expect(sources.getByRole('button', { name: /BC-THIRD/ })).toHaveFocus();
+  expect(sources.getByRole('button', { name: /BC-THIRD/ }).parentElement).toHaveClass('active');
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+  fireEvent.click(drawer.getByRole('button', { name: '前往第 1 組待配對' }));
+  expect(sources.getByRole('button', { name: /BC-FIRST/ })).toHaveAttribute('aria-pressed', 'true');
   expect(cases.getAllByRole('button', { name: /HCM-B/ })).toHaveLength(1);
   expect(cases.queryByRole('button', { name: /HCM-D/ })).not.toBeInTheDocument();
   expect(sources.getByRole('button', { name: /BC-FIRST/ })).toHaveTextContent('問卷報名時間');
@@ -77,18 +87,25 @@ it('groups shared cases in a drawer, retains links across groups and closing, an
   fireEvent.click(extraCase);
   expect(extraCase).toHaveAttribute('aria-pressed', 'false');
   fireEvent.click(extraCase);
-  fireEvent.click(sources.getByRole('button', { name: /BC-SECOND/ }));
+  expect(drawer.getByRole('status')).toHaveTextContent('尚餘 2 筆待配對（第 1、2 組）');
+  fireEvent.click(drawer.getByRole('button', { name: '前往第 1 組待配對' }));
+  expect(sources.getByRole('button', { name: /BC-SECOND/ })).toHaveAttribute('aria-pressed', 'true');
   expect(cases.getByRole('button', { name: /HCM-B/ })).toHaveAttribute('aria-disabled', 'true');
   fireEvent.click(cases.getByRole('button', { name: /HCM-A/ }));
   expect(container.querySelectorAll('.beclass-pairing-wires path')).toHaveLength(3);
   expect(check).toBeDisabled();
+  expect(drawer.getByRole('status')).toHaveTextContent('尚餘 1 筆待配對（第 2 組）');
+  expect(drawer.queryByRole('button', { name: '前往第 1 組待配對' })).not.toBeInTheDocument();
   fireEvent.click(drawer.getByRole('button', { name: '下一組待配對' }));
+  expect(sources.getByRole('button', { name: /BC-THIRD/ })).toHaveAttribute('aria-pressed', 'true');
   expect(cases.queryByRole('button', { name: /HCM-B/ })).not.toBeInTheDocument();
   fireEvent.click(sources.getByRole('button', { name: /BC-THIRD/ }));
   fireEvent.click(cases.getByRole('button', { name: /HCM-D/ }));
+  expect(drawer.getByRole('status')).toHaveTextContent('3 / 3 已配對');
+  expect(check).toBeEnabled();
   fireEvent.click(drawer.getByRole('button', { name: '關閉配對抽屜' }));
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  expect(screen.getByText(/2 組 · 已配對 3/)).toBeVisible();
+  expect(screen.getByText(/2 組 · 3 \/ 3 已配對/)).toBeVisible();
   fireEvent.click(openDrawer);
   fireEvent.change(screen.getByRole('combobox', { name: '配對組別' }), { target: { value: '0' } });
   expect(container.querySelectorAll('.beclass-pairing-wires path')).toHaveLength(3);
@@ -129,6 +146,7 @@ it('discards a surplus questionnaire, restores it, and submits the retained pair
   expect(screen.getByRole('button', { name: '檢查配對' })).toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: '捨棄 Excel 第 3 列' }));
   expect(screen.getByRole('button', { name: '檢查配對' })).toBeEnabled();
+  expect(within(screen.getByRole('dialog')).getByRole('status')).toHaveTextContent('1 / 2 已配對 · 已捨棄 1 筆');
   fireEvent.click(screen.getByRole('button', { name: '恢復 Excel 第 3 列' }));
   expect(screen.getByRole('button', { name: '檢查配對' })).toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: '捨棄 Excel 第 3 列' }));
