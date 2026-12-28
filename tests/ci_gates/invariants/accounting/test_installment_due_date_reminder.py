@@ -107,14 +107,16 @@ def test_terms_only_drift_fix_does_not_cancel_current_followup(runtime):
     _at(rt, 18)
     assert rt.worker._queue(_IDENTITY) == 1
     before = _tasks(rt, FOLLOWUP)
+    prior_events = {table: rt.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    for table in ('client_obligation_events', 'client_payment_terms_events', 'client_finance_outbox')}
     rt.db.execute("UPDATE client_payment_terms SET first_payment_due_date='2026-12-16'")
     rt.db.commit()
     result = _change(rt, "first", 17, "terms-only")
     assert result.changed and result.resulting_account_version == 2 and result.cancelled_reminders == 0
     assert _tasks(rt, FOLLOWUP) == before
-    assert rt.db.execute("SELECT COUNT(*) FROM client_obligation_events").fetchone()[0] == 1
-    assert rt.db.execute("SELECT COUNT(*) FROM client_payment_terms_events").fetchone()[0] == 1
-    assert rt.db.execute("SELECT COUNT(*) FROM client_finance_outbox").fetchone()[0] == 1
+    assert rt.db.execute("SELECT COUNT(*) FROM client_obligation_events").fetchone()[0] == prior_events["client_obligation_events"]
+    assert rt.db.execute("SELECT COUNT(*) FROM client_payment_terms_events").fetchone()[0] == prior_events["client_payment_terms_events"] + 1
+    assert rt.db.execute("SELECT COUNT(*) FROM client_finance_outbox").fetchone()[0] == prior_events["client_finance_outbox"] + 1
 
 
 def test_unattempted_second_initial_is_requeued_on_new_due_day(runtime):
