@@ -471,21 +471,23 @@ def test_candidate_holiday_selection_survives_save_and_fresh_readback(
         assert "2027-05-01 測試勞動節" in info["line_sections"][0]["rows"][0][1]
 
 
-def _seed_unsigned_matching_plan(connection, case_no, *, accepted=False, extended=False):
+def _seed_unsigned_matching_plan(connection, case_no, *, accepted=False, extended=False,
+                                 start=date(2026,9,3), work_dates=None):
     """Anonymous predecessor with genuine stored acceptance when applicable."""
     with connection.cursor() as cursor:
         cursor.execute("INSERT INTO staff(name,status) VALUES ('合成驗收月嫂','active')")
         staff_id = cursor.lastrowid
-        end = "2026-09-06" if extended else "2026-09-04"
+        work_dates = work_dates or (date(2026,9,3),date(2026,9,4))
+        end = date(2026,9,6) if extended else work_dates[-1]
         cursor.execute(
             "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
-            "VALUES (%s,1,%s,1,'2026-09-03',%s,'fixture')",
-            (case_no,"accepted" if accepted else "proposed",end),
+            "VALUES (%s,1,%s,1,%s,%s,'fixture')",
+            (case_no,"accepted" if accepted else "proposed",start,end),
         )
         plan_id = cursor.lastrowid
         cursor.execute(
             "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
-            "VALUES (%s,1,%s,'2026-09-03',%s)", (plan_id,staff_id,end),
+            "VALUES (%s,1,%s,%s,%s)", (plan_id,staff_id,start,end),
         )
         segment_id = cursor.lastrowid
         if accepted:
@@ -499,7 +501,7 @@ def _seed_unsigned_matching_plan(connection, case_no, *, accepted=False, extende
                            "VALUES (%s,'active',1,'fixture')", (plan_id,))
             lock_id = cursor.lastrowid
             cursor.executemany("INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
-                               "VALUES (%s,%s,%s,%s,1)", [(lock_id,segment_id,staff_id,date(2026,9,day)) for day in (3,4)])
+                               "VALUES (%s,%s,%s,%s,1)", [(lock_id,segment_id,staff_id,day) for day in work_dates])
     connection.commit()
     return int(plan_id), int(segment_id), int(staff_id)
 
@@ -799,5 +801,126 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
         with connection.cursor() as cursor:
             cursor.execute("SELECT COUNT(*) AS n FROM caregiver_matching_plans WHERE case_no=%s",(case_no,))
             assert cursor.fetchone()["n"] == 2
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("accepted,retain_old", [(False,False),(True,True),(True,False)])
+def test_rest_mode_change_requires_explicit_confirmation_across_connections(accepted,retain_old):
+    """Actual profile, Orders confirmation, matching and signing workflows."""
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from infrastructure.mysql.contract_context_repository import MySqlContractContextRepository
+    from infrastructure.mysql.contract_full_preview_repository import (
+        FullContractPreviewError, _load_precontract_plan,
+    )
+    from infrastructure.mysql.contract_signing_date_repository import MySqlContractSigningDateRepository
+    from infrastructure.mysql.precontract_matching_plan_sync import (
+        query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change,
+    )
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.client_profile.application import ClientProfileApplication
+    from subsystems.client_profile.mysql_unit_of_work import ClientProfileUnitOfWork
+    from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
+    from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
+
+    database = f"{DATABASE}_mr_{int(accepted)}_{int(retain_old)}"
+    bootstrap(_arguments(database))
+    connection = _connect(database)
+    case_no = "SYN-REST-RECONFIRM"
+    old = (date(2026,9,5),date(2026,9,6))
+    suggested = (date(2026,9,5),date(2026,9,7))
+    chosen = old if retain_old else suggested
+    def confirm(conn, dates, label):
+        workflow = _workflow(conn)
+        facts = workflow.query(case_no)
+        preview = workflow.preview(case_no, dates)
+        kwargs = dict(expected_order_version=facts.order_version,
+                      expected_scheduling_version=facts.scheduling_version,
+                      preview_fingerprint=preview.candidate.fingerprint.value,
+                      actor="fixture",reason="explicit confirmation",idempotency_key=f"{case_no}:{label}")
+        receipt = workflow.apply(case_no,dates,**kwargs)
+        assert workflow.apply(case_no,dates,**kwargs) == receipt
+        return receipt
+
+    try:
+        _seed_order(connection,case_no,"洽談中")
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET start_date=%s,end_date=%s WHERE case_no=%s",
+                           (old[0],old[-1],case_no))
+        connection.commit()
+        initial = confirm(connection,old,"initial")
+        original_plan,original_segment,_ = _seed_unsigned_matching_plan(
+            connection,case_no,accepted=accepted,start=old[0],work_dates=old,
+        )
+        plan_before = _owner_snapshot(connection,case_no)
+        app = ClientProfileApplication(lambda:ClientProfileUnitOfWork(connection))
+        current = app.query_admin(case_no)
+        changes = {"service_type":"休周日"}
+        preview = app.preview_admin(case_no,changes,ExpectedVersion(current.version))
+        receipt = app.apply_admin(case_no,changes,ExpectedVersion(current.version),ActorContext("fixture"),
+                                  "rest change",preview.preview_fingerprint,
+                                  IdempotencyKey(case_no),CorrelationId(case_no))
+        pending = receipt.matching_plan_synces[0]
+        assert pending["status"] == "manual_required" and pending["requires_date_reconfirmation"]
+        assert tuple(pending["expected_service_dates"]) == tuple(map(str,suggested))
+    finally:
+        connection.close()
+
+    # Verify the pending state is derived from committed history, not a transient
+    # profile response, and that manual signing cannot bypass it.
+    connection = _connect(database)
+    try:
+        assert _owner_snapshot(connection,case_no) == plan_before
+        with connection.cursor() as cursor:
+            pending = query_precontract_matching_plan(cursor,case_no)
+            assert pending.status == "manual_required" and pending.requires_date_reconfirmation
+            assert pending.plan_id == original_plan and pending.matching_segment_id == original_segment
+        with pytest.raises(FullContractPreviewError) as error:
+            _load_precontract_plan(connection,case_no,
+                                   MySqlContractContextRepository(connection).load_case_facts(case_no))
+        assert error.value.code == "contract_preview_service_dates_stale"
+        signing = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(connection),
+                                               lambda:MySqlUnitOfWork(connection))
+        with pytest.raises(ExternalSigningTypedError) as error:
+            signing.update(case_no,contract_signing_date=date(2026,9,1),sync_deposit_due_date=False,
+                           actor=ActorContext("fixture"),correlation_id=CorrelationId(case_no))
+        assert error.value.code == "contract_signing_matching_plan_stale"
+        assert signing.query(case_no).contract_signing_date is None
+        pending = sync_precontract_matching_plan_on_order_dates_change(connection,case_no,actor="fixture")
+        assert pending.status == "manual_required" and pending.requires_date_reconfirmation
+        connection.commit()
+        confirmation = confirm(connection,chosen,"reconfirm")
+        assert confirmation.confirmed_version == initial.confirmed_version+1
+        result = confirmation.matching_plan_sync
+        assert result.status == ("unchanged" if retain_old else "synced")
+        assert not result.requires_date_reconfirmation
+    finally:
+        connection.close()
+
+    connection = _connect(database)
+    try:
+        snapshot = _owner_snapshot(connection,case_no)
+        assert [row[4] for row in snapshot["versions"]] == [None,1]
+        assert tuple(row[2] for row in snapshot["days"]) == old+chosen
+        with connection.cursor() as cursor:
+            readback = query_precontract_matching_plan(cursor,case_no)
+            assert readback.status == "unchanged" and not readback.requires_date_reconfirmation
+            assert readback.expected_service_dates == tuple(map(str,chosen))
+            cursor.execute("SELECT COUNT(*) AS n FROM caregiver_matching_plans WHERE case_no=%s",(case_no,))
+            assert cursor.fetchone()["n"] == (1 if retain_old else 2)
+            cursor.execute("SELECT assigned_start_date,assigned_end_date FROM caregiver_matching_plan_segments WHERE id=%s",
+                           (original_segment,))
+            assert cursor.fetchone() == {"assigned_start_date":old[0],"assigned_end_date":old[-1]}
+            if accepted:
+                cursor.execute(
+                    "SELECT d.lock_date FROM caregiver_availability_lock_days d "
+                    "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
+                    "WHERE l.plan_id=%s AND l.is_active=1 AND d.active_marker=1 ORDER BY d.lock_date",
+                    (readback.plan_id,),
+                )
+                assert tuple(row["lock_date"] for row in cursor.fetchall()) == chosen
+        projected = _load_precontract_plan(connection,case_no,
+                                           MySqlContractContextRepository(connection).load_case_facts(case_no))
+        assert tuple(day for _,day in projected["allocations"]) == chosen
     finally:
         connection.close()
