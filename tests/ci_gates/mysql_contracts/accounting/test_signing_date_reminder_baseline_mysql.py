@@ -201,14 +201,17 @@ def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signin
             "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
             "VALUES(%s,1,%s,'2026-12-26','2027-01-02')", (cursor.lastrowid, staff_id),
         )
+        # Historical pending reminder seeded explicitly: a fresh precontract
+        # case is not eligible to queue a real deposit reminder.
+        cursor.execute(
+            "INSERT INTO line_delivery_tasks(recipient_type,recipient_identity,message_kind,payload_snapshot,"
+            "payload_fingerprint,scheduled_at_utc,source_aggregate_type,source_aggregate_identity,idempotency_key,"
+            "correlation_id,processing_status,completed_attempts) VALUES('user','synthetic','text',"
+            "'{\"type\":\"text\",\"text\":\"synthetic\"}',%s,'2026-12-17 01:00:00',"
+            "'client_deposit_reminder',%s,'synthetic-pending-reminder','synthetic','pending',0)",
+            ("a" * 64, case_no + ":old"),
+        )
     conn.commit()
-    now = datetime(2026, 12, 17, 1, tzinfo=timezone.utc)
-    units = lambda: LineMySqlUnitOfWork(conn)
-    worker = PaymentReminderNotificationWorker(
-        units, lambda: now,
-        DepositNotificationApplication(units, lambda: now, liff_id="synthetic-liff", bank_code="807"),
-    )
-    assert worker._queue(identity) == 1
 
     def durable_rows():
         with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
