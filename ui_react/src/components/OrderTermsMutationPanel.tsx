@@ -21,6 +21,8 @@ import {
 import { schedulePrecisionClient, type SchedulePrecisionRequest } from '../api/scheduling/schedule_precision_client';
 import { formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import type { OrderTerms } from '../api/orders/order_query_schemas';
+import type { OrderedPricingChoice } from '../api/orders/ordered_pricing_schemas';
+import { OrderedServicePlanFields, choiceForOption, orderedPlanError, orderedPlanSignature, orderedPlanSummary } from './OrderedServicePlanFields';
 
 interface OrderTermsMutationPanelProps {
   caseNo: string;
@@ -28,6 +30,9 @@ interface OrderTermsMutationPanelProps {
   fromRegistry?: boolean;
   onObserved?: () => void | Promise<void>;
   onEditStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
+  onOrderedPricingActiveChange?: (active: boolean) => void;
+  segmentationDisabled?: boolean;
+  focusField?: string;
 }
 
 interface OrderTermsDraft {
@@ -52,10 +57,11 @@ const TERMS_FIELD_LABELS: Record<keyof OrderTermsDraft, string> = {
   endDayOffset: '跨日',
 };
 
-function termsDraftValues(draft: OrderTermsDraft, hasDateDraft = false) {
+function termsDraftValues(draft: OrderTermsDraft, hasDateDraft = false, choices?: OrderedPricingChoice[] | null) {
   return {
     ...Object.fromEntries(Object.entries(draft).map(([field, value]) => [TERMS_FIELD_LABELS[field as keyof OrderTermsDraft], value])),
     重新排班: hasDateDraft ? '已開始安排' : '',
+    分段服務與計價: choices?.map((choice, i) => `方案 ${String.fromCharCode(65 + i)}：${choice.service_days} 天・每日 ${choice.daily_hours} 小時・${choice.identity_name}・客戶 ${choice.client?.covered ?? '原政策'}/${choice.client?.excess ?? '原政策'}・月嫂 ${choice.payroll?.covered ?? '原政策'}/${choice.payroll?.excess ?? '原政策'}`).join('；') ?? '',
   };
 }
 
@@ -169,6 +175,62 @@ function draftFromQuery(query: OrderTerms): OrderTermsDraft {
 
 const timeWithSeconds = (value: string) => value.length === 5 ? `${value}:00` : value;
 
+function savedOrderedChoices(query: OrderTerms): OrderedPricingChoice[] | null {
+  return query.terms.ordered_pricing_choices?.length ? query.terms.ordered_pricing_choices : null;
+}
+
+// Mirror ServiceTimeTerms.for_daily_hours: one shared start clock, each quota
+// owns its duration. The first segment's end clock is legacy compatibility only.
+function draftWithOrderedVolume(draft: OrderTermsDraft, choices: OrderedPricingChoice[]): OrderTermsDraft {
+  const firstHours = choices[0]?.daily_hours ?? '';
+  const result = { ...draft, serviceDays: String(orderedPlanSummary(choices).serviceDays), serviceHoursPerDay: String(firstHours) };
+  if (!/^\d{2}:\d{2}$/.test(draft.startTime) || !(Number(firstHours) > 0 && Number(firstHours) <= 24)
+    || !Number.isInteger(Number(firstHours) * 2)) return result;
+  const [hour, minute] = draft.startTime.split(':').map(Number);
+  const end = hour * 60 + minute + Number(firstHours) * 60;
+  return { ...result, endTime: `${String(Math.floor(end % 1440 / 60)).padStart(2, '0')}:${String(end % 60).padStart(2, '0')}`,
+    endDayOffset: end >= 1440 ? '1' : '0' };
+}
+
+function orderedQuotaMatches(terms: OrderTerms['terms']): boolean {
+  const choices = terms.ordered_pricing_choices ?? [];
+  const quotas = terms.service_day_quotas;
+  if (!choices.length) return !quotas?.length;
+  return terms.service_days === orderedPlanSummary(choices).serviceDays
+    && Number(terms.service_hours_per_day) === Number(choices[0].daily_hours)
+    && (quotas === undefined || (quotas.length === choices.length && quotas.every((quota, i) =>
+      quota.service_days === choices[i].service_days && Number(quota.daily_hours) === Number(choices[i].daily_hours))));
+}
+
+function readbackTermsDiffer(terms: OrderTerms['terms'], expected: OrderTermsApplyPayload['proposed_terms']) {
+  if (!orderedQuotaMatches(terms) || orderedPlanSignature(terms.ordered_pricing_choices)
+    !== orderedPlanSignature(expected.ordered_pricing_choices)) return true;
+  return Object.entries(expected).some(([key, value]) => key === 'ordered_pricing_choices'
+    ? false : key === 'service_time'
+      ? Object.entries(value as Record<string, unknown>).some(([part, item]) => terms.service_time[part as keyof typeof terms.service_time] !== item)
+      : terms[key as keyof Omit<typeof expected, 'ordered_pricing_choices'>] !== value);
+}
+
+function moneyAmount(value: unknown): number | null {
+  const amount = value && typeof value === 'object' && 'amount' in value ? value.amount : null;
+  return typeof amount === 'number' && Number.isSafeInteger(amount) ? amount : null;
+}
+
+function OrderedPlanPreviewTotals({ preview }: { preview: OrderTermsPreview }) {
+  const stages = preview.client_finance_impact?.stage_plans;
+  const amounts = Array.isArray(stages) ? stages.map(stage => moneyAmount(stage?.amount)) : null;
+  const clientTotal = amounts && amounts.length && amounts.every(amount => amount !== null)
+    ? amounts.reduce((sum: number, amount) => sum + (amount ?? 0), 0) : null;
+  const payroll = preview.payroll_impact?.payroll;
+  const staffTotal = payroll && typeof payroll === 'object' && 'total_payable' in payroll
+    ? moneyAmount(payroll.total_payable) : null;
+  if (clientTotal === null && staffTotal === null) return <p className="order-v2-drawer-note">正式預覽尚未提供帳務合計，請依已建立的帳務資料核對。</p>;
+  return <dl className="order-terms-schedule-summary">
+    {clientTotal !== null && <div><dt>客戶款項合計（正式預覽）</dt><dd>NT$ {clientTotal.toLocaleString('zh-TW')}</dd></div>}
+    {staffTotal !== null && <div><dt>月嫂應付合計（正式預覽）</dt><dd>NT$ {staffTotal.toLocaleString('zh-TW')}</dd></div>}
+  </dl>;
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   return formatOrderMutationError(error, { friendlyMessage: conflictMessage(error) ?? undefined })
     ?? (error instanceof Error && error.message.trim() ? error.message.trim() : fallback);
@@ -257,9 +319,12 @@ const RegistryOrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, qu
   </>;
 };
 
-const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onObserved, onEditStateChange }) => {
+const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onObserved, onEditStateChange, onOrderedPricingActiveChange, segmentationDisabled, focusField }) => {
   const staffIdentity = useStaffIdentityLabels();
   const [draft, setDraft] = useState<OrderTermsDraft>(() => draftFromQuery(query));
+  const [orderedChoices, setOrderedChoices] = useState<OrderedPricingChoice[] | null>(() => savedOrderedChoices(query));
+  const ordinaryDraftBeforePlans = useRef<OrderTermsDraft | null>(null);
+  const plansRef = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<OrderTermsPreview | null>(null);
   const [receipt, setReceipt] = useState<OrderTermsReceipt | null>(null);
   const [readback, setReadback] = useState<OrderTerms | null>(null);
@@ -337,6 +402,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     setReplacementDates(null);
     setAllocations({});
     setDraft(draftFromQuery(query));
+    setOrderedChoices(savedOrderedChoices(query));
+    ordinaryDraftBeforePlans.current = null;
     setPreview(null);
     setReceipt(null);
     setReadback(null);
@@ -347,12 +414,26 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   }, [caseNo, query, queryRevision, observedRevision, receipt, readback]);
 
   const assignments = currentQuery.assignments ?? [];
+  const persistedChoices = savedOrderedChoices(currentQuery);
+  const orderedOptions = currentQuery.ordered_pricing_options ?? [];
+  const segmented = orderedChoices !== null;
+  const orderedPlansDirty = orderedPlanSignature(orderedChoices) !== orderedPlanSignature(persistedChoices);
+  const incompleteSavedPlans = !orderedQuotaMatches(currentQuery.terms);
+  const planValidationError = orderedChoices ? orderedPlanError(orderedChoices) : null;
+  useEffect(() => {
+    onOrderedPricingActiveChange?.(segmented || incompleteSavedPlans);
+    return () => onOrderedPricingActiveChange?.(false);
+  }, [segmented, incompleteSavedPlans, onOrderedPricingActiveChange]);
+  useEffect(() => {
+    if (focusField === 'continuous-service' || focusField === 'segmented-service') plansRef.current?.scrollIntoView?.({ block: 'start' });
+  }, [caseNo, focusField, segmented]);
+
   const historicalTermsCorrection = currentQuery.historical_terms_correction_available === true;
   const dayCountChanged = Number(draft.serviceDays) !== currentQuery.terms.service_days;
   const dateTermsChanged = dayCountChanged || draft.plannedStartDate !== currentQuery.terms.planned_start_date;
   const needsReplacement = !historicalTermsCorrection && (
     (dateTermsChanged && (!!currentQuery.confirmed_service_dates?.length || !!assignments.length))
-    || (startedServiceUnlocked && replanDates)
+    || (startedServiceUnlocked && (replanDates || orderedPlansDirty))
   );
   const actualStart = currentQuery.actual_start_date;
   const targetDays = Number(draft.serviceDays);
@@ -430,10 +511,60 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     if (key === 'startTime' || key === 'endTime' || key === 'endDayOffset' || key === 'floorFeeNtd') {
       setDetailsExpanded(true);
     }
-    setDraft((current) => ({ ...current, [key]: value }));
+    setDraft((current) => {
+      const next = { ...current, [key]: value };
+      if (orderedChoices && key === 'startTime') {
+        if (!next.startTime) return { ...next, endTime: '', endDayOffset: '0' };
+        return draftWithOrderedVolume(next, orderedChoices);
+      }
+      return next;
+    });
     setPreview(null);
     setReceipt(null);
     setError(null);
+  };
+
+  const updateOrderedChoices = (choices: OrderedPricingChoice[]) => {
+    const previousDays = Number(draft.serviceDays);
+    if (orderedPlanSummary(choices).serviceDays !== previousDays) {
+      setReplacementDates(null);
+      setCalculatedSchedule(null);
+      setDateAllocation({});
+      setScheduleMonth('');
+    }
+    setOrderedChoices(choices);
+    // Don't rewrite an existing shared clock for a fee, identity or day-count
+    // edit that leaves the first quota duration intact.
+    setDraft(current => Number(current.serviceHoursPerDay) === Number(choices[0]?.daily_hours)
+      ? { ...current, serviceDays: String(orderedPlanSummary(choices).serviceDays) }
+      : draftWithOrderedVolume(current, choices));
+    setPreview(null);
+    setReceipt(null);
+    setError(null);
+  };
+
+  const beginOrderedChoices = () => {
+    if (!orderedOptions.length || incompleteSavedPlans) return;
+    ordinaryDraftBeforePlans.current = { ...draft };
+    const option = orderedOptions[0];
+    updateOrderedChoices([choiceForOption(option, Number(draft.serviceDays), draft.serviceHoursPerDay)]);
+    setDraft(current => draftWithOrderedVolume(current, [
+      choiceForOption(option, Number(draft.serviceDays), draft.serviceHoursPerDay),
+    ]));
+  };
+
+  const cancelOrderedChoices = () => {
+    const original = savedOrderedChoices(currentQuery);
+    const baseline = ordinaryDraftBeforePlans.current ?? draftFromQuery(currentQuery);
+    setOrderedChoices(original);
+    if (original) setDraft(current => draftWithOrderedVolume(current, original));
+    else setDraft(current => ({
+      ...current, serviceDays: baseline.serviceDays, serviceHoursPerDay: baseline.serviceHoursPerDay,
+      startTime: baseline.startTime, endTime: baseline.endTime, endDayOffset: baseline.endDayOffset,
+    }));
+    ordinaryDraftBeforePlans.current = null;
+    setReplacementDates(null); setCalculatedSchedule(null); setDateAllocation({}); setScheduleMonth('');
+    setPreview(null); setReceipt(null); setError(null);
   };
 
   const [showShiftTemplates, setShowShiftTemplates] = useState(false);
@@ -445,6 +576,15 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   );
 
   const applyPreset = (preset: { startTime: string; endTime: string; endDayOffset: '0' | '1' }) => {
+    if (orderedChoices) {
+      const duration = calculateDailyServiceHours(preset.startTime, preset.endTime, preset.endDayOffset);
+      if (duration === null) return;
+      const next = orderedChoices.map((choice, i) => i === 0 ? { ...choice, daily_hours: String(duration) } : choice);
+      setOrderedChoices(next);
+      setDraft(current => draftWithOrderedVolume({ ...current, startTime: preset.startTime }, next));
+      setPreview(null); setReceipt(null); setError(null);
+      return;
+    }
     setDraft((current) => {
       const calculated = calculateDailyServiceHours(preset.startTime, preset.endTime, preset.endDayOffset);
       return {
@@ -464,7 +604,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     && draft.endTime === (currentQuery.terms.service_time.end_time?.slice(0, 5) ?? '')
     && Number(draft.endDayOffset) === (currentQuery.terms.service_time.end_day_offset ?? 0);
 
-  const termsDirty = Object.entries(draft).some(([field, value]) => value !== draftFromQuery(currentQuery)[field as keyof OrderTermsDraft]);
+  const termsDirty = orderedPlansDirty || Object.entries(draft).some(([field, value]) => value !== draftFromQuery(currentQuery)[field as keyof OrderTermsDraft]);
   const hasDateDraft = startedServiceUnlocked && needsReplacement && !!replacementDates;
   useEffect(() => {
     onEditStateChange?.({ dirty: termsDirty || hasDateDraft, busy: status !== 'idle' });
@@ -489,6 +629,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       service_days: Number(draft.serviceDays),
       service_hours_per_day: Number(draft.serviceHoursPerDay),
       requires_cooking: currentQuery.terms.requires_cooking,
+      ...(orderedChoices ? { ordered_pricing_choices: orderedChoices } : {}),
       floor_fee_ntd: Number(draft.floorFeeNtd),
       service_time: serviceTimeUnchanged ? currentQuery.terms.service_time : {
         start_time: draft.startTime ? timeWithSeconds(draft.startTime) : null,
@@ -524,6 +665,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const lockReason = historicalTermsCorrection ? null : currentQuery.service_quantity_lock_reason;
   const quantityLocked = locked || (lockReason === 'service_started' && !startedServiceUnlocked);
   const replacementLocked = quantityLocked || lockReason === 'service_started_replacement_blocked';
+  const planFieldsLocked = replacementLocked || historicalTermsCorrection || floorCorrection || !!segmentationDisabled || incompleteSavedPlans;
+  const sharedShiftLocked = quantityLocked || (segmented && (planFieldsLocked || !orderedOptions.length));
   const startedChangeReady = !startedServiceUnlocked || termsDirty || needsReplacement;
 
   const detailsValidationError = timeValidationError !== null || !!draft.startTime !== !!draft.endTime
@@ -532,7 +675,10 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const showDetails = detailsExpanded || detailsValidationError || floorCorrection;
   const disabledReason = (floorCorrection ? savingLocked : submitLocked) ? (
     savingLocked ? '請先完成目前的提交與正式回讀。' : '本案服務已完成，僅能依更正流程調整樓層費。'
-  ) : !draftReady ? (timeValidationError
+  ) : incompleteSavedPlans ? '既有服務方案與條款不一致；請重新讀取正式資料，勿以單一時數保存。'
+    : planValidationError ? planValidationError
+    : orderedPlansDirty && planFieldsLocked ? '目前案件狀態不允許調整分段方案。'
+    : !draftReady ? (timeValidationError
     ?? (!draft.plannedStartDate ? '請填寫約定服務開始日。'
       : !Number.isInteger(targetDays) || targetDays <= 0 ? '總服務天數須為大於零的整數。'
       : !!draft.startTime !== !!draft.endTime ? '請補齊每日開始與結束時間。'
@@ -565,9 +711,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       const target = submittedTarget.current;
       if (target && refreshed.order_version === nextReceipt.order_version) {
         const expected = target.proposed_terms;
-        const termsDiffer = Object.entries(expected).some(([key, value]) => key === 'service_time'
-          ? Object.entries(value as Record<string, unknown>).some(([part, item]) => refreshed.terms.service_time[part as keyof typeof refreshed.terms.service_time] !== item)
-          : refreshed.terms[key as keyof typeof expected] !== value);
+        const termsDiffer = readbackTermsDiffer(refreshed.terms, expected);
         const datesDiffer = target.replacement_service_dates
           && JSON.stringify(refreshed.confirmed_service_dates) !== JSON.stringify(target.replacement_service_dates);
         const assignmentsDiffer = target.allow_started_service_change && target.replacement_allocations?.some(
@@ -578,6 +722,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       await onObserved?.();
       if (!mounted.current || activeCase.current !== caseNo) return;
       setReadback(refreshed); setDraft(draftFromQuery(refreshed)); setReplacementDates(null);
+      setOrderedChoices(savedOrderedChoices(refreshed));
+      ordinaryDraftBeforePlans.current = null;
       setServiceMode(refreshed.service_mode ?? '');
       setCalculatedSchedule(null);
       setAllocations({});
@@ -607,8 +753,12 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       const proposedPayload = proposedTermsPayload();
       const nextPreview = await orderTermsMutationClient.preview(caseNo, proposedPayload, { signal: controller.signal });
       if (!isCurrentPreview()) return;
+      if (orderedChoices && (!orderedQuotaMatches(nextPreview.after)
+        || orderedPlanSignature(nextPreview.after.ordered_pricing_choices) !== orderedPlanSignature(orderedChoices))) {
+        throw new Error('正式預覽未保留完整服務方案；本次未儲存，請重新核對。');
+      }
       setPreview(nextPreview);
-      if (!startedServiceUnlocked) await applyTerms(nextPreview, proposedPayload);
+      if (!startedServiceUnlocked && !orderedPlansDirty) await applyTerms(nextPreview, proposedPayload);
     } catch (caught) {
       if (!isCurrentPreview() || controller.signal.aborted) return;
       setPreview(null);
@@ -681,14 +831,14 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
           const refreshed = await orderTermsMutationClient.query(caseNo);
           if (!mounted.current || activeCase.current !== caseNo) return;
           const expected = target.proposed_terms;
-          const termsDiffer = Object.entries(expected).some(([key, value]) => key === 'service_time'
-            ? Object.entries(value as Record<string, unknown>).some(([part, item]) => refreshed.terms.service_time[part as keyof typeof refreshed.terms.service_time] !== item)
-            : refreshed.terms[key as keyof typeof expected] !== value);
+          const termsDiffer = readbackTermsDiffer(refreshed.terms, expected);
           if (refreshed.case_no !== caseNo || refreshed.order_version <= target.expected_order_version || termsDiffer) {
             throw new Error('目前正式資料尚未反映本次變更。');
           }
           setReadback(refreshed);
           setDraft(draftFromQuery(refreshed));
+          setOrderedChoices(savedOrderedChoices(refreshed));
+          ordinaryDraftBeforePlans.current = null;
           setReplacementDates(null);
           setServiceMode(refreshed.service_mode ?? '');
           setCalculatedSchedule(null);
@@ -709,8 +859,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       if (mounted.current && activeCase.current === caseNo) setStatus('idle');
     }
   };
-  useUnsavedDraft('訂單條件', termsDraftValues(draft, hasDateDraft),
-    { baseline: termsDraftValues(draftFromQuery(currentQuery)), busy: status !== 'idle' });
+  useUnsavedDraft('訂單條件', termsDraftValues(draft, hasDateDraft, orderedChoices),
+    { baseline: termsDraftValues(draftFromQuery(currentQuery), false, persistedChoices), busy: status !== 'idle' });
 
   return (
     <section className="order-v2-drawer-section order-terms-editor" aria-labelledby="order-v2-terms-mutation-heading">
@@ -718,10 +868,10 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       <p className="order-v2-drawer-note">{historicalTermsCorrection
         ? '儲存後會依更正的服務條件重新計算帳務。'
         : '調整服務條件後即可儲存。調整日期或總天數時，預設沿用案件原排休方式，自動試算服務日期。'}</p>
-      <p className="order-v2-drawer-note">原條件：{currentQuery.terms.service_days} 天・每日 {currentQuery.terms.service_hours_per_day} 小時・{currentQuery.service_mode ?? '排休尚未設定'}</p>
+      <p className="order-v2-drawer-note">原條件：{currentQuery.terms.service_days} 天・{persistedChoices ? `分段合計 ${orderedPlanSummary(persistedChoices).serviceHours} 小時` : `每日 ${currentQuery.terms.service_hours_per_day} 小時`}・{currentQuery.service_mode ?? '排休尚未設定'}</p>
       {closedService && (
         <div><p role="status">目前鎖定原因：本案服務已完成。漏填或誤填樓層費可正式更正，差額由帳務承接。</p>
-          {!floorCorrection && <button type="button" disabled={savingLocked} onClick={()=>{setDraft(draftFromQuery(currentQuery));setFloorCorrection(true);}}>更正結案樓層費</button>}
+          {!floorCorrection && <button type="button" disabled={savingLocked} onClick={()=>{setDraft(draftFromQuery(currentQuery));setOrderedChoices(persistedChoices);setFloorCorrection(true);}}>更正結案樓層費</button>}
           <p className="order-v2-drawer-note" style={{ marginTop: '6px' }}>
             本案已建立的待退款可在案件帳務查閱。
           </p>
@@ -738,6 +888,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             <p className="order-v2-drawer-note">新條件會套用到全案，包含已服務日期的有效排班與統計，並可能重算客戶應付和月嫂薪資。請先確認本案適合整案調整。</p>
             <button type="button" disabled={savingLocked} onClick={() => {
               setDraft(draftFromQuery(currentQuery));
+              setOrderedChoices(persistedChoices);
+              ordinaryDraftBeforePlans.current = null;
               setStartedServiceUnlocked(!startedServiceUnlocked);
               setReplacementDates(null);
               setReplanDates(false);
@@ -758,6 +910,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
         <label>約定服務開始日
           <input aria-label="約定服務開始日" type="date" value={draft.plannedStartDate} disabled={locked || lockReason === 'service_started'} onChange={(event) => updateDraft('plannedStartDate', event.target.value)} />
         </label>
+        {!segmented && <>
         <label>總服務天數
           <input aria-label="服務天數" type="number" min="1" value={draft.serviceDays} disabled={quantityLocked} onChange={(event) => updateDraft('serviceDays', event.target.value)} />
         </label>
@@ -774,19 +927,20 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             onChange={(event) => updateDraft('serviceHoursPerDay', event.target.value)}
           />
         </label>
+        </>}
         <div style={{ gridColumn: 'span 2', display: 'flex', flexDirection: 'column', gap: '6px', padding: '10px 12px', background: '#faf6f0', borderRadius: '8px', border: '1px solid #ebdcd0', marginTop: '4px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
             <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#6d4c3d' }}>常用班次快捷填入：</span>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-              <button type="button" className="btn-secondary-action order-shift-preset" onClick={() => setShowShiftTemplates(true)}>
+              <button type="button" className="btn-secondary-action order-shift-preset" disabled={sharedShiftLocked} onClick={() => setShowShiftTemplates(true)}>
                 自訂模板
               </button>
               {showShiftTemplates && <SharedShiftTemplatesDialog
-                locked={quantityLocked}
+                locked={sharedShiftLocked}
                 validateWindow={validateServiceTimeWindow}
                 onClose={() => setShowShiftTemplates(false)}
                 onApply={item => {
-                  if (!quantityLocked) applyPreset({
+                  if (!sharedShiftLocked) applyPreset({
                     startTime: item.start_time,
                     endTime: item.end_time,
                     endDayOffset: item.end_day_offset ? '1' : '0',
@@ -797,7 +951,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
                 <button
                   key={preset.label}
                   type="button"
-                  disabled={quantityLocked}
+                  disabled={sharedShiftLocked}
                   className="btn-secondary-action order-shift-preset"
                   aria-pressed={isPresetActive(preset)}
                   style={{
@@ -809,13 +963,21 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
                   }}
                   onClick={() => applyPreset(preset)}
                 >
-                  {preset.label}
+                  {segmented ? preset.label.replace(/~[^)]+/, ' 起') : preset.label}
                 </button>
               ))}
             </div>
           </div>
         </div>
 
+      </div>
+      <div ref={plansRef}>
+        {segmented && orderedChoices ? <OrderedServicePlanFields choices={orderedChoices} options={orderedOptions}
+          disabled={planFieldsLocked} canCancel={orderedPlansDirty} onChange={updateOrderedChoices} onCancel={cancelOrderedChoices} />
+          : orderedOptions.length > 0 && !incompleteSavedPlans && <div className="order-terms-segment-actions">
+            <button type="button" className="btn-secondary-action order-shift-preset" disabled={planFieldsLocked || !draftReady} onClick={beginOrderedChoices}>編輯服務方案</button>
+          </div>}
+        {incompleteSavedPlans && <p role="alert">既有分段服務資料尚未完整讀取，請重新讀取案件後再儲存。</p>}
       </div>
       <div className="order-terms-details">
         <div className="order-terms-details-summary">
@@ -835,7 +997,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             <select
               aria-label="每日開始時間"
               value={draft.startTime}
-              disabled={quantityLocked}
+              disabled={sharedShiftLocked}
               onChange={(event) => updateDraft('startTime', event.target.value)}
             >
               <option value="">請選擇開始時間</option>
@@ -848,7 +1010,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             <select
               aria-label="每日結束時間"
               value={draft.endTime}
-              disabled={quantityLocked}
+              disabled={sharedShiftLocked || segmented}
               onChange={(event) => updateDraft('endTime', event.target.value)}
             >
               <option value="">請選擇結束時間</option>
@@ -858,17 +1020,18 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             </select>
           </label>
           <label>結束時間是否跨日
-            <select aria-label="結束時間是否跨日" value={draft.endDayOffset} disabled={quantityLocked} onChange={(event) => updateDraft('endDayOffset', event.target.value as OrderTermsDraft['endDayOffset'])}>
+            <select aria-label="結束時間是否跨日" value={draft.endDayOffset} disabled={sharedShiftLocked || segmented} onChange={(event) => updateDraft('endDayOffset', event.target.value as OrderTermsDraft['endDayOffset'])}>
               <option value="0">同日</option>
               <option value="1">隔日</option>
             </select>
           </label>
           <div style={{ gridColumn: 'span 2' }}>
             <p id="terms-hours-help" className="order-v2-drawer-note">
-              時數可直接輸入，每 0.5 小時一格。{!historicalTermsCorrection && '起訖時間用於排班，'}常用班次會一併填入時間與時數。
-              {suggestedHours !== null && ` 目前時段建議 ${suggestedHours} 小時。`}
+              {segmented ? '起訖時間沿用同一開始時間；結束時間按方案 A 每日服務時數推算，實際班別依各服務方案。'
+                : <>時數可直接輸入，每 0.5 小時一格。{!historicalTermsCorrection && '起訖時間用於排班，'}常用班次會一併填入時間與時數。</>}
+              {!segmented && suggestedHours !== null && ` 目前時段建議 ${suggestedHours} 小時。`}
             </p>
-            {suggestedHours !== null && suggestedHours !== Number(draft.serviceHoursPerDay) &&
+            {!segmented && suggestedHours !== null && suggestedHours !== Number(draft.serviceHoursPerDay) &&
               <button type="button" disabled={quantityLocked} onClick={() => updateDraft('serviceHoursPerDay', String(suggestedHours))}>採用建議時數</button>}
           </div>
           <label>樓層加給（NTD）
@@ -948,7 +1111,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
 
       <div className="order-v2-drawer-actions" style={{ marginTop: '12px' }}>
         <button type="button" disabled={disabledReason !== null} aria-describedby={disabledReason && status === 'idle' && !automaticLoading ? 'terms-save-disabled-reason' : undefined} onClick={() => void previewTerms()}>
-          {status === 'previewing' ? '正在檢查服務條件…' : floorCorrection ? '儲存樓層費更正' : startedServiceUnlocked ? '預覽服務條件與排班' : '儲存服務條件'}
+          {status === 'previewing' ? '正在檢查服務條件…' : floorCorrection ? '儲存樓層費更正' : startedServiceUnlocked ? '預覽服務條件與排班' : orderedPlansDirty ? '預覽服務與計價' : '儲存服務條件'}
         </button>
         {disabledReason && status === 'idle' && !automaticLoading && <small id="terms-save-disabled-reason" role="status">{disabledReason}</small>}
       </div>
@@ -957,7 +1120,11 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
         <div style={{ marginTop: '12px' }}>
           <strong>服務條件變更前後</strong>
           <p>服務天數：{preview.before.service_days} 天 → {preview.after.service_days} 天</p>
-          {preview.before.service_hours_per_day !== preview.after.service_hours_per_day && (
+          {preview.after.ordered_pricing_choices?.length ? <>
+            <p>全案合計：{orderedPlanSummary(preview.after.ordered_pricing_choices).serviceDays} 天／{orderedPlanSummary(preview.after.ordered_pricing_choices).serviceHours} 小時</p>
+            <OrderedPlanPreviewTotals preview={preview} />
+          </> : null}
+          {!segmented && preview.before.service_hours_per_day !== preview.after.service_hours_per_day && (
             <p>每日時數：{preview.before.service_hours_per_day} 小時 → {preview.after.service_hours_per_day} 小時</p>
           )}
           <p>時段：{preview.before.service_time.start_time}～{preview.before.service_time.end_time} → {preview.after.service_time.start_time}～{preview.after.service_time.end_time}</p>
@@ -967,10 +1134,14 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             <p>一般退款在服務完工後入帳。</p>
           </>}
           {startedServiceUnlocked && <div>
-            <p>全案約定時數：{preview.before.service_days * preview.before.service_hours_per_day} → {preview.after.service_days * preview.after.service_hours_per_day} 小時</p>
+            <p>全案約定時數：{(preview.before.ordered_pricing_choices?.length ? orderedPlanSummary(preview.before.ordered_pricing_choices).serviceHours : preview.before.service_days * preview.before.service_hours_per_day)} → {(preview.after.ordered_pricing_choices?.length ? orderedPlanSummary(preview.after.ordered_pricing_choices).serviceHours : preview.after.service_days * preview.after.service_hours_per_day)} 小時</p>
             <p>確認後，新條件將套用到已服務及後續日期的有效資料。請核對既有排班、統計及帳務影響。</p>
             {!preview.accounting_freeze_reminder && preview.after.service_days < preview.before.service_days && <p>若縮短服務後有已入帳款項須退還，儲存後可在案件帳務查看待退款。</p>}
             {!outcomeUnknown && <button type="button" disabled={savingLocked || !startedChangeReady} onClick={() => void applyTerms()}>確認並儲存</button>}
+          </div>}
+          {!startedServiceUnlocked && orderedPlansDirty && !outcomeUnknown && <div className="order-terms-segment-actions">
+            <button type="button" className="btn-secondary-action order-shift-preset" disabled={savingLocked} onClick={() => setPreview(null)}>返回修改</button>
+            <button type="button" disabled={savingLocked} onClick={() => void applyTerms()}>確認並儲存</button>
           </div>}
 
         </div>

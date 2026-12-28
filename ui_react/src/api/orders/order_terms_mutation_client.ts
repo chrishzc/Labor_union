@@ -11,6 +11,7 @@ import { transport, type RequestOptions } from '../shared/transport';
 import { ApiHttpError } from '../shared/typed_errors';
 import { decodeMutationError } from './order_mutation_errors';
 import { OrderServiceModeSchema } from './order_query_schemas';
+import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
 const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const TimeSchema = z.string().regex(/^\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/);
@@ -36,6 +37,7 @@ export const OrderTermsInputSchema = z.strictObject({
   requires_cooking: z.boolean().nullable(),
   floor_fee_ntd: z.number().int().nonnegative(),
   service_time: NullableServiceTimeSchema,
+  ordered_pricing_choices: z.array(OrderedPricingChoiceSchema).optional(),
 });
 
 export const OrderTermsViewSchema = z.strictObject({
@@ -45,6 +47,8 @@ export const OrderTermsViewSchema = z.strictObject({
   requires_cooking: z.boolean().nullable(),
   floor_fee_ntd: z.number().int().nonnegative(),
   service_time: NullableServiceTimeSchema,
+  service_day_quotas: z.array(ServiceDayQuotaSchema).optional(),
+  ordered_pricing_choices: z.array(OrderedPricingChoiceSchema).optional(),
 });
 
 export const OrderTermsQuerySchema = z.strictObject({
@@ -62,6 +66,7 @@ export const OrderTermsQuerySchema = z.strictObject({
   historical_terms_correction_available: z.boolean().optional(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsViewSchema,
+  ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
   confirmed_service_dates: z.array(DateSchema).optional(),
   confirmed_service_date_version: VersionSchema.nullable().optional(),
   assignments: z.array(z.strictObject({

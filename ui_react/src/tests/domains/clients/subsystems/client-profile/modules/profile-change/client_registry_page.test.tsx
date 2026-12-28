@@ -1320,6 +1320,30 @@ describe('Client registry owner editing', () => {
     expect(mocks.preview).toHaveBeenCalledTimes(1);
   });
 
+  it('hides duplicate case pricing only for a persisted segmented service agreement', () => {
+    const data = {
+      case_no: 'CASE-001', order_version: 1, scheduling_version: 1, scheduling_generation: 0,
+      client_finance_version: 1, payroll_version: 1, service_data_locked: false,
+      terms: { planned_start_date: '2025-01-02', service_days: 2, service_hours_per_day: 24,
+        requires_cooking: false, floor_fee_ntd: 0, service_time: {start_time: '08:00:00', end_time: '08:00:00', end_day_offset: 1} },
+    };
+    const ordinary = ClientRegistryDetailSchema.parse({...detail, order_terms: {status: 'ready', code: null, field_capabilities: {}, data}});
+    const segmented = ClientRegistryDetailSchema.parse({...ordinary, order_terms: {...ordinary.order_terms, data: {...data, terms: {...data.terms,
+      ordered_pricing_choices: [
+        {service_days: 1, daily_hours: '24', identity_name: '非市民', client: {covered: 0, excess: 350}, payroll: {covered: 0, excess: 320}},
+        {service_days: 1, daily_hours: '8', identity_name: '補助市民', client: {covered: 250, excess: 320}, payroll: {covered: 250, excess: 320}},
+      ],
+      service_day_quotas: [{service_days: 1, daily_hours: '24'}, {service_days: 1, daily_hours: '8'}],
+    }}}});
+    const refresh = async () => ordinary;
+    const state = () => undefined;
+    const {rerender} = render(<ClientRegistryDetailEditor detail={ordinary} onRefresh={refresh} onStateChange={state} />);
+    expect(screen.getByRole('region', {name: '個案計價調整'})).toBeVisible();
+    rerender(<ClientRegistryDetailEditor detail={segmented} onRefresh={refresh} onStateChange={state} />);
+    expect(screen.queryByRole('region', {name: '個案計價調整'})).not.toBeInTheDocument();
+    expect(screen.getByRole('button', {name: '訂單條款已儲存'})).toBeVisible();
+  });
+
   it('displays the saved deposit from the registry refresh after a Terms correction', async () => {
     window.location.hash = '#clients?case=CASE-001';
     const before = {

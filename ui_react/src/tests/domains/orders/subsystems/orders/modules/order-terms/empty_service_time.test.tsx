@@ -549,3 +549,111 @@ it('leaves cooking editing to BeClass and keeps locked quantities locked', async
   expect(screen.getByLabelText('服務天數')).toBeDisabled();
   expect(previewButton()).toBeDisabled();
 });
+
+const orderedPolicies = [
+  { identity_name: '非市民', client: { covered: 0, excess: 350 }, payroll: { covered: 0, excess: 320 }, subsidy_hours: '0', daily_subsidy_hours: '0' },
+  { identity_name: '補助市民', client: { covered: 250, excess: 320 }, payroll: { covered: 250, excess: 320 }, subsidy_hours: '120', daily_subsidy_hours: '8' },
+];
+
+it.each([false, true])('saves real ordered pricing choices through preview, apply and readback (reverse=%s)', async reverse => {
+  const fixture = queryFixture();
+  const current = OrderTermsQuerySchema.parse({
+    ...fixture, ordered_pricing_options: orderedPolicies,
+    terms: { ...fixture.terms, service_days: 15, service_time: { start_time: '08:00:00', end_time: '16:00:00', end_day_offset: 0 } },
+  });
+  const observed = vi.fn();
+  vi.mocked(orderTermsMutationClient.preview).mockImplementation(async (_caseNo, payload) => {
+    const parsed = OrderTermsPreviewPayloadSchema.parse(payload);
+    return OrderTermsPreviewSchema.parse({
+      before: current.terms, after: { ...parsed.proposed_terms, service_day_quotas: parsed.proposed_terms.ordered_pricing_choices?.map(({ service_days, daily_hours }) => ({ service_days, daily_hours })) }, order_version: 3,
+      scheduling_version: 2, scheduling_generation: 1, client_finance_version: 4, payroll_version: 5,
+      scheduling: {}, client_finance_impact: { stage_plans: [{ amount: { amount: 2000 } }] },
+      payroll_impact: { payroll: { total_payable: { amount: 1500 } } },
+      lifecycle_impact: {}, requires_formal_apply: true, preview_fingerprint: 'a'.repeat(64),
+    });
+  });
+  vi.mocked(orderTermsMutationClient.apply).mockImplementation(async (_caseNo, payload) => {
+    const terms = payload.proposed_terms;
+    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(OrderTermsQuerySchema.parse({
+      ...current, order_version: 4, terms: { ...terms, service_day_quotas: terms.ordered_pricing_choices!.map(({service_days, daily_hours}) => ({service_days, daily_hours})) },
+    }));
+    return OrderTermsReceiptSchema.parse({
+      case_no: current.case_no, order_version: 4, scheduling_version: 2, scheduling_generation: 1,
+      client_finance_version: 4, payroll_version: 5, lifecycle_status: '洽談中',
+      service_data_lock_formed: false, cancelled_assignment_ids: [], created_assignment_keys: [],
+      official_service_day_count: 15, official_service_hours: 168, preview_fingerprint: 'a'.repeat(64),
+    });
+  });
+  render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} onObserved={observed} />);
+  fireEvent.click(screen.getByRole('button', {name: '編輯服務方案'}));
+  fireEvent.change(screen.getByLabelText('方案 A 計價政策'), {target: {value: '非市民'}});
+  fireEvent.change(screen.getByLabelText('方案 A 總服務天數'), {target: {value: '3'}});
+  fireEvent.change(screen.getByLabelText('方案 A 每日服務時數'), {target: {value: '24'}});
+  fireEvent.click(screen.getByRole('button', {name: '新增服務方案'}));
+  fireEvent.change(screen.getByLabelText('方案 B 計價政策'), {target: {value: '補助市民'}});
+  fireEvent.change(screen.getByLabelText('方案 B 總服務天數'), {target: {value: '12'}});
+  fireEvent.change(screen.getByLabelText('方案 B 每日服務時數'), {target: {value: '8'}});
+  fireEvent.change(screen.getByLabelText('方案 B 客戶補助內時薪'), {target: {value: '275'}});
+  expect(screen.getByLabelText('方案 B 月嫂補助內時薪')).toHaveValue(275);
+  expect(screen.getByText('整案合計：15 天／168 小時')).toBeVisible();
+  expect(screen.queryByLabelText('方案 A 客戶補助內時薪')).not.toBeInTheDocument();
+  if (reverse) fireEvent.click(screen.getByLabelText('方案 B 上移'));
+  fireEvent.click(screen.getByRole('button', {name: '預覽服務與計價'}));
+  await screen.findByRole('button', {name: '確認並儲存'});
+  expect(orderTermsMutationClient.apply).not.toHaveBeenCalled();
+  const terms = await submittedTerms();
+  expect(terms.service_days).toBe(15);
+  expect(terms.service_hours_per_day).toBe(reverse ? 8 : 24);
+  expect(terms.service_time).toEqual({ start_time: '08:00:00', end_time: reverse ? '16:00:00' : '08:00:00', end_day_offset: reverse ? 0 : 1 });
+  const original = [
+    { service_days: 3, daily_hours: '24', identity_name: '非市民', client: {covered: 0, excess: 350}, payroll: {covered: 0, excess: 320} },
+    { service_days: 12, daily_hours: '8', identity_name: '補助市民', client: {covered: 275, excess: 320}, payroll: {covered: 275, excess: 320} },
+  ];
+  expect(terms.ordered_pricing_choices).toEqual(reverse ? [...original].reverse() : original);
+  expect(terms).not.toHaveProperty('service_day_quotas');
+  fireEvent.click(screen.getByRole('button', {name: '確認並儲存'}));
+  await waitFor(() => expect(orderTermsMutationClient.apply).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(orderTermsMutationClient.apply).mock.calls[0][1].proposed_terms).toEqual(terms);
+  await screen.findByText(/服務條件已儲存並重新讀取確認/);
+});
+
+it('does not invent policy choices or allow an incomplete saved quota to be silently overwritten', async () => {
+  const fixture = queryFixture();
+  const current = OrderTermsQuerySchema.parse({
+    ...fixture, terms: { ...fixture.terms, service_day_quotas: [{service_days: 5, daily_hours: '8'}] },
+  });
+  vi.mocked(orderTermsMutationClient.query).mockResolvedValue(current);
+  render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} />);
+  expect(screen.queryByRole('button', {name: '編輯服務方案'})).not.toBeInTheDocument();
+  expect(screen.getByRole('button', {name: '儲存服務條件'})).toBeDisabled();
+  expect(screen.getByText(/既有服務方案與條款不一致/)).toBeVisible();
+});
+
+it('keeps saved plans on ordinary edits and does not allow the started or closed case to bypass existing locks', async () => {
+  const fixture = queryFixture();
+  const choices = [
+    { service_days: 2, daily_hours: '24', identity_name: '非市民', client: orderedPolicies[0].client, payroll: orderedPolicies[0].payroll },
+    { service_days: 3, daily_hours: '8', identity_name: '補助市民', client: orderedPolicies[1].client, payroll: orderedPolicies[1].payroll },
+  ];
+  const current = OrderTermsQuerySchema.parse({
+    ...fixture, ordered_pricing_options: orderedPolicies,
+    terms: { ...fixture.terms, service_hours_per_day: 24, ordered_pricing_choices: choices,
+      service_day_quotas: choices.map(({service_days,daily_hours}) => ({service_days,daily_hours})),
+      service_time: {start_time: '08:00:00', end_time: '08:00:00', end_day_offset: 1} },
+  });
+  const dates = ['2026-10-01','2026-10-02','2026-10-03','2026-10-04','2026-10-05'];
+  const started = OrderTermsQuerySchema.parse({...current, actual_start_date: dates[0], service_quantity_lock_reason: 'service_started',
+    confirmed_service_dates: dates, assignments: [{assignment_id: 4, staff_id: 2, service_days: 5, service_dates: dates}] });
+  const {unmount} = render(<OrderTermsMutationPanel caseNo={current.case_no} query={started} />);
+  expect(screen.getByLabelText('方案 A 每日服務時數')).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', {name: '解除鎖定並修改'}));
+  expect(screen.getByLabelText('方案 A 每日服務時數')).toBeEnabled();
+  unmount();
+  render(<OrderTermsMutationPanel caseNo={current.case_no} query={current} />);
+  fireEvent.click(screen.getByRole('button', {name: '展開調整'}));
+  fireEvent.change(screen.getByLabelText('每日開始時間'), {target: {value: '09:00'}});
+  fireEvent.click(screen.getByRole('button', {name: '儲存服務條件'}));
+  const terms = await submittedTerms();
+  expect(terms.ordered_pricing_choices).toEqual(choices);
+  expect(terms.service_time).toEqual({start_time: '09:00:00', end_time: '09:00:00', end_day_offset: 1});
+});

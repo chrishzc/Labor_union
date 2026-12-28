@@ -3,6 +3,7 @@
  * Description: 嚴格解碼八個核准的 Orders 唯讀查詢回應。
  */
 import { z } from 'zod';
+import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
 const DateOnlySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const TimeOnlySchema = z.string().regex(/^\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/);
@@ -87,6 +88,8 @@ export const OrderTermsDetailSchema = z.strictObject({
   requires_cooking: z.boolean().nullable(),
   floor_fee_ntd: z.number().int().nonnegative(),
   service_time: ServiceTimeTermsSchema,
+  service_day_quotas: z.array(ServiceDayQuotaSchema).optional(),
+  ordered_pricing_choices: z.array(OrderedPricingChoiceSchema).optional(),
 });
 export type OrderTermsDetail = z.infer<typeof OrderTermsDetailSchema>;
 
@@ -105,6 +108,7 @@ export const OrderTermsSchema = z.strictObject({
   historical_terms_correction_available: z.boolean().optional(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsDetailSchema,
+  ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
   confirmed_service_dates: z.array(DateOnlySchema).optional(),
   confirmed_service_date_version: z.number().int().nonnegative().nullable().optional(),
   assignments: z.array(z.strictObject({
