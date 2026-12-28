@@ -16,7 +16,7 @@ from infrastructure.mysql.replacement_matching_query import require_candidate_ma
 from infrastructure.mysql.scheduling_occupancy_facts import (
     FORMAL_SHIFT_SOURCE_CONFIRMED_SQL,
     FORMAL_SHIFT_SOURCE_JOINS,
-    load_historical_reservation_rows,
+    load_historical_reservation_rows, occupancy_service_time, resolve_effective_occupancy_row_times,
 )
 from domains.orders.terms import canonical_service_mode
 
@@ -207,7 +207,8 @@ class MySqlSegmentedAvailabilityFactsRepository:
     def _load_assignment_schedule_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(
             "SELECT s.assignment_id,COALESCE(s.case_no,a.case_no) AS case_no,s.staff_id,s.work_date,o.actual_start_date,"
-            "a.assigned_start_date,a.assigned_end_date,s.service_hours_override,"
+            "a.assigned_start_date,a.assigned_end_date,s.service_hours_override,s.generation_id,"
+            "o.pricing_override_event_id,o.service_days,o.service_hours_per_day,o.status AS order_status,"
             f"{FORMAL_SHIFT_SOURCE_CONFIRMED_SQL} AS source_confirmed,"
             "o.service_start_time,o.service_end_time,o.service_end_day_offset FROM staff_schedule s "
             "LEFT JOIN case_staff_assignments a ON a.id = s.assignment_id "
@@ -220,7 +221,8 @@ class MySqlSegmentedAvailabilityFactsRepository:
             "AND (a.status IS NULL OR a.status NOT IN ('cancelled','replaced','completed'))",
             (window_start, window_end),
         )
-        return [{**row, "service_time": read_service_time_terms(row)} for row in cursor.fetchall() or ()]
+        rows = resolve_effective_occupancy_row_times(cursor, tuple(cursor.fetchall() or ()), lock=False)
+        return [{**row, "service_time": occupancy_service_time(row)} for row in rows]
 
     def _load_legacy_schedule_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(

@@ -296,6 +296,45 @@ def load_holiday_priced_service_dates(
         service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening)
 
 
+def load_ordered_effective_service_hours(
+    cursor, case_no: str, generation_id: int, service_days: int, hours_per_day: Decimal,
+    service_day_quotas: tuple[ServiceDayQuota, ...], *, lock: bool,
+    confirmed_plan_shortening: bool = False,
+) -> dict[date, Decimal]:
+    """Resolve effective occupancy from financial tokens of the same generation.
+
+    All staff are read before assigning quotas. A date-only adjustment preserves
+    its financial source's nominal duration, even if a move reverses date order.
+    Existing 4/8 overrides remain separately marked on the occupancy rows.
+    """
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute(
+        "SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "
+        "AND status IN ('planned','active','completed') ORDER BY id" + suffix,
+        (case_no, generation_id),
+    )
+    assignments = tuple(cursor.fetchall())
+    financial = load_payroll_service_dates(
+        cursor, generation_id, assignments, service_days, lock=lock, include_service_hours=True,
+    )
+    cursor.execute(
+        "SELECT assignment_id,staff_id,work_date,service_hours_override FROM staff_schedule "
+        "WHERE case_no=%s AND generation_id=%s AND effective_marker=1 AND is_work_day=1 "
+        "ORDER BY work_date,id" + suffix, (case_no, generation_id),
+    )
+    effective = tuple(cursor.fetchall())
+    cursor.execute("SELECT id,version,scheduling_version FROM confirmed_service_date_versions "
+                   "WHERE case_no=%s AND is_current=1" + suffix, (case_no,))
+    confirmation = cursor.fetchone()
+    receipts = _load_formal_receipts(cursor, case_no, confirmation, suffix)
+    ledger = _attributed_service_days(
+        financial, effective, {int(row["id"]): int(row["staff_id"]) for row in assignments},
+        receipts, hours_per_day, service_day_quotas=service_day_quotas,
+        confirmed_plan_shortening=confirmed_plan_shortening,
+    )
+    return {day: sum((token.hours for token in row.tokens), Decimal(0)) for day, row in ledger.items()}
+
+
 def _attribution_integer(value: object, field: str) -> int:
     if type(value) is not int:
         raise HolidayServiceAttributionError(field)
@@ -335,13 +374,13 @@ def _receipt_attribution_days(value: object) -> tuple[ServiceDay, ...]:
     return tuple(days)
 
 
-def _holiday_priced_rows(
+def _attributed_service_days(
     financial: Sequence[Mapping[str, object]], effective: Sequence[Mapping[str, object]],
     assignment_staff: Mapping[int, int], receipts: Sequence[Mapping[str, object]],
-    hours_per_day: Decimal, enabled_dates: frozenset[date],
+    hours_per_day: Decimal,
     *, service_day_quotas: tuple[ServiceDayQuota, ...] = (),
     confirmed_plan_shortening: bool = False,
-) -> tuple[HolidayPricedServiceDate, ...]:
+) -> dict[date, _AttributedServiceDay]:
     nominal = {
         row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
             service_day_quotas,
@@ -428,6 +467,20 @@ def _holiday_priced_rows(
         for day, item in ledger.items()
     )):
         raise HolidayServiceAttributionError("effective_day_to_receipt_chain")
+    return ledger
+
+
+def _holiday_priced_rows(
+    financial: Sequence[Mapping[str, object]], effective: Sequence[Mapping[str, object]],
+    assignment_staff: Mapping[int, int], receipts: Sequence[Mapping[str, object]],
+    hours_per_day: Decimal, enabled_dates: frozenset[date],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (),
+    confirmed_plan_shortening: bool = False,
+) -> tuple[HolidayPricedServiceDate, ...]:
+    ledger = _attributed_service_days(
+        financial, effective, assignment_staff, receipts, hours_per_day,
+        service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening,
+    )
     segments: dict[int, list[tuple[Decimal, Decimal]]] = {index: [] for index in range(len(financial))}
     for day, item in ledger.items():
         if day in enabled_dates:

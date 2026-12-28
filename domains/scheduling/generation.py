@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from domains.orders.terms import OrderTerms
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
 from shared_kernel.validation import (
     require_canonical_text,
     require_nonnegative_integer,
@@ -114,6 +115,7 @@ class AssignmentCandidate:
     lineage_source_assignment_ids: tuple[int, ...] = ()
     double_pay_dates: tuple[date, ...] = ()
     service_hours_overrides: tuple[tuple[date, int], ...] = ()
+    nominal_service_hours_by_date: tuple[tuple[date, Decimal], ...] = ()
 
     def __post_init__(self) -> None:
         source_ids = self.lineage_source_assignment_ids
@@ -125,6 +127,40 @@ class AssignmentCandidate:
         if (len(dict(self.service_hours_overrides)) != len(self.service_hours_overrides)
                 or any(day not in self.service_dates or hours not in (4, 8) for day, hours in self.service_hours_overrides)):
             raise ValueError("invalid assignment daily service hours")
+        if self.nominal_service_hours_by_date:
+            dates = tuple(day for day, _ in self.nominal_service_hours_by_date)
+            if dates != self.service_dates or any(
+                not isinstance(hours, Decimal) or not hours.is_finite() or not 0 < hours <= 24
+                or hours * 2 != (hours * 2).to_integral_value()
+                for _, hours in self.nominal_service_hours_by_date
+            ):
+                raise ValueError("invalid assignment nominal daily service hours")
+            overrides = dict(self.service_hours_overrides)
+            total = sum((overrides.get(day, hours) for day, hours in self.nominal_service_hours_by_date), Decimal(0))
+            if Decimal(str(self.actual_hours)) != total:
+                raise ValueError("assignment nominal service hours conflict")
+
+
+def candidate_nominal_hours(
+    assignments: tuple[AssignmentCandidate, ...], quotas: tuple[ServiceDayQuota, ...], *,
+    confirmed_shortening: bool = False,
+) -> dict[date, Decimal]:
+    """One whole-case quota map; verify candidate provenance before saving."""
+    if not quotas:
+        return {day: hours for item in assignments for day, hours in item.nominal_service_hours_by_date}
+    days = tuple(sorted(day for item in assignments for day in item.service_dates))
+    nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
+        quotas, days, confirmed_shortening=confirmed_shortening,
+    )}
+    for item in assignments:
+        if item.nominal_service_hours_by_date and dict(item.nominal_service_hours_by_date) != {
+            day: nominal[day] for day in item.service_dates
+        }:
+            raise ValueError("assignment nominal service hours conflict")
+        overrides = dict(item.service_hours_overrides)
+        if Decimal(str(item.actual_hours)) != sum((overrides.get(day, nominal[day]) for day in item.service_dates), Decimal(0)):
+            raise ValueError("assignment nominal service hours conflict")
+    return nominal
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +419,8 @@ def _build_assignment(
         service_dates=service_dates,
         actual_hours=actual_hours,
         service_hours_overrides=segment.service_hours_overrides,
+        nominal_service_hours_by_date=tuple((day, nominal_hours[day]) for day in service_dates)
+            if nominal_hours is not None else (),
     )
 
 

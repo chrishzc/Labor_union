@@ -536,6 +536,7 @@ def _assignment_facts(source, occupancy, waiting_lock_ids) -> AssignmentPlanFact
         external_occupancy=occupancy,
         current_waiting_lock_ids=waiting_lock_ids,
         service_time=source.order.terms.service_time,
+        service_day_quotas=source.order.terms.service_day_quotas,
     )
 
 

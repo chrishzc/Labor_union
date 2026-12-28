@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from domains.orders.terms import ServiceTimeTerms
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
+from decimal import Decimal
 
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -12,6 +14,7 @@ from domains.scheduling.generation import (
     AssignmentCandidate,
     BufferCandidate,
     SchedulingGenerationCandidate,
+    candidate_nominal_hours,
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.validation import (
@@ -206,6 +209,7 @@ class AssignmentPlanFacts:
     service_time: ServiceTimeTerms | None = None
     office_schedule: bool = False
     automatic_first_schedule: bool = False
+    service_day_quotas: tuple[ServiceDayQuota, ...] = ()
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -353,6 +357,12 @@ def _build_assignments(
     intent: AssignmentPlanIntent,
     overrides: dict[date, int],
 ) -> tuple[AssignmentCandidate, ...]:
+    nominal = {
+        row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
+            facts.service_day_quotas,
+            tuple(sorted(day for segment in intent.segments for day in segment.official_service_dates)),
+        )
+    } if facts.service_day_quotas else {}
     return tuple(
         _build_assignment(
             facts,
@@ -360,6 +370,7 @@ def _build_assignments(
             sequence,
             _lineage_for_segment(facts, segment),
             overrides,
+            nominal,
         )
         for sequence, segment in enumerate(intent.segments, start=1)
     )
@@ -401,6 +412,7 @@ def _build_assignment(
     sequence: int,
     lineage: tuple[int, ...],
     overrides: dict[date, int],
+    nominal: dict[date, Decimal],
 ) -> AssignmentCandidate:
     candidate_key = (
         f"{facts.case_no}:g{facts.scheduling_generation + 1}:a{sequence}"
@@ -413,9 +425,10 @@ def _build_assignment(
         assigned_start_date=segment.assigned_start_date,
         assigned_end_date=segment.assigned_end_date,
         service_dates=segment.official_service_dates,
-        actual_hours=sum(overrides.get(day, facts.service_hours_per_day) for day in segment.official_service_dates),
+        actual_hours=sum(overrides.get(day, nominal.get(day, facts.service_hours_per_day)) for day in segment.official_service_dates),
         lineage_source_assignment_ids=lineage,
         service_hours_overrides=tuple((day, overrides[day]) for day in segment.official_service_dates if day in overrides),
+        nominal_service_hours_by_date=tuple((day, nominal[day]) for day in segment.official_service_dates) if nominal else (),
     )
 
 
@@ -455,7 +468,7 @@ def _validate_external_occupancy(
     facts: AssignmentPlanFacts,
     assignments: tuple[AssignmentCandidate, ...],
 ) -> None:
-    validate_shift_occupancy(facts.case_no, facts.service_time, assignments, facts.external_occupancy)
+    validate_shift_occupancy(facts.case_no, facts.service_time, assignments, facts.external_occupancy, service_day_quotas=facts.service_day_quotas)
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,8 +484,10 @@ def validate_shift_occupancy(
     service_time: ServiceTimeTerms | None,
     assignments: tuple[AssignmentCandidate, ...],
     occupancy: tuple[StaffOccupancyFact, ...],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (), confirmed_shortening: bool = False,
 ) -> None:
-    result = _first_shift_conflict(case_no, service_time, assignments, occupancy)
+    result = _first_shift_conflict(case_no, service_time, assignments, occupancy,
+        service_day_quotas=service_day_quotas, confirmed_shortening=confirmed_shortening)
     if result is None:
         return
     conflict, classification = result
@@ -489,8 +504,10 @@ def collect_shift_conflicts(
     service_time: ServiceTimeTerms | None,
     assignments: tuple[AssignmentCandidate, ...],
     occupancy: tuple[StaffOccupancyFact, ...],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (), confirmed_shortening: bool = False,
 ) -> tuple[ShiftConflictDetail, ...]:
     """Collect every conflicting shift day without stopping at the first conflict."""
+    nominal = candidate_nominal_hours(assignments, service_day_quotas, confirmed_shortening=confirmed_shortening)
     by_staff: dict[int, list[StaffOccupancyFact]] = {}
     for fact in occupancy:
         if not fact.reservation_only and (fact.source_case_no != case_no or not fact.source_confirmed):
@@ -510,7 +527,7 @@ def collect_shift_conflicts(
                             detail,
                         )
                     continue
-                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time, fact)
+                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time.for_daily_hours(nominal[day]) if service_time is not None and day in nominal else service_time, fact)
                 if conflict is not None:
                     detail = ShiftConflictDetail(day, assignment.staff_id, fact, conflict)
                     seen.setdefault(
@@ -530,8 +547,10 @@ def first_shift_conflict(
     service_time: ServiceTimeTerms | None,
     assignments: tuple[AssignmentCandidate, ...],
     occupancy: tuple[StaffOccupancyFact, ...],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (), confirmed_shortening: bool = False,
 ) -> StaffOccupancyFact | None:
-    result = _first_shift_conflict(case_no, service_time, assignments, occupancy)
+    result = _first_shift_conflict(case_no, service_time, assignments, occupancy,
+        service_day_quotas=service_day_quotas, confirmed_shortening=confirmed_shortening)
     return result[0] if result is not None else None
 
 
@@ -540,7 +559,9 @@ def _first_shift_conflict(
     service_time: ServiceTimeTerms | None,
     assignments: tuple[AssignmentCandidate, ...],
     occupancy: tuple[StaffOccupancyFact, ...],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (), confirmed_shortening: bool = False,
 ) -> tuple[StaffOccupancyFact, ShiftOccupancyConflict] | None:
+    nominal = candidate_nominal_hours(assignments, service_day_quotas, confirmed_shortening=confirmed_shortening)
     by_staff: dict[int, list[StaffOccupancyFact]] = {}
     for fact in occupancy:
         if not fact.reservation_only and (fact.source_case_no != case_no or not fact.source_confirmed):
@@ -554,7 +575,7 @@ def _first_shift_conflict(
                     if fact.occupancy_date <= day <= (fact.block_end or date.max):
                         return fact, ShiftOccupancyConflict.BLOCKING
                     continue
-                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time, fact)
+                conflict = shift_occupancy_conflict(day, None if day in overrides else service_time.for_daily_hours(nominal[day]) if service_time is not None and day in nominal else service_time, fact)
                 if conflict is ShiftOccupancyConflict.BLOCKING:
                     return fact, conflict
                 if conflict is ShiftOccupancyConflict.REQUIRES_REVIEW and review is None:
@@ -679,6 +700,8 @@ def _candidate_payload(
         "service_started": facts.service_started,
         "contracted_service_days": facts.contracted_service_days,
         "service_hours_per_day": facts.service_hours_per_day,
+        **({"service_day_quotas": tuple({"service_days": quota.service_days, "daily_hours": quota.daily_hours}
+                                       for quota in facts.service_day_quotas)} if facts.service_day_quotas else {}),
         "current_waiting_lock_ids": facts.current_waiting_lock_ids,
         "explicit_service_start_result": facts.explicit_service_start_result,
         "segments": tuple(_segment_payload(item) for item in intent.segments),
@@ -729,6 +752,8 @@ def _assignment_payload(assignment: AssignmentCandidate) -> dict[str, object]:
         "actual_hours": assignment.actual_hours,
         **({"service_hours_overrides": tuple((day.isoformat(), hours) for day, hours in assignment.service_hours_overrides)}
            if assignment.service_hours_overrides else {}),
+        **({"nominal_service_hours_by_date": tuple((day.isoformat(), hours) for day, hours in assignment.nominal_service_hours_by_date)}
+           if assignment.nominal_service_hours_by_date else {}),
         "lineage": assignment.lineage_source_assignment_ids,
     }
 

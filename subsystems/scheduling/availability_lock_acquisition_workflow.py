@@ -9,10 +9,9 @@ import json
 from datetime import date
 from typing import Any, Callable
 from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
-from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.scheduling_occupancy_facts import (
     _effective_occupancy_rows, _legacy_assignment_rows, _unavailability_rows, _waiting_lock_rows,
-    historical_reservation_occupancy, load_case_service_time, load_historical_reservation_rows,
+    historical_reservation_occupancy, load_case_service_time, load_historical_reservation_rows, occupancy_service_time,
 )
 
 from domains.scheduling.waiting_deposit_lock import (
@@ -326,7 +325,8 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
             for row in rows:
                 if int(row["staff_id"]) != staff_id:
                     continue
-                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"], read_service_time_terms(row))
+                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"],
+                                          None if row.get("service_hours_override") is not None else occupancy_service_time(row))
                 if service_shift_may_overlap(day, service_time, fact):
                     conflicts.append({"staff_id": staff_id, "lock_date": day, "source_type": source, "source_id": row["source_id"]})
         for row in blocks:
