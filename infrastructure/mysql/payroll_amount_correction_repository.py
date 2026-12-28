@@ -238,7 +238,12 @@ class MySqlPayrollAmountRepository:
                 cursor, event_key, *owner, command.obligation_identity, command.amount_ntd, command.due_date,
                 cursor.lastrowid, version + 1,
             )
-            cursor.execute("UPDATE payroll_case_accounts SET aggregate_version=%s WHERE case_no=%s", (version + 1, command.case_no))
+            cursor.execute(
+                "UPDATE payroll_case_accounts SET aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s",
+                (version + 1, command.case_no, version),
+            )
+            if cursor.rowcount != 1:
+                raise PayrollAmountConflict("payroll_amount_stale")
             cursor.execute("UPDATE staff_payable_accounts SET aggregate_version=aggregate_version+1 WHERE staff_id=%s", (command.staff_id,))
             cursor.execute(
                 "INSERT INTO payroll_outbox(case_no,intent_key,intent_type,payload_snapshot) "
