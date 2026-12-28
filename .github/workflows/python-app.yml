@@ -407,6 +407,22 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_service_date_confirmation_disposable_mysql.py
           tests/domains/orders/subsystems/orders/integration/test_candidate_formal_dates_readonly_disposable_mysql.py
 
+      - name: Verify cross-workflow scheduling interleavings on disposable MySQL
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+        run: |
+          python -m pytest -vv --junitxml="${RUNNER_TEMP}/lu-workflow-interleaving.xml" \
+            tests/domains/scheduling/subsystems/scheduling/integration/test_workflow_interleaving_monkey_mysql.py
+          python - <<'PYTEST_XML'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse(Path(os.environ['RUNNER_TEMP']) / 'lu-workflow-interleaving.xml').iter('testcase'))
+          assert len(cases) == 9, f'Expected 8 fixed seeds and the deterministic regression, got {len(cases)}'
+          assert all(case.find('skipped') is None for case in cases), 'Disposable MySQL acceptance must not skip'
+          PYTEST_XML
+
       - name: Verify completed historical schedule occupancy on disposable MySQL
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
