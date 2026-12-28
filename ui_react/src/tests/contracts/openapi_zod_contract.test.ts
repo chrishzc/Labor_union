@@ -18,6 +18,7 @@ import { LineIdentityRuntimeConfigSchema } from '../../api/line_identity/line_id
 import { GlobalTypedErrorResponseSchema } from '../../api/shared/typed_errors';
 import { responseSamples } from './openapi_response_samples';
 import { UnsettledClientAdjustmentRowSchema } from '../../api/client_finance/accounting_pricing_client';
+import { ClientDueDateAdjustmentCommandSchema } from '../../api/client_finance/client_due_date_adjustment_client';
 
 type Binding = {
   method: string;
@@ -262,4 +263,22 @@ it('keeps client adjustment actions aligned with the OpenAPI producer and accept
   expect(UnsettledClientAdjustmentRowSchema.parse(row).action).toBeUndefined();
   expect(UnsettledClientAdjustmentRowSchema.safeParse({ ...row, action: 'create_missing' }).success).toBe(false);
   expect(UnsettledClientAdjustmentRowSchema.safeParse({ ...row, undeclared: true }).success).toBe(false);
+});
+
+
+it('keeps the unpaid installment due-date command aligned with the OpenAPI writer', () => {
+  const path = '/api/v1/client-payments/{case_no}/due-date-adjustments';
+  const operation = record(record(record(document.paths, 'OpenAPI paths')[path], path).post, 'due-date POST');
+  const body = record(operation.requestBody, 'due-date request');
+  const schema = record(record(record(body.content, 'due-date content')['application/json'], 'due-date JSON').schema, 'due-date schema');
+  expect(schemaNames(schema)).toBe('InstallmentDueDateApplyBody');
+  const shape = resolveRef(document, schema, 'due-date command');
+  expect(shape.additionalProperties).toBe(false);
+  expect(new Set(shape.required as string[])).toEqual(new Set(Object.keys(ClientDueDateAdjustmentCommandSchema.shape)));
+  const valid = {obligation_identity:'client:first',new_due_date:'2027-01-11',expected_account_version:8,reason:'合成驗證'};
+  expect(ClientDueDateAdjustmentCommandSchema.parse(valid)).toEqual(valid);
+  expect(ClientDueDateAdjustmentCommandSchema.safeParse({...valid,reason:' '}).success).toBe(false);
+  expect(ClientDueDateAdjustmentCommandSchema.safeParse({...valid,expected_account_version:-1}).success).toBe(false);
+  expect(ClientDueDateAdjustmentCommandSchema.safeParse({...valid,new_due_date:'0999-12-31'}).success).toBe(false);
+  expect(ClientDueDateAdjustmentCommandSchema.safeParse({...valid,amount_ntd:15000}).success).toBe(false);
 });
