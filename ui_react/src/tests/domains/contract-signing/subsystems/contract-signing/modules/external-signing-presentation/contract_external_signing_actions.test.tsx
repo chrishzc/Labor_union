@@ -1076,6 +1076,8 @@ describe('ContractExternalSigningActions', () => {
     render(<ContractExternalSigningActions caseNo="CASE-001" onCommitted={onCommitted} />);
 
     expect(await screen.findByText('尚未儲存簽約日期（不封鎖列印與送交）')).toBeVisible();
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
+    expect(contractExternalSigningClient.updateSigningDate).not.toHaveBeenCalled();
     const printButton = screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ });
     expect(printButton).toBeEnabled();
     expect(screen.getAllByRole('button', { name: '核對資料' })[0]).toBeEnabled();
@@ -1093,6 +1095,40 @@ describe('ContractExternalSigningActions', () => {
     ));
     expect(await screen.findByText(/訂金應繳日更新為 2026-12-17/)).toBeVisible();
     expect(onCommitted).toHaveBeenCalledOnce();
+  });
+
+  it('allows clearing a saved signing date even when matching dates block printing', async () => {
+    const state = {
+      case_no: 'CASE-001', order_status: '洽談中',
+      planned_start_date: '2027-01-18', planned_end_date: '2027-02-05',
+      service_days: 15, contract_signing_date: '2026-12-15',
+      deposit_due_date: '2026-12-20', deposit_due_date_frozen: false,
+      deposit_freeze_reason: null, deposit_settled: false, is_archived: false,
+      deposit_line_reminder_sent: false, default_sync_deposit_due_date: true,
+    };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null, versions_by_target: {} });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue(state);
+    vi.mocked(contractExternalSigningClient.updateSigningDate).mockResolvedValue({
+      ...state, contract_signing_date: null, deposit_due_date_updated: false,
+      cancelled_line_reminder_count: 0,
+    });
+    const onCommitted = vi.fn();
+    render(<ContractExternalSigningActions caseNo="CASE-001" matchingPlanBlocked onCommitted={onCommitted} />);
+    await waitFor(() => expect(screen.getByLabelText('簽約日期')).toHaveValue('2026-12-15'));
+    expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: '清除簽約日期' })).toBeEnabled();
+    expect(contractExternalSigningClient.updateSigningDate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '清除簽約日期' }));
+    await waitFor(() => expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledWith(
+      'CASE-001', { contract_signing_date: null, sync_deposit_due_date: false },
+    ));
+    expect(await screen.findByText('已清除簽約日期，訂金應繳日維持原設定。')).toBeVisible();
+    expect(screen.getByText('未設定（B7／B185 留白）')).toBeVisible();
+    expect(onCommitted).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeDisabled();
   });
 
   it('keeps archived contracts unlocked, unchecks sync by default, protects settled deposit, and supports multi-version list & upload', async () => {

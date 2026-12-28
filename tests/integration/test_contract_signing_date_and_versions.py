@@ -107,7 +107,7 @@ class _Cursor:
                         continue
                     except ValueError:
                         pass
-                elif key in {"start_date", "end_date", "contract_signing_date", "deposit_due_date", "due_date", "return_date", "signing_date_snapshot"}:
+                elif key in {"start_date", "end_date", "contract_signing_date", "deposit_due_date", "due_date", "return_date", "signing_date_snapshot", "assigned_start_date", "assigned_end_date", "service_date", "lock_date"}:
                     try:
                         result[key] = date.fromisoformat(value[:10])
                         continue
@@ -647,6 +647,121 @@ def test_deposit_due_date_stays_frozen_when_settled_allocated_or_started(
     assert result.deposit_due_date_updated is False
     terms_due = sqlite_db.execute("SELECT deposit_due_date FROM client_payment_terms WHERE case_no=?", (case_no,)).fetchone()[0]
     assert terms_due == "2026-12-10"
+
+
+def _seed_precontract_signing_guard(db, *, signing_date=None, plan_kind="stale"):
+    """The signing gate queries actual synthetic plan rows, not a mocked status."""
+    db.executescript("""
+        ALTER TABLE orders ADD COLUMN lifecycle_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE orders ADD COLUMN custom_rest_dates TEXT;
+        ALTER TABLE clients ADD COLUMN service_type TEXT;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN communication_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN start_date TEXT;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN end_date TEXT;
+        ALTER TABLE caregiver_matching_plan_segments ADD COLUMN assigned_start_date TEXT;
+        ALTER TABLE caregiver_matching_plan_segments ADD COLUMN assigned_end_date TEXT;
+        CREATE TABLE staff (id INTEGER PRIMARY KEY);
+        CREATE TABLE confirmed_service_date_versions (
+            id INTEGER PRIMARY KEY, case_no TEXT, version INTEGER, is_current INTEGER
+        );
+        CREATE TABLE confirmed_service_date_days (
+            confirmed_version_id INTEGER, ordinal INTEGER, service_date TEXT
+        );
+        CREATE TABLE precontract_service_commitments (id INTEGER PRIMARY KEY, case_no TEXT);
+        CREATE TABLE contract_signing_events (id INTEGER PRIMARY KEY, case_no TEXT, event_type TEXT);
+        CREATE TABLE caregiver_availability_locks (id INTEGER PRIMARY KEY, plan_id INTEGER, status TEXT, is_active INTEGER);
+        CREATE TABLE caregiver_availability_lock_days (
+            lock_id INTEGER, lock_date TEXT, active_marker INTEGER
+        );
+    """)
+    case_no = "CASE-MATCH-GUARD"
+    _seed_case(db, case_no, status="洽談中", planned_start="2027-01-18",
+               planned_end="2027-02-01", signing_date=signing_date)
+    db.execute("UPDATE clients SET name='Synthetic signing guard', service_type='連續服務'")
+    db.execute("DELETE FROM order_contract_flow_events WHERE case_no=?", (case_no,))
+    db.execute("INSERT INTO staff(id) VALUES (9)")
+    end = "2027-02-01" if plan_kind == "aligned" else "2027-01-24"
+    db.execute("UPDATE caregiver_matching_plans SET status='proposed',start_date='2027-01-18',end_date=?", (end,))
+    db.execute("UPDATE caregiver_matching_plan_segments SET assigned_start_date='2027-01-18',assigned_end_date=?", (end,))
+    if plan_kind == "no_plan":
+        db.execute("DELETE FROM caregiver_matching_plan_segments")
+        db.execute("DELETE FROM caregiver_matching_plans")
+    elif plan_kind == "assigned":
+        db.execute("INSERT INTO case_staff_assignments(id,case_no,status) VALUES(99,?,'active')", (case_no,))
+    elif plan_kind == "started":
+        db.execute("UPDATE orders SET status='服務中',actual_start_date='2027-01-18' WHERE case_no=?", (case_no,))
+    db.execute(
+        "INSERT INTO line_delivery_tasks(source_aggregate_type,source_aggregate_identity,idempotency_key,"
+        "processing_status,completed_attempts) VALUES('client_deposit_reminder',?,"
+        "'synthetic-guard-reminder','pending',0)", (case_no + ":old",),
+    )
+    db.commit()
+    return case_no
+
+
+def _build_signing_date_api(db):
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(_Connection(db)), lambda: _Uow(db))
+    app = FastAPI()
+    install_typed_error_handlers(app)
+    app.add_middleware(CorrelationBoundaryMiddleware)
+    app.include_router(route.router)
+    app.dependency_overrides[require_persisted_admin] = lambda: AdminPrincipal(
+        id=1, username="synthetic", display_name="Synthetic", role="admin", is_root=True,
+    )
+    app.dependency_overrides[route._application] = lambda: SimpleNamespace(signing_dates=workflow)
+    return TestClient(app)
+
+
+def _signing_effects(db):
+    return tuple(tuple(map(tuple, db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()))
+                 for table in ("orders", "client_finance_accounts", "client_payment_terms",
+                               "client_payment_terms_events", "client_obligations",
+                               "client_obligation_events", "line_delivery_tasks"))
+
+
+@pytest.mark.parametrize("existing_signing_date", [None, "2026-12-12"])
+def test_signing_date_api_blocks_stale_or_manual_matching_plan_without_any_writes(
+    sqlite_db, existing_signing_date,
+):
+    case_no = _seed_precontract_signing_guard(sqlite_db, signing_date=existing_signing_date)
+    before = _signing_effects(sqlite_db)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+        })
+        assert result.status_code == 409, result.text
+        error = result.json()["detail"]["error"]
+        assert error["code"] == "contract_signing_matching_plan_stale"
+        assert "請先對齊媒合方案" in error["message"]
+    assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_date_api_can_clear_recorded_date_to_recover_stale_plan_without_deposit_sync(sqlite_db):
+    case_no = _seed_precontract_signing_guard(sqlite_db, signing_date="2026-12-12")
+    before = _signing_effects(sqlite_db)
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(url, json={"contract_signing_date": None, "sync_deposit_due_date": True})
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] is None
+        assert result.json()["data"]["deposit_due_date"] == "2026-12-20"
+        assert result.json()["data"]["cancelled_line_reminder_count"] == 0
+        assert api.get(url).json()["data"]["contract_signing_date"] is None
+    after = _signing_effects(sqlite_db)
+    assert after[1:] == before[1:]
+
+
+@pytest.mark.parametrize("plan_kind", ["aligned", "no_plan", "assigned", "started"])
+def test_signing_date_api_keeps_existing_success_paths_when_matching_guard_is_not_blocked(sqlite_db, plan_kind):
+    case_no = _seed_precontract_signing_guard(sqlite_db, plan_kind=plan_kind)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": False,
+        })
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] == "2026-12-25"
+        assert result.json()["data"]["deposit_due_date"] == "2026-12-20"
 
 
 # ---------------------------------------------------------------------------

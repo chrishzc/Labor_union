@@ -11,6 +11,10 @@ from infrastructure.mysql.client_ledger_allocation_sql import (
     ALLOCATION_REVERSAL_TYPES_SQL,
 )
 from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
+from infrastructure.mysql.precontract_matching_plan_sync import (
+    prelock_matching_staff,
+    query_precontract_matching_plan,
+)
 from shared_kernel.identities import ActorContext, CorrelationId
 
 
@@ -29,6 +33,7 @@ class ContractSigningDatePersistenceFacts:
     deposit_line_reminder_sent: bool
     has_payment_terms: bool
     has_open_deposit_obligation: bool
+    matching_plan_sync_status: str | None = None
 
 
 class MySqlContractSigningDateRepository:
@@ -36,8 +41,13 @@ class MySqlContractSigningDateRepository:
         self._connection = connection
 
     def load_facts(
-        self, case_no: str, *, for_update: bool = False
+        self, case_no: str, *, for_update: bool = False, check_matching_plan: bool = False
     ) -> ContractSigningDatePersistenceFacts | None:
+        if check_matching_plan:
+            if not for_update:
+                raise ValueError("matching plan guard requires a locked transaction")
+            prelock_matching_staff(self._connection, case_no)
+        matching_plan_sync_status = None
         suffix = " FOR UPDATE" if for_update else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -48,6 +58,11 @@ class MySqlContractSigningDateRepository:
             order = cursor.fetchone()
             if order is None:
                 return None
+
+            if check_matching_plan and order["status"] == "洽談中":
+                matching_plan = query_precontract_matching_plan(cursor, case_no, lock=True)
+                if matching_plan is not None:
+                    matching_plan_sync_status = matching_plan.status
 
             cursor.execute(
                 "SELECT deposit_due_date FROM client_payment_terms WHERE case_no=%s" + suffix,
@@ -145,6 +160,7 @@ class MySqlContractSigningDateRepository:
             deposit_line_reminder_sent=reminder_sent,
             has_payment_terms=terms is not None,
             has_open_deposit_obligation=any(str(row.get("status")) == "open" for row in obligations),
+            matching_plan_sync_status=matching_plan_sync_status,
         )
 
     def save_signing_date(

@@ -18,6 +18,7 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from shared_kernel.identities import ActorContext, CorrelationId
 from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
+from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
 from subsystems.line.deposit_notifications import DepositNotificationApplication
 from subsystems.line.payment_reminder_notifications import INITIAL, FOLLOWUP, PaymentReminderNotificationWorker
 
@@ -43,7 +44,7 @@ def signing_database(monkeypatch):
             cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
 
 
-def _seed(conn, case_no, identity, user):
+def _seed(conn, case_no, identity, user, *, precontract=False):
     with conn.cursor() as cursor:
         cursor.execute(
             "INSERT INTO clients(case_no,name,identity_status,created_at,line_user_id) "
@@ -52,13 +53,18 @@ def _seed(conn, case_no, identity, user):
         client_id = cursor.lastrowid
         cursor.execute(
             "INSERT INTO orders(case_no,client_id,status,start_date,end_date,contract_identity,contract_signing_date,"
-            "service_days,service_hours_per_day) VALUES(%s,%s,'訂單成立','2026-12-26','2027-01-10',"
-            "'synthetic-contract','2026-12-15',15,8)", (case_no, client_id),
+            "service_days,service_hours_per_day) VALUES(%s,%s,%s,'2026-12-26',%s,"
+            "'synthetic-contract','2026-12-15',15,8)",
+            (case_no, client_id, "洽談中" if precontract else "訂單成立",
+             "2027-01-09" if precontract else "2027-01-10"),
         )
-        cursor.execute(
-            "INSERT INTO order_contract_flow_events(case_no,contract_identity,event_type,actor,reason,idempotency_key) "
-            "VALUES(%s,'synthetic-contract','contract_completed','synthetic','signed fixture','synthetic-contract-complete')", (case_no,),
-        )
+        if precontract:
+            cursor.execute("UPDATE clients SET service_type='連續服務' WHERE id=%s", (client_id,))
+        else:
+            cursor.execute(
+                "INSERT INTO order_contract_flow_events(case_no,contract_identity,event_type,actor,reason,idempotency_key) "
+                "VALUES(%s,'synthetic-contract','contract_completed','synthetic','signed fixture','synthetic-contract-complete')", (case_no,),
+            )
         cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
         cursor.execute(
             "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
@@ -178,3 +184,63 @@ def test_signing_date_save_requeues_initial_then_replaces_only_never_attempted_f
     assert replacement["processing_status"] == "pending"
     card_has_date(replacement, "2026-12-26")
     assert tasks(INITIAL)[1]["processing_status"] == "sent"
+
+def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signing_database):
+    conn, owned = signing_database
+    case_no = "126000124"
+    identity = case_no + ":deposit"
+    _seed(conn, case_no, identity, "U" + uuid4().hex, precontract=True)
+    with conn.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name) VALUES('Synthetic matching worker')")
+        staff_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
+            "VALUES(%s,1,'proposed',1,'2026-12-26','2027-01-02','synthetic')", (case_no,),
+        )
+        cursor.execute(
+            "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+            "VALUES(%s,1,%s,'2026-12-26','2027-01-02')", (cursor.lastrowid, staff_id),
+        )
+    conn.commit()
+    now = datetime(2026, 12, 17, 1, tzinfo=timezone.utc)
+    units = lambda: LineMySqlUnitOfWork(conn)
+    worker = PaymentReminderNotificationWorker(
+        units, lambda: now,
+        DepositNotificationApplication(units, lambda: now, liff_id="synthetic-liff", bank_code="807"),
+    )
+    assert worker._queue(identity) == 1
+
+    def durable_rows():
+        with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+            rows = []
+            for table in (
+                "orders", "client_finance_accounts", "client_payment_terms", "client_payment_terms_events",
+                "client_obligations", "client_obligation_events", "line_delivery_tasks",
+            ):
+                cursor.execute(f"SELECT * FROM {table}")
+                rows.append(tuple(cursor.fetchall()))
+            return tuple(rows)
+
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
+
+    def save(value):
+        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=True,
+                               actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-date"))
+
+    before = durable_rows()
+    with pytest.raises(ExternalSigningTypedError) as rejected:
+        save(date(2026, 12, 25))
+    assert rejected.value.category == "conflict"
+    assert rejected.value.code == "contract_signing_matching_plan_stale"
+    assert durable_rows() == before
+    cleared = save(None)
+    assert cleared.state.contract_signing_date is None
+    assert not cleared.deposit_due_date_updated
+    assert cleared.cancelled_line_reminder_count == 0
+    after = durable_rows()
+    assert after[0][0]["contract_signing_date"] is None
+    assert after[1:] == before[1:]
+    # Clearing the historical signing date does not itself align a stale plan.
+    with pytest.raises(ExternalSigningTypedError, match="請先對齊媒合方案"):
+        save(date(2026, 12, 25))
+    assert durable_rows() == after
