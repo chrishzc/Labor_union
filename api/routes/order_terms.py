@@ -22,7 +22,7 @@ from api.schemas.base import BaseResponse
 from api.schemas.order_terms import (
     OrderTermsPreviewView,
     OrderTermsQueryView,
-    OrderTermsReceiptView, ServicePricingChoiceView,
+    OrderTermsReceiptView, ServicePricingChoiceView, ServicePricingRateView,
 )
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
 from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
@@ -103,6 +103,11 @@ class ServiceTimeTermsInput(BaseModel):
     end_day_offset: int | None = Field(ge=0, le=1)
 
 
+class ServicePricingChoiceInput(ServicePricingChoiceView):
+    client: ServicePricingRateView | None = None
+    payroll: ServicePricingRateView | None = None
+
+
 class OrderTermsInput(BaseModel):
     planned_start_date: date
     service_days: int = Field(gt=0)
@@ -110,7 +115,7 @@ class OrderTermsInput(BaseModel):
     requires_cooking: bool | None
     floor_fee_ntd: int = Field(ge=0)
     service_time: ServiceTimeTermsInput
-    ordered_pricing_choices: list[ServicePricingChoiceView] = Field(default_factory=list)
+    ordered_pricing_choices: list[ServicePricingChoiceInput] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_pricing_plan_volume(self):

@@ -778,8 +778,6 @@ class OrderTermsWorkflow:
 
     def _persist(self, request, preview, command_fingerprint, receipt):
         event_id = self._repository.append_terms_event(request, preview)
-        if preview.ordered_pricing_change is not None:
-            self._repository.persist_ordered_pricing_change(request, preview)
         if preview.historical_correction is not None:
             self._repository.persist_historical_correction(preview.historical_correction, request)
         will_persist_payroll_impact = (
@@ -813,7 +811,7 @@ class OrderTermsWorkflow:
             assignment_resolution = scheduling_result.assignment_resolution
         else:
             assignment_resolution = _existing_assignment_resolution(preview.scheduling)
-        if not _started_service_reconciled(preview):
+        if not _started_service_reconciled(preview) and preview.ordered_pricing_change is None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
         lifecycle_event_id = self._repository.persist_lifecycle_impact(
             LifecycleImpactPersistenceCommand(
@@ -845,6 +843,8 @@ class OrderTermsWorkflow:
                 actual_start_date=preview.actual_start_date,
             )
         )
+        if preview.ordered_pricing_change is not None:
+            self._repository.persist_ordered_pricing_change(request, preview, receipt.order_version)
         if preview.confirmed_service_date_candidate is not None:
             self._repository.replace_confirmed_service_dates(
                 preview.confirmed_service_date_candidate,
@@ -853,7 +853,7 @@ class OrderTermsWorkflow:
             )
         # The government estimate and completion refund resolve from the
         # effective order dates, so do not read the pre-shortening projection.
-        if _started_service_reconciled(preview):
+        if _started_service_reconciled(preview) or preview.ordered_pricing_change is not None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
         self._repository.save_receipt(
             OrderTermsReceiptPersistenceCommand(

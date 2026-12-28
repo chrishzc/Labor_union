@@ -478,8 +478,9 @@ def test_ordered_plan_api_and_workflow_bind_one_formal_snapshot_before_financial
         def claim_command(self, *_args): return CommandClaimState.CREATED
         def find_receipt(self, *_args, **_kwargs): return None
         def append_terms_event(self, *_args): calls.append("terms_event"); return 1
-        def persist_ordered_pricing_change(self, request, preview):
+        def persist_ordered_pricing_change(self, request, preview, resulting_order_version):
             assert preview.ordered_pricing_change == change
+            assert resulting_order_version == 2
             calls.append("pricing_event")
         def persist_lifecycle_impact(self, _command): calls.append("lifecycle"); return None
         def update_order_terms(self, command):
@@ -499,4 +500,4 @@ def test_ordered_plan_api_and_workflow_bind_one_formal_snapshot_before_financial
         CorrelationId("ordered-correlation"),
     ))
     assert receipt.order_version == 2
-    assert calls == ["terms_event", "pricing_event", "lifecycle", "orders", "receipt", "commit"]
+    assert calls == ["terms_event", "lifecycle", "orders", "pricing_event", "receipt", "commit"]

@@ -51,8 +51,8 @@ class ServicePricingQuotaView(BaseModel):
 
 class ServicePricingChoiceView(ServicePricingQuotaView):
     identity_name: str = Field(min_length=1, max_length=100)
-    client: ServicePricingRateView | None = None
-    payroll: ServicePricingRateView | None = None
+    client: ServicePricingRateView | None
+    payroll: ServicePricingRateView | None
 
 
 class ServicePricingOptionView(BaseModel):
