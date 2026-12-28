@@ -18,6 +18,7 @@ from infrastructure.mysql.effective_case_service_rate import (
 )
 from infrastructure.mysql.contract_full_preview_repository import (
     MySqlFullContractProjectionRepository,
+    ordered_service_terms_display,
 )
 from shared_kernel.money import MoneyNTD
 from domains.case_import.refund_account import refund_fields_from_survey
@@ -404,6 +405,12 @@ def _facts(
             else {}
         ),
     }
+    if plans := case.get("_ordered_pricing_plans"):
+        display = ordered_service_terms_display(plans)
+        # Only shared service fields travel through the information packet.
+        # Salary rates are rendered solely by the staff audience.
+        facts.update(service_time=display["service_time"],
+                     service_hours_per_day=display["service_hours_per_day"])
     issues = dict(projection.issues)
     if case.get("_effective_multi_birth_count") is not None:
         issues.pop("multi_birth_count", None)
@@ -418,11 +425,14 @@ def _apply_explicit_rate_correction(cursor, case, case_no):
         "payroll_hourly_rate_ntd": rate.hourly_rate_ntd,
         "_effective_multi_birth_count": rate.multi_birth_count,
     }
-    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, load_case_ordered_service_plans
     pricing = load_case_pricing(cursor, case)
     if pricing is not None:
         result.update(_pricing=pricing, client_hourly_rate_ntd=pricing.client.covered,
             payroll_hourly_rate_ntd=pricing.payroll.covered)
+    plans = load_case_ordered_service_plans(cursor, case)
+    if plans:
+        result["_ordered_pricing_plans"] = plans
     return result
 
 
@@ -473,6 +483,41 @@ def _load_enabled_double_pay_dates(cursor, case, service_dates: tuple[date, ...]
     return tuple(day for day in service_dates if day in enabled)
 
 
+def _ordered_caregiver_trial_allocations(case, allocations, double_pay_dates):
+    from domains.payroll.calculation import (
+        AssignmentRateSnapshot, OfficialAssignmentServiceFacts, PayrollPolicyKind,
+        PayrollTerms, build_case_payroll_candidate,
+    )
+    from infrastructure.mysql.pricing_configuration_repository import payroll_tiers
+
+    plans, pricing = case["_ordered_pricing_plans"], case["_pricing"]
+    tier = payroll_tiers(pricing)
+    doubles = set(double_pay_dates)
+    # Synthetic assignment identities are local to this read-only estimate;
+    # the whole calendar must be included for shared subsidy consumption.
+    services = tuple(OfficialAssignmentServiceFacts(
+        key, index + 1, dates, tuple(day for day in dates if day in doubles),
+    ) for index, (key, dates) in enumerate(allocations))
+    rates = tuple(AssignmentRateSnapshot(
+        item.assignment_identity, "case-pricing", PayrollPolicyKind.SUBSIDIZED_CITIZEN,
+        MoneyNTD(tier.covered_rate), tier,
+    ) for item in services)
+    candidate = build_case_payroll_candidate(services, rates, PayrollTerms(
+        int(case["service_days"]), plans[0].daily_hours, MoneyNTD(int(case["floor_fee"])),
+        ordered_pricing_plans=plans, pricing_entitlement=pricing,
+    ))
+    by_identity = {item.assignment_identity: item for item in candidate.assignments}
+    return {
+        key: dict(total=item.total_payable.amount, service_salary=item.service_salary.amount,
+                  covered_salary=item.covered_salary, excess_salary=item.excess_salary,
+                  covered_holiday_salary=item.covered_holiday_salary, directly_subsidized=item.directly_subsidized,
+                  floor_fee=item.floor_fee_allocated.amount, day_count=item.official_service_day_count,
+                  hours=item.actual_hours, double_pay_dates=service.double_pay_dates)
+        for (key, _), service in zip(allocations, services, strict=True)
+        for item in (by_identity[service.assignment_identity],)
+    }
+
+
 def _caregiver_trial_allocations(case, allocations, double_pay_dates):
     """One shared Step 3 trial for whole-case and saved-segment inquiries.
 
@@ -481,6 +526,8 @@ def _caregiver_trial_allocations(case, allocations, double_pay_dates):
     the applicable tier amount for responsible dates only, and the floor fee
     is allocated by responsible day counts without being doubled.
     """
+    if case.get("_ordered_pricing_plans"):
+        return _ordered_caregiver_trial_allocations(case, allocations, double_pay_dates)
     from domains.payroll.tiered_rates import TieredPayrollRate
     from infrastructure.mysql.pricing_configuration_repository import payroll_tiers
 
@@ -563,7 +610,9 @@ def _merge_caregiver_estimate(case, facts, *, service_dates=(), double_pay_dates
 
     pricing = case.get('_pricing')
     hourly = _positive_integer(case.get('payroll_hourly_rate_ntd'))
-    facts['staff_salary_unit'] = hourly_rate_projection(pricing) if pricing is not None else hourly
+    plans = case.get("_ordered_pricing_plans")
+    facts['staff_salary_unit'] = (ordered_service_terms_display(plans)["service_unit_price"] if plans
+                                 else hourly_rate_projection(pricing) if pricing is not None else hourly)
     days = _positive_integer(case.get('service_days'))
     hours = _positive_half_hour(case.get('service_hours_per_day'))
     floor = case.get('floor_fee')
@@ -598,6 +647,9 @@ def _merge_caregiver_estimate(case, facts, *, service_dates=(), double_pay_dates
                 due = calculate_staff_payment_due_date(end, payable, full_subsidy)
         if due is not None:
             facts['staff_salary_due'] = f"預估 {due.isoformat() if isinstance(due, date) else due}"
+        return
+    # Missing confirmed dates cannot become a uniform hours/day estimate.
+    if plans:
         return
     estimate = estimate_service_pay(rate, days, Decimal(str(hours)),
         MoneyNTD(_whole_ntd(Decimal(str(floor)), 'estimated_floor_fee_not_whole_ntd')), end)
@@ -790,6 +842,9 @@ def _merge_contract_payment_facts(
         )
         if projection is None:
             return
+        if projection.facts.get("_ordered_service_display") is True:
+            for key in ("service_time", "service_hours_per_day"):
+                facts[key] = projection.facts.get(key)
         service_mode = projection.facts.get("service_type")
         if service_mode is not None:
             facts["service_type"] = service_mode

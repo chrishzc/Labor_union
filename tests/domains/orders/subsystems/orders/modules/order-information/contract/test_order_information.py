@@ -784,3 +784,43 @@ def test_saved_dates_do_not_override_formal_assignment_or_explicit_candidate_per
         "CASE-1", 17, 1, service_period=(date(2027, 2, 1), date(2027, 3, 17)),
     )
     assert _displayed_period(candidate.line_sections) == ("2027-02-01", "2027-03-17")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_information_staff_payroll_and_customer_amount_separation(reverse):
+    from decimal import Decimal
+    from infrastructure.mysql import order_information_repository as adapter
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    selfpay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                               HourlyRates(0, 350), HourlyRates(0, 320))
+    eligible = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+                                HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    plans = (ServicePricingPlan(3, Decimal(24), selfpay), ServicePricingPlan(4, Decimal(8), eligible))
+    if reverse:
+        plans = plans[::-1]
+    dates = tuple(date(2027, 5, 26) + timedelta(days=i) for i in range(7))
+    case = {"case_no": "CASE-ORDERED", "service_days": 7, "service_hours_per_day": 24,
+            "client_identity_status": "補助市民", "floor_fee": 0,
+            "_pricing": eligible, "_ordered_pricing_plans": plans,
+            "payroll_hourly_rate_ntd": 300, "client_name": "測試客戶"}
+    facts, issues = adapter._facts(case, {"staff_name": "測試月嫂", "assigned_start_date": dates[0], "assigned_end_date": dates[-1]})
+    facts["total_employer_self_pay_payable"] = 25200
+    facts["deposit_amount"] = 25200
+    # Should not be forwarded to either candidate or ordinary customer sheet;
+    # virtual account display remains guarded at its existing caller.
+    facts["client_virtual_account"] = "80700000000000"
+    adapter._merge_caregiver_estimate(case, facts, service_dates=dates)
+    assert facts["staff_salary_total"] == "預估 NT$ 32,640"
+    assert facts["service_time"] == (
+        "第1段 4天×8小時；第2段 3天×24小時" if reverse else "第1段 3天×24小時；第2段 4天×8小時")
+    staff = build_candidate_information("CASE-ORDERED", 91, 1, facts, issues, None)
+    assert "32,640" in staff.text and "第1段" in staff.text and "第2段" in staff.text
+    assert "25,200" not in staff.text and "80700000000000" not in staff.text
+    client = build_formal_information_sections(1, facts, issues)
+    rendered = str(tuple(section.rows for section in client))
+    assert "25,200" in rendered and "32,640" not in rendered and "80700000000000" not in rendered
+    missing = {}
+    adapter._merge_caregiver_estimate(case, missing)
+    assert "staff_salary_total" not in missing

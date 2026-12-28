@@ -1656,3 +1656,61 @@ def test_customer_case_information_uses_calculable_holidays_while_contract_previ
     )
     information.MySqlOrderInformationRepository(SimpleNamespace(cursor=lambda: CardCursor())).load_customer_case_information("CASE-HOLIDAY-CARD")
     assert seen["flag"] is True
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_contract_projects_only_eligible_hours_and_exact_stage_totals(monkeypatch, reverse):
+    from contextlib import nullcontext
+    from infrastructure.mysql import contract_full_preview_repository as adapter
+    from domains.client_finance.obligation_planning import ClientChargeDay, ClientFinanceTermsFacts, ClientPaymentTerms
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from shared_kernel.money import MoneyNTD
+
+    selfpay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                               HourlyRates(0, 350), HourlyRates(0, 320))
+    eligible = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+                                HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    plans = (ServicePricingPlan(3, Decimal(24), selfpay), ServicePricingPlan(4, Decimal(8), eligible))
+    if reverse:
+        plans = plans[::-1]
+    dates = tuple(date(2027, 5, 26) + timedelta(days=i) for i in range(7))
+    finance = ClientFinanceTermsFacts(
+        "CASE-ORDERED", 1, 24, MoneyNTD(0), tuple(ClientChargeDay(day, False) for day in dates),
+        ClientPaymentTerms(1, MoneyNTD(350), date(2027, 5, 1), dates[0], None), (),
+        identity_status="補助市民", pricing=eligible, ordered_pricing_plans=plans,
+    )
+    case = {"case_no": "CASE-ORDERED", "service_days": 7, "service_hours_per_day": 24,
+            "client_identity_status": "補助市民", "floor_fee": 0}
+    assignment = {"assignment_id": 18, "staff_id": 1, "status": "planned", "planned_hours": Decimal(168)}
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_case_facts", lambda *_: case)
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_assignments", lambda *_: (assignment,))
+    monkeypatch.setattr(adapter, "_client_virtual_account", lambda *_: None)
+    monkeypatch.setattr(adapter, "select_order", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(adapter, "load_contract_client_finance_facts", lambda *_args, **_kwargs: finance)
+    for name in ("_load_client_email", "_load_approved_subsidy_claim"):
+        monkeypatch.setattr(adapter, name, lambda *_: None)
+    monkeypatch.setattr(adapter, "load_preview_facts", lambda *_: (_ for _ in ()).throw(ValueError("payroll_bootstrap_required")))
+
+    projection = adapter.MySqlFullContractProjectionRepository(SimpleNamespace(cursor=lambda: nullcontext(None))).load_client_projection("CASE-ORDERED")
+    facts = projection.facts
+    assert facts["total_hours"] == 104
+    assert facts["subsidy_hours"] == 32
+    assert facts["projected_subsidy_amount"] == 9600
+    assert facts["client_finance_self_pay_days"] == 3
+    assert facts["total_employer_self_pay_payable"] == 25200
+    assert sum(facts.get(key) or 0 for key in ("deposit_amount", "first_payment_amount", "second_payment_amount")) == 25200
+    assert facts["service_time"] == (
+        "第1段 4天×8小時；第2段 3天×24小時" if reverse else "第1段 3天×24小時；第2段 4天×8小時")
+    assert "350 元／時" in facts["client_hourly_rate"]
+    assert "補助內免自付" in facts["client_hourly_rate"]
+
+    # No formal assignments: the accepted plan uses the same payment candidate
+    # and the same subsidy projection, not scalar 7 × 24 hours.
+    precontract = {"id": 1, "allocations": tuple(({"id": 1}, day) for day in dates)}
+    monkeypatch.setattr(adapter.MySqlContractContextRepository, "load_assignments", lambda *_: ())
+    monkeypatch.setattr(adapter, "_load_precontract_plan", lambda *_: precontract)
+    pre = adapter.MySqlFullContractProjectionRepository(SimpleNamespace(cursor=lambda: nullcontext(None))).load_client_projection("CASE-ORDERED")
+    for key in ("total_hours", "subsidy_hours", "projected_subsidy_amount", "client_finance_self_pay_days",
+                "total_employer_self_pay_payable", "service_time", "client_hourly_rate"):
+        assert pre.facts[key] == facts[key]
