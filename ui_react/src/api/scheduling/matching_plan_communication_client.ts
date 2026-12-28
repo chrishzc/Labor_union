@@ -39,6 +39,12 @@ const FormalPlanContactStateSchema = z.strictObject({
     willingness: z.enum(['pending', 'willing', 'unwilling']),
   }).passthrough()).min(1),
   all_willing: z.boolean(),
+  prior_matching_confirmation: z.strictObject({
+    prior_plan_id: z.number().int().positive(),
+    prior_segment_id: z.number().int().positive(),
+    prior_customer_decision: z.enum(['accepted', 'declined', 'contact_requested']).nullable(),
+    prior_caregiver_willingness: z.enum(['willing', 'unwilling']).nullable(),
+  }).nullable().optional(),
   customer_decision: z.enum(['pending', 'accepted', 'declined', 'contact_requested']),
   customer_profiles_status: z.string().nullable(),
   customer_confirmation_status: z.string().nullable().optional(),

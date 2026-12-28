@@ -2,6 +2,7 @@
  * Typed client for repairing incomplete Orders intake data and finalizing it back to normal flow.
  */
 import { z } from 'zod';
+import { MatchingPlanSyncSchema } from './matching_plan_sync_schemas';
 import { sessionClient } from '../auth/session_client';
 import { decodePayload } from '../shared/runtime_decoder';
 import { transport, type RequestOptions } from '../shared/transport';
@@ -50,6 +51,7 @@ export const TermsReceiptSchema = z.strictObject({
   preview_fingerprint: FingerprintSchema,
   replayed: z.boolean(),
   service_time: ServiceTimeSchema.nullable().optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
 });
 
 export const ClientNamePreviewSchema = z.strictObject({

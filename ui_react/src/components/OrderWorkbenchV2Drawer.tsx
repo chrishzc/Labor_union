@@ -4,6 +4,7 @@ import type { OrderWorkbenchScope } from '../api/orders/order_core_stage_project
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FC } from 'react';
 import { orderMutationFlowStore } from '../adapters/orders/order_mutation_flow_store';
 import { serviceDatesNeedCompletion } from '../adapters/orders/service_date_start_flow';
+import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
 import './OrderWorkbenchV2Drawer.css';
 import '../pages/OrdersPage.css';
 import { historicalAdoptionEvidenceClient } from '../api/orders/historical_adoption_evidence_client';
@@ -24,6 +25,8 @@ import { OrderConflictError } from '../api/orders/order_query_errors';
 import type { AssignmentPlan, OrderDetail, OrderTerms } from '../api/orders/order_query_schemas';
 import { coreStageSubstatusLabel } from '../adapters/orders/order_core_stage_projection_adapter';
 import type { OrderSummaryCardViewModel } from '../adapters/orders/order_summary_adapter';
+import { MatchingPlanSyncNotice } from './MatchingPlanSyncNotice';
+import { matchingPlanNeedsAttention } from '../api/orders/matching_plan_sync_schemas';
 import { ContractExternalSigningActions } from './ContractExternalSigningActions';
 import { OrderAssignmentPlanPanel } from './OrderAssignmentPlanPanel';
 import { OrderServiceAttributionPanel } from './OrderServiceAttributionPanel';
@@ -170,6 +173,8 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const [candidatePoolRevision, setCandidatePoolRevision] = useState(0);
   const [serviceDatesCalculationRevision, setServiceDatesCalculationRevision] = useState(() => new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('recalculate') === '1' ? 1 : 0);
   const [factsRefreshing, setFactsRefreshing] = useState(true);
+  const [matchingSyncBusy, setMatchingSyncBusy] = useState(false);
+  const [matchingSyncResult, setMatchingSyncResult] = useState<{caseNo: string; result: import('../api/orders/matching_plan_sync_schemas').MatchingPlanSync} | null>(null);
   const [timeline, setTimeline] = useState<ReadState<OrderCoreStageTimeline>>(loading);
   const [detail, setDetail] = useState<ReadState<OrderDetail>>(loading);
   const [terms, setTerms] = useState<ReadState<OrderTerms>>(loading);
@@ -478,7 +483,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     setRematchCase(caseNo);
     openGroup('matching');
   });
-  const navigationLocked = operationBusy || historicalRestart.status === 'applying' || caseOperation || addingCandidates
+  const navigationLocked = operationBusy || matchingSyncBusy || historicalRestart.status === 'applying' || caseOperation || addingCandidates
     || candidateAddState.busy || candidateContactState.busy || recommendationState.busy || multiBusy
     || serviceConfirmationState.busy || depositBusy;
   const previousHomeRequest = useRef(homeNavigationRequest);
@@ -588,9 +593,15 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
 
   const hasOfficialSchedule = assignmentPlan.status === 'ready'
     && assignmentPlan.data.assignments.some(segment => segment.official_service_dates.length > 0);
+  const todayTaipeiDate = taipeiDate();
   const actualStartReached = detail.status === 'ready'
     && detail.data.actual_start_date !== null
-    && detail.data.actual_start_date <= taipeiDate();
+    && detail.data.actual_start_date <= todayTaipeiDate;
+  const actualServiceRecorded = hasActualServiceRecord(
+    detail.status === 'ready' ? detail.data : null,
+    assignmentPlan.status === 'ready' && assignmentPlan.data.service_started === true,
+    todayTaipeiDate,
+  );
   const canStartHandover = assignmentPlan.status === 'ready'
     && currentServiceSegments.length > 0
     && (assignmentPlan.data.service_started || actualStartReached);
@@ -665,6 +676,13 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
           && <OpeningGreetingGroupCheck caseNo={caseNo} revision={refreshRevision} />}
         <LineScopedNotificationStatus source="order_service_start_greeting" sourceIdentity={caseNo} revision={refreshRevision} />
       </>}
+      {terms.status === 'ready' && terms.data.case_no === caseNo && <MatchingPlanSyncNotice key={caseNo}
+        caseNo={caseNo} orderVersion={terms.data.order_version} sync={terms.data.matching_plan_sync}
+        applyResult={matchingSyncResult?.caseNo === caseNo && matchingSyncResult.result.plan_id === terms.data.matching_plan_sync?.plan_id && matchingSyncResult.result.plan_version === terms.data.matching_plan_sync?.plan_version ? matchingSyncResult.result : null}
+        disabled={navigationLocked || factsRefreshing || candidateAddState.dirty || recommendationState.dirty || serviceConfirmationState.dirty}
+        onBusyChange={setMatchingSyncBusy}
+        onRefreshed={(observed, result) => { setTerms({status:'ready', data:observed}); setMatchingSyncResult({caseNo, result}); refreshFacts(); }}
+        onOpenMatching={() => requestLeave(() => openGroup('recommendation'))} />}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}
       {establishedUnserved ? <section className="order-v2-drawer-section" aria-label="零服務終止帳務">
@@ -724,7 +742,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 refreshSchedulingFacts();
               }}
             />}
-            <fieldset disabled={operationBusy}>
+            <fieldset disabled={operationBusy || matchingSyncBusy}>
               {(activeGroup === 'intake' || visitedGroups.includes('intake')) && <div hidden={activeGroup !== 'intake'}>
               {intakeOrderStatus !== null && (
                 <OrderIntakeRepairPanel
@@ -783,8 +801,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                   caseNo={caseNo}
                   revision={refreshRevision}
                   assignmentExists={assignmentPlan.status === 'ready' && assignmentPlan.data.assignments.length > 0}
-                  actualServiceRecorded={(detail.status === 'ready' && Boolean(detail.data.actual_start_date || detail.data.actual_end_date))
-                    || (assignmentPlan.status === 'ready' && assignmentPlan.data.service_started)}
+                  actualServiceRecorded={actualServiceRecorded}
                   initialCandidateId={recommendedCandidateId}
                   onOpenCandidates={() => openGroup('matching')}
                   onEditStateChange={setRecommendationState}
@@ -794,7 +811,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
                 </fieldset>
               </div>}
               {(activeGroup === 'contracts' || visitedGroups.includes('contracts')) && <div hidden={activeGroup !== 'contracts'}>
-                <ContractExternalSigningActions caseNo={caseNo} revision={refreshRevision} onCommitted={() => { setSelectedGroup('contracts'); refreshFacts(); }} onOpenServiceDates={() => openGroup('service')} onOpenRecommendation={canReplaceBeforeService ? openServiceBeforeRematch : undefined} />
+                <ContractExternalSigningActions caseNo={caseNo} revision={refreshRevision} matchingPlanBlocked={matchingSyncBusy || terms.status === 'loading' || (terms.status === 'ready' && matchingPlanNeedsAttention(terms.data.matching_plan_sync))} onCommitted={() => { setSelectedGroup('contracts'); refreshFacts(); }} onOpenServiceDates={() => openGroup('service')} onOpenRecommendation={canReplaceBeforeService ? openServiceBeforeRematch : undefined} />
               </div>}
               {(activeGroup === 'service' || visitedGroups.includes('service')) && <div hidden={activeGroup !== 'service'}>
                 {serviceDateWorkspace}

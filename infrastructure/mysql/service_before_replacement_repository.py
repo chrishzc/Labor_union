@@ -193,6 +193,7 @@ class MySqlServiceBeforeReplacementRepository:
                 replacement_generation_id=replacement_generation_id,
             )
         if candidate.scenario is ReplacementScenario.R04:
+            self._clear_r04_unstarted_service_dates(command.case_no)
             self._retire_r04_recommendations(command, event_id)
         self._insert_roots(event_id, command.case_no, candidate)
         persisted_roots = self._read_root_sets(event_id, command.case_no)
@@ -414,6 +415,22 @@ class MySqlServiceBeforeReplacementRepository:
             if int(cursor.rowcount) != 1:
                 raise ServiceBeforeReplacementPersistenceError("scheduling aggregate transition conflicted")
         return int(prior_generation_id), replacement_generation_id
+
+    def _clear_r04_unstarted_service_dates(self, case_no: str) -> None:
+        """Retire nominal dates only in the locked zero-actual-service R-04 UoW."""
+        # The Scheduling generation CAS has succeeded and the facts loader
+        # locked Orders. The conditional update protects service data locks,
+        # preserves actual service status, and invalidates stale Orders edits.
+        with _cursor(self._connection) as cursor:
+            cursor.execute(
+                "UPDATE orders SET actual_start_date=NULL,actual_end_date=NULL,"
+                "lifecycle_version=lifecycle_version+1 "
+                "WHERE case_no=%s AND status IN ('待補件','洽談中','訂單成立') "
+                "AND (actual_start_date IS NOT NULL OR actual_end_date IS NOT NULL) "
+                "AND NOT EXISTS (SELECT 1 FROM order_service_data_locks AS service_lock "
+                "WHERE service_lock.case_no=orders.case_no)",
+                (case_no,),
+            )
 
     def _retire_r04_recommendations(self, command, replacement_event_id):
         """Retire caregiver-bound gates in the same replacement transaction."""

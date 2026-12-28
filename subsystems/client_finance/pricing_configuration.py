@@ -5,12 +5,15 @@ import json
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable, ContextManager, Literal, Protocol
+from itertools import groupby
 
-from domains.client_finance.pricing_policy import CasePricingTerms, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, calculate_holiday_premium_amounts, whole_ntd
+from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule, PricingPolicy, calculate_case_total_amount, calculate_holiday_premium, calculate_holiday_premium_amounts, whole_ntd
 from domains.payroll.tiered_rates import TieredPayrollRate, price_hours, price_volume
 from domains.payroll.calculation import AssignmentRateSnapshot
 from domains.payroll.historical_calculation import historical_service_salary
 from domains.government_subsidy.pricing import subsidy_claim_amount
+from domains.client_finance.ordered_service_pricing import EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days
+from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
 from domains.client_finance.subsidy_coverage import HistoricalAggregateVolume, normalize_subsidy_policy_identity
 from domains.client_finance.subsidy_coverage import FullSubsidyCashSettlement, FullSubsidyClientCash
 from shared_kernel.fingerprints import fingerprint_payload
@@ -125,6 +128,8 @@ class CasePricingFacts:
     historical_payroll_rate: MoneyNTD | None = None
     historical_payroll: tuple["HistoricalPersonPricing", ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    ordered_service_plans: tuple[ServicePricingPlan, ...] = ()
+    confirmed_plan_shortening: bool = False
 
 
 @dataclass(frozen=True)
@@ -385,11 +390,36 @@ def _holiday_schedule(facts: CasePricingFacts) -> tuple[tuple[Decimal, tuple[tup
     )
 
 
+def ordered_case_total_amount(
+    plans: tuple[ServicePricingPlan, ...], facts: CasePricingFacts, *, confirmed_shortening: bool = False,
+) -> int:
+    """Gross quote only, from the same plan/date allocation and price kernels."""
+    days = tuple(sorted(facts.days, key=lambda day: day.occurred_on))
+    rows = allocate_ordered_pricing_days(
+        plans, tuple(EffectivePricingDay(day.occurred_on, day.hours, day.double_pay) for day in days),
+        facts.terms, confirmed_shortening=confirmed_shortening,
+    )
+    by_date = {day.occurred_on: day for day in days}
+    gross = facts.floor_fee
+    for _, items in groupby(rows, key=lambda row: row.plan_index):
+        group = tuple(items)
+        terms, consumed = group[0].terms, group[0].consumed_before
+        gross += calculate_case_total_amount(terms, tuple((row.hours, row.double_pay) for row in group),
+                                             0, consumed=consumed)
+        holidays = tuple((day.hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),))
+                         for day in (by_date[row.occurred_on] for row in group))
+        gross += calculate_holiday_premium(terms, holidays, consumed=consumed)
+    return gross
+
+
 def case_total_amount(facts: CasePricingFacts) -> int | None:
     if facts.historical and facts.historical_service_hours is None:
         return None
     if facts.frozen_case_total is not None:
         return facts.frozen_case_total
+    if facts.ordered_service_plans:
+        return ordered_case_total_amount(facts.ordered_service_plans, facts,
+                                         confirmed_shortening=facts.confirmed_plan_shortening)
     if facts.historical_service_hours is not None:
         return facts.terms.calculate_total_for_volume(
             HistoricalAggregateVolume(facts.historical_service_hours), facts.floor_fee,
@@ -403,6 +433,10 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         use_legacy_person_rates: bool = False) -> PricingImpact:
     if facts.historical and facts.historical_service_hours is None:
         return PricingImpact(None, None, None, None, None, None, None, None, None)
+    if facts.ordered_service_plans:
+        if terms != facts.terms:
+            raise PricingConflict("pricing_ordered_plan_use_terms_editor")
+        return _ordered_read_pricing_impact(facts)
     if terms != facts.terms:
         facts = replace(facts, frozen_amounts=None, frozen_case_total=None)
     base = _base_pricing_impact(terms, facts, use_legacy_person_rates=use_legacy_person_rates)
@@ -431,6 +465,94 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         staff_excess_amount=base.staff_excess_amount + staff_premium - staff_covered_premium if base.staff_excess_amount is not None else None,
         staff_total_amount=staff_total, subsidy_amount=subsidy, case_total_amount=total,
         union_income_amount=income)
+
+
+
+def ordered_pricing_impact(
+    plans: tuple[ServicePricingPlan, ...],
+    facts: CasePricingFacts,
+    *,
+    confirmed_shortening: bool = False,
+) -> PricingImpact:
+    """Compute a single case from ordered plan volume and the existing price kernels.
+
+    This is the unprotected calculation projection. Persistence owners must
+    preserve formal/frozen obligations as in the existing workflow; this
+    function cannot be used as an alternate route around those guards.
+    """
+    if (facts.historical or facts.historical_service_hours is not None
+            or facts.frozen_amounts is not None or facts.frozen_case_total is not None
+            or facts.formal_client_amount is not None or facts.formal_staff_amount is not None):
+        raise PricingConflict("pricing_ordered_plan_requires_unprotected_projection")
+    days = tuple(sorted(facts.days, key=lambda item: item.occurred_on))
+    rows = allocate_ordered_pricing_days(
+        plans, tuple(EffectivePricingDay(day.occurred_on, day.hours, day.double_pay) for day in days),
+        facts.terms, confirmed_shortening=confirmed_shortening,
+    )
+    covered = sum((row.covered_hours for row in rows), Decimal(0))
+    excess = sum((row.excess_hours for row in rows), Decimal(0))
+    full = facts.terms.is_full_subsidy(covered + excess, floor_fee=facts.floor_fee,
+                                      customer_self_pay_ntd=int(excess > 0)) is True
+    source_days = {day.occurred_on: day for day in days}
+    client = gross = facts.floor_fee
+    staff_covered = staff_excess = subsidy_return = full_subsidy_base = 0
+    client_premium = 0
+    staff_premium_covered = staff_premium_excess = Decimal(0)
+    for _, items in groupby(rows, key=lambda row: row.plan_index):
+        group = tuple(items)
+        terms, consumed = group[0].terms, group[0].consumed_before
+        schedule = tuple((row.hours, row.double_pay) for row in group)
+        holidays = tuple((day.hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),))
+                         for day in (source_days[row.occurred_on] for row in group))
+        gross += calculate_case_total_amount(terms, schedule, 0, consumed=consumed)
+        client += sum(terms.client_charge(row.hours, row.consumed_before) * (2 if row.double_pay else 1)
+                      for row in group)
+        staff_c, staff_e = price_hours(
+            schedule, TieredPayrollRate(terms.payroll.covered, terms.payroll.excess,
+                terms.subsidy_hours, terms.rule is IdentityRule.SOCIAL, terms.daily_subsidy_hours),
+            consumed,
+        )
+        staff_covered += staff_c
+        staff_excess += staff_e
+        subsidy_return += terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
+        if full:
+            full_subsidy_base += calculate_case_total_amount(
+                terms, tuple((row.hours, False) for row in group), 0, consumed=consumed)
+        client_premium += calculate_holiday_premium(terms, holidays, consumed=consumed)
+        premium_c, premium_e = calculate_holiday_premium_amounts(terms, holidays, payroll=True, consumed=consumed)
+        staff_premium_covered += premium_c
+        staff_premium_excess += premium_e
+    staff_premium = whole_ntd(staff_premium_covered + staff_premium_excess)
+    covered_premium = int(staff_premium_covered.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    staff_total = staff_covered + staff_excess + staff_premium + facts.floor_fee + facts.payroll_adjustment
+    gross += client_premium
+    subsidy = full_subsidy_base + facts.floor_fee if full else project_ordered_subsidy(rows).amount_ntd
+    return PricingImpact(
+        covered, excess, 0 if full else client + client_premium,
+        staff_covered + covered_premium, staff_excess + staff_premium - covered_premium,
+        staff_total, subsidy, 0 if full else subsidy_return, gross,
+        None if full and client_premium else gross - staff_total + facts.payroll_adjustment,
+    )
+
+
+def _ordered_read_pricing_impact(facts: CasePricingFacts) -> PricingImpact:
+    """Theoretical quote with the same protected amount precedence as legacy reads."""
+    quote = ordered_pricing_impact(
+        facts.ordered_service_plans,
+        replace(facts, frozen_amounts=None, frozen_case_total=None,
+                formal_client_amount=None, formal_staff_amount=None),
+        confirmed_shortening=facts.confirmed_plan_shortening,
+    )
+    gross = facts.frozen_case_total if facts.frozen_case_total is not None else quote.case_total_amount
+    if facts.frozen_amounts is not None:
+        customer, staff = facts.frozen_amounts
+        return replace(quote, client_amount=customer, staff_total_amount=staff,
+                       staff_covered_amount=None, staff_excess_amount=None, case_total_amount=gross,
+                       union_income_amount=gross - staff + facts.payroll_adjustment if gross is not None else None)
+    return replace(quote, case_total_amount=gross,
+                   union_income_amount=(gross - quote.staff_total_amount + facts.payroll_adjustment
+                                        if gross is not None and quote.staff_total_amount is not None
+                                        and quote.union_income_amount is not None else None))
 
 
 def current_pricing_impact(facts: CasePricingFacts) -> PricingImpact:
@@ -505,6 +627,8 @@ class PricingConfigurationApplication:
         return self._preview(facts, terms, expected_revision, plan)
 
     def _validate_case_terms(self, facts, terms, expected_revision):
+        if facts.ordered_service_plans:
+            raise PricingConflict("pricing_ordered_plan_use_terms_editor")
         if facts.revision != expected_revision:
             raise PricingConflict("case_pricing_stale")
         if terms.rule is not facts.terms.rule or terms.identity_name != facts.terms.identity_name:

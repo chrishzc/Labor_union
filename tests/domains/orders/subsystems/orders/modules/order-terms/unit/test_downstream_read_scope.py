@@ -396,3 +396,108 @@ def test_started_shift_change_only_reconciles_when_payment_inputs_change(holiday
     assignment = AssignmentCandidate("candidate",1,7,1,start,moved,(start,moved),16,
                                      service_hours_overrides=((moved,4),) if override else ())
     assert _started_service_volume_changed(facts,terms,SimpleNamespace(assignments=(assignment,))) is changed
+
+
+def test_ordered_quota_switch_is_service_volume_change_and_requires_started_unlock():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from subsystems.orders.terms_workflow import (
+        _started_service_volume_changed, _validate_started_service_change,
+    )
+
+    start = date(2027, 5, 26)
+    terms = OrderTerms(start, 2, 24, MoneyNTD(0), ServiceTimeTerms(time(8), time(8), 1),
+                       service_day_quotas=(ServiceDayQuota(1, 24), ServiceDayQuota(1, 8)))
+    switched = replace(terms, service_day_quotas=tuple(reversed(terms.service_day_quotas)))
+    facts = SimpleNamespace(
+        order=SimpleNamespace(terms=terms),
+        scheduling=SimpleNamespace(service_started=True, segments=()),
+        lifecycle=SimpleNamespace(current_status=OrderLifecycleStatus.IN_SERVICE,
+                                  cancellation_effective=False, actual_start_date=start),
+        planned_service_dates=(), client_finance=None, payroll=None,
+    )
+    assert _started_service_volume_changed(facts, switched, SimpleNamespace(assignments=()))
+    with pytest.raises(ValueError, match="started_service_change_unlock_required"):
+        _validate_started_service_change(facts, switched, None, False)
+    _validate_started_service_change(facts, switched, None, True)
+    with pytest.raises(ValueError, match="started_service_change_scope"):
+        _validate_started_service_change(
+            facts, replace(switched, floor_fee=MoneyNTD(100)), None, True,
+        )
+
+
+def test_ordered_plan_api_and_workflow_bind_one_formal_snapshot_before_financial_writes(monkeypatch):
+    from datetime import datetime
+    from decimal import Decimal
+    from api.routes.order_terms import OrderTermsInput
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
+    from domains.scheduling.generation import SchedulingGenerationFacts
+    from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from subsystems.orders.terms_workflow import (
+        CommandClaimState, TermsWorkflowFacts, OrderTermsApplyRequest,
+    )
+
+    start = date(2027, 5, 26)
+    case_no = "SYNTH-ORDERED-APPLY"
+    social = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+                              HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    citizen = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40),
+                               HourlyRates(300, 300), HourlyRates(300, 300))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                                 HourlyRates(0, 350), HourlyRates(0, 320))
+    policy = PricingPolicy(date(2026, 1, 1), (citizen, social, self_pay), HourlyRates(330, 330), HourlyRates(330, 330))
+    proposed = OrderTermsInput.model_validate({
+        "planned_start_date": str(start), "service_days": 7, "service_hours_per_day": 24,
+        "requires_cooking": None, "floor_fee_ntd": 0,
+        "service_time": {"start_time": "08:00:00", "end_time": "08:00:00", "end_day_offset": 1},
+        "ordered_pricing_choices": [
+            {"service_days": 3, "daily_hours": "24", "identity_name": "非市民"},
+            {"service_days": 4, "daily_hours": "8", "identity_name": "補助市民"},
+        ],
+    }).to_domain()
+    before = OrderTerms(start, 7, 8, MoneyNTD(0), ServiceTimeTerms(time(8), time(16), 0))
+    monkeypatch.setattr(pricing_configuration_repository, "load_ordered_plan_authorities",
+                        lambda *args, **kwargs: (social, policy, False))
+    prepared, change = order_terms_read_model._prepare_ordered_terms(
+        object(), {"pricing_revision": 4}, before, proposed, lock=False,
+    )
+    assert prepared.agreed_service_hours == 104
+    assert change.revision == 4
+    assert prepared.ordered_pricing_choices[0].client == self_pay.client
+    facts = TermsWorkflowFacts(
+        OrderAggregateFacts(case_no, 1, before, False, "補助市民"),
+        SchedulingGenerationFacts(case_no, 0, 0, ()), (), None, None, None,
+        OrderLifecycleRootFacts(case_no, OrderLifecycleStatus.DISCUSSION, False, None, False, False, False),
+        prepared_order_terms=prepared, ordered_pricing_change=change,
+    )
+    calls = []
+    class Repo:
+        def load_for_preview(self, *_args, **_kwargs): return facts
+        def load_for_apply(self, *_args, **_kwargs): return facts
+        def preflight_impacted_staff_ids(self, _case_no): return ()
+        def claim_command(self, *_args): return CommandClaimState.CREATED
+        def find_receipt(self, *_args, **_kwargs): return None
+        def append_terms_event(self, *_args): calls.append("terms_event"); return 1
+        def persist_ordered_pricing_change(self, request, preview, resulting_order_version):
+            assert preview.ordered_pricing_change == change
+            assert resulting_order_version == 2
+            calls.append("pricing_event")
+        def persist_lifecycle_impact(self, _command): calls.append("lifecycle"); return None
+        def update_order_terms(self, command):
+            assert command.terms == prepared
+            calls.append("orders")
+        def save_receipt(self, _command): calls.append("receipt")
+    class Uow:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def commit(self): calls.append("commit")
+    workflow = OrderTermsWorkflow(Repo(), Uow, FixedBusinessClock(datetime(2027, 5, 1, 12, tzinfo=TAIPEI_TIME_ZONE)))
+    preview = workflow.preview(case_no, proposed)
+    assert preview.requires_formal_apply and preview.ordered_pricing_change == change
+    receipt = workflow.apply(OrderTermsApplyRequest(
+        case_no, proposed, ExpectedVersion(1), ExpectedVersion(0), None, None,
+        preview.fingerprint, IdempotencyKey("ordered-test"), ActorContext("tester"), "",
+        CorrelationId("ordered-correlation"),
+    ))
+    assert receipt.order_version == 2
+    assert calls == ["terms_event", "lifecycle", "orders", "pricing_event", "receipt", "commit"]

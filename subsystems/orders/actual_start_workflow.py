@@ -839,6 +839,7 @@ def _actual_start_candidates(
         facts.order.terms.service_hours_per_day,
         recalculated_service_dates,
         date_staff_overrides=date_staff_overrides,
+        service_day_quotas=facts.order.terms.service_day_quotas,
     )
     return actual_start, to_scheduling_generation_candidate(
         actual_start,
@@ -972,9 +973,15 @@ def _raise_missing_receipt(request):
 
 def _actual_start_lifecycle(facts, new_date, scheduling, client_settlement, clock):
     roots = replace(facts.lifecycle, actual_start_date=new_date, actual_start_reconfirmed=True)
+    terms = facts.order.terms
+    if terms.service_day_quotas:
+        nominal = {day: hours for assignment in scheduling.assignments
+                   for day, hours in assignment.nominal_service_hours_by_date}
+        if nominal:
+            terms = replace(terms, service_time=terms.service_time.for_daily_hours(nominal[max(nominal)]))
     return build_terms_lifecycle_impact(
         roots,
-        facts.order.terms,
+        terms,
         scheduling,
         client_settlement,
         clock.now(),

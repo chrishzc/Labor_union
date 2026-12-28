@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import replace
 from datetime import date, datetime
+from itertools import groupby
 from decimal import Decimal, ROUND_CEILING
 import re
 from typing import Any
@@ -276,27 +277,74 @@ def _load_precontract_plan(connection, case_no, case):
         if not segments:
             return None
     expected_service_dates = _expected_service_dates(case)
-    allocations = []
-    used_segment_ids = set()
-    for service_date in expected_service_dates:
-        owners = tuple(
-            segment
-            for segment in segments
-            if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]
-        )
-        if len(owners) != 1:
-            raise FullContractPreviewError(
-                "contract_preview_service_dates_stale",
-                "預期服務日期與目前月嫂區段不一致。",
-            )
-        used_segment_ids.add(int(owners[0]["id"]))
-        allocations.append((owners[0], service_date))
-    if expected_service_dates and used_segment_ids != {int(segment["id"]) for segment in segments}:
-        raise FullContractPreviewError(
-            "contract_preview_service_dates_stale",
-            "預期服務日期未完整涵蓋目前月嫂區段。",
-        )
-    return {"id": plans[0]["id"], "segments": segments, "allocations": tuple(allocations)}
+    from subsystems.scheduling.precontract_matching_plan_sync_contracts import (
+        MatchingPlanDatesStale, allocate_expected_service_dates,
+    )
+    try:
+        allocations = allocate_expected_service_dates(expected_service_dates, segments)
+    except MatchingPlanDatesStale as error:
+        raise FullContractPreviewError("contract_preview_service_dates_stale", str(error)) from error
+    return {"id": plans[0]["id"], "segments": segments, "allocations": allocations}
+
+
+def ordered_service_terms_display(plans, *, allocations=None, dates=None):
+    """Display bound service quantities/rates, never a fabricated average or clock."""
+    from infrastructure.mysql.payroll_installments import hourly_rate_projection
+    from domains.client_finance.pricing_policy import IdentityRule
+
+    groups = (
+        tuple((index, plan.terms, plan.daily_hours, plan.service_days) for index, plan in enumerate(plans))
+        if allocations is None else
+        tuple((index, rows[0].terms, hours, len(rows))
+              for (index, hours), members in groupby(
+                  (row for row in allocations if dates is None or row.occurred_on in dates),
+                  key=lambda row: (row.plan_index, row.hours))
+              if (rows := tuple(members)))
+    )
+    result = {"service_time": [], "service_hours_per_day": [], "client_hourly_rate": [], "service_unit_price": []}
+    for index, terms, hours, count in groups:
+        label = f"第{index + 1}段"
+        result["service_time"].append(f"{label} {count}天×{hours:g}小時")
+        result["service_hours_per_day"].append(f"{label} {hours:g}小時")
+        client = terms.client
+        if terms.rule is IdentityRule.SOCIAL:
+            client_rate = f"補助內免自付；超額 {client.excess} 元／時"
+        elif terms.rule is IdentityRule.CITIZEN and client.covered != client.excess:
+            client_rate = f"補助內 {client.covered} 元／時；超額 {client.excess} 元／時"
+        else:
+            client_rate = f"{client.excess} 元／時"
+        payroll_rate = hourly_rate_projection(terms)
+        if isinstance(payroll_rate, int):
+            payroll_rate = f"{payroll_rate} 元／時"
+        result["client_hourly_rate"].append(f"{label} {client_rate}")
+        result["service_unit_price"].append(f"{label} {payroll_rate}")
+    return {key: "；".join(values) or None for key, values in result.items()}
+
+
+def _project_ordered_contract_facts(facts, owners, finance, *, staff_dates=None):
+    _project_ordered_contract_allocation(facts, owners, finance.ordered_pricing_plans, finance.ordered_allocations, staff_dates=staff_dates)
+
+
+def _project_ordered_contract_allocation(facts, owners, plans, allocations, *, staff_dates=None):
+    from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
+
+    displayed = tuple(row for row in allocations if staff_dates is None or row.occurred_on in staff_dates)
+    subsidy = project_ordered_subsidy(displayed)
+    facts.update(ordered_service_terms_display(plans, allocations=allocations, dates=staff_dates))
+    facts["_ordered_service_display"] = True
+    facts["total_hours"] = sum((row.hours for row in displayed), Decimal(0))
+    if staff_dates is not None:
+        facts["assignment_service_days"] = len(displayed)
+        facts["_ordered_staff_scope"] = True
+    facts["subsidy_hours"] = subsidy.covered_hours
+    facts["projected_subsidy_amount"] = subsidy.amount_ntd
+    facts["client_finance_self_pay_days"] = sum((row.excess_hours / row.hours for row in displayed), Decimal(0))
+    owners["client_finance"] = projection_fingerprint({
+        "client_finance": owners.get("client_finance"),
+        "display": {key: facts[key] for key in ("service_time", "client_hourly_rate", "subsidy_hours",
+                                                "projected_subsidy_amount", "client_finance_self_pay_days")},
+        "total_hours": facts["total_hours"],
+    })
 
 
 def _extend_precontract_facts(connection, case_no, facts, owners, plan):
@@ -325,7 +373,7 @@ def _extend_precontract_facts(connection, case_no, facts, owners, plan):
             ),
         )
     candidate = build_client_finance_terms_candidate(finance, f"contract-preview:{case_no}")
-    facts["total_hours"] = total_hours
+    facts["total_hours"] = finance.total_charge_hours if finance.ordered_pricing_plans else total_hours
     facts["total_employer_self_pay_payable"] = sum(stage.amount.amount for stage in candidate.stage_plans)
     for stage in candidate.stage_plans:
         facts[_stage_fact_key(stage.payment_stage.value, "amount")] = stage.amount.amount
@@ -340,7 +388,10 @@ def _extend_precontract_facts(connection, case_no, facts, owners, plan):
             "client_virtual_account": facts.get("client_virtual_account"),
         }
     )
-    _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
+    if finance.ordered_pricing_plans:
+        _project_ordered_contract_facts(facts, owners, finance)
+    else:
+        _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
 
 
 def _extend_precontract_staff_payroll(
@@ -364,6 +415,8 @@ def _extend_precontract_staff_payroll(
         policy = cursor.fetchone()
         from infrastructure.mysql.pricing_configuration_repository import load_case_pricing, payroll_tiers
         pricing = load_case_pricing(cursor, policy) if policy else None
+        from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+        ordered = load_case_ordered_service_plans(cursor, policy) if policy else ()
     if policy is None:
         return
     service_dates = {
@@ -403,8 +456,9 @@ def _extend_precontract_staff_payroll(
             rates,
             PayrollTerms(
                 int(facts["service_days"]),
-                Decimal(str(facts["service_hours_per_day"])),
+                ordered[0].daily_hours if ordered else Decimal(str(facts["service_hours_per_day"])),
                 MoneyNTD(int(facts.get("floor_fee") or 0)),
+                ordered_pricing_plans=ordered, pricing_entitlement=pricing if ordered else None,
             ),
         )
         selected = next(
@@ -428,7 +482,14 @@ def _extend_precontract_staff_payroll(
         from domains.payroll.installments import payroll_installments
         from infrastructure.mysql.payroll_installments import payment_date_projection, hourly_rate_projection
         due_date = payment_date_projection(tuple((p.funding_kind,p.amount,p.due_date) for p in payroll_installments(selected, max(day for dates in service_dates.values() for day in dates))))
-        facts['service_unit_price'] = hourly_rate_projection(pricing)
+        facts['service_unit_price'] = (ordered_service_terms_display(ordered)['service_unit_price']
+                                       if ordered else hourly_rate_projection(pricing))
+        if ordered:
+            from domains.client_finance.ordered_service_pricing import EffectivePricingDay, allocate_ordered_pricing_days, ordered_daily_hours
+            all_dates = tuple(sorted(day for dates in service_dates.values() for day in dates))
+            allocation = allocate_ordered_pricing_days(ordered, tuple(EffectivePricingDay(day, hours)
+                for day, hours in zip(all_dates, ordered_daily_hours(ordered), strict=True)), pricing)
+            _project_ordered_contract_allocation(facts, owners, ordered, allocation, staff_dates=service_dates[matching_segment_id])
     else:
         facts["service_unit_price"] = selected.hourly_rate.amount
     facts["staff_payable_total"] = selected.total_payable.amount
@@ -632,10 +693,10 @@ def _extend_owner_facts(
             subsidy_claim = _load_approved_subsidy_claim(cursor, case_no, assignment_id)
     except Exception:
         client_email = None
+    finance = None
     try:
         with connection.cursor() as cursor:
             order_row = select_order(cursor, case_no, lock=False)
-            finance = None
             if use_calculable_client_finance:
                 try:
                     finance, _ = load_calculable_client_finance_facts(
@@ -664,7 +725,7 @@ def _extend_owner_facts(
                     coverage.is_full_subsidy_order if coverage is not None else False
                 ),
             )
-            facts["total_hours"] = total_hours
+            facts["total_hours"] = finance.total_charge_hours if finance.ordered_pricing_plans else total_hours
         if use_case_service_hours and facts.get("total_hours") is None and finance.charge_days:
             facts["total_hours"] = finance.total_charge_hours
         payment = finance.payment_terms
@@ -707,7 +768,10 @@ def _extend_owner_facts(
                 "client_virtual_account": facts.get("client_virtual_account"),
             }
         )
-        _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
+        if finance.ordered_pricing_plans:
+            _project_ordered_contract_facts(facts, owners, finance)
+        else:
+            _project_subsidy_coverage(facts, owners, finance.pricing, volume=finance.charge_volume)
         if subsidy_claim is not None:
             facts["subsidy_hours"] = subsidy_claim["claimed_hours"]
             facts["subsidy_salary"] = subsidy_claim["approved_amount"]
@@ -824,7 +888,22 @@ def _extend_owner_facts(
             )
         if finance.pricing is not None:
             from infrastructure.mysql.payroll_installments import payment_date_projection, hourly_rate_projection
-            facts['service_unit_price'] = hourly_rate_projection(finance.pricing)
+            if finance.ordered_pricing_plans:
+                # Scope staff facts to the assignment's actual dates rather than
+                # dividing its mixed planned hours by a scalar daily hours.
+                if assignment_id is not None and not use_case_service_hours:
+                    segment = next((item for item in typed.scheduling.segments
+                                    if item.assignment_id == assignment_id), None)
+                    if segment is None or not segment.official_service_dates:
+                        raise ValueError("contract_preview_service_dates_stale")
+                    _project_ordered_contract_facts(facts, owners, finance, staff_dates=segment.official_service_dates)
+                    if subsidy_claim is not None:
+                        facts["subsidy_hours"] = subsidy_claim["claimed_hours"]
+                else:
+                    facts['service_unit_price'] = ordered_service_terms_display(finance.ordered_pricing_plans,
+                        allocations=finance.ordered_allocations)['service_unit_price']
+            else:
+                facts['service_unit_price'] = hourly_rate_projection(finance.pricing)
             if len(exact_obligations) == 1:
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT funding_kind,amount_ntd,due_date FROM staff_obligation_installments WHERE obligation_identity=%s ORDER BY due_date,funding_kind', (exact_obligations[0].obligation_identity,))
@@ -833,6 +912,17 @@ def _extend_owner_facts(
                 facts['payroll_payment_date'] = facts['staff_payable_due_date']
             owners['payroll'] = projection_fingerprint({'payroll':owners.get('payroll'),'rate':facts['service_unit_price'],'due':facts.get('staff_payable_due_date')})
     except Exception:
+        if (finance is not None and finance.ordered_pricing_plans
+                and not facts.get("_ordered_service_display")):
+            for key in ("service_time", "service_hours_per_day", "client_hourly_rate",
+                        "service_unit_price", "total_hours", "subsidy_hours", "projected_subsidy_amount"):
+                facts.pop(key, None)
+        if (finance is not None and finance.ordered_pricing_plans
+                and assignment_id is not None and not use_case_service_hours
+                and not facts.get("_ordered_staff_scope")):
+            for key in ("service_time", "service_unit_price", "assignment_service_days",
+                        "total_hours", "subsidy_hours", "projected_subsidy_amount"):
+                facts.pop(key, None)
         # Missing owner bootstrap is represented by missing typed facts and is
         # surfaced by the Preview mapping blockers; no fallback formula exists.
         owners.setdefault(

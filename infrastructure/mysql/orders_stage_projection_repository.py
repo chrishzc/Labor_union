@@ -14,8 +14,55 @@ from domains.orders.lifecycle import OrderLifecycleScope, OrderLifecycleStatus
 from infrastructure.mysql.client_reminder_collection import (
     reminder_subsidy_candidate_sql,
 )
+from infrastructure.mysql.replacement_matching_query import r04_successor_continuation_sql
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.orders.stage_projection_query import MAXIMUM_PAGE_SIZE
+
+
+# MySQL's UTC clock plus Taiwan's fixed UTC+8 offset is independent of the
+# server session timezone. Keep the bounded projection's parameter contract.
+_REPLACEMENT_SUCCESSOR_JOIN_SQL = f"""
+  LEFT JOIN scheduling_generations replacement_current
+    ON replacement_current.id=scheduling.effective_generation_id
+   AND replacement_current.case_no=o.case_no
+  LEFT JOIN (
+       SELECT successor.case_no, successor.replacement_generation_id,
+              successor.resume_step, successor.scenario,
+              event.id AS event_id, event.created_at AS event_created_at,
+              anchor.generation_number AS anchor_number,
+              anchor.resulting_aggregate_version AS anchor_version
+         FROM scheduling_service_before_replacement_successors successor
+         JOIN scheduling_service_before_replacement_events event
+           ON event.id=successor.replacement_event_id AND event.case_no=successor.case_no
+          AND event.scenario=successor.scenario
+          AND event.replacement_generation_id=successor.replacement_generation_id
+         JOIN scheduling_generations anchor
+           ON anchor.id=event.replacement_generation_id AND anchor.case_no=event.case_no
+          AND anchor.resulting_aggregate_version=event.resulting_aggregate_version
+          AND anchor.generation_number=event.resulting_generation_version
+         JOIN scheduling_service_before_replacement_receipts receipt
+           ON receipt.replacement_event_id=event.id AND receipt.case_no=event.case_no
+         JOIN (
+              SELECT case_no, MAX(id) AS successor_id
+                FROM scheduling_service_before_replacement_successors
+               GROUP BY case_no
+         ) latest_replacement
+           ON latest_replacement.case_no=successor.case_no
+          AND latest_replacement.successor_id=successor.id
+  ) replacement
+    ON replacement.case_no = o.case_no
+   AND (
+       (replacement.scenario<>'R-04'
+        AND replacement.replacement_generation_id = scheduling.effective_generation_id)
+       OR (replacement.scenario='R-04' AND
+           {r04_successor_continuation_sql(
+               order_alias="o", aggregate_alias="scheduling", generation_alias="replacement_current",
+               anchor_id="replacement.replacement_generation_id", anchor_number="replacement.anchor_number",
+               anchor_version="replacement.anchor_version", event_time="replacement.event_created_at",
+               event_id="replacement.event_id", as_of_date="DATE(UTC_TIMESTAMP() + INTERVAL 8 HOUR)",
+           )})
+   )
+"""
 
 
 _PAGE_SQL = f"""
@@ -390,24 +437,7 @@ SELECT o.case_no,
   LEFT JOIN confirmed_service_date_versions confirmed
     ON confirmed.case_no = o.case_no AND confirmed.is_current = 1
   LEFT JOIN scheduling_aggregates scheduling ON scheduling.case_no = o.case_no
-  LEFT JOIN (
-       SELECT successor.case_no,
-              successor.replacement_generation_id,
-              successor.resume_step
-         FROM scheduling_service_before_replacement_successors successor
-         JOIN (
-              SELECT case_no,
-                     replacement_generation_id,
-                     MAX(id) AS successor_id
-                FROM scheduling_service_before_replacement_successors
-               GROUP BY case_no, replacement_generation_id
-         ) latest_replacement
-           ON latest_replacement.case_no = successor.case_no
-          AND latest_replacement.replacement_generation_id = successor.replacement_generation_id
-          AND latest_replacement.successor_id = successor.id
-  ) replacement
-    ON replacement.case_no = o.case_no
-   AND replacement.replacement_generation_id = scheduling.effective_generation_id
+{_REPLACEMENT_SUCCESSOR_JOIN_SQL}
   LEFT JOIN (
        SELECT assignment.case_no,
               COUNT(DISTINCT CASE WHEN assignment.status NOT IN ('cancelled','replaced') THEN assignment.id END) AS assignment_count,

@@ -3,6 +3,7 @@
  * Description: 嚴格對齊後端 Phase 2B Orders 安全變更端點之 Zod 解碼器，禁止寬鬆型別與預設值。
  */
 import { z } from 'zod';
+import { MatchingPlanSyncSchema } from './matching_plan_sync_schemas';
 import { HolidayCaseRepricingSchema } from '../scheduling/holiday_schemas';
 
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -239,6 +240,7 @@ export const ServiceDateConfirmationReceiptViewSchema = z
     scheduling_version: z.number().int().min(0),
     service_dates: z.array(IsoDateSchema),
     preview_fingerprint: FingerprintSchema,
+    matching_plan_sync: MatchingPlanSyncSchema.nullish(),
   })
   .strict();
 

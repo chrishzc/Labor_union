@@ -594,9 +594,9 @@ def test_government_candidate_end_dates_keep_status_filter_and_follow_formal_cal
     with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as db:
         db.row_factory = sqlite3.Row
         db.executescript("""
-            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date DATE, end_date DATE);
+            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date DATE, end_date DATE, pricing_override_event_id INT, pricing_policy_id INT);
             CREATE TABLE staff_schedule (case_no TEXT, work_date DATE, effective_marker INTEGER, is_work_day INTEGER);
-            INSERT INTO orders VALUES
+            INSERT INTO orders (case_no,status,actual_end_date,end_date) VALUES
                 ('actual', '訂單完成', '2026-08-31', '2026-09-20'),
                 ('schedule', '服務中', NULL, '2026-08-31'),
                 ('agreed', '訂單成立', NULL, '2026-09-02'),
@@ -619,7 +619,7 @@ class _SqliteReportConnection:
     def __init__(self):
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = lambda cursor, row: {
-            column[0]: date.fromisoformat(value) if value and column[0] == "actual_end_date" else value
+            column[0]: date.fromisoformat(value) if value and column[0] in {"actual_end_date", "service_end_date"} else value
             for column, value in zip(cursor.description, row, strict=True)
         }
 
@@ -653,7 +653,7 @@ def report_source(monkeypatch):
     source.connection.executescript("""
         CREATE TABLE orders (case_no TEXT, status TEXT, client_id INT, staff_id INT,
             actual_start_date TEXT, actual_end_date TEXT, start_date TEXT, end_date TEXT,
-            service_days INT, service_hours_per_day INT, floor_fee INT);
+            service_days INT, service_hours_per_day INT, floor_fee INT, pricing_override_event_id INT, pricing_policy_id INT);
         CREATE TABLE clients (id INT, case_no TEXT, identity_status TEXT, name TEXT, district TEXT, address TEXT);
         CREATE TABLE staff (id INT, name TEXT, union_no TEXT);
         CREATE TABLE scheduling_aggregates (case_no TEXT, effective_generation_id INT);
@@ -674,7 +674,7 @@ def report_source(monkeypatch):
             staff_id INT, resolution TEXT);
         INSERT INTO staff VALUES (1,'指派月嫂','E012'),(2,'已取消月嫂','E099'),(3,'缺編號月嫂',NULL),
             (4,'較舊指派','E013');
-        INSERT INTO orders VALUES
+        INSERT INTO orders (case_no,status,client_id,staff_id,actual_start_date,actual_end_date,start_date,end_date,service_days,service_hours_per_day,floor_fee) VALUES
             ('115000001','訂單完成',1,NULL,'2026-01-01','2026-01-10',NULL,NULL,10,4,0),
             ('115000002','訂單完成',2,3,'2026-01-01','2026-01-10',NULL,NULL,10,4,0);
         INSERT INTO clients VALUES (1,'115000001','一般市民','客戶甲','東區',''),
@@ -791,7 +791,7 @@ def test_register_and_period_load_effective_daily_hours_for_normal_and_cancelled
             amount_ntd INT, occurred_on TEXT, entry_type TEXT);
         CREATE TABLE subsidy_claim_batch_items (id INT, case_no TEXT);
         CREATE TABLE government_subsidy_allocations (claim_item_id INT, allocation_type TEXT, allocated_amount INT);
-        INSERT INTO orders VALUES
+        INSERT INTO orders (case_no,status,client_id,staff_id,actual_start_date,actual_end_date,start_date,end_date,service_days,service_hours_per_day,floor_fee) VALUES
             ('115000003','歷史訂單－服務完成',3,NULL,'2026-01-01','2026-01-02',NULL,NULL,2,4,0),
             ('115000004','訂單完成',4,NULL,'2026-01-01','2026-01-02',NULL,NULL,2,8,0);
         INSERT INTO clients VALUES
@@ -820,7 +820,7 @@ def test_operations_report_bound_staff_names_cover_formal_historical_and_fallbac
             (3, '115000003', '一般市民', '歷史客戶甲', '東區', ''),
             (4, '115000004', '一般市民', '歷史客戶乙', '東區', ''),
             (5, '115000005', '一般市民', '無月嫂客戶', '東區', '');
-        INSERT INTO orders VALUES
+        INSERT INTO orders (case_no,status,client_id,staff_id,actual_start_date,actual_end_date,start_date,end_date,service_days,service_hours_per_day,floor_fee) VALUES
             ('115000003', '歷史訂單－服務完成', 3, NULL, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0),
             ('115000004', '歷史訂單－帳務完成', 4, 13, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0),
             ('115000005', '訂單成立', 5, NULL, '2026-01-01', '2026-01-10', NULL, NULL, 10, 4, 0);
@@ -851,3 +851,177 @@ def test_operations_report_bound_staff_names_cover_formal_historical_and_fallbac
     assert rows["115000004"]["綁定月嫂列表"] == ("直綁月嫂",)
     # 115000005: 尚未綁定月嫂
     assert rows["115000005"]["綁定月嫂列表"] == ()
+
+
+def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False, two_rates=False):
+    """Persist the real event payload and raw effective work rows in the SQL adapter."""
+    from dataclasses import replace
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
+    import json
+
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(8),
+        HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 350), HourlyRates(0, 320))
+    plans = (ServicePricingPlan(2, Decimal(24), self_pay),
+             ServicePricingPlan(2, Decimal(8), entitlement))
+    if reverse:
+        plans = tuple(reversed(plans))
+    if self_pay_only:
+        plans = (ServicePricingPlan(4, Decimal(24), self_pay),)
+    if two_rates:
+        entitlement = replace(entitlement, subsidy_hours=Decimal(16))
+        plans = (ServicePricingPlan(2, Decimal(24), self_pay),
+                 ServicePricingPlan(1, Decimal(8), entitlement),
+                 ServicePricingPlan(1, Decimal(8), replace(entitlement,
+                        client=HourlyRates(350, 350), payroll=HourlyRates(350, 320))))
+    conn = report_source()
+    conn.connection.executescript("""
+        CREATE TABLE case_pricing_events (id INT, case_no TEXT, pricing_json TEXT);
+        CREATE TABLE assignment_payroll_rate_snapshots (assignment_id INT,hourly_rate_ntd INT);
+        ALTER TABLE staff_schedule ADD COLUMN id INT;
+        UPDATE orders SET actual_start_date='2026-12-30',actual_end_date='2027-01-03',
+            service_days=4,service_hours_per_day=24,pricing_override_event_id=101 WHERE case_no='115000001';
+        UPDATE clients SET identity_status='補助市民' WHERE case_no='115000001';
+        UPDATE case_staff_assignments SET generation_id=1 WHERE id=2;
+        INSERT INTO scheduling_aggregates VALUES ('115000001',1);
+        INSERT INTO scheduling_generations VALUES (1,'115000001','effective',1);
+        INSERT INTO assignment_payroll_rate_snapshots VALUES (2,300);
+        INSERT INTO staff_schedule (case_no,assignment_id,generation_id,effective_marker,is_work_day,work_date,service_hours_override,id)
+            VALUES ('115000001',2,1,1,1,'2026-12-30',NULL,1),('115000001',2,1,1,1,'2026-12-31',NULL,2),
+            ('115000001',2,1,1,1,'2027-01-02',NULL,3),('115000001',2,1,1,1,'2027-01-03',NULL,4);
+    """)
+    conn.connection.execute("INSERT INTO case_pricing_events VALUES (101,'115000001',?)",
+        (json.dumps(ordered_plans_payload(entitlement, plans)),))
+    return conn
+
+
+@pytest.mark.parametrize(("reverse", "year", "quarter", "first", "last"), [
+    (False, 2027, 1, date(2027, 1, 2), date(2027, 1, 3)),
+    (True, 2026, 4, date(2026, 12, 30), date(2026, 12, 31)),
+])
+def test_ordered_report_actual_subsidy_segment_controls_volume_and_period(report_source, reverse, year, quarter, first, last):
+    conn = _ordered_report_fixture(report_source, reverse=reverse)
+    row = register._select_established_cases(conn, None, None, case_no="115000001")[0]
+    assert register.project_receivable_estimate(row).amount_ntd == 2400
+    report = register._to_register_row(row)
+    # Only 8h are covered; entitlement is exhausted on the first subsidy day.
+    # The second eligible day must still be the last service/period date.
+    assert (report["服務開始"], report["服務結束"], report["服務天數"], report["每日服務時數"]) == (first, last, 2, Decimal(8))
+    assert (report["補助時數"], report["補助天數"], report["補助款金額"], report["單價"]) == (
+        Decimal(8), Decimal(1), Decimal(2400), Decimal(300)
+    )
+    period_start = date(year, (quarter-1)*3+1, 1)
+    period_end = date(year+1, 1, 1) if quarter == 4 else date(year, quarter*3+1, 1)
+    assert row["ordered_subsidy_source"].projection.claim_schedule == project_claim_schedule(last)
+    assert any(item["case_no"] == "115000001" for item in register._select_established_cases(conn, period_start, period_end))
+    other_start, other_end = (date(2027,1,1),date(2027,4,1)) if reverse else (date(2026,10,1),date(2027,1,1))
+    assert not any(item["case_no"] == "115000001" for item in register._select_established_cases(conn, other_start, other_end))
+    # Both the XLSX and its row input are the shared period projection.
+    quarterly = register.build_quarterly_subsidy_register(year, quarter, report_source)
+    annual = register.build_annual_subsidy_summary(year, report_source)
+    assert quarterly["subsidized_citizen_rows"][0]["服務結束"] == last
+    assert annual["subsidized_citizen_rows"][0]["補助款金額"] == 2400
+    assert not register.build_annual_subsidy_summary(2027 if reverse else 2026, report_source)["subsidized_citizen_rows"]
+
+
+def test_ordered_all_self_pay_has_no_subsidy_period_row(report_source):
+    conn = _ordered_report_fixture(report_source, self_pay_only=True)
+    source = register._select_established_cases(conn, None, None, case_no="115000001")[0]
+    assert register.project_receivable_estimate(source).amount_ntd == 0
+    assert source["actual_end_date"] is None
+    assert register._to_register_row(source) is None
+    assert not register.build_annual_subsidy_summary(2027, report_source)["subsidized_citizen_rows"]
+
+
+@pytest.mark.parametrize(("reverse", "year", "quarter"), [(True, 2026, 4), (False, 2027, 1)])
+def test_ordered_claim_planning_reads_all_case_days_and_only_claims_last_eligible_quarter(report_source, reverse, year, quarter):
+    from domains.government_subsidy.claims import ClaimPlanningIntent, ClaimPlanningFacts, build_claim_planning_candidate
+    from domains.government_subsidy.ledger import ClaimBatchIdentity
+    from infrastructure.mysql.government_subsidy_repository import _load_claim_planning_sources
+
+    conn = _ordered_report_fixture(report_source, reverse=reverse)
+    intent = ClaimPlanningIntent(ClaimBatchIdentity(year, quarter, 1))
+    sources = _load_claim_planning_sources(conn, intent, False)
+    candidate = build_claim_planning_candidate(ClaimPlanningFacts(intent, sources))
+    assert len(candidate.items) == 1
+    assert candidate.items[0].claimed_hours == 8
+    assert candidate.items[0].unit_price_ntd.amount == 300
+    assert candidate.requested_total_ntd.amount == 2400
+    other = ClaimPlanningIntent(ClaimBatchIdentity(2027, 1, 1) if reverse else ClaimBatchIdentity(2026, 4, 1))
+    with pytest.raises(ValueError, match="government_subsidy_claim_facts_invalid"):
+        _load_claim_planning_sources(conn, other, False)
+
+
+def test_ordered_multiple_rates_never_blend_a_claim_item(report_source):
+    from domains.government_subsidy.claims import ClaimPlanningIntent
+    from domains.government_subsidy.ledger import ClaimBatchIdentity
+    from infrastructure.mysql.government_subsidy_repository import _load_claim_planning_sources
+
+    conn = _ordered_report_fixture(report_source, two_rates=True)
+    source = register._select_established_cases(conn, None, None, case_no="115000001")[0]
+    assert register.project_receivable_estimate(source).amount_ntd == 5200
+    with pytest.raises(ValueError, match="government_subsidy_ordered_unit_price_ambiguous"):
+        register._to_register_row(source)
+    with pytest.raises(ValueError, match="government_subsidy_ordered_unit_price_ambiguous"):
+        _load_claim_planning_sources(conn, ClaimPlanningIntent(ClaimBatchIdentity(2027,1,1)), False)
+
+
+def test_ordered_period_keeps_manual_and_legacy_paid_guard_in_eligible_month(report_source):
+    from domains.government_subsidy.period_reconciliation import SubsidyPeriod
+    from infrastructure.mysql.government_subsidy_period_repository import MySqlGovernmentSubsidyPeriodRepository
+
+    conn = _ordered_report_fixture(report_source, reverse=True)
+    conn.connection.executescript("""
+        CREATE TABLE government_subsidy_period_years (period_year INT, aggregate_version INT);
+        CREATE TABLE government_subsidy_amount_controls (case_no TEXT, amount_mode TEXT, effective_ntd INT);
+        CREATE TABLE government_subsidy_period_entries (id INT, reversal_of_id INT, period_unit TEXT,
+            period_year INT, period_index INT, period_start TEXT, period_end TEXT, amount_ntd INT, paid_on TEXT);
+        CREATE TABLE government_subsidy_period_operations (bank_entry_id INT);
+        CREATE TABLE government_subsidy_period_members (case_no TEXT, receipt_id INT, service_end_date TEXT);
+        CREATE TABLE government_subsidy_amount_changes (id INT, case_no TEXT);
+        CREATE TABLE client_ledger_entries (id INT, reversal_of_entry_id INT, case_no TEXT,
+            amount_ntd INT, occurred_on TEXT, entry_type TEXT);
+        CREATE TABLE subsidy_claim_batch_items (id INT, case_no TEXT);
+        CREATE TABLE government_subsidy_allocations (claim_item_id INT, allocation_type TEXT, allocated_amount INT);
+        INSERT INTO government_subsidy_amount_controls VALUES ('115000001','manual',2000);
+        INSERT INTO subsidy_claim_batch_items VALUES (1,'115000001');
+        INSERT INTO government_subsidy_allocations VALUES (1,'receipt',2000);
+    """)
+    owner = MySqlGovernmentSubsidyPeriodRepository(conn)
+    december = owner.query(SubsidyPeriod("month", 2026, 12))
+    january = owner.query(SubsidyPeriod("month", 2027, 1))
+    assert [(line.case_no,line.service_end_date,line.amount_ntd) for line in december.lines] == [
+        ("115000001",date(2026,12,31),2000)
+    ]
+    assert december.blocked_cases == ("115000001",)
+    assert not december.can_reconcile
+    assert "115000001" not in {line.case_no for line in january.lines}
+    assert "115000001" not in january.blocked_cases
+    assert date(2026,12,31) in owner.candidate_end_dates(date(2026,12,31))
+    assert date(2027,1,3) not in owner.candidate_end_dates(date(2027,1,4))
+
+
+def test_ordered_submitted_report_preserves_claim_amount_and_submission_date(report_source):
+    conn = _ordered_report_fixture(report_source, reverse=True)
+    conn.connection.executescript("""
+        ALTER TABLE case_staff_assignments ADD COLUMN assigned_start_date TEXT;
+        ALTER TABLE case_staff_assignments ADD COLUMN assigned_end_date TEXT;
+        CREATE TABLE subsidy_claim_batches (id INT,application_year INT,quarter INT,status TEXT,submitted_at TEXT,revision INT);
+        CREATE TABLE subsidy_claim_batch_items (id INT,batch_id INT,case_no TEXT,assignment_id INT,staff_id INT,
+            claimed_hours INT,unit_price INT,requested_amount INT);
+        INSERT INTO subsidy_claim_batches VALUES (1,2026,4,'paid','2027-01-05',1);
+        INSERT INTO subsidy_claim_batch_items VALUES (1,1,'115000001',2,1,8,300,2400);
+    """)
+    rows = register.build_claim_submission_period_subsidy_rows(date(2027,1,1),date(2027,1,31),report_source)
+    claim = rows["subsidized_citizen_rows"][0]
+    assert (claim["服務開始"],claim["服務結束"],claim["服務天數"],claim["補助時數"],
+            claim["補助天數"],claim["補助款金額"],claim["核銷月份"],claim["核銷狀態"]) == (
+        date(2026,12,30),date(2026,12,31),2,8,1,2400,"2027-01","已撥款")
+    # A changed calculation is not allowed to masquerade as the frozen claim.
+    conn.connection.execute("UPDATE subsidy_claim_batch_items SET requested_amount=2100")
+    with pytest.raises(ValueError, match="government_subsidy_ordered_claim_snapshot_mismatch"):
+        register.build_claim_submission_period_subsidy_rows(date(2027,1,1),date(2027,1,31),report_source)
+    assert conn.connection.execute("SELECT requested_amount FROM subsidy_claim_batch_items").fetchone()["requested_amount"] == 2100

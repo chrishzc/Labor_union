@@ -163,7 +163,10 @@ class _QueryCursor(_OrderCursor):
         assert sql.startswith("SELECT ")
         assert "FOR UPDATE" not in sql
         if "FROM orders o JOIN clients" in sql:
+            assert "clients.service_type AS service_mode" in sql
             super().execute(sql, parameters)
+        elif "FROM caregiver_matching_plans " in sql:
+            self.current = None
         elif "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
             self.current = {
                 "case_no": self.row["case_no"], "aggregate_version": 3,
@@ -239,6 +242,7 @@ def test_terms_query_reads_saved_facts_without_mutation_eligibility(
     assert payload["service_data_locked"] is locked
     assert payload["service_quantity_lock_reason"] == ("service_started" if started else None)
     assert payload["actual_start_date"] == (formal_start.isoformat() if formal_start else None)
+    assert payload["service_mode"] is None
     assert payload["client_finance_version"] == (7 if accounts else None)
     assert payload["payroll_version"] == (8 if accounts else None)
     assert payload["confirmed_service_date_version"] == 2
@@ -248,6 +252,34 @@ def test_terms_query_reads_saved_facts_without_mutation_eligibility(
         "assignment_id": 21, "staff_id": 9, "service_days": 5,
         "service_dates": [f"2026-10-{day:02d}" for day in range(1, 6)],
     }] if scheduled else [])
+
+
+@pytest.mark.parametrize("stored, expected", [
+    ("休周六", "休周六"), ("休周日", "休周日"), ("週休2日", "週休2日"), ("連續服務", "連續服務"),
+    ("週休1日", "休周日"), ("週休一日", "休周日"), ("週休二日", "週休2日"), ("周休二日", "週休2日"),
+    ("人工排休", None), (None, None),
+])
+def test_terms_query_returns_normalized_service_mode_as_read_only_field(order_row, stored, expected):
+    order_row["service_mode"] = stored
+    cursor = _QueryCursor(order_row)
+    application = OrderTermsApplication(connection=None, repository=MySqlOrderTermsRepository(
+        SimpleNamespace(cursor=lambda: nullcontext(cursor))), workflow=None)
+    app = FastAPI()
+    app.include_router(order_terms.router)
+    app.dependency_overrides[order_terms.require_system_admin] = lambda: None
+    app.dependency_overrides[order_terms.get_order_terms_application] = lambda: application
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/orders/{order_row['case_no']}/terms")
+        schema = client.get("/openapi.json").json()["components"]["schemas"]
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["service_mode"] == expected
+    assert "service_mode" not in response.json()["data"]["terms"]
+    assert "service_mode" not in schema["OrderTermsInput"]["properties"]
+    service_mode = schema["OrderTermsQueryView"]["properties"]["service_mode"]
+    assert {mode for part in service_mode["anyOf"] for mode in part.get("enum", [])} == {
+        "休周六", "休周日", "週休2日", "連續服務",
+    }
+    assert {"type": "null"} in service_mode["anyOf"]
 
 
 @pytest.mark.parametrize("status,started", [

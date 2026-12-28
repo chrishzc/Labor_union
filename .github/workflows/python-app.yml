@@ -407,6 +407,22 @@ jobs:
           tests/domains/orders/subsystems/orders/integration/test_service_date_confirmation_disposable_mysql.py
           tests/domains/orders/subsystems/orders/integration/test_candidate_formal_dates_readonly_disposable_mysql.py
 
+      - name: Verify cross-workflow scheduling interleavings on disposable MySQL
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        env:
+          APP_ENV: development
+        run: |
+          python -m pytest -vv --junitxml="${RUNNER_TEMP}/lu-workflow-interleaving.xml" \
+            tests/domains/scheduling/subsystems/scheduling/integration/test_workflow_interleaving_monkey_mysql.py
+          python - <<'PYTEST_XML'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse(Path(os.environ['RUNNER_TEMP']) / 'lu-workflow-interleaving.xml').iter('testcase'))
+          assert len(cases) == 9, f'Expected 8 fixed seeds and the deterministic regression, got {len(cases)}'
+          assert all(case.find('skipped') is None for case in cases), 'Disposable MySQL acceptance must not skip'
+          PYTEST_XML
+
       - name: Verify completed historical schedule occupancy on disposable MySQL
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
@@ -424,15 +440,15 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/test_assignment_plan_durable_mysql_e2e.py
-      - name: Run disposable MySQL holiday repricing and payment protection
+      - name: Run disposable MySQL holiday repricing, ordered plan saving and payment protection
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
           APP_ENV: development
           PRICING_MYSQL: "1"
         run: >-
-          python -m pytest -q
+          python -m pytest -vv
           tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
-          -k holiday
+          -k "holiday or test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer or test_ordered_plans_real_terms_preview_apply_readback_and_replay"
       - name: Verify staff payout due evidence in a consistent disposable MySQL snapshot
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
@@ -684,6 +700,9 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/official-service-date-correction/test_official_date_correction_api.py
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/regression/test_candidate_inquiry_planning_window.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/integration/test_r04_candidate_followup_continuation.py
+          tests/domains/scheduling/subsystems/scheduling/modules/service-before-replacement/regression/test_r04_matching_continuation.py
+          tests/domains/scheduling/subsystems/scheduling/modules/service-before-replacement/regression/test_service_before_replacement_persistence.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
           tests/test_segmented_availability_query_port.py
           tests/domains/orders/subsystems/orders/modules/order-terms/unit/test_replacement_selectable_range.py

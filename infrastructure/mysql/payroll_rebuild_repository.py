@@ -21,6 +21,7 @@ from domains.payroll.calculation import (
     PayrollAdjustment,
     PayrollPolicyKind,
     PayrollTerms,
+    ordered_payroll_fully_subsidized,
 )
 from domains.payroll.monthly_aggregation import (
     MonthlyPayrollDirection,
@@ -102,8 +103,24 @@ class MySqlPayrollRebuildRepository:
         with _cursor(self._connection) as cursor:
             root = _load_root(cursor, case_no, for_update, missing_payroll_ok=self._checked_detail_correction)
             assignments = _load_assignments(cursor, root, for_update)
+            from infrastructure.mysql.pricing_configuration_repository import (
+                find_service_shortening_pricing_basis, load_case_ordered_service_plans,
+            )
+            plans = (
+                load_case_ordered_service_plans(cursor, root, lock=for_update)
+                if root.get("pricing_override_event_id") is not None else ()
+            )
+            confirmed_shortening = bool(plans and (
+                root.get("order_status") == OrderLifecycleStatus.CANCELLED
+                or find_service_shortening_pricing_basis(cursor, {
+                    **root, "status": root.get("order_status"),
+                }, lock=for_update) is not None
+            ))
+            if plans:
+                root = dict(root, ordered_pricing_plans=plans, confirmed_plan_shortening=confirmed_shortening)
             schedules = _load_schedules(
-                cursor, root, assignments, for_update, include_service_hours=self._preflight_service_hours,
+                cursor, root, assignments, for_update,
+                include_service_hours=self._preflight_service_hours or bool(plans),
             )
             rates = _load_rates(cursor, assignments, for_update)
             rates = _apply_explicit_case_rate(
@@ -482,9 +499,15 @@ def _load_schedules(cursor, root, assignments, lock, *, include_service_hours=Fa
             cursor, generation_id, assignments, int(root["service_days"]), lock=lock,
             include_service_hours=include_service_hours,
         )
+    plans = root.get("ordered_pricing_plans", ())
+    ordered = {
+        "service_day_quotas": tuple(plan.quota for plan in plans),
+        "confirmed_plan_shortening": root.get("confirmed_plan_shortening", False),
+    } if plans else {}
     return load_holiday_priced_service_dates(
         cursor, generation_id, assignments, int(root["service_days"]),
         Decimal(str(root["service_hours_per_day"])), lock=lock, include_service_hours=include_service_hours,
+        **ordered,
     )
 
 
@@ -592,17 +615,19 @@ def _rebuild_facts(
             and _is_projectable_due_date(row["due_date"]) for row in obligations
         )
     )
+    terms = _payroll_terms(root, pricing)
     return PayrollRebuildFacts(
         case_no=str(root["case_no"]),
         payroll_version=int(root["aggregate_version"]),
         service_facts=service_facts,
         rate_snapshots=_rate_snapshots(rates, pricing),
-        terms=_payroll_terms(root),
+        terms=terms,
         adjustments=(),
         existing_obligations=_existing_obligations(obligations),
         staff_payment_due_date=_payment_due_date(
             root, pricing, len(set(service_dates)) if service_dates else None, service_end_date,
             finalize_projected_due_date=finalize,
+            **({"terms": terms, "service_facts": service_facts} if terms.ordered_pricing_plans else {}),
         ),
         order_status=OrderLifecycleStatus(root["order_status"]) if root.get("order_status") else None,
         recalculate_projected_due_date=finalize or (service_end_date is not None and not completed),
@@ -611,6 +636,7 @@ def _rebuild_facts(
 
 def _payment_due_date(
     root, pricing=None, service_day_count=None, service_end_date=None, *, finalize_projected_due_date=False,
+    terms=None, service_facts=(),
 ):
     existing = root.get("staff_payment_due_date")
     actual_end_date = root.get("actual_end_date")
@@ -620,6 +646,10 @@ def _payment_due_date(
     completed_on = actual_end_date or service_end_date or root.get("end_date")
     if completed_on is None:
         return existing
+    if terms is not None and terms.ordered_pricing_plans and service_facts:
+        return funding_due_date(
+            completed_on, directly_subsidized=ordered_payroll_fully_subsidized(terms, service_facts),
+        )
     identity = root.get("identity_status", root.get("client_identity_status"))
     days = service_day_count if service_day_count is not None else root.get("service_days")
     hours_per_day = root.get("service_hours_per_day")
@@ -692,11 +722,14 @@ def _rate_snapshots(rows, pricing=None):
     )
 
 
-def _payroll_terms(root):
+def _payroll_terms(root, pricing=None):
     return PayrollTerms(
         int(root["service_days"]),
         Decimal(str(root["service_hours_per_day"])),
         MoneyNTD(_integer_ntd(root["floor_fee"])),
+        ordered_pricing_plans=root.get("ordered_pricing_plans", ()),
+        pricing_entitlement=pricing if root.get("ordered_pricing_plans") else None,
+        confirmed_plan_shortening=root.get("confirmed_plan_shortening", False),
     )
 
 

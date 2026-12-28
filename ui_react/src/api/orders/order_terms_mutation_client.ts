@@ -10,6 +10,9 @@ import { decodePayload } from '../shared/runtime_decoder';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiHttpError } from '../shared/typed_errors';
 import { decodeMutationError } from './order_mutation_errors';
+import { OrderServiceModeSchema } from './order_query_schemas';
+import { MatchingPlanSyncSchema, MatchingPlanSyncPayloadSchema, type MatchingPlanSync, type MatchingPlanSyncPayload } from './matching_plan_sync_schemas';
+import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
 const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const TimeSchema = z.string().regex(/^\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/);
@@ -35,6 +38,7 @@ export const OrderTermsInputSchema = z.strictObject({
   requires_cooking: z.boolean().nullable(),
   floor_fee_ntd: z.number().int().nonnegative(),
   service_time: NullableServiceTimeSchema,
+  ordered_pricing_choices: z.array(OrderedPricingChoiceSchema).optional(),
 });
 
 export const OrderTermsViewSchema = z.strictObject({
@@ -44,6 +48,8 @@ export const OrderTermsViewSchema = z.strictObject({
   requires_cooking: z.boolean().nullable(),
   floor_fee_ntd: z.number().int().nonnegative(),
   service_time: NullableServiceTimeSchema,
+  service_day_quotas: z.array(ServiceDayQuotaSchema).optional(),
+  ordered_pricing_choices: z.array(OrderedPricingChoiceSchema).optional(),
 });
 
 export const OrderTermsQuerySchema = z.strictObject({
@@ -56,10 +62,13 @@ export const OrderTermsQuerySchema = z.strictObject({
   service_data_locked: z.boolean(),
   service_quantity_lock_reason: z.enum(['service_started', 'service_started_replacement_blocked']).nullish(),
   actual_start_date: DateSchema.nullish(),
+  service_mode: OrderServiceModeSchema.nullish(),
   floor_fee_correction_available: z.boolean().optional(),
   historical_terms_correction_available: z.boolean().optional(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),
   terms: OrderTermsViewSchema,
+  ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
   confirmed_service_dates: z.array(DateSchema).optional(),
   confirmed_service_date_version: VersionSchema.nullable().optional(),
   assignments: z.array(z.strictObject({
@@ -101,6 +110,7 @@ export const OrderTermsReceiptSchema = z.strictObject({
   official_service_hours: z.number().nonnegative().multipleOf(0.5),
   preview_fingerprint: FingerprintSchema,
   accounting_freeze_reminder: z.string().nullable().optional(),
+  matching_plan_sync: MatchingPlanSyncSchema.nullish(),
 });
 
 export const OrderTermsPreviewPayloadSchema = z.strictObject({
@@ -205,6 +215,23 @@ export const orderTermsMutationClient = {
       if (result.case_no !== canonical) throw new Error('訂單條款案件識別不一致。');
       return result;
     });
+  },
+
+  async syncMatchingPlan(
+    caseNo: string,
+    payload: MatchingPlanSyncPayload,
+    source: OrderTermsApplyOptions & { idempotencyKey: string },
+  ): Promise<MatchingPlanSync> {
+    const canonical = caseIdentity(caseNo);
+    const parsed = MatchingPlanSyncPayloadSchema.parse(payload);
+    const endpoint = `/api/v1/orders/${encodeURIComponent(canonical)}/terms/sync-matching-plan`;
+    return run(canonical, endpoint, async () => decode(
+      MatchingPlanSyncSchema,
+      await transport.post(endpoint, parsed, options(source, {
+        'Idempotency-Key': commandKey(source.idempotencyKey),
+        'X-Correlation-ID': source.correlationId ?? `orders-matching-plan-sync-${canonical}-${Date.now()}`,
+      })),
+    ));
   },
 
   async preview(

@@ -1645,3 +1645,58 @@ def test_actual_start_workflow_propagates_accounting_freeze_reminder_and_receipt
     payload = json.loads(json.dumps(_receipt_payload(receipt)))
     _require_exact_receipt_keys(payload)
     assert _receipt_from_payload(payload) == receipt
+
+
+@pytest.mark.parametrize("hours", ((24, 8), (8, 24)))
+def test_ordered_actual_start_reschedule_preserves_nominal_occupancy_and_public_contract(hours):
+    from decimal import Decimal
+    from api.routes import order_actual_start, order_cancellation, order_terms
+    from api.schemas.order_actual_start import ActualStartAssignmentView, ActualStartSchedulingView
+    from api.scheduling_preview_projection import scheduling_preview_payload
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from domains.scheduling.assignment_plan import collect_shift_conflicts
+
+    source_dates = (date(2027, 5, 1), date(2027, 5, 2))
+    target_dates = (date(2027, 5, 6), date(2027, 5, 9))
+    shift = ServiceTimeTerms(time(8), time(8), 1)
+    order = ActualStartOrderFacts("SYN", 3, None, False, shift)
+    scheduling = ActualStartSchedulingFacts("SYN", 5, 1, source_dates[0], tuple(
+        ActualStartAssignmentFacts(i, i, i, day, day, (day,))
+        for i, day in enumerate(source_dates, 1)
+    ))
+    quotas = tuple(ServiceDayQuota(1, Decimal(hour)) for hour in hours)
+    candidate = build_actual_start_candidate(
+        order, scheduling, target_dates[0], hours[0], target_dates,
+        service_day_quotas=quotas,
+    )
+    replacement = to_scheduling_generation_candidate(candidate)
+    assert [assignment.actual_hours for assignment in replacement.assignments] == list(hours)
+    assert [assignment.nominal_service_hours_by_date for assignment in replacement.assignments] == [
+        ((day, Decimal(hour)),) for day, hour in zip(target_dates, hours)
+    ]
+    assert all(not assignment.service_hours_overrides for assignment in replacement.assignments)
+    competing = tuple(StaffOccupancyFact(i, day, "OTHER", ServiceTimeTerms(time(18), time(20), 0))
+                      for i, day in enumerate(target_dates, 1))
+    assert [conflict.date for conflict in collect_shift_conflicts(
+        "SYN", shift, replacement.assignments, competing
+    )] == [target_dates[hours.index(24)]]
+
+    # ActualStart uses a strict schema; other Orders preview routes use the
+    # same public generation projection and may never leak internal quota data.
+    for route in (order_actual_start, order_cancellation, order_terms):
+        payload = scheduling_preview_payload(replacement, route._materialize)
+        ActualStartSchedulingView.model_validate(payload)
+        assert all("nominal_service_hours_by_date" not in a for a in payload["assignments"])
+
+    # Existing special 4h override survives reallocation and is not replaced
+    # by the nominal 8h/24h plan quota.
+    first, second = scheduling.assignments
+    override_source = replace(first, service_hours_overrides=((source_dates[0], 4),))
+    overridden = build_actual_start_candidate(
+        order, replace(scheduling, assignments=(override_source, second)),
+        target_dates[0], hours[0], target_dates, service_day_quotas=quotas,
+    )
+    first_new, second_new = to_scheduling_generation_candidate(overridden).assignments
+    assert first_new.actual_hours == 4
+    assert first_new.service_hours_overrides == ((target_dates[0], 4),)
+    assert second_new.actual_hours == hours[1]

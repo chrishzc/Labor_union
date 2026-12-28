@@ -9,10 +9,9 @@ import json
 from datetime import date
 from typing import Any, Callable
 from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
-from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.scheduling_occupancy_facts import (
     _effective_occupancy_rows, _legacy_assignment_rows, _unavailability_rows, _waiting_lock_rows,
-    historical_reservation_occupancy, load_case_service_time, load_historical_reservation_rows,
+    historical_reservation_occupancy, load_historical_reservation_rows, occupancy_service_time,
 )
 
 from domains.scheduling.waiting_deposit_lock import (
@@ -300,15 +299,18 @@ def _require_customer_pre_execution_commitment(
     _require_customer_matching_acceptance(cursor, plan_id)
 
 
-def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = True) -> list[dict[str, Any]]:
+def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = True, ignored_lock_id: int | None = None) -> list[dict[str, Any]]:
     """Read every occupancy owner under the mutex; each result is row-level."""
     staff_ids = tuple(snapshot["staff_ids"])
     wanted_rows = _proposed_occupancy_rows(snapshot)
-    service_time = load_case_service_time(cursor, snapshot["case_no"], lock=lock)
-    if service_time is None:
+    from infrastructure.mysql.scheduling_occupancy_facts import load_wanted_service_times, occupancy_service_time
+    service_dates = tuple(sorted({row["lock_date"] for row in wanted_rows if row["lock_kind"] != "buffer"}))
+    wanted_times = load_wanted_service_times(cursor, snapshot["case_no"], service_dates, lock=lock)
+    if any(wanted_times.get(day) is None for day in service_dates):
         raise ValueError("service_time_terms_incomplete")
     schedule_rows = _effective_occupancy_rows(cursor, staff_ids, lock)
-    waiting_rows = _waiting_lock_rows(cursor, staff_ids, lock)
+    waiting_rows = tuple(row for row in _waiting_lock_rows(cursor, staff_ids, lock)
+                         if ignored_lock_id is None or row['lock_id'] != ignored_lock_id)
     legacy_assignments = _legacy_assignment_rows(cursor, staff_ids, lock)
     blocks = _unavailability_rows(cursor, staff_ids, lock)
     historical_reservations = tuple(
@@ -322,11 +324,13 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
         if wanted["lock_kind"] == "buffer":
             continue
         staff_id, day = wanted["staff_id"], wanted["lock_date"]
+        service_time = wanted_times[day]
         for source, rows in (("schedule", schedule_rows), ("active_lock", waiting_rows)):
             for row in rows:
                 if int(row["staff_id"]) != staff_id:
                     continue
-                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"], read_service_time_terms(row))
+                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"],
+                                          None if row.get("service_hours_override") is not None else occupancy_service_time(row))
                 if service_shift_may_overlap(day, service_time, fact):
                     conflicts.append({"staff_id": staff_id, "lock_date": day, "source_type": source, "source_id": row["source_id"]})
         for row in blocks:
@@ -379,7 +383,7 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
     _append_active_waiting_buffer_conflicts(
         conflicts,
         wanted_rows,
-        active_buffers,
+        tuple(row for row in active_buffers if ignored_lock_id is None or row["lock_id"] != ignored_lock_id),
     )
     buffer_keys = {
         (row["staff_id"], row["lock_date"])
@@ -669,20 +673,28 @@ def _acquire_caregiver_availability_lock_in_transaction(
             raise ValueError("stale_preview")
         if any(item["source_type"] != "buffer" for item in conflicts):
             raise ValueError(json.dumps({"conflicts": conflicts}, ensure_ascii=False, sort_keys=True))
+        return _persist_acquired_lock(cursor, request, locked_snapshot, expected_fingerprint)
+    finally:
+        pass
+
+
+
+def _persist_acquired_lock(cursor, request, locked_snapshot, expected_fingerprint=None, *, advance_plan=True):
+    cursor.execute(
+        "INSERT INTO caregiver_availability_locks (plan_id, status, is_active, created_by) "
+        "VALUES (%s, 'active', 1, %s)",
+        (request["plan_id"], request["actor"]),
+    )
+    lock_id = cursor.lastrowid
+    if isinstance(lock_id, bool) or not isinstance(lock_id, int) or lock_id <= 0:
+        raise ValueError("lock insert did not return a valid id")
+    for row in locked_snapshot["lock_rows"]:
         cursor.execute(
-            "INSERT INTO caregiver_availability_locks (plan_id, status, is_active, created_by) "
-            "VALUES (%s, 'active', 1, %s)",
-            (request["plan_id"], request["actor"]),
+            "INSERT INTO caregiver_availability_lock_days "
+            "(lock_id, segment_id, staff_id, lock_date, active_marker) VALUES (%s, %s, %s, %s, 1)",
+            (lock_id, row["segment_id"], row["staff_id"], row["lock_date"]),
         )
-        lock_id = cursor.lastrowid
-        if isinstance(lock_id, bool) or not isinstance(lock_id, int) or lock_id <= 0:
-            raise ValueError("lock insert did not return a valid id")
-        for row in locked_snapshot["lock_rows"]:
-            cursor.execute(
-                "INSERT INTO caregiver_availability_lock_days "
-                "(lock_id, segment_id, staff_id, lock_date, active_marker) VALUES (%s, %s, %s, %s, 1)",
-                (lock_id, row["segment_id"], row["staff_id"], row["lock_date"]),
-            )
+    if advance_plan:
         cursor.execute(
             "UPDATE caregiver_matching_plans SET status = 'accepted', is_active = 1 "
             "WHERE id = %s AND case_no = %s AND status = 'proposed' AND is_active = 1",
@@ -690,17 +702,15 @@ def _acquire_caregiver_availability_lock_in_transaction(
         )
         if cursor.rowcount != 1:
             raise ValueError("matching plan lifecycle update failed")
-        payload = build_acquired_event_payload({**request, "lock_id": lock_id}, locked_snapshot)
-        if expected_fingerprint is not None:
-            payload["preview_fingerprint"] = expected_fingerprint.value
-        cursor.execute(
-            "INSERT INTO caregiver_availability_lock_events "
-            "(lock_id, event_type, event_key, actor, reason, payload) VALUES (%s, 'lock_acquired', %s, %s, NULL, %s)",
-            (lock_id, request["event_key"], request["actor"], json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
-        )
-        return {"result": "created", "lock_id": lock_id, "plan_id": request["plan_id"], "case_no": request["case_no"], "lock_rows": locked_snapshot["lock_rows"]}
-    finally:
-        pass
+    payload = build_acquired_event_payload({**request, "lock_id": lock_id}, locked_snapshot)
+    if expected_fingerprint is not None:
+        payload["preview_fingerprint"] = expected_fingerprint.value
+    cursor.execute(
+        "INSERT INTO caregiver_availability_lock_events "
+        "(lock_id, event_type, event_key, actor, reason, payload) VALUES (%s, 'lock_acquired', %s, %s, NULL, %s)",
+        (lock_id, request["event_key"], request["actor"], json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+    )
+    return {"result": "created", "lock_id": lock_id, "plan_id": request["plan_id"], "case_no": request["case_no"], "lock_rows": locked_snapshot["lock_rows"]}
 
 
 # Kept cohesive so the read snapshot and all occupancy facts share one DB view.

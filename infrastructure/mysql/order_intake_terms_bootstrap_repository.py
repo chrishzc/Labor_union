@@ -17,6 +17,7 @@ class MySqlOrderIntakeTermsBootstrapRepository:
     def __init__(self, connection) -> None:
         self._connection = connection
         self._receipts = AdminCommandRepository(connection)
+        self._prelocked_matching_staff = ()
 
     def load_case(self, case_no: str, *, for_update: bool):
         suffix = " FOR UPDATE" if for_update else ""
@@ -85,6 +86,14 @@ class MySqlOrderIntakeTermsBootstrapRepository:
             service_end_time=_mysql_time(row['service_end_time']),
             service_end_day_offset=row['service_end_day_offset'],
         )
+
+    def prelock_matching_plan(self, case_no):
+        from infrastructure.mysql.precontract_matching_plan_sync import prelock_matching_staff
+        self._prelocked_matching_staff = prelock_matching_staff(self._connection, case_no)
+
+    def sync_matching_plan(self, case_no, *, actor):
+        from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
+        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
 
     def update_early_terms(
         self,

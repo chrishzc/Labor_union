@@ -184,7 +184,11 @@ def _candidate(subject_type, row):
         notes = str(row.get("notes") or "").strip()
         baby_info = str(row.get("baby_info") or "").strip()
         residence_type = str(row.get("residence_type") or "").strip()
-        if "STATE_B_UNFILLED_SURVEY" in admin_notes or (case_no and not (notes or baby_info or residence_type)):
+        if "STATE_B_UNFILLED_SURVEY" in admin_notes:
+            has_completed_survey = False
+        elif "has_beclass_record" in row:
+            has_completed_survey = bool(row["has_beclass_record"])
+        elif case_no and not (notes or baby_info or residence_type):
             has_completed_survey = False
     return LineIdentityCandidate(
         subject_type,
@@ -232,8 +236,11 @@ def _clear_owner_line_user(
 
 
 _CUSTOMER_RESOLVE_SQL = (
-    "SELECT id,line_user_id,case_no,notes,baby_info,residence_type,admin_notes FROM clients WHERE name=%s AND "
-    "REPLACE(REPLACE(phone,'-',''),' ','')=%s ORDER BY id LIMIT 2"
+    "SELECT c.id,c.line_user_id,c.case_no,c.notes,c.baby_info,c.residence_type,c.admin_notes,"
+    "EXISTS(SELECT 1 FROM beclass_records b WHERE b.client_id=c.id OR "
+    "(c.case_no IS NOT NULL AND c.case_no<>'' AND b.bound_case_no=c.case_no)) AS has_beclass_record "
+    "FROM clients c WHERE c.name=%s AND "
+    "REPLACE(REPLACE(c.phone,'-',''),' ','')=%s ORDER BY c.id LIMIT 2"
 )
 _CUSTOMER_LOCK_SQL = "SELECT id,line_user_id FROM clients WHERE id=%s FOR UPDATE"
 _CUSTOMER_LINE_COLLISION_SQL = (

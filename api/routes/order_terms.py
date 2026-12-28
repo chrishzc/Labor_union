@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pymysql.err import OperationalError
 
+from api.scheduling_preview_projection import scheduling_preview_payload
 from api.dependencies.admin_auth import require_persisted_admin, require_system_admin
 from api.error_contracts import typed_http_error
 from api.dependencies.order_terms import (
@@ -22,9 +23,11 @@ from api.schemas.base import BaseResponse
 from api.schemas.order_terms import (
     OrderTermsPreviewView,
     OrderTermsQueryView,
-    OrderTermsReceiptView,
+    OrderTermsReceiptView, ServicePricingChoiceView, ServicePricingRateView, MatchingPlanSyncView,
 )
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
+from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
+from domains.client_finance.pricing_policy import HourlyRates
 from subsystems.access.authentication_session import AdminPrincipal, has_required_capability
 from api.schemas.shift_templates import SaveSharedShiftTemplates, SharedShiftTemplatesView
 from infrastructure.file.storage_layout import StorageLayoutError
@@ -101,6 +104,11 @@ class ServiceTimeTermsInput(BaseModel):
     end_day_offset: int | None = Field(ge=0, le=1)
 
 
+class ServicePricingChoiceInput(ServicePricingChoiceView):
+    client: ServicePricingRateView | None = None
+    payroll: ServicePricingRateView | None = None
+
+
 class OrderTermsInput(BaseModel):
     planned_start_date: date
     service_days: int = Field(gt=0)
@@ -108,20 +116,37 @@ class OrderTermsInput(BaseModel):
     requires_cooking: bool | None
     floor_fee_ntd: int = Field(ge=0)
     service_time: ServiceTimeTermsInput
+    ordered_pricing_choices: list[ServicePricingChoiceInput] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_pricing_plan_volume(self):
+        if self.ordered_pricing_choices and sum(choice.service_days for choice in self.ordered_pricing_choices) != self.service_days:
+            raise ValueError("pricing_service_plan_days_mismatch")
+        return self
 
     def to_domain(self) -> OrderTerms:
-        service_time = self.service_time
+        service_time = ServiceTimeTerms(self.service_time.start_time, self.service_time.end_time,
+                                        self.service_time.end_day_offset)
+        def rates(value):
+            return None if value is None else HourlyRates(value.covered, value.excess)
+        choices = tuple(ServicePricingPlanChoice(row.service_days, row.daily_hours, row.identity_name,
+                                                  rates(row.client), rates(row.payroll))
+                        for row in self.ordered_pricing_choices)
+        # Scalar hours remain compatibility data for the first plan; actual days
+        # use the existing chronological quota resolver in Scheduling.
+        if choices:
+            first_hours = float(choices[0].daily_hours)
+            service_time = service_time.for_daily_hours(choices[0].daily_hours)
+        else:
+            first_hours = self.service_hours_per_day
         return OrderTerms(
             self.planned_start_date,
             self.service_days,
-            self.service_hours_per_day,
+            first_hours,
             MoneyNTD(self.floor_fee_ntd),
-            ServiceTimeTerms(
-                service_time.start_time,
-                service_time.end_time,
-                service_time.end_day_offset,
-            ),
+            service_time,
             self.requires_cooking,
+            ordered_pricing_choices=choices,
         )
 
 
@@ -249,6 +274,29 @@ def apply_order_terms(
     )
 
 
+class MatchingPlanSyncBody(BaseModel):
+    expected_order_version: int = Field(ge=0)
+    expected_plan_id: int = Field(gt=0)
+    expected_plan_version: int = Field(gt=0)
+
+
+@router.post("/{case_no}/terms/sync-matching-plan", response_model=BaseResponse[MatchingPlanSyncView])
+def align_matching_plan(
+    body: MatchingPlanSyncBody,
+    case_no: str = Path(..., min_length=1, max_length=50),
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)] = ...,
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = ...,
+    principal: AdminPrincipal = Depends(require_system_admin),
+    application: OrderTermsApplication = Depends(get_order_terms_application),
+):
+    return _call_endpoint(
+        lambda: application.align_matching_plan(case_no, actor=str(principal.username or "").strip(),
+                                                key=IdempotencyKey(idempotency_key).value, **body.model_dump()),
+        "已核對媒合方案服務日期",
+        CorrelationId(correlation_id),
+    )
+
+
 def _apply_request(case_no, body, key, correlation, principal):
     actor_id = str(principal.username or "").strip()
     return OrderTermsApplyRequest(
@@ -288,6 +336,14 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_data_locked": registry.order.service_data_locked,
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
+        "service_mode": facts.service_mode,
+        "matching_plan_sync": _materialize(facts.matching_plan_sync),
+        "ordered_pricing_options": [
+            {"identity_name": item.identity_name, "client": _materialize(item.client),
+             "payroll": _materialize(item.payroll), "subsidy_hours": str(item.subsidy_hours),
+             "daily_subsidy_hours": str(item.daily_subsidy_hours)}
+            for item in facts.ordered_pricing_options
+        ],
         "floor_fee_correction_available": registry.order.service_data_locked or registry.order.historical_service_completed,
         "historical_terms_correction_available": registry.order.historical_terms_correction_available,
         "historical_accounting_pending": registry.historical_accounting_pending,
@@ -309,7 +365,7 @@ def _preview_payload(preview) -> dict[str, Any]:
         "scheduling_generation": preview.scheduling_generation,
         "client_finance_version": preview.client_finance_version,
         "payroll_version": preview.payroll_version,
-        "scheduling": _materialize(preview.scheduling),
+        "scheduling": scheduling_preview_payload(preview.scheduling, _materialize),
         "client_finance_impact": _materialize(preview.client_finance_impact),
         "payroll_impact": _materialize(preview.payroll_impact),
         "lifecycle_impact": _materialize(preview.lifecycle_impact),
@@ -395,6 +451,12 @@ def _raise_value_error(error, correlation_id) -> None:
     if code == "payroll_installment_amount_below_subsidy":
         category, status_code = ErrorCategory.DOMAIN_BLOCKED, 409
         message = "新月嫂應付低於已確認的補助分期，未變更帳務。請先核對補助金額。"
+    elif code in {"matching_plan_sync_version_conflict", "matching_plan_sync_staff_conflict"}:
+        category, status_code = ErrorCategory.CONFLICT, 409
+        message = "案件或媒合方案已變更，請重新整理後再對齊。"
+    elif code in {"matching_plan_sync_idempotency_conflict", "matching_plan_sync_receipt_conflict"}:
+        category, status_code = ErrorCategory.CONFLICT, 409
+        message = "本次對齊請求與既有紀錄不一致，請重新整理後核對。"
     elif code == "order_not_found":
         category, status_code = ErrorCategory.NOT_FOUND, 404
     elif code in {"service_data_locked", "service_started_replacement_blocked",

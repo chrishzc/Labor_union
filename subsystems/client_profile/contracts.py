@@ -52,6 +52,7 @@ class ClientProfileAdminReceipt:
     idempotency_key: str
     replayed: bool
     readback: ClientProfileView
+    matching_plan_synces: tuple[dict, ...] = ()
 
 
 __all__ = [

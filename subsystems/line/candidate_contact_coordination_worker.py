@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from infrastructure.mysql.replacement_matching_query import CANDIDATE_CONTACT_OPEN_SQL
+from shared_kernel.clock import TAIPEI_TIME_ZONE
 from subsystems.line.delivery_contracts import CANDIDATE_RECONTACT_SOURCE_PREFIX, RETIRED_CANDIDATE_COORDINATION_SOURCES
 
 
@@ -78,7 +79,8 @@ def query_manual_followups(connection_factory, now, *, limit=100, page=1):
                 "WHERE newer.candidate_id=entry.id AND newer.id>event.id AND (newer.event_type IN ('info_1_sent','info_2_sent') "
                 "OR (newer.event_type='willingness_changed' AND (JSON_UNQUOTE(JSON_EXTRACT(newer.payload,'$.willingness')) IN ('willing','unwilling') "
                 "OR JSON_UNQUOTE(JSON_EXTRACT(newer.payload,'$.response_kind'))='coordination_requested')))) "
-                "ORDER BY pool.id,entry.id", (now - timedelta(hours=24),)
+                "ORDER BY pool.id,entry.id",
+                (_aware_utc(now).astimezone(TAIPEI_TIME_ZONE).date().isoformat(), now - timedelta(hours=24)),
             )
             groups = {}
             for row in cursor.fetchall() or ():

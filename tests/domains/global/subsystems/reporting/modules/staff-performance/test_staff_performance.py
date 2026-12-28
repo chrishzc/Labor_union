@@ -173,7 +173,8 @@ def test_assigned_case_total_does_not_require_payroll_policy(monkeypatch):
     order = {"case_no": "A", "status": "服務中", "service_hours_per_day": 8, "floor_fee": 500,
              "client_identity_status": "一般市民"}
     days = (ClientChargeDay(date(2026, 10, 1), False), ClientChargeDay(date(2026, 10, 2), False))
-    finance = SimpleNamespace(charge_days=days, floor_fee=MoneyNTD(500), service_hours_per_day=8)
+    finance = SimpleNamespace(charge_days=days, floor_fee=MoneyNTD(500), service_hours_per_day=8,
+                              ordered_allocations=(), ordered_pricing_plans=(), confirmed_plan_shortening=False)
     terms = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40),
                              HourlyRates(400, 400), HourlyRates(300, 300))
 

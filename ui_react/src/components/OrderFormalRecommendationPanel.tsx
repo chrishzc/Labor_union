@@ -1,4 +1,5 @@
 import { taipeiDate } from '../shared/taipeiTime';
+import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useSaveValidation } from './useSaveValidation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
@@ -597,8 +598,8 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
     ]);
     if (activeCase.current !== caseNo || sequence.current !== request) return;
     if (detail.case_no !== caseNo) throw new Error('案件識別不一致。');
-    if (detail.actual_start_date || detail.actual_end_date || detail.order_status === '服務中'
-      || detail.order_status === '訂單完成' || assignment.service_started) {
+    const todayTaipeiDate = taipeiDate();
+    if (hasActualServiceRecord(detail, assignment.service_started === true, todayTaipeiDate)) {
       throw new Error(serviceRecordedMessage);
     }
     if (assignment.assignments.length > 0) throw new Error(assignmentPresentMessage);
@@ -623,7 +624,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       caseNo,
       kind: 'single',
       actor: sessionClient.getUser()?.username.trim() ?? '',
-      asOf: taipeiDate(),
+      asOf: todayTaipeiDate,
       key: `orders-single-plan-${crypto.randomUUID()}`,
       segments,
     };
@@ -869,9 +870,10 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       </section>}
       {current !== null && <div className="formal-recommendation-plan">
         <header className="formal-recommendation-summary"><div><h3>{replacementVisible ? '原推薦方案' : currentSegments.length > 1 ? '推薦方案・多月嫂分段' : '推薦方案'}</h3><p>接案同意沿用前一步紀錄；月嫂通知變更時另行記錄。</p></div><div className="formal-recommendation-actions"><span className="formal-recommendation-status" role="status">{visibleStatus}</span><button type="button" disabled={protectedOperation} onClick={() => setReplacementOpen(value => !value)}>{replacementVisible ? '收合換人' : '更換月嫂'}</button></div></header>
+        {current.contact.prior_matching_confirmation && <p role="status">已對齊媒合日期。原方案接案意願及客戶決定仍保留在歷史紀錄；新日期如需重確認，請依本次方案的狀態操作。</p>}
         <div className="formal-recommendation-people">{currentSegments.map(segment => {
           const willingness = current.contact.segments.find(item => item.segment_id === segment.segmentId)?.willingness ?? 'pending';
-          return <article className="formal-recommendation-person" key={segment.segmentId}><div className="formal-recommendation-person-details"><div><strong>{segmentName(segment.segmentId, segment.staffId)}</strong><small>{currentSegments.length > 1 ? `第 ${segment.sequence} 段` : '推薦月嫂'}</small></div><div className="formal-recommendation-period">{segment.assignedStartDate} ～ {segment.assignedEndDate}</div></div><div><span className={`formal-recommendation-person-status ${willingness === 'willing' ? 'ready' : ''}`}>{willingness === 'willing' ? '已同意承接' : willingness === 'unwilling' ? '已通知不承接' : '尚未同意承接'}</span>{!replacementVisible && <button className="formal-recommendation-text-action" type="button" disabled={protectedOperation} onClick={() => { setChangingSegmentId(id => id === segment.segmentId ? null : segment.segmentId); setWillingnessChoice(''); setWillingnessReason(''); }}>手動修改月嫂意願</button>}</div></article>;
+          return <article className="formal-recommendation-person" key={segment.segmentId}><div className="formal-recommendation-person-details"><div><strong>{segmentName(segment.segmentId, segment.staffId)}</strong><small>{currentSegments.length > 1 ? `第 ${segment.sequence} 段` : '推薦月嫂'}</small></div><div className="formal-recommendation-period">{segment.assignedStartDate} ～ {segment.assignedEndDate}</div></div><div><span className={`formal-recommendation-person-status ${willingness === 'willing' ? 'ready' : ''}`}>{willingness === 'willing' ? '已同意承接' : willingness === 'unwilling' ? '已通知不承接' : current.contact.prior_matching_confirmation?.prior_caregiver_willingness === 'willing' ? '原方案已同意，待確認新日期' : '尚未同意承接'}</span>{!replacementVisible && <button className="formal-recommendation-text-action" type="button" disabled={protectedOperation} onClick={() => { setChangingSegmentId(id => id === segment.segmentId ? null : segment.segmentId); setWillingnessChoice(''); setWillingnessReason(''); }}>手動修改月嫂意願</button>}</div></article>;
         })}</div>
         {changingSegmentId !== null && !replacementVisible && <section className="formal-recommendation-inline-form" aria-label="手動修改月嫂意願">
           <h4>手動修改月嫂意願</h4><p>請選擇月嫂最新通知的接案意願，原因可留空。</p>

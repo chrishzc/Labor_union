@@ -3,6 +3,7 @@
 from datetime import date, datetime
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
+from api.schemas.order_terms import MatchingPlanSyncView
 from api.schemas.holidays import HolidayCaseRepricingView
 
 
@@ -172,3 +173,4 @@ class ServiceDateConfirmationReceiptView(BaseModel):
     scheduling_version: int = Field(ge=0)
     service_dates: list[date]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    matching_plan_sync: MatchingPlanSyncView | None = None

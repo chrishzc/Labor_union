@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import (
     require_canonical_text,
@@ -57,6 +60,21 @@ class ServiceTimeTerms:
     def complete(self) -> bool:
         return self.start_time is not None
 
+    def for_daily_hours(self, daily_hours: Decimal | int | float) -> ServiceTimeTerms:
+        """Derive a quota day's interval from the same confirmed start time.
+
+        An unconfirmed start remains unconfirmed. This does not store a
+        duplicate date or modify the existing date-specific override rule.
+        """
+        require_positive_half_hour(daily_hours, "service hours per day")
+        if daily_hours > 24:
+            raise ValueError("service hours per day must not exceed 24")
+        if not self.complete:
+            return self
+        start = datetime.combine(date(2000, 1, 1), self.start_time)
+        end = start + timedelta(minutes=int(Decimal(str(daily_hours)) * 60))
+        return ServiceTimeTerms(self.start_time, end.time(), (end.date() - start.date()).days)
+
     def completion_instant(self, service_date: date) -> datetime:
         if not isinstance(service_date, date):
             raise TypeError("service date must be a date")
@@ -97,6 +115,8 @@ class OrderTerms:
     floor_fee: MoneyNTD
     service_time: ServiceTimeTerms
     requires_cooking: bool | None = None
+    service_day_quotas: tuple[ServiceDayQuota, ...] = ()
+    ordered_pricing_choices: tuple[ServicePricingPlanChoice, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.planned_start_date, date):
@@ -114,6 +134,35 @@ class OrderTerms:
             self.requires_cooking, bool
         ):
             raise TypeError("requires cooking must be bool or None")
+        if not isinstance(self.service_day_quotas, tuple) or not all(
+            isinstance(quota, ServiceDayQuota) for quota in self.service_day_quotas
+        ):
+            raise ValueError("order_service_day_quotas_invalid")
+        if not isinstance(self.ordered_pricing_choices, tuple) or not all(
+            isinstance(choice, ServicePricingPlanChoice) for choice in self.ordered_pricing_choices
+        ):
+            raise ValueError("pricing_service_plan_choices_invalid")
+        if self.ordered_pricing_choices:
+            quotas = tuple(choice.quota for choice in self.ordered_pricing_choices)
+            if self.service_day_quotas and quotas != self.service_day_quotas:
+                raise ValueError("pricing_service_plan_days_mismatch")
+            object.__setattr__(self, "service_day_quotas", quotas)
+        if self.service_day_quotas:
+            if sum(quota.service_days for quota in self.service_day_quotas) != self.service_days:
+                raise ValueError("pricing_service_plan_days_mismatch")
+
+    @property
+    def agreed_service_hours(self) -> Decimal:
+        if self.service_day_quotas:
+            return sum(quota_daily_hours(self.service_day_quotas), Decimal(0))
+        return Decimal(str(self.service_hours_per_day)) * self.service_days
+
+    def nominal_hours_by_date(self, dates: tuple[date, ...]) -> dict[date, Decimal]:
+        if not self.service_day_quotas:
+            return dict.fromkeys(dates, Decimal(str(self.service_hours_per_day)))
+        return {row.occurred_on: row.nominal_hours
+                for row in assign_service_day_quotas(self.service_day_quotas, dates)}
+
 
     def canonical_payload(self) -> dict[str, object]:
         return {
@@ -123,6 +172,12 @@ class OrderTerms:
             "service_hours_per_day": self.service_hours_per_day,
             "requires_cooking": self.requires_cooking,
             "service_time": self.service_time.canonical_payload(),
+            **({"service_day_quotas": [
+                {"service_days": quota.service_days, "daily_hours": str(quota.daily_hours)}
+                for quota in self.service_day_quotas
+            ]} if self.service_day_quotas else {}),
+            **({"ordered_pricing_choices": [choice.canonical_payload()
+                for choice in self.ordered_pricing_choices]} if self.ordered_pricing_choices else {}),
         }
 
 

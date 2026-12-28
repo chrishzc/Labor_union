@@ -354,6 +354,10 @@
         <div class="success-text" id="successDesc">
             綁定成功，專屬選單將稍後更新。
         </div>
+        <div id="missingSurveyNotice" hidden style="margin-bottom: 14px;">
+            <p class="status-message info">尚未填寫到宅照護需求調查問卷，請點下方按鈕補填，以利工會安排月嫂媒合。</p>
+            <button class="btn-submit" type="button" id="goToSurveyButton">前往填寫需求調查問卷</button>
+        </div>
         <button class="btn-close" id="closeButton" onclick="closeLiffWindow()">關閉視窗</button>
     </div>
     <div id="identity-review" hidden style="margin-top: 18px;">
@@ -371,6 +375,7 @@
     let bindingOperationPending = false;
     let bindingResultUnknown = false;
     let pendingBinding = null;
+    let pendingBindingPresentation = null;
 
     // 取得 DOM 元素
     const loader = document.getElementById('loader');
@@ -672,7 +677,14 @@
         document.getElementById('userName').focus();
     }
 
-    function showBindingResult(title, description, caseNo) {
+    function surveyBindingOptions(name, phone, candidate) {
+        return {
+            needsSurvey: candidate?.has_completed_survey === false,
+            prefill: {name, phone, caseNo: candidate?.case_no},
+        };
+    }
+
+    function showBindingResult(title, description, caseNo, {needsSurvey = false, prefill = {}} = {}) {
         formContent.style.display = 'none';
         successContent.style.display = 'block';
         const isNewBinding = title === '綁定成功';
@@ -680,6 +692,16 @@
         successDesc.style.whiteSpace = 'pre-line';
         successDesc.textContent = [...new Set([isNewBinding ? runtimePage?.success_description : '', description,
             caseNo ? `案件編號：${caseNo}` : ''])].filter(Boolean).join('\n');
+        const notice = document.getElementById('missingSurveyNotice');
+        const surveyButton = document.getElementById('goToSurveyButton');
+        notice.hidden = !needsSurvey;
+        surveyButton.onclick = needsSurvey ? () => {
+            const target = new URL('/line-registration', window.location.origin);
+            if (prefill.name) target.searchParams.set('name', prefill.name);
+            if (prefill.phone) target.searchParams.set('phone', prefill.phone);
+            if (prefill.caseNo) target.searchParams.set('case_no', prefill.caseNo);
+            window.location.replace(target.toString());
+        } : null;
     }
 
     async function requestBindingOutcome(path, body) {
@@ -704,18 +726,20 @@
     function clearBindingAttempt() {
         sessionStorage.removeItem(bindingAttemptKey);
         pendingBinding = null;
+        pendingBindingPresentation = null;
         bindingResultUnknown = false;
         document.getElementById('bindingResultLookup').hidden = true;
     }
 
-    function renderBindingReceipt(receipt, caseNo, { notifyChat = false } = {}) {
+    function renderBindingReceipt(receipt, caseNo, {notifyChat = false, needsSurvey = false, prefill = {}} = {}) {
         sessionStorage.removeItem('line_flow_id_customer');
         clearBindingAttempt();
+        const options = {needsSurvey, prefill};
         if (receipt.status === 'existing') {
-            showBindingResult('您已完成綁定', '您已完成綁定，可直接返回 LINE 使用。', caseNo);
+            showBindingResult('您已完成綁定', '您已完成綁定，可直接返回 LINE 使用。', caseNo, options);
             return;
         }
-        showBindingResult('綁定成功', '請返回 LINE 聊天室。若您只有客戶身分，系統會稍後更新客戶選單。若要更換身分，請聯繫工會人員解除原有綁定後，再重新綁定。', caseNo);
+        showBindingResult('綁定成功', '請返回 LINE 聊天室。若您只有客戶身分，系統會稍後更新客戶選單。若要更換身分，請聯繫工會人員解除原有綁定後，再重新綁定。', caseNo, options);
         if (notifyChat && receipt.status === 'bound') {
             void notifyLiffChat('liff-binding-completed-customer', { case_no: caseNo || '' });
         }
@@ -739,7 +763,8 @@
                 ...pendingBinding, line_id_token: currentIdToken,
             });
             if (response.ok && isBindingReceipt(result?.data)) {
-                renderBindingReceipt(result.data);
+                const presentation = pendingBindingPresentation;
+                renderBindingReceipt(result.data, presentation?.caseNo, presentation?.options);
                 return;
             }
             showBindingLookup('還不能確認 LINE 是否已綁定。請稍後按「查詢原綁定」，或聯絡工會。');
@@ -757,6 +782,10 @@
         try { attempt = JSON.parse(raw); } catch { return false; }
         if (!attempt || attempt.purpose !== 'customer_binding' || !attempt.flow_id || !attempt.attempt_id) return false;
         pendingBinding = {flow_id: attempt.flow_id, purpose: attempt.purpose, attempt_id: attempt.attempt_id};
+        if (pendingBindingPresentation?.attemptId !== attempt.attempt_id) {
+            // Reopening can recover the guidance, but never persist customer prefill.
+            pendingBindingPresentation = {attemptId: attempt.attempt_id, options: {needsSurvey: attempt.needs_survey === true}};
+        }
         bindingResultUnknown = true;
         showBindingLookup('正在查詢原綁定。');
         await readBindingResult();
@@ -765,7 +794,10 @@
 
     async function applyCustomerBinding(candidate) {
         const attempt = {flow_id: candidate.flowId, purpose: 'customer_binding', attempt_id: crypto.randomUUID()};
-        sessionStorage.setItem(bindingAttemptKey, JSON.stringify(attempt));
+        const caseNo = candidate.preview.candidate?.case_no;
+        const options = surveyBindingOptions(candidate.name, candidate.phone, candidate.preview.candidate);
+        pendingBindingPresentation = {attemptId: attempt.attempt_id, caseNo, options};
+        sessionStorage.setItem(bindingAttemptKey, JSON.stringify({...attempt, needs_survey: options.needsSurvey}));
         pendingBinding = attempt;
         bindingResultUnknown = true;
         const {response, result} = await requestBindingOutcome('/api/v1/line/identity/customer/apply', {
@@ -792,7 +824,7 @@
             || result.data.preview_fingerprint !== candidate.preview.preview_fingerprint) {
             throw new Error('目前無法完成綁定，請重新核對資料。');
         }
-        renderBindingReceipt(result.data, candidate.preview.candidate?.case_no, { notifyChat: true });
+        renderBindingReceipt(result.data, caseNo, {...options, notifyChat: true});
     }
 
     async function handleFormSubmit(event) {
@@ -841,14 +873,15 @@
                 || (preview.status !== 'not_found' && (!preview.candidate || typeof preview.candidate.currently_bound !== 'boolean'))) {
                 throw new Error('資料核對結果不完整，請重新開啟頁面或聯絡工會確認。');
             }
-            if (existingCaseEntry && (!preview.candidate?.case_no || !preview.candidate.has_completed_survey)) {
+            if (existingCaseEntry && !preview.candidate?.case_no) {
                 throw new Error('無法核對案件資料。請確認姓名及手機號碼，或聯絡工會協助。');
             }
             if (preview.status === 'already_bound') {
-                showBindingResult('您已完成綁定', '您已完成綁定，可直接返回 LINE 使用。', preview.candidate?.case_no);
+                showBindingResult('您已完成綁定', '您已完成綁定，可直接返回 LINE 使用。', preview.candidate?.case_no,
+                    surveyBindingOptions(name, phone, preview.candidate));
                 return;
             }
-            if (preview.status === 'matched' && preview.candidate?.has_completed_survey) {
+            if (preview.status === 'matched' && (preview.candidate?.has_completed_survey || existingCaseEntry)) {
                 await applyCustomerBinding({flowId, name, phone, preview});
                 return;
             }

@@ -1168,6 +1168,28 @@
   background: #fff3ed;
   color: #914421;
 }
+.order-terms-details {
+  margin: 12px 0;
+  border: 1px solid #ebdcd0;
+  border-radius: 8px;
+  background: #faf6f0;
+  padding: 10px 12px;
+}
+.order-terms-details-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.order-terms-details-summary p { margin: 4px 0 0; color: #756358; font-size: .84rem; }
+.order-terms-details-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.order-terms-details-fields[hidden] { display: none; }
+.order-terms-change-reason { grid-column: span 2; }
+.order-terms-mode-options { display: flex; gap: 6px; flex-wrap: wrap; }
+.order-terms-mode-options button { font-size: .8rem; padding: 4px 8px; }
+.order-terms-mode-summary { margin: 0 0 6px; font-size: .85rem; color: #756358; }
+.order-terms-editor .order-v2-drawer-actions small { color: #756358; }
 .order-terms-schedule-summary {
   display: flex;
   flex-wrap: wrap;
@@ -1359,3 +1381,19 @@
 @media (max-width: 620px) {
   .service-adjustment-history li { grid-template-columns: 1fr; }
 }
+
+.order-terms-segment-list { display: grid; gap: 12px; margin: 12px 0; }
+.order-terms-segments { margin-top: 12px; }
+.order-terms-segment-item { border: 1px solid #ead7cc; padding: 12px; border-radius: 6px; background: #fff; }
+.order-terms-segment-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.order-terms-segment-heading h4 { margin: 0; color: #934626; }
+.order-terms-segment-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.order-terms-segment-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(128px,1fr)); gap: 12px; margin: 12px 0; }
+.order-terms-segment-fields label { display: grid; gap: 4px; }
+.order-terms-segment-fields input, .order-terms-segment-fields select, .order-terms-segment-item table input { width: 100%; min-width: 0; box-sizing: border-box; }
+.order-terms-segment-item table { width: 100%; }
+.order-terms-segment-summary { font-weight: 600; }
+
+.matching-plan-sync-notice { margin: 12px 0; padding: 12px 16px; border-radius: 6px; }
+.matching-plan-sync-notice p { margin: 5px 0; }
+.matching-plan-sync-notice .order-case-action-row { margin-top: 8px; }

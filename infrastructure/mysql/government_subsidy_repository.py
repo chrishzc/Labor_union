@@ -15,6 +15,7 @@ from typing import Any
 
 from pymysql.err import IntegrityError, OperationalError
 
+from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
@@ -638,9 +639,20 @@ def _load_claim_planning_sources(cursor, intent, lock):
     if not rows:
         raise ValueError("government_subsidy_claim_facts_invalid")
     overrides = {}
+    ordered_sources = {}
     projected = []
     for row in rows:
         case_no = str(row["case_no"])
+        if case_no not in ordered_sources:
+            ordered_sources[case_no] = load_ordered_subsidy_source(cursor, row, lock=lock)
+            if ordered_sources[case_no] is not None:
+                # The existing assignment-effectiveness guard still applies
+                # to all rows selected by the original claim workflow.
+                if any(not bool(item["assignment_effective"]) for item in rows if item["case_no"] == case_no):
+                    raise ValueError("government_subsidy_claim_facts_invalid")
+                projected.extend(_ordered_claim_sources(row, ordered_sources[case_no], start_date, end_date))
+        if ordered_sources[case_no] is not None:
+            continue
         if case_no not in overrides:
             overrides[case_no] = load_explicit_case_service_rate(
                 cursor,
@@ -654,6 +666,40 @@ def _load_claim_planning_sources(cursor, intent, lock):
                 None if override is None else override.hourly_rate_ntd,
             )
         )
+    if not projected:
+        raise ValueError("government_subsidy_claim_facts_invalid")
+    return tuple(projected)
+
+
+def _ordered_claim_sources(row, source, start_date, end_date):
+    last = source.projection.service_end
+    if last is None or not start_date <= last < end_date:
+        return ()
+    owners = {day: (assignment, staff) for day, assignment, staff in source.assignments}
+    assignments = defaultdict(list)
+    for day in source.allocations:
+        if day.occurred_on not in owners:
+            raise ValueError("government_subsidy_claim_facts_invalid")
+        assignments[owners[day.occurred_on]].append(day)
+    projected = []
+    for (assignment_id, staff_id), days in sorted(assignments.items()):
+        covered_days = tuple(day for day in days if day.covered_hours > 0)
+        if not covered_days:
+            continue
+        covered = sum((day.covered_hours for day in covered_days), Decimal(0))
+        rates = {day.terms.payroll.covered for day in covered_days}
+        if len(rates) != 1:
+            # One assignment has one immutable claim item/unit price. Do
+            # not invent an average or violate its uniqueness constraint.
+            raise ValueError("government_subsidy_ordered_unit_price_ambiguous")
+        projected.append(ClaimPlanningSourceItem(
+            OfficialAssignmentServiceFacts(
+                int(assignment_id), str(row["case_no"]), int(staff_id), len(days),
+                float(row["service_hours_per_day"]), True,
+                official_hours_total=float(sum((day.hours for day in days), Decimal(0))),
+            ),
+            MoneyNTD(next(iter(rates))), allocated_covered_hours=float(covered),
+        ))
     return tuple(projected)
 
 
@@ -1607,7 +1653,8 @@ _EXISTING_CLAIM_BATCH_SELECT_SQL = (
 _CLAIM_PLANNING_SOURCE_SELECT_SQL = (
     "SELECT a.id AS assignment_id,a.case_no,a.staff_id,"
     "COUNT(DISTINCT s.work_date) AS official_service_day_count,"
-    "o.service_hours_per_day,c.identity_status,"
+    "o.service_hours_per_day,c.identity_status,o.status AS order_status,"
+    "o.pricing_override_event_id,o.pricing_policy_id,"
     "rate.hourly_rate_ntd AS subsidy_unit_price_ntd,"
     "CASE WHEN a.status NOT IN ('cancelled','replaced') "
     "AND g.effective_marker=1 THEN 1 ELSE 0 END AS assignment_effective "
@@ -1623,7 +1670,8 @@ _CLAIM_PLANNING_SOURCE_SELECT_SQL = (
     "AND s.work_date >= %s AND s.work_date < %s "
     "AND c.identity_status IN (%s,%s) "
     "GROUP BY a.id,a.case_no,a.staff_id,o.service_hours_per_day,"
-    "c.identity_status,rate.hourly_rate_ntd,a.status,g.effective_marker ORDER BY a.id"
+    "c.identity_status,o.status,o.pricing_override_event_id,o.pricing_policy_id,"
+    "rate.hourly_rate_ntd,a.status,g.effective_marker ORDER BY a.id"
 )
 _CLAIM_PLANNING_LOCK_SQL = (
     "SELECT a.id,s.id FROM case_staff_assignments a "

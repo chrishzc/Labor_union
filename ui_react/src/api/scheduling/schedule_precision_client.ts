@@ -41,13 +41,13 @@ export type SchedulePrecisionRequest = z.infer<typeof SchedulePrecisionRequestSc
 export type SchedulePrecisionResult = z.infer<typeof SchedulePrecisionResultSchema>;
 
 export const schedulePrecisionClient = {
-  async calculate(request: SchedulePrecisionRequest): Promise<SchedulePrecisionResult> {
+  async calculate(request: SchedulePrecisionRequest, options: { signal?: AbortSignal } = {}): Promise<SchedulePrecisionResult> {
     const parsedRequest = SchedulePrecisionRequestSchema.safeParse(request);
     if (!parsedRequest.success) throw new ApiDecodeError('出勤精算輸入不符合契約。');
     const token = sessionClient.getToken();
     if (!token) throw new ApiHttpError(401, 'UNAUTHENTICATED', '請先登入。');
     const raw = await transport.post<unknown>('/api/v1/orders/calculate-schedule', parsedRequest.data, {
-      token, headers: { 'X-Correlation-ID': `schedule-precision-${crypto.randomUUID()}` },
+      token, ...options, headers: { 'X-Correlation-ID': `schedule-precision-${crypto.randomUUID()}` },
     });
     const parsed = ResponseSchema.safeParse(raw);
     if (!parsed.success) throw new ApiDecodeError('出勤精算回應結構異常。', parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message, code: i.code })), raw);

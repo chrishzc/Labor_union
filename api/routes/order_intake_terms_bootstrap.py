@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from api.schemas.order_terms import MatchingPlanSyncView
+from dataclasses import asdict
+
 from datetime import date, time
 from typing import Annotated, Literal
 
@@ -107,6 +110,7 @@ class OrderIntakeTermsBootstrapReceiptView(BaseModel):
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     replayed: bool
     service_time: IntakeServiceTimeBody | None = None
+    matching_plan_sync: MatchingPlanSyncView | None = None
 
 
 class OrderIntakeClientNameIntent(BaseModel):
@@ -424,6 +428,7 @@ def _terms_receipt_payload(result):
         "preview_fingerprint": result.preview_fingerprint,
         "replayed": result.replayed,
         "service_time": result.service_time.canonical_payload() if result.service_time else None,
+        "matching_plan_sync": asdict(result.matching_plan_sync) if result.matching_plan_sync else None,
     }
 
 

@@ -1,0 +1,176 @@
+"""Coverage/persistence readback for immutable unsigned matching-plan successors."""
+from datetime import date
+from copy import deepcopy
+from contextlib import nullcontext
+import json
+
+import pytest
+
+from infrastructure.mysql.contract_full_preview_repository import _load_precontract_plan, FullContractPreviewError
+from infrastructure.mysql.precontract_matching_plan_sync import (
+    sync_precontract_matching_plan_on_order_dates_change as sync, query_precontract_matching_plan,
+)
+
+
+class Database:
+    """Strict statement adapter; original versions are immutable in this fixture."""
+    def __init__(self, *, multi=False, signing=False, accepted=False):
+        self.order = dict(case_no="FAKE-655", status="洽談中", lifecycle_version=1, start_date=date(2027, 1, 4),
+                          end_date=date(2027, 1, 7), actual_start_date=None, contract_signing_date=None,
+                          service_days=4, custom_rest_dates="[]", service_type="連續服務")
+        self.plans = [dict(id=7, version=1, status="accepted" if accepted else "proposed",
+                           communication_version=2, start_date=date(2027, 1, 4), end_date=date(2027, 1, 5), is_active=1)]
+        self.segments = [{"plan_id":7, "id":11, "staff_id":3, "assigned_start_date":date(2027, 1, 4),
+                          "assigned_end_date":date(2027, 1, 5), "staff_name":"合成月嫂", "staff_phone":None}]
+        if multi:
+            self.segments.append({**self.segments[0], "id":12, "staff_id":4, "assigned_start_date":date(2027, 1, 5)})
+        self.signing = signing
+        self.accepted = accepted
+        self.locks = [{"id":15,"plan_id":7,"status":"active","is_active":1}] if accepted else []
+        self.events = []
+        self.lastrowid = 20
+        self.rowcount = 1
+
+    def cursor(self): return nullcontext(self)
+    def fetchone(self): return self.current[0] if self.current else None
+    def fetchall(self): return self.current
+
+    def execute(self, sql, params):
+        if sql.startswith("SELECT s.staff_id"):
+            self.current = [{"staff_id":s["staff_id"]} for s in self.segments if any(
+                p["id"]==s["plan_id"] and p["is_active"]==1 for p in self.plans)]
+        elif sql.startswith("SELECT id FROM staff"):
+            self.current = [{"id":staff_id} for staff_id in params]
+        elif sql.startswith("SELECT o.case_no"):
+            self.current = [self.order]
+        elif sql.startswith("SELECT id FROM case_staff_assignments"):
+            self.current = []
+        elif sql.startswith(("SELECT id,version,status", "SELECT id FROM caregiver_matching_plans", "SELECT plan.id FROM caregiver_matching_plans")):
+            self.current = [p.copy() for p in self.plans if p["is_active"] == 1]
+        elif sql.startswith(("SELECT id,staff_id,assigned_start_date", "SELECT segment.id,segment.staff_id")):
+            self.current = [s.copy() for s in self.segments if s["plan_id"]==params[0]]
+        elif sql.startswith(("SELECT id FROM precontract_service_commitments","SELECT id FROM contract_external_signing_sessions","SELECT id FROM contract_signing_events")):
+            self.current = [{"id":1}] if self.signing else []
+        elif sql.startswith("SELECT id FROM caregiver_availability_locks"):
+            self.current = [row for row in self.locks if row["plan_id"]==params[0] and row["is_active"]==1]
+        elif sql.startswith("SELECT d.service_date"):
+            self.current = [{"service_date":date(2027, 1, d)} for d in range(4,8)]
+        elif sql.startswith("SELECT id,segment_id,response_type"):
+            self.current = [{"id":31,"segment_id":None,"response_type":"customer_decision","response_value":"accepted"}] if self.accepted else []
+        elif sql.startswith("SELECT id FROM caregiver_matching_plan_events"):
+            self.current = []
+        elif sql.startswith("SELECT MAX(version)"):
+            self.current = [{"max_version":max(p["version"] for p in self.plans)}]
+        elif sql.startswith("UPDATE caregiver_matching_plans"):
+            self.plans[0].update(status="superseded",is_active=None)
+        elif sql.startswith("UPDATE matching_line_interactions"):
+            pass
+        elif sql.startswith("INSERT INTO caregiver_matching_plans"):
+            _, version, status, start, end, _ = params
+            self.lastrowid += 1
+            self.plans.append(dict(id=self.lastrowid,version=version,status=status,is_active=1,communication_version=0,start_date=start,end_date=end))
+        elif sql.startswith("INSERT INTO caregiver_matching_plan_segments"):
+            plan, staff, start, end = params
+            self.lastrowid += 1
+            self.segments.append({"plan_id":plan,"id":self.lastrowid,"staff_id":staff,"assigned_start_date":start,"assigned_end_date":end,
+                                  "staff_name":"合成月嫂","staff_phone":None})
+        elif sql.startswith("INSERT INTO caregiver_matching_plan_events"):
+            self.events.append(json.loads(params[-1]))
+        elif sql.startswith("UPDATE caregiver_availability_lock"):
+            pass
+        elif sql.startswith("INSERT INTO caregiver_availability_lock"):
+            pass
+        else:
+            raise AssertionError(sql)
+
+
+def test_stale_plan_aligns_once_without_mutating_history_and_preview_resolves_new_id():
+    db = Database()
+    original = deepcopy(db.segments[0])
+    assert query_precontract_matching_plan(db, db.order["case_no"]).status == "stale"
+    with pytest.raises(FullContractPreviewError, match="預期服務日期"):
+        _load_precontract_plan(db, db.order["case_no"], db.order)
+    result = sync(db, db.order["case_no"], actor="合成管理員")
+    assert result.status == "synced"
+    assert result.plan_version == 2 and result.matching_segment_id != original["id"]
+    assert db.segments[0] == original
+    assert db.plans[0]["status"] == "superseded" and db.plans[0]["is_active"] is None
+    projection = _load_precontract_plan(db, db.order["case_no"], db.order)
+    assert {segment["id"] for segment, _ in projection["allocations"]} == {result.matching_segment_id}
+    assert len(projection["allocations"]) == 4
+    assert db.events[0]["successor_segment_id"] == result.matching_segment_id
+    assert sync(db, db.order["case_no"], actor="合成管理員").status == "unchanged"
+    assert len(db.plans) == 2
+
+
+@pytest.mark.parametrize("kwargs", [{"multi":True}, {"signing":True}])
+def test_unsafe_plan_is_never_rewritten(kwargs):
+    db = Database(**kwargs)
+    before = deepcopy(db.plans)
+    result = sync(db, db.order["case_no"], actor="合成管理員")
+    assert result.status == "manual_required" and result.can_align is False
+    assert db.plans == before and not db.events
+
+
+@pytest.mark.parametrize("conflicted", [False,True])
+def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, conflicted):
+    from subsystems.scheduling import availability_lock_acquisition_workflow as acquire
+    from subsystems.scheduling import availability_lock_release_workflow as release
+    db = Database(accepted=True)
+    monkeypatch.setattr(release, "_load_lock_rows_for_update", lambda c,l: (
+        db.locks[0], [{"id":16,"segment_id":11,"staff_id":3,"lock_date":date(2027,1,4),
+                      "active_marker":1,"released_by":None,"released_at":None}]))
+    monkeypatch.setattr(release,"_load_deposit_settlement_projection",lambda *a,**kw: {"allocated_net_amount_ntd":0})
+    monkeypatch.setattr(acquire,"_occupancy_conflicts",lambda c,s,*,ignored_lock_id:
+                        [{"source_type":"schedule","lock_date":"2027-01-07"}] if conflicted else [])
+    calls=[]
+    monkeypatch.setattr(release,"_persist_released_lock_rows",lambda *a: calls.append(("release",a[1])))
+    monkeypatch.setattr(acquire,"_persist_acquired_lock",lambda c,r,s,*,advance_plan: calls.append(("reserve",r["plan_id"],s["lock_rows"])))
+    result = sync(db, db.order["case_no"], actor="合成管理員")
+    if conflicted:
+        assert result.status == "conflict" and not calls and len(db.plans)==1
+    else:
+        assert result.status == "synced" and db.plans[-1]["status"]=="accepted"
+        assert calls[0] == ("release",15)
+        assert calls[1][1] == result.plan_id
+        assert {r["segment_id"] for r in calls[1][2]} == {result.matching_segment_id}
+        assert len(calls[1][2]) == 4
+        assert db.events[0]["prior_response_ids"] == [31]
+
+
+def test_version_conflict_prevents_mutation():
+    db = Database()
+    with pytest.raises(ValueError,match="version_conflict"):
+        sync(db, db.order["case_no"], actor="admin", expected_order_version=0, expected_plan_id=7, expected_plan_version=1)
+    assert len(db.plans)==1
+
+
+def test_stale_prelocked_staff_scope_requires_retry_before_any_write():
+    db = Database()
+    before = deepcopy(db.plans)
+    with pytest.raises(ValueError, match="matching_plan_sync_staff_conflict"):
+        sync(db, db.order["case_no"], actor="fixture", prelocked_staff_ids=(99,))
+    assert db.plans == before and not db.events
+
+
+def test_accepted_successor_stage_stays_ready_without_fabricating_current_responses():
+    from subsystems.orders.stage_projection_query import _matching_stage, _client_review_stage
+    from infrastructure.mysql.matching_notification_repository import _contact_state
+    row = {"historical_binding_receipt_id":None,"historical_bound_staff_count":0,
+           "matching_plan_id":21,"matching_plan_version":2,"matching_plan_status":"accepted",
+           "matching_customer_decision":None,"matching_customer_decision_at":None,"waiting_deposit_lock_id":23,
+           "waiting_deposit_lock_created_at":None,"candidate_pool_id":None,"candidate_pool_candidate_count":0,
+           "willingness_count":0,"willingness_replied_count":0,"willingness_accepted_count":0,
+           "matching_created_at":None,"resume_sent_count":0,"matching_unwilling_count":0,
+           "resume_sent_at":None,"willingness_replied_at":None}
+    assert _matching_stage(row,"FAKE-655").status == "completed"
+    assert _client_review_stage(row,"FAKE-655").status == "completed"
+    plan = {"case_no":"FAKE-655","id":21,"communication_version":0,"status":"accepted","is_active":1,"order_status":"洽談中"}
+    segment = {"segment_id":22,"segment_order":1,"staff_id":3,"staff_name":"合成月嫂",
+               "assigned_start_date":"2027-01-04","assigned_end_date":"2027-01-07"}
+    history = {"prior_plan_id":7,"prior_segment_id":11,"prior_customer_decision":"accepted",
+               "prior_caregiver_willingness":"willing","responses":{},"legacy_willingness_event_id":None}
+    state = _contact_state(plan,[segment],[],[],history=history)
+    assert state.prior_matching_confirmation["prior_customer_decision"]=="accepted"
+    assert state.prior_matching_confirmation["prior_caregiver_willingness"]=="willing"
+    assert state.customer_decision.value=="pending" and not state.all_willing

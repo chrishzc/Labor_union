@@ -9,6 +9,7 @@ from typing import Any
 
 from domains.government_subsidy.ledger import GovernmentSubsidyBatchStatus
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
+from infrastructure.mysql.ordered_government_subsidy_source import attach_ordered_subsidy_source
 from domains.government_subsidy.overpayment import GovernmentSubsidyOverpaymentStatus
 from shared_kernel.validation import require_canonical_text
 from subsystems.government_subsidy.reconciliation_register_query import (
@@ -52,7 +53,17 @@ class MySqlOrderGovernmentSubsidyProjectionRepository:
                 ),
                 case_nos,
             )
-            rows = cursor.fetchall()
+            rows = list(cursor.fetchall())
+            ordered_by_case = {}
+            for index, row in enumerate(rows):
+                if isinstance(row, Mapping) and row.get("pricing_override_event_id") is not None:
+                    key = row["case_no"]
+                    if key not in ordered_by_case:
+                        projected = attach_ordered_subsidy_source(cursor, dict(row))
+                        ordered_by_case[key] = {field: projected[field] for field in (
+                            "ordered_subsidy_source", "ordered_subsidy_error", "actual_end_date",
+                        ) if field in projected}
+                    rows[index] = {**row, **ordered_by_case[key]}
 
         builders: dict[str, _CaseFactsBuilder] = {}
         for row in rows:
@@ -249,6 +260,7 @@ SELECT
     o.case_no AS case_no,
     c.identity_status AS identity_status,
     o.actual_end_date AS actual_end_date,
+    o.pricing_override_event_id,o.pricing_policy_id,
     o.status AS order_status, o.service_days, o.service_hours_per_day,
     {daily_service_hours} AS official_daily_service_hours,
     payroll_policy.hourly_rate_ntd AS payroll_hourly_rate_ntd,

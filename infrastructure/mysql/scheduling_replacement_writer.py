@@ -42,7 +42,11 @@ def persist_scheduling_replacement(
                 "scheduling_assignment_plan", HISTORICAL_COMPLETED_SCHEDULE_FAMILY,
             },
         )
-        validate_shift_occupancy(candidate.case_no, service_time, candidate.assignments, occupied)
+        quotas = getattr(command, "service_day_quotas", ())
+        validate_shift_occupancy(candidate.case_no, service_time, candidate.assignments, occupied,
+            **({"service_day_quotas": quotas,
+                "confirmed_shortening": command.command_family == "orders_cancellation"}
+               if quotas else {}))
     previous_generation_id = _previous_generation_id(aggregate_row)
     generation_id = _insert_generation(cursor, command)
     assignment_ids = _insert_assignments(cursor, command, generation_id)

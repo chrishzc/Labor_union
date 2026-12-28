@@ -23,6 +23,12 @@ class SubsidyReturnProjection:
     is_estimate: bool
 
 
+@dataclass(frozen=True, slots=True)
+class OrderedSubsidyReturnBasis:
+    eligible: bool
+    amount_ntd: int | None
+
+
 def project_subsidy_return(
     *, identity_status: str, service_hours: Decimal | None,
     floor_fee: Decimal | None, client_hourly_rate_ntd: int | None,
@@ -31,6 +37,7 @@ def project_subsidy_return(
     return_settled: bool,
     pricing: CasePricingTerms | None = None,
     service_volume: ServiceVolumeBasis | None = None,
+    ordered_basis: OrderedSubsidyReturnBasis | None = None,
 ) -> SubsidyReturnProjection | None:
     """Show eligible cases before posting, using the frozen customer terms rate.
 
@@ -40,11 +47,22 @@ def project_subsidy_return(
     """
     identity = normalize_subsidy_policy_identity(identity_status)
     eligible = pricing.rule is IdentityRule.CITIZEN if pricing is not None else identity == '一般市民'
-    if not eligible or return_settled:
+    if return_settled:
         return None
+    # A posted payable is evidence of a real refund even if the currently
+    # selected pricing plan or identity has changed. Never re-estimate it.
     if has_formal_return:
-        return SubsidyReturnProjection(formal_amount_ntd, formal_due_date, False)
+        # A cancelled/closed obligation with no open amount is not a new
+        # estimate, including when an eligible plan used to exist.
+        return (SubsidyReturnProjection(formal_amount_ntd, formal_due_date, False)
+                if formal_amount_ntd is not None else None)
     due_date = subsidy_advance_due_date(completed_on) if completed_on else None
+    if ordered_basis is not None:
+        if not ordered_basis.eligible or ordered_basis.amount_ntd == 0:
+            return None
+        return SubsidyReturnProjection(ordered_basis.amount_ntd, due_date, True)
+    if not eligible:
+        return None
     if service_hours is None or floor_fee is None:
         return SubsidyReturnProjection(None, due_date, True)
     if pricing is not None:

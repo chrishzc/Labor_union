@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CandidateInformationDocument } from '../../../../../../../components/OrderInformationSheets';
 import { OrderPreviewSections } from '../../../../../../../components/OrderCandidateInformationPanel';
 import { OrderFormalRecommendationPanel } from '../../../../../../../components/OrderFormalRecommendationPanel';
@@ -151,6 +151,7 @@ function pendingManualResponse() {
 }
 
 describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.restoreAllMocks();
     Object.values(mocks).forEach((mock) => mock.mockReset());
@@ -289,6 +290,65 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('本案已有正式服務紀錄');
     expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
     expect(orderMutationFlowStore.getFormalPlanCreation(CASE, 'single')).toBeUndefined();
+  });
+
+  it.each([
+    ['2027-01-05', null, '訂單成立', false, false, null],
+    ['2027-01-05', null, '訂單成立', false, true, '本案已有正式指派'],
+    ['2027-01-04', null, '訂單成立', false, false, '本案已有正式服務紀錄'],
+    ['2027-01-03', null, '訂單成立', false, false, '本案已有正式服務紀錄'],
+    ['2027-01-05', '2027-01-06', '訂單成立', false, false, '本案已有正式服務紀錄'],
+    ['2027-01-05', null, '服務中', false, false, '本案已有正式服務紀錄'],
+    ['2027-01-05', null, '訂單完成', false, false, '本案已有正式服務紀錄'],
+    ['2027-01-05', null, '訂單成立', true, false, '本案已有正式服務紀錄'],
+  ])('推薦建立重新讀回開始 %s／結束 %s／狀態 %s，依台北今日而非單純存在日期阻擋', async (start, end, status, started, assigned, blocker) => {
+    // UTC 1/3 仍未跨日，但台北已是 1/4。
+    vi.setSystemTime(new Date('2027-01-03T16:01:00Z'));
+    mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: status, actual_start_date: start, actual_end_date: end });
+    mocks.getAssignmentPlan.mockResolvedValue({ service_started: started, assignments: assigned ? [{ assignment_id: 301 }] : [] });
+    render(<OrderFormalRecommendationPanel caseNo={CASE} />);
+    await loadCandidates();
+    fireEvent.click(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' }));
+    if (blocker) {
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(blocker);
+      if (assigned && !started) expect(alert).not.toHaveTextContent('本案已有正式服務紀錄');
+      expect(mocks.createSingleCaregiverPlan).not.toHaveBeenCalled();
+    } else {
+      await screen.findByText('正式媒合方案已建立：#51');
+      expect(mocks.createSingleCaregiverPlan).toHaveBeenCalledWith(expect.objectContaining({ asOf: '2027-01-04' }));
+    }
+  });
+
+  it.each([
+    [false, '2027-01-05', null],
+    [true, '2027-01-05', '本案已有正式指派'],
+    [false, '2027-01-04', '本案已有正式服務紀錄'],
+  ])('案件抽屜指派=%s、開始=%s，推薦入口顯示正確指引', async (assigned, start, blocker) => {
+    vi.setSystemTime(new Date('2027-01-03T16:01:00Z'));
+    mocks.getDetail.mockResolvedValue({ case_no: CASE, client_name: '合成測試客戶', order_status: '訂單成立',
+      actual_start_date: start, actual_end_date: null, service_days: 5, service_hours_per_day: 8 });
+    mocks.getTerms.mockResolvedValue({});
+    mocks.getAssignmentPlan.mockResolvedValue({ case_no: CASE, service_started: false,
+      assignments: assigned ? [{ assignment_id: 301, staff_id: 8892, sequence: 1,
+        assigned_start_date: start, assigned_end_date: '2027-01-09', official_service_dates: [] }] : [] });
+    mocks.coreTimelines.mockResolvedValue({ items: [{ case_no: CASE, branch_type: 'normal', lifecycle_status: '訂單成立',
+      current_core_stage_code: 'formal_recommendation', current_core_stage_ordinal: CORE_STAGE_CODES.indexOf('formal_recommendation') + 1,
+      core_stages: CORE_STAGE_CODES.map((code, index) => {
+        const status = code === 'formal_recommendation' ? 'in_progress' : 'completed';
+        return { ordinal: index + 1, code, label: code, status, substatus_code: SUBSTATUS_BY_STAGE_STATUS[code][status],
+          source: { owner: 'Scheduling', identity: code, version: 5 }, blockers: [], warnings: [] };
+      }) }] });
+    render(<OrderWorkbenchV2Drawer caseNo={CASE} branchType="normal" onClose={vi.fn()} />);
+    if (blocker) {
+      expect(await screen.findByText(new RegExp(blocker))).toBeVisible();
+      if (assigned) expect(screen.queryByText(/本案已有正式服務紀錄/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: '選定推薦月嫂' })).not.toBeInTheDocument();
+    } else {
+      await loadCandidates();
+      expect(screen.queryByText(/本案已有正式服務紀錄/)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '以 月嫂甲 建立正式媒合方案' })).toBeEnabled();
+    }
   });
 
   it('候選面板載入後已有正式指派時，重新讀取並拒絕建立推薦', async () => {

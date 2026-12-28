@@ -1,6 +1,7 @@
 import { ImportFieldIssueSchema } from '../case_import/import_field_issues';
 import { z } from 'zod';
 import { HistoricalRepricingPlanSchema } from '../client_finance/accounting_pricing_client';
+import { MatchingPlanSyncSchema } from '../orders/matching_plan_sync_schemas';
 import { OrderTermsSchema } from '../orders/order_query_schemas';
 
 const nullableText = z.string().nullable();
@@ -162,6 +163,7 @@ export const RegistryMutationReceiptSchema = z.strictObject({
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/), idempotency_key: z.string(), replayed: z.boolean(),
   readback: z.record(z.string(), orderInformationValue),
   accounting_pending: z.array(z.string()).optional(),
+  matching_plan_synces: z.array(MatchingPlanSyncSchema.extend({case_no:z.string().min(1)})).optional(),
 });
 const response = <T extends z.ZodTypeAny>(data: T) => z.strictObject({ success: z.boolean(), message: z.string(), data: data.nullable(), error: z.string().nullable() });
 export const ClientRegistryPageResponseSchema = response(ClientRegistryPageSchema);

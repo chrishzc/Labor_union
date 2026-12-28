@@ -21,6 +21,7 @@ from domains.scheduling.service_before_replacement import (
     ServiceBeforeReplacementFacts,
     SuccessorRoundFact,
 )
+from infrastructure.mysql.replacement_matching_query import r04_successor_continuation_sql
 from infrastructure.mysql.matching_coordination_facts_adapter import (
     MatchingCoordinationFactsAdapterError,
 )
@@ -49,6 +50,10 @@ class MySqlServiceBeforeReplacementLoader:
         try:
             case_no, scenario = _request_identity(request)
             base, schedules = self._scheduling_base(case_no, for_update=for_update)
+            # A newer empty generation gives read-only access to the committed
+            # R-04 result; it is not a predecessor for another replacement route.
+            if base.get("advanced_r04_continuation") and scenario is not ReplacementScenario.R04:
+                raise ServiceBeforeReplacementSourceUnavailable("replacement_prior_event_generation_drift")
             locked_staff_ids: tuple[int, ...] = ()
             if scenario is ReplacementScenario.R03 and for_update:
                 locked_staff_ids = self._preflight_r03_staff_ids(case_no)
@@ -274,15 +279,31 @@ class MySqlServiceBeforeReplacementLoader:
             "latest.replacement_generation_id AS latest_replacement_generation_id,"
             "latest.resulting_aggregate_version AS latest_replacement_aggregate_version,"
             "latest.resulting_generation_version AS latest_replacement_generation_version,"
-            "latest.resulting_event_version AS latest_replacement_version "
+            "latest.resulting_event_version AS latest_replacement_version,"
+            "latest.scenario AS latest_replacement_scenario,"
+            "CASE WHEN latest.scenario='R-04' AND latest_anchor.id IS NOT NULL "
+            "AND latest_receipt.replacement_event_id IS NOT NULL AND "
+            + r04_successor_continuation_sql(
+                order_alias="orders", aggregate_alias="aggregate", generation_alias="generation",
+                anchor_id="latest_anchor.id", anchor_number="latest_anchor.generation_number",
+                anchor_version="latest_anchor.resulting_aggregate_version", event_time="latest.created_at",
+                event_id="latest.id", as_of_date="%s",
+            )
+            + " THEN 1 ELSE 0 END AS latest_r04_continuation "
             "FROM orders "
             "JOIN scheduling_aggregates aggregate ON aggregate.case_no=orders.case_no "
             "JOIN scheduling_generations generation ON generation.id=aggregate.effective_generation_id "
             "LEFT JOIN scheduling_rebuild_events rebuild ON rebuild.new_generation_id=generation.id "
             "LEFT JOIN scheduling_service_before_replacement_events latest "
             "ON latest.id=(SELECT MAX(e.id) FROM scheduling_service_before_replacement_events e WHERE e.case_no=orders.case_no) "
+            "LEFT JOIN scheduling_generations latest_anchor ON latest_anchor.id=latest.replacement_generation_id "
+            "AND latest_anchor.case_no=latest.case_no "
+            "AND latest_anchor.generation_number=latest.resulting_generation_version "
+            "AND latest_anchor.resulting_aggregate_version=latest.resulting_aggregate_version "
+            "LEFT JOIN scheduling_service_before_replacement_receipts latest_receipt "
+            "ON latest_receipt.replacement_event_id=latest.id AND latest_receipt.case_no=latest.case_no "
             "WHERE orders.case_no=%s",
-            (case_no,),
+            (self._clock.today().isoformat(), case_no),
             for_update,
         )
         if base is None:
@@ -302,14 +323,20 @@ class MySqlServiceBeforeReplacementLoader:
         latest_identity_value = base.get("latest_replacement_identity")
         if latest_identity_value is not None:
             latest_identity = _required_text(base, "latest_replacement_identity")
-            if (
-                generation_counter != generation_number
-                or _required_positive_int(base, "latest_replacement_generation_id") != generation_id
-                or _required_int(base, "latest_replacement_generation_version") != generation_number
-                or _required_int(base, "latest_replacement_aggregate_version") != aggregate_version
-            ):
+            anchor_id = _required_positive_int(base, "latest_replacement_generation_id")
+            anchor_number = _required_int(base, "latest_replacement_generation_version")
+            anchor_version = _required_int(base, "latest_replacement_aggregate_version")
+            exact = (anchor_id, anchor_number, anchor_version) == (generation_id, generation_number, aggregate_version)
+            advanced_r04 = (
+                base.get("latest_replacement_scenario") == "R-04"
+                and base.get("latest_r04_continuation") == 1
+                and anchor_id < generation_id and anchor_number < generation_number
+                and anchor_version < aggregate_version
+            )
+            if generation_counter != generation_number or not (exact or advanced_r04):
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_prior_event_generation_drift")
             base = dict(base)
+            base["advanced_r04_continuation"] = advanced_r04
             base["prior_event_identity"] = latest_identity
             base["event_version"] = _required_int(base, "latest_replacement_version")
             schedules = self._scheduling_rows(case_no, generation_id, for_update=for_update)
@@ -1003,18 +1030,26 @@ class MySqlServiceBeforeReplacementLoader:
         )
 
     def _successor_round(self, case_no, *, base=None, expected_scenario=ReplacementScenario.R07, for_update):
-        row = self._one("SELECT successor.successor_round_identity,successor.replacement_generation_id,successor.scenario,successor.resume_step,event.replacement_generation_id AS event_generation_id,event.replacement_generation_identity,event.replacement_event_identity,event.resulting_generation_version,event.resulting_event_version,successor.candidate_count,successor.zero_candidate_disposition FROM scheduling_service_before_replacement_successors successor JOIN scheduling_service_before_replacement_events event ON event.id=successor.replacement_event_id WHERE successor.case_no=%s ORDER BY successor.id DESC LIMIT 1", (case_no,), for_update)
+        row = self._one("SELECT successor.successor_round_identity,successor.replacement_generation_id,successor.scenario,successor.resume_step,event.replacement_generation_id AS event_generation_id,event.replacement_generation_identity,event.replacement_event_identity,event.resulting_generation_version,event.resulting_event_version,successor.candidate_count,successor.zero_candidate_disposition FROM scheduling_service_before_replacement_successors successor JOIN scheduling_service_before_replacement_events event ON event.id=successor.replacement_event_id AND event.case_no=successor.case_no AND event.scenario=successor.scenario AND event.replacement_generation_id=successor.replacement_generation_id WHERE successor.case_no=%s ORDER BY successor.id DESC LIMIT 1", (case_no,), for_update)
         if row is None:
             return None
         if base is not None:
-            expected_generation_identity = f"replacement-generation:{case_no}:{_required_positive_int(base, 'generation_number')}"
+            continuation = (
+                expected_scenario is ReplacementScenario.R04
+                and base.get("latest_replacement_scenario") == "R-04"
+                and base.get("latest_r04_continuation") == 1
+            )
+            generation_id = _required_positive_int(base, "latest_replacement_generation_id" if continuation else "generation_id")
+            generation_number = _required_positive_int(base, "latest_replacement_generation_version" if continuation else "generation_number")
+            expected_generation_identity = f"replacement-generation:{case_no}:{generation_number}"
             if (
                 row.get("scenario") != expected_scenario.value
-                or _required_positive_int(row, "replacement_generation_id") != _required_positive_int(base, "generation_id")
-                or _required_positive_int(row, "event_generation_id") != _required_positive_int(base, "generation_id")
+                or _required_positive_int(row, "replacement_generation_id") != generation_id
+                or _required_positive_int(row, "event_generation_id") != generation_id
                 or row.get("replacement_generation_identity") != expected_generation_identity
-                or _required_positive_int(row, "resulting_generation_version") != _required_positive_int(base, "generation_number")
+                or _required_positive_int(row, "resulting_generation_version") != generation_number
                 or _required_positive_int(row, "resulting_event_version") != _required_int(base, "event_version")
+                or (continuation and row.get("replacement_event_identity") != base.get("prior_event_identity"))
             ):
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_successor_current_binding_drift")
         try:
@@ -1023,15 +1058,18 @@ class MySqlServiceBeforeReplacementLoader:
             raise ServiceBeforeReplacementSourceUnavailable(
                 "replacement_successor_resume_step_invalid"
             ) from error
-        return SuccessorRoundFact(case_no, _required_text(row, "successor_round_identity"), _required_text(row, "replacement_generation_identity"), _required_text(row, "replacement_event_identity"), _required_nonnegative_int(row, "resulting_generation_version"), _required_nonnegative_int(row, "resulting_event_version"), _required_nonnegative_int(row, "candidate_count"), row.get("zero_candidate_disposition"), resume_step)
+        return SuccessorRoundFact(case_no, _required_text(row, "successor_round_identity"), _required_text(row, "replacement_generation_identity"), _required_text(row, "replacement_event_identity"), _required_nonnegative_int(row, "resulting_generation_version"), _required_nonnegative_int(row, "resulting_event_version"), _required_nonnegative_int(row, "candidate_count"), row.get("zero_candidate_disposition"), resume_step, ReplacementScenario(_required_text(row, "scenario")))
 
     def _successor_prior(self, case_no, base, for_update):
         row = self._one("SELECT prior_generation_identity,prior_event_identity,expected_aggregate_version,expected_generation_version,expected_event_version,replacement_generation_id,resulting_generation_version,resulting_event_version FROM scheduling_service_before_replacement_events WHERE case_no=%s ORDER BY id DESC LIMIT 1", (case_no,), for_update)
         if row is None:
             raise ServiceBeforeReplacementSourceUnavailable("replacement_successor_prior_unavailable")
+        continuation = base.get("latest_replacement_scenario") == "R-04" and base.get("latest_r04_continuation") == 1
+        generation_id = _required_positive_int(base, "latest_replacement_generation_id" if continuation else "generation_id")
+        generation_number = _required_positive_int(base, "latest_replacement_generation_version" if continuation else "generation_number")
         if (
-            _required_positive_int(row, "replacement_generation_id") != _required_positive_int(base, "generation_id")
-            or _required_int(row, "resulting_generation_version") != _required_positive_int(base, "generation_number")
+            _required_positive_int(row, "replacement_generation_id") != generation_id
+            or _required_int(row, "resulting_generation_version") != generation_number
             or _required_int(row, "resulting_event_version") != _required_int(base, "event_version")
         ):
             raise ServiceBeforeReplacementSourceUnavailable("replacement_successor_prior_binding_drift")

@@ -246,6 +246,7 @@ def calculate_case_total_amount(
     floor_fee: int,
     *,
     apply_daily_cap: bool = True,
+    consumed: Decimal = Decimal(0),
 ) -> int:
     """Full service charge before subsidy funding, plus the case's fixed fee.
 
@@ -258,6 +259,7 @@ def calculate_case_total_amount(
         DailyScheduleVolume(service_hours),
         subsidy_limit=terms.subsidy_hours,
         daily_subsidy_limit=terms.daily_subsidy_hours if apply_daily_cap else None,
+        consumed=consumed,
     )
     amount = Decimal(floor_fee) + sum(
         (

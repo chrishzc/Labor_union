@@ -114,9 +114,13 @@ class MySqlMatchingNotificationRepository:
             responses = self._latest_responses(cursor, plan_id)
             deliveries = self._latest_deliveries(cursor, plan_id)
             manual_profiles = self._manual_profile_events(cursor, plan_id)
+            history = None
+            if plan.get("plan_version", 0) > 1:
+                from infrastructure.mysql.precontract_matching_plan_sync import read_prior_matching_confirmation
+                history = read_prior_matching_confirmation(cursor, case_no, plan_id, lock=lock)
             plan["matching_blocker"] = candidate_matching_blocker(cursor, case_no)
             plan["replacement_matching_open"] = plan["order_status"] == "訂單成立" and plan["matching_blocker"] is None
-        return _contact_state(plan, segments, responses, deliveries, manual_profiles)
+        return _contact_state(plan, segments, responses, deliveries, manual_profiles, history)
 
     def get_manual_customer_profiles_result(
         self,
@@ -725,7 +729,7 @@ class MySqlMatchingNotificationRepository:
                 raise MatchingCommunicationConflictError("matching interaction is not active")
 
 
-def _contact_state(plan, segments, responses, deliveries, manual_profiles=()):
+def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), history=None):
     response_map = _response_map(responses)
     delivery_map = _delivery_map(deliveries)
     confirmation_task_id = next(
@@ -755,6 +759,7 @@ def _contact_state(plan, segments, responses, deliveries, manual_profiles=()):
         bool(plan.get("replacement_matching_open", False)),
         plan.get("matching_blocker"),
         customer_confirmation_task_id=LineDeliveryTaskId(int(confirmation_task_id)) if confirmation_task_id is not None else None,
+        prior_matching_confirmation=None if history is None else {key: value for key,value in history.items() if key not in {"responses","legacy_willingness_event_id"}},
     )
 
 
@@ -1051,7 +1056,7 @@ def _date(value):
     return date.fromisoformat(str(value)[:10])
 
 
-_PLAN_SQL = """SELECT p.id,p.case_no,p.communication_version,p.status,p.is_active,
+_PLAN_SQL = """SELECT p.id,p.case_no,p.communication_version,p.status,p.is_active,p.version AS plan_version,
 o.status AS order_status,customer_binding.line_user_id AS client_line_user_id
 FROM caregiver_matching_plans p JOIN orders o ON o.case_no=p.case_no
 JOIN clients c ON c.id=o.client_id

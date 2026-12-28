@@ -1,3 +1,4 @@
+import { orderTermsMutationClient } from '../../../../../../../api/orders/order_terms_mutation_client';
 import { OrderWorkbenchV2Drawer } from '../../../../../../../components/OrderWorkbenchV2Drawer';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -277,6 +278,31 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       case_no: caseNo, service_time: '舊來源時間', service_type: '連續服務', city: '測試縣市',
       delivery_type: null, residence_type: null, identity_status: '一般市民',
     }));
+  });
+
+  it('shows one case-level sync warning and refreshes facts after one-click safe alignment', async () => {
+    const caseNo = 'CASE-STALE-MATCH';
+    const observed = vi.fn();
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'intake_validation', {lifecycle:'洽談中'})]));
+    setOwnerFacts(caseNo);
+    const stale = {status:'stale' as const, reason:'單一月嫂日期尚未對齊',expected_service_dates:['2026-10-01','2026-10-02'],matching_service_dates:['2026-10-03','2026-10-04'],can_align:true,plan_id:7,plan_version:1,matching_segment_id:8};
+    const fresh = {...stale,status:'unchanged' as const,reason:null,matching_service_dates:stale.expected_service_dates,can_align:false,plan_id:9,plan_version:2,matching_segment_id:10};
+    clientMocks.getOrderTerms.mockResolvedValueOnce({...terms(caseNo),matching_plan_sync:stale})
+      .mockResolvedValue({...terms(caseNo),matching_plan_sync:fresh});
+    const align = vi.spyOn(orderTermsMutationClient,'syncMatchingPlan').mockResolvedValue({...fresh,status:'synced'});
+    const read = vi.spyOn(orderTermsMutationClient,'query').mockResolvedValue({...terms(caseNo),matching_plan_sync:fresh});
+    try {
+      render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={observed}/>);
+      const banner = await screen.findByRole('alert',{name:'媒合方案日期同步'});
+      const button = within(banner).getByRole('button',{name:'一鍵對齊媒合方案區段'});
+      await waitFor(()=>expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(()=>expect(observed).toHaveBeenCalledTimes(1));
+      expect(align).toHaveBeenCalledWith(caseNo,{expected_order_version:12,expected_plan_id:7,expected_plan_version:1},expect.objectContaining({idempotencyKey:`matching-plan-sync:${caseNo}:12:7:1`}));
+      await screen.findByText(/已同步更新媒合方案區段至/);
+      expect(screen.queryByRole('alert',{name:'媒合方案日期同步'})).not.toBeInTheDocument();
+      await waitFor(()=>expect(clientMocks.getOrderTerms).toHaveBeenCalledTimes(2));
+    } finally {align.mockRestore();read.mockRestore();}
   });
 
   it('通知回讀不刷新案件核心、契約與正式排班', async () => {

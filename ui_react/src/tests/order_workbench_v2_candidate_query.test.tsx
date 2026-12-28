@@ -168,7 +168,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
 
   it.each([
     ['candidate_contact_order_not_negotiating', '本案目前無法繼續媒合'],
-    ['candidate_matching_assignment_present', '正式換人或代班'],
+    ['candidate_matching_assignment_present', '本案已有正式指派。若尚未開始服務，請先辦理「服務前更換月嫂」再新增候選月嫂；若已開始服務，請辦理代班。'],
     ['candidate_matching_data_needs_review', '排班資料待核對'],
     ['candidate_matching_service_started', '辦理代班'],
     ['candidate_inquiry_dates_missing', '保存案件日期'],

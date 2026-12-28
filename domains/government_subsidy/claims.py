@@ -19,7 +19,7 @@ from domains.government_subsidy.ledger import (
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.money import MoneyNTD
-from shared_kernel.validation import require_positive_integer
+from shared_kernel.validation import require_positive_integer, require_positive_half_hour
 
 
 class GovernmentSubsidyClaimMutationKind(StrEnum):
@@ -37,6 +37,7 @@ class ClaimPlanningIntent:
 class ClaimPlanningSourceItem:
     assignment: OfficialAssignmentServiceFacts
     unit_price_ntd: MoneyNTD
+    allocated_covered_hours: float | int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.assignment, OfficialAssignmentServiceFacts):
@@ -45,6 +46,10 @@ class ClaimPlanningSourceItem:
             raise TypeError("claim planning unit price is invalid")
         if self.unit_price_ntd.amount <= 0:
             _raise(GovernmentSubsidyErrorCode.CLAIM_FACTS_INVALID)
+        if self.allocated_covered_hours is not None:
+            require_positive_half_hour(self.allocated_covered_hours, "allocated covered hours")
+            if self.allocated_covered_hours > self.assignment.official_service_hours:
+                _raise(GovernmentSubsidyErrorCode.CLAIM_FACTS_INVALID)
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +232,9 @@ def _planned_item(source):
     assignment = source.assignment
     if not assignment.effective:
         _raise(GovernmentSubsidyErrorCode.ASSIGNMENT_FACTS_STALE)
-    hours_numerator, hours_denominator = assignment.official_service_hours.as_integer_ratio()
+    hours = (assignment.official_service_hours if source.allocated_covered_hours is None
+             else source.allocated_covered_hours)
+    hours_numerator, hours_denominator = hours.as_integer_ratio()
     requested_ntd, remainder = divmod(
         source.unit_price_ntd.amount * hours_numerator, hours_denominator
     )
@@ -238,7 +245,7 @@ def _planned_item(source):
         assignment.assignment_id,
         assignment.case_no,
         assignment.staff_id,
-        assignment.official_service_hours,
+        hours,
         source.unit_price_ntd,
         requested,
     )

@@ -34,6 +34,7 @@ from infrastructure.mysql.order_staff_display_sql import (
     resolve_bound_staff_names,
 )
 from infrastructure.mysql.pricing_configuration_repository import CASE_PRICING_FACTS_SQL
+from infrastructure.mysql.ordered_government_subsidy_source import attach_ordered_subsidy_source
 
 QUARTERLY_HEADERS = (
     "\u5e8f\u865f", "\u5e02\u5e9c\u8a02\u55ae\u865f\u78bc", "\u88dc\u52a9\u8cc7\u683c", "\u670d\u52d9\u958b\u59cb", "\u670d\u52d9\u7d50\u675f",
@@ -172,6 +173,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
             cursor.execute(
                 f"""
                 SELECT o.case_no, o.status AS order_status, c.identity_status, o.actual_start_date,
+                       o.pricing_override_event_id,o.pricing_policy_id,
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
                        pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
@@ -204,7 +206,7 @@ def _fetch_completed_cases(connection_factory: Callable[[], Any]) -> list[dict]:
                 """,
                 (GENERAL_CITIZEN, SUBSIDIZED_CITIZEN),
             )
-            return cursor.fetchall()
+            return [attach_ordered_subsidy_source(cursor, row) for row in cursor.fetchall()]
     finally:
         conn.close()
 
@@ -250,13 +252,15 @@ def _select_established_cases(
     period_params: tuple[date, ...] = ()
     if period_start is not None and period_end is not None:
         period_clause = f"""
-                  AND {effective_end_date_sql('o')} >= %s
-                  AND {effective_end_date_sql('o')} < %s"""
+                  AND (({effective_end_date_sql('o')} >= %s
+                        AND {effective_end_date_sql('o')} < %s)
+                       OR o.pricing_override_event_id IS NOT NULL)"""
         period_params = (period_start, period_end)
     with conn.cursor() as cursor:
         cursor.execute(
                 f"""
                 SELECT o.case_no, o.status AS order_status, c.identity_status,
+                       o.pricing_override_event_id,o.pricing_policy_id,
                        pricing.pricing_active,pricing.pricing_rule,pricing.pricing_subsidy_hours,
                        pricing.pricing_daily_subsidy_hours,
                        pricing.pricing_override_active,pricing.pricing_payroll_covered,pricing.pricing_twins_payroll_covered,
@@ -305,7 +309,18 @@ def _select_established_cases(
                     *period_params,
                 ),
         )
-        return cursor.fetchall()
+        result = [attach_ordered_subsidy_source(cursor, row, lock=lock) for row in cursor.fetchall()]
+        if period_start is not None:
+            # A segmented case can finish self-pay in a later quarter/year.
+            # SQL selects the superset; only the shared projection determines
+            # the eligible service end. Never fall back to the case end on an
+            # invalid segmented snapshot, which could authorize a wrong period.
+            for row in result:
+                if row.get("ordered_subsidy_error"):
+                    raise ValueError(row["ordered_subsidy_error"])
+            result = [row for row in result if (end := _as_date(row.get("actual_end_date")))
+                      is not None and period_start <= end < period_end]
+        return result
 
 
 def build_operations_report_subsidy_rows_by_case(
@@ -342,7 +357,8 @@ def _fetch_claim_submission_period_cases(
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT o.case_no, c.identity_status,
+                SELECT o.case_no, c.identity_status,o.status AS order_status,
+                       o.pricing_override_event_id,o.pricing_policy_id,item.assignment_id,
                        COALESCE(o.actual_start_date, a.assigned_start_date) AS actual_start_date,
                        COALESCE(o.actual_end_date, a.assigned_end_date) AS actual_end_date,
                        o.service_days, o.service_hours_per_day,
@@ -360,6 +376,9 @@ def _fetch_claim_submission_period_cases(
                 JOIN subsidy_claim_batches batch ON batch.id = item.batch_id
                 JOIN orders o ON o.case_no = item.case_no
                 JOIN clients c ON c.id = o.client_id
+                LEFT JOIN scheduling_aggregates current_schedule ON current_schedule.case_no=o.case_no
+                LEFT JOIN scheduling_generations current_generation
+                    ON current_generation.id=current_schedule.effective_generation_id
                 JOIN case_staff_assignments a ON a.id = item.assignment_id
                     AND a.case_no = item.case_no
                 LEFT JOIN staff s ON s.id = item.staff_id
@@ -387,7 +406,7 @@ def _fetch_claim_submission_period_cases(
                     SUBSIDIZED_CITIZEN,
                 ),
             )
-            return cursor.fetchall()
+            return [attach_ordered_subsidy_source(cursor, row) for row in cursor.fetchall()]
     finally:
         conn.close()
 
@@ -402,7 +421,8 @@ def _fetch_claim_batch_cases(
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT o.case_no, c.identity_status,
+                SELECT o.case_no, c.identity_status,o.status AS order_status,
+                       o.pricing_override_event_id,o.pricing_policy_id,item.assignment_id,
                        COALESCE(o.actual_start_date, a.assigned_start_date) AS actual_start_date,
                        COALESCE(o.actual_end_date, a.assigned_end_date) AS actual_end_date,
                        o.service_days, o.service_hours_per_day,
@@ -444,7 +464,7 @@ def _fetch_claim_batch_cases(
                     SUBSIDIZED_CITIZEN,
                 ),
             )
-            return cursor.fetchall()
+            return [attach_ordered_subsidy_source(cursor, row) for row in cursor.fetchall()]
     finally:
         conn.close()
 
@@ -504,6 +524,10 @@ def project_receivable_estimate(source: dict, *, require_frozen_rate: bool = Fal
         return SubsidyReceivableEstimate(0, None)
     if source.get("scheduling_source_invalid"):
         return SubsidyReceivableEstimate(None, "scheduling_effective_generation_invalid")
+    if source.get("ordered_subsidy_error"):
+        return SubsidyReceivableEstimate(None, source["ordered_subsidy_error"])
+    if ordered := source.get("ordered_subsidy_source"):
+        return SubsidyReceivableEstimate(ordered.projection.amount_ntd, None)
     if source.get("pricing_active") and source.get("pricing_rule") == "non_citizen":
         return SubsidyReceivableEstimate(0, None)
     if source.get("pricing_active") and source.get("pricing_subsidy_hours") is None:
@@ -647,6 +671,19 @@ def _to_register_row(source: dict) -> dict | None:
         return None
     if source.get("scheduling_source_invalid"):
         raise ValueError("scheduling_effective_generation_invalid")
+    if source.get("ordered_subsidy_error"):
+        raise ValueError(source["ordered_subsidy_error"])
+    if ordered := source.get("ordered_subsidy_source"):
+        projection = ordered.projection
+        if not projection.covered_hours or projection.service_end is None:
+            return None
+        row = _register_row(
+            source, projection.service_start, projection.service_end, projection.covered_hours,
+            ordered.subsidy_days, projection.service_days, ordered.unit_price,
+        )
+        row["補助款金額"] = Decimal(projection.amount_ntd)
+        row["每日服務時數"] = ordered.daily_hours
+        return row
     if source.get("pricing_active") and source.get("pricing_subsidy_hours") is None:
         raise ValueError("pricing_policy_source_missing")
     actual_start = _as_date(source.get("actual_start_date"))
@@ -748,6 +785,22 @@ def _to_claim_register_row(source: dict) -> dict | None:
     subsidy_days = (claimed_hours / daily_hours).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
+    service_days = int(source.get("service_days") or subsidy_days)
+    if source.get("ordered_subsidy_error"):
+        raise ValueError(source["ordered_subsidy_error"])
+    if ordered := source.get("ordered_subsidy_source"):
+        projection, subsidy_days = ordered.assignment_projection(int(source["assignment_id"]))
+        # The claim's immutable hours, rate, amount and submission timestamp
+        # remain authoritative. Only use segment metadata if its exact proof
+        # matches the stored item; never silently reprice a submitted claim.
+        if (
+            projection.service_end is None
+            or projection.covered_hours_by_rate != ((int(unit_price), claimed_hours),)
+            or projection.amount_ntd != requested_amount
+        ):
+            raise ValueError("government_subsidy_ordered_claim_snapshot_mismatch")
+        actual_start, actual_end = projection.service_start, projection.service_end
+        service_days = projection.service_days
     return {
         "市府訂單號碼": str(source["case_no"]),
         "補助資格": normalize_subsidy_policy_identity(source["identity_status"]),
@@ -755,7 +808,7 @@ def _to_claim_register_row(source: dict) -> dict | None:
         "服務結束": actual_end,
         "補助時數": claimed_hours,
         "補助天數": subsidy_days,
-        "服務天數": int(source.get("service_days") or subsidy_days),
+        "服務天數": service_days,
         "補助款金額": requested_amount,
         "單價": unit_price,
         "雇主": source.get("employer_name") or "",
@@ -985,6 +1038,8 @@ def _operations_report_register_row(source: dict) -> dict | None:
     if source.get("order_status") != OrderLifecycleStatus.ESTABLISHED_UNSERVED:
         return _to_register_row(source)
     if _register_eligibility(source) not in {GENERAL_CITIZEN, SUBSIDIZED_CITIZEN, INDIGENOUS_CITIZEN}:
+        return None
+    if source.get("ordered_subsidy_source") and source["ordered_subsidy_source"].projection.service_end is None:
         return None
     if source.get("pricing_active") and source.get("pricing_rule") == "non_citizen":
         return None

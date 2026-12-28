@@ -71,6 +71,10 @@ def test_prepare_writes_native_profiles_and_preserves_generated_secrets(tmp_path
     assert "IPAddressDeny=any" in (target / "etc/systemd/system/union-reg-intake.service").read_text()
     assert "EnvironmentFile=/etc/union/union.env" not in (target / "etc/systemd/system/union-reg-intake.service").read_text()
     assert "appendfsync always" in (target / "etc/redis/redis-registration.conf").read_text()
+    unit = (target / "etc/systemd/system/union-app.service").read_text()
+    assert [line for line in unit.splitlines() if line.startswith(("MemoryHigh=", "MemoryMax="))] == [
+        "MemoryHigh=768M", "MemoryMax=1G",
+    ]
     worker_env = (root / "worker.env").read_text()
     worker = (target / "etc/systemd/system/union-worker.service").read_text()
     assert "User=union-worker\n" in worker

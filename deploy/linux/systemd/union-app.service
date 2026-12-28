@@ -25,7 +25,8 @@ PrivateTmp=true
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ReadWritePaths=/var/lib/union
-MemoryMax=512M
+MemoryHigh=768M
+MemoryMax=1G
 Restart=on-failure
 RestartSec=5
 

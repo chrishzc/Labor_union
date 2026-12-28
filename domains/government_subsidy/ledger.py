@@ -99,6 +99,7 @@ class OfficialAssignmentServiceFacts:
     official_service_day_count: int
     service_hours_per_day: float | int
     effective: bool
+    official_hours_total: float | int | None = None
 
     def __post_init__(self) -> None:
         require_positive_integer(self.assignment_id, "assignment id")
@@ -118,9 +119,15 @@ class OfficialAssignmentServiceFacts:
         )
         if not isinstance(self.effective, bool):
             raise TypeError("assignment effective marker must be bool")
+        if self.official_hours_total is not None:
+            require_positive_half_hour(self.official_hours_total, "official service hours")
+            if self.official_hours_total > self.official_service_day_count * 24:
+                raise ValueError("government_subsidy_claim_facts_invalid")
 
     @property
     def official_service_hours(self) -> float | int:
+        if self.official_hours_total is not None:
+            return self.official_hours_total
         return self.official_service_day_count * self.service_hours_per_day
 
 

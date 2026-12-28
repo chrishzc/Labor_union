@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from subsystems.scheduling.precontract_matching_plan_sync_contracts import MatchingPlanSyncResult
 from datetime import date, time
 from typing import Callable, Protocol
 
@@ -111,6 +112,7 @@ class OrderIntakeTermsBootstrapReceipt:
     preview_fingerprint: str
     replayed: bool
     service_time: IntakeServiceTime | None = None
+    matching_plan_sync: MatchingPlanSyncResult | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +398,9 @@ def apply_case(
             )
         return _receipt_from_snapshot(stored["result_snapshot"], replayed=True)
 
+    prelock = getattr(repository, "prelock_matching_plan", None)
+    if prelock is not None:
+        prelock(case_no)
     current = preview_case(
         repository,
         case_no,
@@ -446,6 +451,8 @@ def apply_case(
         and all(value is not None for value in (readback.service_hours_per_day,
             readback.service_start_time, readback.service_end_time, readback.service_end_day_offset))):
         initialize_completed_intake(readback, actor, reason, idempotency_key)
+    sync = getattr(repository, "sync_matching_plan", None)
+    plan_sync = sync(current.case_no, actor=actor.strip()) if (sync is not None and {"start_date","service_days"} & set(current.changed_fields)) else None
     receipt = OrderIntakeTermsBootstrapReceipt(
         receipt_key=idempotency_key,
         case_no=current.case_no,
@@ -456,6 +463,7 @@ def apply_case(
         preview_fingerprint=current.preview_fingerprint,
         replayed=False,
         service_time=current.after_service_time,
+        matching_plan_sync=plan_sync,
     )
     repository.save_receipt(
         _FAMILY,
@@ -725,6 +733,8 @@ def _receipt_payload(receipt: OrderIntakeTermsBootstrapReceipt) -> dict[str, obj
     }
     if receipt.service_time is not None:
         payload['service_time'] = receipt.service_time.canonical_payload()
+    if receipt.matching_plan_sync is not None:
+        payload['matching_plan_sync'] = asdict(receipt.matching_plan_sync)
     return payload
 
 
@@ -745,6 +755,7 @@ def _receipt_from_snapshot(snapshot, *, replayed: bool) -> OrderIntakeTermsBoots
             time.fromisoformat(payload['service_time']['end_time']),
             int(payload['service_time']['end_day_offset']),
         ) if payload.get('service_time') is not None else None,
+        matching_plan_sync=MatchingPlanSyncResult.from_snapshot(payload.get('matching_plan_sync')),
     )
 
 

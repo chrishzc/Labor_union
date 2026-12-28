@@ -360,6 +360,7 @@ class MatchingContactState:
     replacement_matching_open: bool = False
     matching_blocker: str | None = None
     customer_confirmation_task_id: LineDeliveryTaskId | None = None
+    prior_matching_confirmation: dict | None = None
 
     @property
     def all_willing(self) -> bool:

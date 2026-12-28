@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -54,6 +55,7 @@ const elements = new Map();
 class Element {
   constructor() {
     this.value = ''; this.textContent = ''; this.disabled = false;
+    this.hidden = false; this.onclick = null;
     this.style = {display: 'none'};
     this.classList = {add(){}, remove(){}, toggle(){}};
   }
@@ -105,7 +107,7 @@ context.event = event;
 (async () => {
   await vm.runInContext('(async () => { currentIdToken = "test-id-token"; runtimePage = {success_title:"綁定成功",success_description:"綁定成功，專屬選單將稍後更新。"}; if (settings.liff_chat_messages) liffChatMessages = { ...DEFAULT_LIFF_CHAT_MESSAGES, ...settings.liff_chat_messages }; ACTIONS })()', context);
   const output = {calls, messages, redirects, closes, elements: {}, stored:[...storage.values()]};
-  for (const [id, element] of elements) output.elements[id] = {text: element.textContent, display: element.style.display};
+  for (const [id, element] of elements) output.elements[id] = {text: element.textContent, display: element.style.display, hidden: element.hidden, actionable: typeof element.onclick === "function"};
   process.stdout.write(JSON.stringify(output));
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
@@ -234,7 +236,6 @@ def test_existing_case_can_bind_or_read_back_same_account(status, call_count):
 
 @pytest.mark.parametrize(("status", "survey_complete", "preview_ok", "case_no"), [
     ("not_found", True, True, None),
-    ("matched", False, True, "A115001"),
     ("matched", True, True, None),
     ("matched", True, False, "A115001"),
 ])
@@ -349,3 +350,99 @@ def test_customer_bind_page_reads_lost_apply_receipt_after_reopen():
     }
     assert result["elements"]["successContent"]["display"] == "block"
     assert result["stored"] == []
+
+
+_SURVEY_CLICK = """const notice = document.getElementById("missingSurveyNotice"); if (!notice.hidden) await document.getElementById("goToSurveyButton").onclick?.();"""
+
+
+def _assert_survey_link(result, *, prefill=True):
+    assert result["elements"]["missingSurveyNotice"]["hidden"] is False
+    assert result["elements"]["goToSurveyButton"]["actionable"] is True
+    assert len(result["redirects"]) == 1
+    target = urlsplit(result["redirects"][0])
+    assert (target.scheme, target.netloc, target.path) == ("https", "line.example.test", "/line-registration")
+    assert parse_qs(target.query) == ({"name": ["測試媽媽"], "phone": ["0900000000"], "case_no": ["A115001"]} if prefill else {})
+
+
+def test_missing_survey_notice_is_hidden_before_any_lookup():
+    from html.parser import HTMLParser
+
+    class NoticeParser(HTMLParser):
+        notice_hidden = False
+        button_found = False
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if attrs.get("id") == "missingSurveyNotice":
+                self.notice_hidden = "hidden" in attrs
+            if attrs.get("id") == "goToSurveyButton":
+                self.button_found = tag == "button" and attrs.get("type") == "button"
+
+    parser = NoticeParser()
+    html = (ROOT / "line/static/bind.html").read_text()
+    parser.feed(html.split("<script>", 1)[0])
+    assert parser.notice_hidden and parser.button_found
+    assert "尚未填寫到宅照護需求調查問卷" in html
+    assert "前往填寫需求調查問卷" in html
+
+
+@pytest.mark.parametrize("existing_case", [False, True])
+def test_already_bound_missing_survey_shows_recovery_link(existing_case):
+    result = _run_page("already_bound", "await handleFormSubmit(event); " + _SURVEY_CLICK,
+                       survey_complete=False, case_no="A115001", existing_case=existing_case)
+    assert [call["url"].rsplit("/", 1)[-1] for call in result["calls"]] == ["preview"]
+    assert result["elements"]["successContent"]["display"] == "block"
+    assert result["messages"] == []
+    _assert_survey_link(result)
+
+
+@pytest.mark.parametrize("status", ["already_bound", "matched"])
+@pytest.mark.parametrize("apply_status", ["bound", "existing"])
+def test_complete_binding_keeps_survey_notice_hidden(status, apply_status):
+    result = _run_page(status, case_no="A115001", apply_status=apply_status,
+                       existing_case=True)
+    assert result["elements"]["successContent"]["display"] == "block"
+    assert result["elements"]["missingSurveyNotice"]["hidden"] is True
+    assert result["elements"]["goToSurveyButton"]["actionable"] is False
+    assert result["redirects"] == []
+
+
+@pytest.mark.parametrize("apply_status", ["bound", "existing"])
+def test_existing_case_without_survey_can_bind_and_then_open_survey(apply_status):
+    result = _run_page("matched", "await handleFormSubmit(event); " + _SURVEY_CLICK,
+                       survey_complete=False, case_no="A115001", existing_case=True, apply_status=apply_status)
+    assert [call["url"].rsplit("/", 1)[-1] for call in result["calls"]] == ["preview", "apply"]
+    assert result["elements"]["successContent"]["display"] == "block"
+    assert len(result["messages"]) == (1 if apply_status == "bound" else 0)
+    assert result["stored"] == []
+    _assert_survey_link(result)
+
+
+def test_general_incomplete_match_still_uses_existing_survey_flow():
+    result = _run_page("matched", survey_complete=False, case_no="A115001")
+    assert [call["url"].rsplit("/", 1)[-1] for call in result["calls"]] == ["preview"]
+    assert parse_qs(urlsplit(result["redirects"][0]).query) == {
+        "flow_id": ["flow-test"], "name": ["測試媽媽"], "phone": ["0900000000"], "case_no": ["A115001"],
+    }
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_missing_survey_lost_apply_recovers_receipt_without_resending(reopen):
+    reset = 'if (typeof pendingBindingPresentation !== "undefined") pendingBindingPresentation = null;' if reopen else ""
+    result = _run_page("matched", "await handleFormSubmit(event); pendingBinding = null;" + reset
+                       + "await recoverPendingBinding(); " + _SURVEY_CLICK,
+                       survey_complete=False, case_no="A115001", existing_case=True, apply_lost=True)
+    assert [call["url"].rsplit("/", 1)[-1] for call in result["calls"]] == ["preview", "apply", "binding-result"]
+    assert set(result["calls"][-1]["body"]) == {"flow_id", "purpose", "attempt_id", "line_id_token"}
+    assert result["elements"]["successContent"]["display"] == "block"
+    assert result["messages"] == result["stored"] == []
+    _assert_survey_link(result, prefill=not reopen)
+
+
+def test_missing_survey_unknown_receipt_keeps_only_non_pii_attempt_metadata():
+    result = _run_page("matched", survey_complete=False, case_no="A115001", existing_case=True, apply_lost=True)
+    stored = [json.loads(value) for value in result["stored"] if value.startswith("{")]
+    assert len(stored) == 1
+    assert set(stored[0]) == {"flow_id", "purpose", "attempt_id", "needs_survey"}
+    assert stored[0]["needs_survey"] is True
+    assert result["redirects"] == result["messages"] == []

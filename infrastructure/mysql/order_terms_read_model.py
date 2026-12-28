@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, time, timedelta
 from decimal import Decimal
+import json
 from typing import Any, Callable, TYPE_CHECKING
 
 from pymysql.cursors import DictCursor
@@ -22,6 +23,9 @@ from domains.client_finance.obligation_planning import (
     payment_terms_inputs_changed,
 )
 from domains.client_finance.reconciliation import PaymentStage
+from domains.client_finance.ordered_service_pricing import (
+    ServicePricingPlanChoice, resolve_ordered_pricing_plan_choices,
+)
 from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
 from domains.orders.terms import (
     OrderAggregateFacts,
@@ -43,8 +47,9 @@ from infrastructure.mysql.accounting_due_date import effective_end_date_sql, sta
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
+from subsystems.orders.calendar_detail_query import normalize_service_mode
 from subsystems.orders.terms_workflow import (
-    HistoricalFinancialVersions,
+    HistoricalFinancialVersions, OrderedPricingChange,
     OrderTermsQueryFacts, OrderTermsRegistryFacts, TermsWorkflowFacts,
     service_quantity_lock_reason,
 )
@@ -106,7 +111,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
 def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
     """Read current terms without enforcing mutation eligibility."""
 
-    order_row = select_order(cursor, case_no, lock=False)
+    order_row = select_order(cursor, case_no, lock=False, include_service_mode=True)
     aggregate = select_scheduling_aggregate(cursor, case_no, lock=False)
     generation = _select_generation(cursor, aggregate, lock=False)
     assignments = _select_assignments(cursor, generation, lock=False)
@@ -124,6 +129,8 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
             _service_started(order_row["actual_start_date"], segments, order_row["status"]), order_row["status"],
         ),
         actual_start_date=order_row["actual_start_date"],
+        service_mode=normalize_service_mode(order_row.get("service_mode")),
+        ordered_pricing_options=_ordered_plan_options(cursor, order_row),
     )
 
 
@@ -225,6 +232,8 @@ def _materialize_contract_client_finance_facts(
         full_subsidy_client_cash=source.full_subsidy_client_cash,
         actual_end_date=source.actual_end_date,
         formal_correction_net=(source.formal_correction_net if order_row.get("status") == "訂單完成" else None),
+        ordered_pricing_plans=source.ordered_pricing_plans or _order_plans_from_row(order_row),
+        confirmed_plan_shortening=source.confirmed_plan_shortening,
     )
 
 
@@ -316,6 +325,8 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
         financial_days = load_holiday_priced_service_dates(
             cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
             Decimal(str(order_row["service_hours_per_day"])), lock=lock,
+            **({"service_day_quotas": tuple(plan.quota for plan in _order_plans_from_row(order_row)),
+                "include_service_hours": True} if _order_plans_from_row(order_row) else {}),
         )
         days = _charge_days_with_holiday_provenance(days, financial_days)
     return days
@@ -422,6 +433,8 @@ def client_pricing_charge_days_from_batch(
         rows = source.holidays.priced_days(
             int(generation_id), int(order["service_days"]),
             Decimal(str(order["service_hours_per_day"])), source.effective,
+            **({"service_day_quotas": tuple(plan.quota for plan in _order_plans_from_row(order))}
+               if _order_plans_from_row(order) else {}),
         )
         days = _charge_days_with_holiday_provenance(days, rows)
     return days
@@ -522,12 +535,20 @@ def load_terms_locked_facts(
     )
 
 
-def select_order(cursor: Any, case_no: str, *, lock: bool) -> Mapping[str, Any]:
+def select_order(cursor: Any, case_no: str, *, lock: bool, include_service_mode: bool = False) -> Mapping[str, Any]:
     lock_clause = " FOR UPDATE" if lock else ""
-    cursor.execute(_ORDER_SQL + lock_clause, (case_no,))
+    query = (_ORDER_SELECT + ",clients.service_type AS service_mode" + _ORDER_FROM + " WHERE o.case_no=%s"
+             if include_service_mode else _ORDER_SQL)
+    cursor.execute(query + lock_clause, (case_no,))
     order_row = cursor.fetchone()
     if not isinstance(order_row, Mapping):
         raise ValueError("order_not_found")
+    if order_row.get("pricing_override_event_id") is not None:
+        from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+
+        plans = load_case_ordered_service_plans(cursor, order_row, lock=lock)
+        if plans:
+            return dict(order_row, ordered_service_plans=plans)
     return order_row
 
 
@@ -600,6 +621,38 @@ def lock_staff_mutexes(cursor: Any, staff_ids: tuple[int, ...]) -> None:
         raise ValueError("scheduling_staff_not_found")
 
 
+def _ordered_plan_options(cursor, order_row):
+    from infrastructure.mysql.pricing_configuration_repository import load_ordered_plan_options
+    return load_ordered_plan_options(cursor, order_row)
+
+
+def _prepare_ordered_terms(cursor, order_row, current, proposed, *, lock):
+    """Bind requested rates to the case before planning any downstream impacts."""
+    if proposed is None or current is None:
+        return proposed, None
+    existing = _order_plans_from_row(order_row)
+    choices = proposed.ordered_pricing_choices
+    if not choices:
+        if not existing:
+            return proposed, None
+        if proposed.service_days != current.service_days or proposed.service_hours_per_day != current.service_hours_per_day:
+            raise ValueError("pricing_service_plan_days_mismatch")
+        return replace(proposed, service_day_quotas=current.service_day_quotas,
+                       ordered_pricing_choices=current.ordered_pricing_choices), None
+    if existing and choices == current.ordered_pricing_choices:
+        return proposed, None
+    from infrastructure.mysql.pricing_configuration_repository import load_ordered_plan_authorities
+    entitlement, policy, twins = load_ordered_plan_authorities(cursor, order_row, lock=lock)
+    if entitlement is None:
+        raise ValueError("pricing_service_plan_entitlement_mismatch")
+    plans = resolve_ordered_pricing_plan_choices(choices, entitlement, policy, twins=twins)
+    proposed = replace(proposed, ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(plan) for plan in plans),
+                       service_day_quotas=tuple(plan.quota for plan in plans))
+    change = (OrderedPricingChange(int(order_row["pricing_revision"]), entitlement, plans)
+              if plans != existing else None)
+    return proposed, change
+
+
 # Kept cohesive because every reader must share one locking snapshot.
 def _assemble_facts(
     cursor: Any,
@@ -616,6 +669,9 @@ def _assemble_facts(
     allow_started_service_change: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
+    proposed_terms, ordered_pricing_change = _prepare_ordered_terms(
+        cursor, order_row, current_order.terms if current_order is not None else None, proposed_terms, lock=lock,
+    )
     if (proposed_terms is not None and current_order is not None
             and (current_order.service_data_locked or current_order.historical_service_completed)
             and is_unique_cooking_requirement_correction(current_order.terms, proposed_terms)
@@ -627,8 +683,9 @@ def _assemble_facts(
                    if versions.client_finance_version is not None else None)
         payroll = (HistoricalFinancialVersions(0, versions.payroll_version)
                    if versions.payroll_version is not None else None)
-        return _facts_from_rows(order_row, aggregate_row, generation, (), (), finance, payroll,
+        facts = _facts_from_rows(order_row, aggregate_row, generation, (), (), finance, payroll,
             _load_lifecycle(cursor, order_row, lock), None, ())
+        return replace(facts, prepared_order_terms=proposed_terms) if proposed_terms.ordered_pricing_choices else facts
     historical_in_service_floor_fee = (
         current_order is not None and proposed_terms is not None
         and current_order.is_historical_in_service_floor_fee_change(proposed_terms)
@@ -637,6 +694,8 @@ def _assemble_facts(
     if omit_preassignment_downstream and (
         str(order_row.get('status')) in historical_closed_statuses or historical_in_service_floor_fee
     ):
+        if ordered_pricing_change is not None:
+            raise ValueError("historical_terms_scheduling_change_conflict")
         cursor.execute("SELECT COLUMN_TYPE FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='order_terms_apply_receipts' AND column_name='lifecycle_status'")
         column = cursor.fetchone()
         receipt_statuses = ((str(OrderLifecycleStatus.HISTORICAL_IN_SERVICE),)
@@ -764,6 +823,13 @@ def _assemble_facts(
             and client_finance is not None and proposed_terms is not None
             and proposed_terms.service_days < int(order_row["service_days"])):
         client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
+    if ordered_pricing_change is not None:
+        if client_finance is not None:
+            client_finance = replace(client_finance, pricing=ordered_pricing_change.entitlement,
+                                     ordered_pricing_plans=ordered_pricing_change.plans)
+        if payroll is not None and hasattr(payroll, "ordered_pricing_plans"):
+            payroll = replace(payroll, pricing_entitlement=ordered_pricing_change.entitlement,
+                              ordered_pricing_plans=ordered_pricing_change.plans)
     facts = _facts_from_rows(
         order_row,
         aggregate_row,
@@ -776,6 +842,8 @@ def _assemble_facts(
         confirmed_service_date_version,
         confirmed_service_dates,
     )
+    if proposed_terms is not None and proposed_terms.ordered_pricing_choices:
+        facts = replace(facts, prepared_order_terms=proposed_terms, ordered_pricing_change=ordered_pricing_change)
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
         accounting_frozen = _is_accounting_frozen(cursor, str(order_row["case_no"]), lock)
     if early_end_allowed is not None:
@@ -1078,6 +1146,7 @@ def _load_client_finance(cursor, order_row, lock, *, historical_registry=False):
     from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
     pricing = load_case_pricing(cursor, order_row, lock=lock)
     source = _with_client_pricing(source, pricing)
+    source = replace(source, ordered_pricing_plans=_order_plans_from_row(order_row))
     if source.identity_status in {'補助市民', '原住民'} and any(
         item.formal_history_exists for item in source.existing_obligations
     ):
@@ -1325,7 +1394,8 @@ def _load_payroll(cursor, order_row, assignment_rows, lock, *, allow_missing_pay
         tiers = payroll_tiers(pricing)
         source = replace(source,
             source_terms=tuple(replace(item, hourly_rate=MoneyNTD(tiers.base_rate), tiered=tiers) for item in source.source_terms),
-            case_policy=replace(source.case_policy, hourly_rate=MoneyNTD(tiers.base_rate), tiered=tiers) if source.case_policy else None)
+            case_policy=replace(source.case_policy, hourly_rate=MoneyNTD(tiers.base_rate), tiered=tiers) if source.case_policy else None,
+            ordered_pricing_plans=_order_plans_from_row(order_row), pricing_entitlement=pricing)
     cursor.execute(
         "SELECT recovery.staff_id,SUM(recovery.remaining_amount_ntd) AS remaining_ntd "
         "FROM staff_overpayment_recoveries recovery "
@@ -1772,6 +1842,20 @@ def _segment(row, service_dates_by_assignment, overrides=(), date_adjusted=False
     )
 
 
+def _order_plans_from_row(row: Mapping[str, Any]):
+    # The selected event is the authority, not an independently mutable
+    # date/volume table. Absent field is the unsegmented legacy path.
+    if "ordered_service_plans" in row:
+        return row["ordered_service_plans"]
+    raw = row.get("ordered_service_plans_json")
+    if raw is None:
+        return ()
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_from_payload
+
+    rows = raw if isinstance(raw, list) else json.loads(raw)
+    return ordered_plans_from_payload({"ordered_service_plans": rows})
+
+
 def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
     for field in ("start_date", "service_days", "service_hours_per_day", "floor_fee"):
         if row[field] is None:
@@ -1791,6 +1875,8 @@ def _order_facts(row: Mapping[str, Any]) -> OrderAggregateFacts:
             if row.get("requires_cooking") is None
             else bool(row["requires_cooking"])
         ),
+        service_day_quotas=tuple(plan.quota for plan in _order_plans_from_row(row)),
+        ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(plan) for plan in _order_plans_from_row(row)),
     )
     return OrderAggregateFacts(
         str(row["case_no"]),

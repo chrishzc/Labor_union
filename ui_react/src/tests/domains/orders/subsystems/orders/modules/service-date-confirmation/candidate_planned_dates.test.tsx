@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { CandidatePlannedServiceDates } from '../../../../../../../components/CandidatePlannedServiceDates';
+import { CandidatePlannedServiceDates, inferRestWeekdays } from '../../../../../../../components/CandidatePlannedServiceDates';
 import { OrderCandidateContactStatusPanel } from '../../../../../../../components/OrderCandidateContactStatusPanel';
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import { ApiNetworkError } from '../../../../../../../api/shared/typed_errors';
@@ -55,7 +55,7 @@ beforeEach(() => {
   });
 });
 
-it.each([0, 1])('無正式指派（generation=%i）即時試算零寫入，一次保存日期，無第二步確認；重開使用保存日期而不恢復星期', async generation => {
+it.each([0, 1])('無正式指派（generation=%i）即時試算零寫入，一次保存日期，無第二步確認；重開使用保存日期，短區間不推算星期', async generation => {
   schedulingGeneration = generation;
   const view = open(); await choose();
   expect(screen.queryByText(/目前已有正式安排，這裡的預計日期不能修改/)).not.toBeInTheDocument();
@@ -81,6 +81,75 @@ it.each([0, 1])('無正式指派（generation=%i）即時試算零寫入，一�
   expect(mocks.calculate).toHaveBeenCalledTimes(count);
   expect(onSaved).toHaveBeenCalledTimes(1);
   expect(screen.getByRole('button', { name: '保存預計日期' })).toBeDisabled();
+});
+
+const januaryRange = Array.from({ length: 13 }, (_, i) => new Date(Date.UTC(2027, 0, 14 + i)).toISOString().slice(0, 10));
+const weekdayServiceDates = januaryRange.filter(value => {
+  const weekday = new Date(`${value}T00:00:00Z`).getUTCDay();
+  return weekday !== 0 && weekday !== 6;
+});
+
+it('依 UTC 星期推算整週跨度的固定休假，日期順序與重複日期不影響', () => {
+  expect(inferRestWeekdays(weekdayServiceDates)).toEqual([5, 6]);
+  expect(inferRestWeekdays([...weekdayServiceDates].reverse().concat(weekdayServiceDates[0]))).toEqual([5, 6]);
+});
+
+it('七天以上皆服務時推算無固定週休', () => {
+  expect(inferRestWeekdays(januaryRange)).toEqual([]);
+  expect(inferRestWeekdays(januaryRange.slice(0, 7))).toEqual([]);
+});
+
+it('不足一整週或未保存日期不自動推算，日期無效亦不推算', () => {
+  expect(inferRestWeekdays(januaryRange.slice(0, 6))).toBeNull();
+  expect(inferRestWeekdays([])).toBeNull();
+  expect(inferRestWeekdays(['2027-01-14', '2027-02-30'])).toBeNull();
+});
+
+it('已保存的固定週休重新開啟時還原勾選與狀態、不重算也不標記異動', async () => {
+  saved = weekdayServiceDates;
+  version = 1;
+  mocks.query.mockImplementation(async () => ({
+    ...query(), contracted_service_days: weekdayServiceDates.length, selectable_dates: januaryRange,
+  }));
+  const onEditStateChange = vi.fn();
+  render(<CandidatePlannedServiceDates caseNo={CASE} candidateId={7} startDate="2027-01-14"
+    onPreview={onPreview} onSaved={onSaved} onEditStateChange={onEditStateChange} />);
+  await waitFor(() => expect(screen.getByRole('checkbox', { name: '星期六' })).toBeEnabled());
+  const checkboxes = within(screen.getByRole('group', { name: '人工選定休假星期' })).getAllByRole('checkbox');
+  expect(checkboxes.map(checkbox => (checkbox as HTMLInputElement).checked)).toEqual([false, false, false, false, false, true, true]);
+  expect(screen.getByText(`已保存預計日期：共 ${weekdayServiceDates.length} 天`)).toBeVisible();
+  expect(screen.getByRole('button', { name: '保存預計日期' })).toBeDisabled();
+  expect(mocks.calculate).not.toHaveBeenCalled();
+  expect(mocks.preview).not.toHaveBeenCalled();
+  expect(mocks.apply).not.toHaveBeenCalled();
+  expect(mocks.weekly).toHaveBeenCalledTimes(1);
+  expect(onEditStateChange).toHaveBeenLastCalledWith({ dirty: false, busy: false });
+  expect(onEditStateChange.mock.calls.some(([state]) => state.dirty)).toBe(false);
+});
+
+it('保存回讀以已保存日期推算週休，而不是留下本輪暫存勾選', async () => {
+  mocks.query.mockImplementation(async () => ({
+    ...query(), contracted_service_days: weekdayServiceDates.length, selectable_dates: januaryRange,
+  }));
+  mocks.calculate.mockImplementation(async () => ({
+    actual_start_date: '2027-01-14', target_service_days: weekdayServiceDates.length,
+    national_holidays_found: [], day_by_day: weekdayServiceDates.map(date => ({ date, is_work_day: true })),
+  }));
+  render(<CandidatePlannedServiceDates caseNo={CASE} candidateId={7} startDate="2027-01-14" onPreview={onPreview} onSaved={onSaved} />);
+  await waitFor(() => expect(screen.getByRole('checkbox', { name: '星期日' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('checkbox', { name: '星期日' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: '保存預計日期' })).toBeEnabled());
+  expect(screen.getByRole('checkbox', { name: '星期六' })).not.toBeChecked();
+  expect(screen.queryByText(/已保存預計日期/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '保存預計日期' }));
+  await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+  expect(screen.getByRole('checkbox', { name: '星期六' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: '星期日' })).toBeChecked();
+  expect(screen.getByText(`已保存預計日期：共 ${weekdayServiceDates.length} 天`)).toBeVisible();
+  expect(screen.getByRole('button', { name: '保存預計日期' })).toBeDisabled();
+  expect(saved).toEqual(weekdayServiceDates);
+  expect(mocks.calculate).toHaveBeenCalledTimes(1);
+  expect(mocks.apply).toHaveBeenCalledTimes(1);
 });
 
 it('較晚回來的舊試算不覆蓋新日期與預覽', async () => {

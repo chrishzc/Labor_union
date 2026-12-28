@@ -61,6 +61,7 @@ class ServiceDateConfirmationReceipt:
     scheduling_version: int
     service_dates: tuple[date, ...]
     fingerprint: PreviewFingerprint
+    matching_plan_sync: object | None = None
 
 
 class ServiceDateConfirmationRepository(Protocol):
@@ -143,6 +144,9 @@ class ServiceDateConfirmationWorkflow:
         command_fingerprint = _command_fingerprint(case_no, service_dates, expected_order_version,
                                                    expected_scheduling_version, preview_fingerprint)
         locked_staff_ids = self._scheduling_snapshot_invalidation.lock_waiting_deposit_staff(case_no)
+        bind = getattr(self._repository, "bind_prelocked_matching_staff", None)
+        if bind is not None:
+            bind(locked_staff_ids)
         facts = self._repository.load(case_no, lock=True)
         # Another identical command may have committed while this one waited
         # for the Orders lock. Read its receipt from current committed facts.

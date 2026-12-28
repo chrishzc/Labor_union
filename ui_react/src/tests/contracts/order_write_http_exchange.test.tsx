@@ -177,6 +177,7 @@ it('displays successful Order Terms saving only after the real readback', async 
   const fixture = replay({ response: preview }, { response: apply }, { response: readback });
   const { service_time, service_hours_per_day } = OrderTermsPreviewPayloadSchema.parse(preview.request_json).proposed_terms;
   render(<OrderTermsMutationPanel caseNo={caseNo} query={query} />);
+  fireEvent.click(screen.getByRole('button', { name: '展開調整' }));
   fireEvent.change(screen.getByLabelText('每日開始時間'), { target: { value: service_time.start_time?.slice(0, 5) } });
   fireEvent.change(screen.getByLabelText('每日結束時間'), { target: { value: service_time.end_time?.slice(0, 5) } });
   fireEvent.change(screen.getByLabelText('每日服務時數'), { target: { value: String(service_hours_per_day) } });
@@ -195,6 +196,7 @@ it('renders the real Terms rejection and does not send Apply', async () => {
   const fixture = replay({ response: rejected });
   const expected = GlobalTypedErrorResponseSchema.parse(JSON.parse(rejected.raw_body)).detail.error;
   render(<OrderTermsMutationPanel caseNo={caseNo} query={query} />);
+  fireEvent.click(screen.getByRole('button', { name: '展開調整' }));
   fireEvent.change(screen.getByLabelText('每日開始時間'), { target: { value: '' } });
   fireEvent.change(screen.getByLabelText('每日結束時間'), { target: { value: '' } });
   fireEvent.click(screen.getByRole('button', { name: '儲存服務條件' }));
@@ -215,6 +217,7 @@ it('shows unmapped backend message, field details and blockers without resending
   const { service_time, service_hours_per_day } = OrderTermsPreviewPayloadSchema.parse(valid.request_json).proposed_terms;
   const expected = GlobalTypedErrorResponseSchema.parse(JSON.parse(probe.raw_body)).detail.error;
   render(<OrderTermsMutationPanel caseNo={caseNo} query={query} />);
+  fireEvent.click(screen.getByRole('button', { name: '展開調整' }));
   fireEvent.change(screen.getByLabelText('每日開始時間'), { target: { value: service_time.start_time?.slice(0, 5) } });
   fireEvent.change(screen.getByLabelText('每日結束時間'), { target: { value: service_time.end_time?.slice(0, 5) } });
   fireEvent.change(screen.getByLabelText('每日服務時數'), { target: { value: String(service_hours_per_day) } });

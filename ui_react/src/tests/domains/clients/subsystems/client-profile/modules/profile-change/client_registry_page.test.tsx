@@ -941,7 +941,7 @@ describe('Client registry owner editing', () => {
     render(<ClientRegistryDetailEditor detail={initial} onRefresh={async () => initial} onStateChange={onStateChange} />);
 
     const beclass = (await screen.findByRole('heading', { name: '報名問卷資料（BeClass）' })).closest('section') as HTMLElement;
-    expect(within(beclass).getByText('資料來源：後台人工補登（無 BeClass 匯入紀錄）')).toBeInTheDocument();
+    expect(within(beclass).getByText('資料來源：無 BeClass 匯入紀錄（僅支援後台人工補登；LINE 身分綁定不會自動產生問卷）')).toBeInTheDocument();
     expect(within(beclass).queryByRole('textbox', { name: '報名姓名' })).not.toBeInTheDocument();
     expect(within(beclass).getByRole('textbox', { name: '報名註記' })).toHaveValue('');
     const birth = within(beclass).getByRole('combobox', { name: /胎數（單胞胎／雙胞胎）/ });
@@ -1318,6 +1318,30 @@ describe('Client registry owner editing', () => {
     await screen.findByText('客戶主檔已儲存。');
     expect(mocks.apply.mock.calls[0]).toEqual(mocks.apply.mock.calls[1]);
     expect(mocks.preview).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides duplicate case pricing only for a persisted segmented service agreement', () => {
+    const data = {
+      case_no: 'CASE-001', order_version: 1, scheduling_version: 1, scheduling_generation: 0,
+      client_finance_version: 1, payroll_version: 1, service_data_locked: false,
+      terms: { planned_start_date: '2025-01-02', service_days: 2, service_hours_per_day: 24,
+        requires_cooking: false, floor_fee_ntd: 0, service_time: {start_time: '08:00:00', end_time: '08:00:00', end_day_offset: 1} },
+    };
+    const ordinary = ClientRegistryDetailSchema.parse({...detail, order_terms: {status: 'ready', code: null, field_capabilities: {}, data}});
+    const segmented = ClientRegistryDetailSchema.parse({...ordinary, order_terms: {...ordinary.order_terms, data: {...data, terms: {...data.terms,
+      ordered_pricing_choices: [
+        {service_days: 1, daily_hours: '24', identity_name: '非市民', client: {covered: 0, excess: 350}, payroll: {covered: 0, excess: 320}},
+        {service_days: 1, daily_hours: '8', identity_name: '補助市民', client: {covered: 250, excess: 320}, payroll: {covered: 250, excess: 320}},
+      ],
+      service_day_quotas: [{service_days: 1, daily_hours: '24'}, {service_days: 1, daily_hours: '8'}],
+    }}}});
+    const refresh = async () => ordinary;
+    const state = () => undefined;
+    const {rerender} = render(<ClientRegistryDetailEditor detail={ordinary} onRefresh={refresh} onStateChange={state} />);
+    expect(screen.getByRole('region', {name: '個案計價調整'})).toBeVisible();
+    rerender(<ClientRegistryDetailEditor detail={segmented} onRefresh={refresh} onStateChange={state} />);
+    expect(screen.queryByRole('region', {name: '個案計價調整'})).not.toBeInTheDocument();
+    expect(screen.getByRole('button', {name: '訂單條款已儲存'})).toBeVisible();
   });
 
   it('displays the saved deposit from the registry refresh after a Terms correction', async () => {

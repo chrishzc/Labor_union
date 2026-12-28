@@ -48,7 +48,9 @@ from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, ExpectedVersion
 from shared_kernel.ports import UnitOfWork
 from shared_kernel.validation import require_canonical_text
-from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan
+from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan, pricing_payload
+from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+from domains.client_finance.pricing_policy import CasePricingTerms
 from subsystems.payroll.terms_impact import (
     build_payroll_terms_impact,
     build_payroll_rate_correction_impact,
@@ -94,6 +96,21 @@ class OrderTermsQueryFacts:
     confirmed_service_dates: tuple[date, ...]
     service_quantity_lock_reason: str | None = None
     actual_start_date: date | None = None
+    service_mode: str | None = None
+    ordered_pricing_options: tuple[CasePricingTerms, ...] = ()
+    matching_plan_sync: Any | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderedPricingChange:
+    revision: int
+    entitlement: CasePricingTerms
+    plans: tuple[ServicePricingPlan, ...]
+
+    def canonical_payload(self):
+        return {"revision": self.revision, "entitlement": pricing_payload(self.entitlement),
+                "plans": tuple({"service_days": plan.service_days, "daily_hours": str(plan.daily_hours),
+                                "terms": pricing_payload(plan.terms)} for plan in self.plans)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +129,8 @@ class TermsWorkflowFacts:
     accounting_frozen: bool = False
     early_end_reconciliation_allowed: bool | None = None
     protected_payroll_obligation_ids: frozenset[str] = frozenset()
+    prepared_order_terms: Any | None = None
+    ordered_pricing_change: OrderedPricingChange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +191,7 @@ class OrderTermsPreview:
     accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
     early_end_accounting_reconciled: bool = False
     started_service_accounting_reconciled: bool = False
+    ordered_pricing_change: OrderedPricingChange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +210,7 @@ class OrderTermsReceipt:
     official_service_hours: float | int
     preview_fingerprint: Any
     accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
+    matching_plan_sync: Any | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +235,7 @@ class SchedulingReplacementCommand:
     actual_start_date: date | None = None
     business_today: date | None = None
     carry_existing_payroll_rates: bool = False
+    service_day_quotas: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,10 +408,8 @@ class OrderTermsWorkflow:
         preview = self._fresh_preview(request, facts, staff_ids)
         receipt = _build_receipt(preview)
         if preview.requires_formal_apply:
-            self._persist(request, preview, command_fingerprint, receipt)
-        else:
-            self._persist_ordinary(request, preview, receipt)
-        return receipt
+            return self._persist(request, preview, command_fingerprint, receipt)
+        return self._persist_ordinary(request, preview, receipt)
 
     def _claim_or_replay(self, request, command_fingerprint):
         claim_state = self._repository.claim_command(request, command_fingerprint)
@@ -449,6 +469,7 @@ class OrderTermsWorkflow:
     def _build_preview(self, facts, proposed_terms, replacement_service_dates=None,
                        replacement_allocations=(), floor_fee_correction=False,
                        allow_started_service_change=False, replacement_assignment_dates=()):
+        proposed_terms = facts.prepared_order_terms or proposed_terms
         floor_fee_correction = (floor_fee_correction
             or facts.order.is_historical_in_service_floor_fee_change(proposed_terms))
         validate_terms_change(facts.order, proposed_terms, floor_fee_correction=floor_fee_correction)
@@ -485,6 +506,8 @@ class OrderTermsWorkflow:
         if floor_fee_correction and (replacement_service_dates is not None or replacement_allocations):
             raise ValueError("floor_fee_correction_must_only_change_fee")
         if historical_contract or facts.historical_correction is not None:
+            if facts.ordered_pricing_change is not None:
+                raise ValueError("historical_terms_scheduling_change_conflict")
             if not floor_fee_correction and not historical_contract:
                 raise ValueError('historical_closed_service_requires_floor_fee_correction')
             if historical_contract and (replacement_service_dates is not None or replacement_allocations
@@ -493,6 +516,7 @@ class OrderTermsWorkflow:
             if historical_contract and facts.planned_service_dates and (
                 proposed_terms.service_time != facts.order.terms.service_time
                 or proposed_terms.service_hours_per_day != facts.order.terms.service_hours_per_day
+                or proposed_terms.service_day_quotas != facts.order.terms.service_day_quotas
             ):
                 raise ValueError("historical_terms_scheduling_change_conflict")
             scheduling = build_preassignment_terms_candidate(
@@ -521,6 +545,7 @@ class OrderTermsWorkflow:
             and not allow_started_service_change
             and not floor_fee_correction
             and proposed_terms.service_days != facts.order.terms.service_days
+            and not (proposed_terms.service_day_quotas or facts.order.terms.service_day_quotas)
             and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
             and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
             and proposed_terms.service_time == facts.order.terms.service_time
@@ -550,6 +575,7 @@ class OrderTermsWorkflow:
             and not allow_started_service_change
             and proposed_terms.service_days == facts.order.terms.service_days
             and proposed_terms.service_days != schedule_days
+            and not (proposed_terms.service_day_quotas or facts.order.terms.service_day_quotas)
             and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
             and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
             and proposed_terms.service_time == facts.order.terms.service_time
@@ -572,6 +598,7 @@ class OrderTermsWorkflow:
         change_identity = f"terms:{scheduling.case_no}:{scheduling.generation_number}"
         reuses_assignments = bool(scheduling.assignments) and (
             proposed_terms.service_time == facts.order.terms.service_time
+            and proposed_terms.service_day_quotas == facts.order.terms.service_day_quotas
             and not _scheduling_replacement_required(facts.scheduling, scheduling, facts.planned_service_dates))
         actual_start = (
             min((day for assignment in scheduling.assignments for day in assignment.service_dates), default=None)
@@ -712,6 +739,12 @@ class OrderTermsWorkflow:
         result = _preview_result(facts, proposed_terms, scheduling, client_finance, payroll, lifecycle,
                                  replacement_service_dates,
                                  accounting_freeze_reminder=accounting_freeze_reminder)
+        if facts.ordered_pricing_change is not None:
+            if accounting_freeze_reminder is not None and not started_service_reconciled:
+                raise ValueError("pricing_service_plan_accounting_frozen")
+            result = replace(result, requires_formal_apply=True, ordered_pricing_change=facts.ordered_pricing_change,
+                             fingerprint=fingerprint_payload({"terms_preview": result.fingerprint.value,
+                                 "ordered_pricing": facts.ordered_pricing_change.canonical_payload()}))
         result = replace(result, actual_start_date=actual_start, early_end_accounting_reconciled=early_end_reconciled,
                          started_service_accounting_reconciled=started_service_reconciled)
         if floor_fee_correction:
@@ -734,7 +767,7 @@ class OrderTermsWorkflow:
         self._repository.update_order_terms(
             OrderTermsPersistenceCommand(
                 case_no=request.case_no,
-                terms=request.proposed_terms,
+                terms=preview.after,
                 expected_order_version=preview.order_version,
                 resulting_order_version=receipt.order_version,
                 planned_end_date=preview.planned_end_date,
@@ -742,6 +775,19 @@ class OrderTermsWorkflow:
                 lifecycle_status=preview.lifecycle_impact.after_status,
             )
         )
+
+        return self._sync_matching_plan(request, preview, receipt)
+
+    def _sync_matching_plan(self, request, preview, receipt):
+        if (preview.before.planned_start_date == preview.after.planned_start_date
+                and preview.before.service_days == preview.after.service_days
+                and preview.confirmed_service_date_candidate is None):
+            return receipt
+        sync = getattr(self._repository, "sync_matching_plan", None)
+        if sync is None:
+            return receipt
+        result = sync(request.case_no, actor=request.actor.actor_id)
+        return replace(receipt, matching_plan_sync=result)
 
     def _persist(self, request, preview, command_fingerprint, receipt):
         event_id = self._repository.append_terms_event(request, preview)
@@ -764,7 +810,8 @@ class OrderTermsWorkflow:
                     actor=request.actor,
                     reason=request.reason,
                     correlation_id=request.correlation_id,
-                    service_time=request.proposed_terms.service_time,
+                    service_time=preview.after.service_time,
+                    service_day_quotas=preview.after.service_day_quotas,
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(
@@ -777,7 +824,7 @@ class OrderTermsWorkflow:
             assignment_resolution = scheduling_result.assignment_resolution
         else:
             assignment_resolution = _existing_assignment_resolution(preview.scheduling)
-        if not _started_service_reconciled(preview):
+        if not _started_service_reconciled(preview) and preview.ordered_pricing_change is None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
         lifecycle_event_id = self._repository.persist_lifecycle_impact(
             LifecycleImpactPersistenceCommand(
@@ -800,7 +847,7 @@ class OrderTermsWorkflow:
         self._repository.update_order_terms(
             OrderTermsPersistenceCommand(
                 case_no=request.case_no,
-                terms=request.proposed_terms,
+                terms=preview.after,
                 expected_order_version=preview.order_version,
                 resulting_order_version=receipt.order_version,
                 planned_end_date=preview.planned_end_date,
@@ -809,6 +856,8 @@ class OrderTermsWorkflow:
                 actual_start_date=preview.actual_start_date,
             )
         )
+        if preview.ordered_pricing_change is not None:
+            self._repository.persist_ordered_pricing_change(request, preview, receipt.order_version)
         if preview.confirmed_service_date_candidate is not None:
             self._repository.replace_confirmed_service_dates(
                 preview.confirmed_service_date_candidate,
@@ -817,8 +866,9 @@ class OrderTermsWorkflow:
             )
         # The government estimate and completion refund resolve from the
         # effective order dates, so do not read the pre-shortening projection.
-        if _started_service_reconciled(preview):
+        if _started_service_reconciled(preview) or preview.ordered_pricing_change is not None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
+        receipt = self._sync_matching_plan(request, preview, receipt)
         self._repository.save_receipt(
             OrderTermsReceiptPersistenceCommand(
                 key=request.idempotency_key,
@@ -854,6 +904,7 @@ class OrderTermsWorkflow:
                 ),
             )
         )
+        return receipt
 
     def _persist_financial_impacts(self, request, preview, event_id, assignment_resolution):
         if preview.client_finance_impact is not None and _client_finance_impact_mutates(preview.client_finance_impact):
@@ -925,7 +976,9 @@ def _started_service_volume_changed(facts, after_terms, scheduling):
     """Compare financially meaningful effective shifts, not a bare date move."""
     before_terms = facts.order.terms
     if (before_terms.service_days != after_terms.service_days
-            or before_terms.service_hours_per_day != after_terms.service_hours_per_day):
+            or before_terms.service_hours_per_day != after_terms.service_hours_per_day
+            or before_terms.service_day_quotas != after_terms.service_day_quotas
+            or before_terms.ordered_pricing_choices != after_terms.ordered_pricing_choices):
         return True
     holidays = set(getattr(facts.client_finance, "double_pay_dates", ())) | set(getattr(facts.payroll, "double_pay_dates", ()))
     before_shifts = []
@@ -976,6 +1029,8 @@ def _validate_started_service_change(facts, terms, replacement_dates, allow_chan
         terms.service_days != current.service_days
         or terms.service_hours_per_day != current.service_hours_per_day
         or terms.service_time != current.service_time
+        or terms.service_day_quotas != current.service_day_quotas
+        or terms.ordered_pricing_choices != current.ordered_pricing_choices
         or replacement_dates is not None
     )
     lock_reason = service_quantity_lock_reason(facts.scheduling.service_started, facts.lifecycle.current_status)
@@ -984,7 +1039,8 @@ def _validate_started_service_change(facts, terms, replacement_dates, allow_chan
                 or facts.lifecycle.actual_start_date is None):
             raise ValueError("started_service_change_unavailable")
         if replace(terms, service_days=current.service_days, service_hours_per_day=current.service_hours_per_day,
-                   service_time=current.service_time) != current:
+                   service_time=current.service_time, service_day_quotas=current.service_day_quotas,
+                   ordered_pricing_choices=current.ordered_pricing_choices) != current:
             raise ValueError("started_service_change_scope")
         if not quantity_changed:
             raise ValueError("started_service_change_required")
@@ -1149,7 +1205,10 @@ def _preview_result(
         proposed_terms,
     )
     scheduling_replacement_required = (
-        bool(scheduling.assignments) and proposed_terms.service_time != facts.order.terms.service_time
+        bool(scheduling.assignments) and (
+            proposed_terms.service_time != facts.order.terms.service_time
+            or proposed_terms.service_day_quotas != facts.order.terms.service_day_quotas
+        )
     ) or _scheduling_replacement_required(
         facts.scheduling,
         scheduling,

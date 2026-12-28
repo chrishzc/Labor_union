@@ -882,6 +882,7 @@ def test_r04_persist_replacement_retires_native_recommendation_before_receipt_an
 
     def save_receipt(*args):
         assert any("status='superseded',is_active=NULL" in sql for sql, _ in connection.statements)
+        assert any("UPDATE orders SET actual_start_date=NULL,actual_end_date=NULL" in sql for sql, _ in connection.statements)
         persisted.append('receipt')
 
     monkeypatch.setattr(repository, '_insert_receipt', save_receipt)
