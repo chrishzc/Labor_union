@@ -81,3 +81,43 @@ def test_shortening_explicit_only_and_existing_effective_service_day_order():
     assert sum(row.covered_hours for row in rows) == 16
     with pytest.raises(ValueError, match="pricing_service_dates_invalid"):
         allocate_ordered_pricing_days(plans, days[::-1], SOCIAL)
+
+
+def test_subsidy_attribution_follows_last_eligible_service_day_not_later_self_pay():
+    from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
+
+    # The subsidy section ends in Q2, while the self-pay tail ends in Q3.
+    plans = (ServicePricingPlan(2, D(8), SOCIAL), ServicePricingPlan(3, D(24), SELF_PAY))
+    dates = (date(2027, 6, 29), date(2027, 6, 30), date(2027, 7, 1),
+             date(2027, 7, 2), date(2027, 7, 3))
+    days = tuple(EffectivePricingDay(day, hours) for day, hours in zip(dates, ordered_daily_hours(plans)))
+    result = project_ordered_subsidy(allocate_ordered_pricing_days(plans, days, SOCIAL))
+    assert result.service_start == dates[0]
+    assert result.service_end == dates[1]
+    assert result.service_days == 2
+    assert result.service_hours == result.covered_hours == 16
+    assert result.amount_ntd == 4800
+    assert result.claim_schedule == (2, 2027, 7)
+
+
+def test_last_subsidy_plan_day_still_counts_after_its_cap_is_exhausted():
+    from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
+
+    terms = replace(SOCIAL, subsidy_hours=D(8))
+    plans = (ServicePricingPlan(3, D(8), terms), ServicePricingPlan(1, D(24), SELF_PAY))
+    dates = (date(2027, 6, 29), date(2027, 6, 30), date(2027, 7, 1), date(2027, 7, 2))
+    days = tuple(EffectivePricingDay(day, hours) for day, hours in zip(dates, ordered_daily_hours(plans)))
+    result = project_ordered_subsidy(allocate_ordered_pricing_days(plans, days, terms))
+    assert result.covered_hours == 8
+    assert result.amount_ntd == 2400
+    assert result.service_end == date(2027, 7, 1)
+    assert result.claim_schedule == (3, 2027, 10)
+
+
+def test_no_subsidy_section_never_creates_a_government_period():
+    from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
+
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY),)
+    result = project_ordered_subsidy(allocate_ordered_pricing_days(plans, _days(plans), SELF_PAY))
+    assert result.service_start is result.service_end is result.claim_schedule is None
+    assert result.service_days == result.service_hours == result.covered_hours == result.amount_ntd == 0
