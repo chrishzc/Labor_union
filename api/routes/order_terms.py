@@ -451,6 +451,12 @@ def _raise_value_error(error, correlation_id) -> None:
     if code == "payroll_installment_amount_below_subsidy":
         category, status_code = ErrorCategory.DOMAIN_BLOCKED, 409
         message = "新月嫂應付低於已確認的補助分期，未變更帳務。請先核對補助金額。"
+    elif code in {"matching_plan_sync_version_conflict", "matching_plan_sync_staff_conflict"}:
+        category, status_code = ErrorCategory.CONFLICT, 409
+        message = "案件或媒合方案已變更，請重新整理後再對齊。"
+    elif code in {"matching_plan_sync_idempotency_conflict", "matching_plan_sync_receipt_conflict"}:
+        category, status_code = ErrorCategory.CONFLICT, 409
+        message = "本次對齊請求與既有紀錄不一致，請重新整理後核對。"
     elif code == "order_not_found":
         category, status_code = ErrorCategory.NOT_FOUND, 404
     elif code in {"service_data_locked", "service_started_replacement_blocked",
