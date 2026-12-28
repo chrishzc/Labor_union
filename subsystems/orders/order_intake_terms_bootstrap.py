@@ -398,6 +398,9 @@ def apply_case(
             )
         return _receipt_from_snapshot(stored["result_snapshot"], replayed=True)
 
+    prelock = getattr(repository, "prelock_matching_plan", None)
+    if prelock is not None:
+        prelock(case_no)
     current = preview_case(
         repository,
         case_no,
@@ -449,7 +452,7 @@ def apply_case(
             readback.service_start_time, readback.service_end_time, readback.service_end_day_offset))):
         initialize_completed_intake(readback, actor, reason, idempotency_key)
     sync = getattr(repository, "sync_matching_plan", None)
-    plan_sync = sync(case_no, actor=actor.strip()) if sync is not None else None
+    plan_sync = sync(current.case_no, actor=actor.strip()) if (sync is not None and {"start_date","service_days"} & set(current.changed_fields)) else None
     receipt = OrderIntakeTermsBootstrapReceipt(
         receipt_key=idempotency_key,
         case_no=current.case_no,

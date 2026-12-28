@@ -277,27 +277,14 @@ def _load_precontract_plan(connection, case_no, case):
         if not segments:
             return None
     expected_service_dates = _expected_service_dates(case)
-    allocations = []
-    used_segment_ids = set()
-    for service_date in expected_service_dates:
-        owners = tuple(
-            segment
-            for segment in segments
-            if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]
-        )
-        if len(owners) != 1:
-            raise FullContractPreviewError(
-                "contract_preview_service_dates_stale",
-                "預期服務日期與目前月嫂區段不一致。",
-            )
-        used_segment_ids.add(int(owners[0]["id"]))
-        allocations.append((owners[0], service_date))
-    if expected_service_dates and used_segment_ids != {int(segment["id"]) for segment in segments}:
-        raise FullContractPreviewError(
-            "contract_preview_service_dates_stale",
-            "預期服務日期未完整涵蓋目前月嫂區段。",
-        )
-    return {"id": plans[0]["id"], "segments": segments, "allocations": tuple(allocations)}
+    from subsystems.scheduling.precontract_matching_plan_sync_contracts import (
+        MatchingPlanDatesStale, allocate_expected_service_dates,
+    )
+    try:
+        allocations = allocate_expected_service_dates(expected_service_dates, segments)
+    except MatchingPlanDatesStale as error:
+        raise FullContractPreviewError("contract_preview_service_dates_stale", str(error)) from error
+    return {"id": plans[0]["id"], "segments": segments, "allocations": allocations}
 
 
 def ordered_service_terms_display(plans, *, allocations=None, dates=None):

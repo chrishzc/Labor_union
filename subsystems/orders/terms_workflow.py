@@ -776,9 +776,13 @@ class OrderTermsWorkflow:
             )
         )
 
-        return self._sync_matching_plan(request, receipt)
+        return self._sync_matching_plan(request, preview, receipt)
 
-    def _sync_matching_plan(self, request, receipt):
+    def _sync_matching_plan(self, request, preview, receipt):
+        if (preview.before.planned_start_date == preview.after.planned_start_date
+                and preview.before.service_days == preview.after.service_days
+                and preview.confirmed_service_date_candidate is None):
+            return receipt
         sync = getattr(self._repository, "sync_matching_plan", None)
         if sync is None:
             return receipt
@@ -864,7 +868,7 @@ class OrderTermsWorkflow:
         # effective order dates, so do not read the pre-shortening projection.
         if _started_service_reconciled(preview) or preview.ordered_pricing_change is not None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
-        receipt = self._sync_matching_plan(request, receipt)
+        receipt = self._sync_matching_plan(request, preview, receipt)
         self._repository.save_receipt(
             OrderTermsReceiptPersistenceCommand(
                 key=request.idempotency_key,

@@ -469,3 +469,179 @@ def test_candidate_holiday_selection_survives_save_and_fresh_readback(
     assert info["send_allowed"]
     if holiday_worked:
         assert "2027-05-01 測試勞動節" in info["line_sections"][0]["rows"][0][1]
+
+
+def _seed_unsigned_matching_plan(connection, case_no, *, accepted=False, extended=False):
+    """Anonymous predecessor with genuine stored acceptance when applicable."""
+    with connection.cursor() as cursor:
+        cursor.execute("INSERT INTO staff(name,status) VALUES ('合成驗收月嫂','active')")
+        staff_id = cursor.lastrowid
+        end = "2026-09-06" if extended else "2026-09-04"
+        cursor.execute(
+            "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
+            "VALUES (%s,1,%s,1,'2026-09-03',%s,'fixture')",
+            (case_no,"accepted" if accepted else "proposed",end),
+        )
+        plan_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+            "VALUES (%s,1,%s,'2026-09-03',%s)", (plan_id,staff_id,end),
+        )
+        segment_id = cursor.lastrowid
+        if accepted:
+            cursor.execute(
+                "INSERT INTO matching_response_events(plan_id,segment_id,response_type,response_value,response_source,"
+                "actor_id,idempotency_key,payload_fingerprint,occurred_at_utc) "
+                "VALUES (%s,NULL,'customer_decision','accepted','admin','fixture',%s,%s,UTC_TIMESTAMP(6))",
+                (plan_id,f"{case_no}:acceptance","1"*64),
+            )
+            cursor.execute("INSERT INTO caregiver_availability_locks(plan_id,status,is_active,created_by) "
+                           "VALUES (%s,'active',1,'fixture')", (plan_id,))
+            lock_id = cursor.lastrowid
+            cursor.executemany("INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
+                               "VALUES (%s,%s,%s,%s,1)", [(lock_id,segment_id,staff_id,date(2026,9,day)) for day in (3,4)])
+    connection.commit()
+    return int(plan_id), int(segment_id), int(staff_id)
+
+
+@pytest.mark.parametrize("writer", ["terms","intake","confirmation","profile"])
+def test_unsigned_matching_plan_sync_four_real_writers_and_contract_target_readback(writer):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from shared_kernel.clock import FixedBusinessClock
+    from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+    from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
+    from infrastructure.mysql.order_intake_terms_bootstrap_repository import MySqlOrderIntakeTermsBootstrapRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.orders.terms_workflow import OrderTermsWorkflow, OrderTermsApplyRequest
+    from subsystems.orders.order_intake_terms_bootstrap import OrderIntakeTermsBootstrapApplication
+    from subsystems.client_profile.application import ClientProfileApplication
+    from subsystems.client_profile.mysql_unit_of_work import ClientProfileUnitOfWork
+    from infrastructure.mysql.contract_context_repository import MySqlContractContextRepository
+    from infrastructure.mysql.contract_full_preview_repository import _load_precontract_plan
+    from infrastructure.mysql.contract_signing_document_query_repository import MySqlContractSigningDocumentQueryRepository
+    from subsystems.contract_signing.staff_contract_application import _staff_segment, _require_external_staff_segment_applicable
+    from infrastructure.mysql.precontract_matching_plan_sync import query_precontract_matching_plan
+
+    database = f"{DATABASE}_pm_{writer}"
+    bootstrap(_arguments(database))
+    connection = _connect(database)
+    case_no = "SYN-PM-" + writer
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        old_plan, old_segment, staff_id = _seed_unsigned_matching_plan(connection,case_no)
+        if writer == "terms":
+            repository = MySqlOrderTermsRepository(connection)
+            query = repository.load_for_query(case_no)
+            workflow = OrderTermsWorkflow(repository, lambda: MySqlUnitOfWork(connection),
+                                          FixedBusinessClock(datetime(2026,9,1,tzinfo=timezone.utc)))
+            proposed = replace(query.registry.order.terms, planned_start_date=date(2026,9,5))
+            preview = workflow.preview(case_no,proposed)
+            command = OrderTermsApplyRequest(
+                case_no, proposed, ExpectedVersion(preview.order_version), ExpectedVersion(preview.scheduling_version),
+                None,None,preview.fingerprint,IdempotencyKey(case_no),ActorContext("fixture"),"date change",
+                CorrelationId(case_no),requires_formal_apply=preview.requires_formal_apply,
+            )
+            result = workflow.apply(command).matching_plan_sync
+        elif writer == "intake":
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE orders SET service_start_time=NULL,service_end_time=NULL,service_end_day_offset=NULL WHERE case_no=%s",(case_no,))
+            connection.commit()
+            repository = MySqlOrderIntakeTermsBootstrapRepository(connection)
+            app = OrderIntakeTermsBootstrapApplication(repository,lambda: MySqlUnitOfWork(connection),
+                                                       lambda *args: pytest.fail("incomplete intake unexpectedly bootstrapped"))
+            proposed = date(2026,9,5)
+            preview = app.preview(case_no,proposed,3)
+            result = app.apply(case_no,proposed,3,preview.lifecycle_version,preview.preview_fingerprint,
+                               case_no,"fixture","date change").matching_plan_sync
+        elif writer == "confirmation":
+            workflow = _workflow(connection)
+            facts = workflow.query(case_no)
+            dates = (date(2026,9,5),date(2026,9,6))
+            preview = workflow.preview(case_no,dates)
+            kwargs = dict(expected_order_version=facts.order_version,expected_scheduling_version=facts.scheduling_version,
+                          preview_fingerprint=preview.candidate.fingerprint.value,actor="fixture",reason="date change",
+                          idempotency_key=case_no)
+            receipt = workflow.apply(case_no,dates,**kwargs)
+            assert workflow.apply(case_no,dates,**kwargs)==receipt
+            result = receipt.matching_plan_sync
+        else:
+            # Existing calendar bounds no longer cover the second workday with Sunday off.
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE orders SET start_date='2026-09-05',end_date='2026-09-06' WHERE case_no=%s",(case_no,))
+            connection.commit()
+            app = ClientProfileApplication(lambda:ClientProfileUnitOfWork(connection))
+            current = app.query_admin(case_no)
+            changes = {"service_type":"休周日"}
+            preview = app.preview_admin(case_no,changes,ExpectedVersion(current.version))
+            receipt = app.apply_admin(case_no,changes,ExpectedVersion(current.version),ActorContext("fixture"),"rest change",
+                                      preview.preview_fingerprint,IdempotencyKey(case_no),CorrelationId(case_no))
+            from subsystems.scheduling.precontract_matching_plan_sync_contracts import MatchingPlanSyncResult
+            snapshot = dict(receipt.matching_plan_synces[0])
+            assert snapshot.pop("case_no") == case_no
+            result = MatchingPlanSyncResult.from_snapshot(snapshot)
+        assert result is not None and result.status=="synced"
+        assert result.plan_version==2 and result.matching_segment_id!=old_segment
+        status = MySqlContractSigningDocumentQueryRepository(connection).find_status(case_no)
+        assert [(row.segment_id,row.staff_id) for row in status.staff_segments] == [(result.matching_segment_id,staff_id)]
+        target = _staff_segment(connection,case_no,result.matching_segment_id)
+        _require_external_staff_segment_applicable(target)
+        assert target["is_active"] == 1
+        projection = _load_precontract_plan(connection,case_no,MySqlContractContextRepository(connection).load_case_facts(case_no))
+        assert len(projection["allocations"]) >= 2
+        assert {int(row["id"]) for row,_ in projection["allocations"]}=={result.matching_segment_id}
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s",(old_plan,))
+            assert cursor.fetchone()=={"status":"superseded","is_active":None}
+            cursor.execute("SELECT assigned_start_date,assigned_end_date FROM caregiver_matching_plan_segments WHERE id=%s",(old_segment,))
+            assert cursor.fetchone()=={"assigned_start_date":date(2026,9,3),"assigned_end_date":date(2026,9,4)}
+            assert query_precontract_matching_plan(cursor,case_no).status=="unchanged"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("conflict,extended", [(False,False),(True,False),(False,True)])
+def test_accepted_matching_date_confirmation_preserves_or_rebuilds_real_locks(conflict,extended):
+    from infrastructure.mysql.precontract_matching_plan_sync import read_prior_matching_confirmation
+    from infrastructure.mysql.contract_signing_document_query_repository import MySqlContractSigningDocumentQueryRepository
+
+    database = f"{DATABASE}_ma_{int(conflict)}_{int(extended)}"
+    bootstrap(_arguments(database))
+    connection = _connect(database)
+    case_no = "SYN-ACCEPTED-655"
+    try:
+        _seed_order(connection,case_no,"洽談中")
+        old_plan, old_segment, staff_id = _seed_unsigned_matching_plan(connection,case_no,accepted=True,extended=extended)
+        if conflict:
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO scheduling_staff_unavailability_blocks(staff_id,block_kind,start_date,end_date,reason,created_by) "
+                               "VALUES (%s,'long_leave','2026-09-05','2026-09-05','synthetic conflict','fixture')",(staff_id,))
+            connection.commit()
+        workflow = _workflow(connection)
+        facts = workflow.query(case_no)
+        dates = (date(2026,9,5),date(2026,9,6))
+        preview = workflow.preview(case_no,dates)
+        kwargs = dict(expected_order_version=facts.order_version,expected_scheduling_version=facts.scheduling_version,
+                      preview_fingerprint=preview.candidate.fingerprint.value,actor="fixture",reason="date change",idempotency_key=case_no)
+        receipt = workflow.apply(case_no,dates,**kwargs)
+        assert workflow.apply(case_no,dates,**kwargs)==receipt
+        result = receipt.matching_plan_sync
+        assert result.status==("conflict" if conflict else "synced")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT l.plan_id,d.segment_id,d.lock_date FROM caregiver_availability_lock_days d "
+                           "JOIN caregiver_availability_locks l ON l.id=d.lock_id WHERE l.is_active=1 AND d.active_marker=1 ORDER BY d.lock_date")
+            rows = cursor.fetchall()
+            if conflict:
+                assert [x["lock_date"] for x in rows]==[date(2026,9,3),date(2026,9,4)]
+                assert {x["plan_id"] for x in rows}=={old_plan}
+            else:
+                assert [x["lock_date"] for x in rows]==list(dates)
+                assert {x["segment_id"] for x in rows}=={result.matching_segment_id}
+                assert {x["plan_id"] for x in rows}=={result.plan_id}
+                assert read_prior_matching_confirmation(cursor,case_no,result.plan_id)["prior_customer_decision"]=="accepted"
+                cursor.execute("SELECT COUNT(*) AS n FROM matching_response_events WHERE plan_id=%s",(result.plan_id,))
+                assert cursor.fetchone()["n"]==0
+        status = MySqlContractSigningDocumentQueryRepository(connection).find_status(case_no)
+        assert status.staff_segments[0].segment_id == (old_segment if conflict else result.matching_segment_id)
+    finally:
+        connection.close()

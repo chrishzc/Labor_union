@@ -129,6 +129,13 @@ class ManualProfilesEvidenceView(_ClosedModel):
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class PriorMatchingConfirmationView(_ClosedModel):
+    prior_plan_id: PositiveInt
+    prior_segment_id: PositiveInt
+    prior_customer_decision: Literal["accepted", "declined", "contact_requested"] | None
+    prior_caregiver_willingness: Literal["willing", "unwilling"] | None
+
+
 class FormalPlanContactStateView(_ClosedModel):
     plan: ContactMatchingPlanView
     segments: list[ContactMatchingSegmentView] = Field(min_length=1, max_length=4)
@@ -138,6 +145,7 @@ class FormalPlanContactStateView(_ClosedModel):
     customer_confirmation_status: DeliveryStatus | None
     customer_confirmation_task_id: PositiveInt | None = None
     customer_profiles_manual_confirmation: ManualProfilesEvidenceView | None
+    prior_matching_confirmation: PriorMatchingConfirmationView | None = None
 
 
 class CustomerConfirmationWebProfilePreviewView(_ClosedModel):

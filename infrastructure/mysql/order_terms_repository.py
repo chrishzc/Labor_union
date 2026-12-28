@@ -6,7 +6,7 @@ Description: 實作 Orders Terms transaction 與 typed borrowed owner read adapt
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from infrastructure.mysql.precontract_matching_plan_sync import (MatchingPlanSyncResult, query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change)
+from infrastructure.mysql.precontract_matching_plan_sync import (MatchingPlanSyncResult, prelock_matching_staff, query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change)
 
 from collections.abc import Mapping
 from datetime import date
@@ -55,6 +55,7 @@ from .payroll_terms_writer import persist_payroll_terms_impact, persist_scheduli
 class MySqlOrderTermsRepository:
     def __init__(self, connection: Any) -> None:
         self._connection = connection
+        self._prelocked_matching_staff = ()
 
     def load_for_query(self, case_no: str) -> OrderTermsQueryFacts:
         with self._connection.cursor() as cursor:
@@ -62,7 +63,7 @@ class MySqlOrderTermsRepository:
             return replace(facts, matching_plan_sync=query_precontract_matching_plan(cursor, case_no))
 
     def sync_matching_plan(self, case_no, *, actor):
-        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor)
+        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
 
     def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
@@ -140,6 +141,7 @@ class MySqlOrderTermsRepository:
         preflight_staff_ids: tuple[int, ...],
         *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False,
     ) -> TermsWorkflowFacts:
+        self._prelocked_matching_staff = prelock_matching_staff(self._connection, case_no)
         with self._connection.cursor() as cursor:
             facts = load_terms_locked_facts(
                 cursor, case_no, preflight_staff_ids, proposed_terms=proposed_terms,

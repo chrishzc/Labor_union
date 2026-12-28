@@ -12,7 +12,6 @@ from subsystems.scheduling.precontract_matching_plan_sync_contracts import Match
 from domains.scheduling.assignment_plan import first_shift_conflict
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 
-import json
 from datetime import timedelta
 
 from pymysql.err import IntegrityError
@@ -48,6 +47,10 @@ from subsystems.orders.service_date_confirmation_workflow import (
 class MySqlServiceDateConfirmationRepository:
     def __init__(self, connection) -> None:
         self._connection = connection
+        self._prelocked_matching_staff = ()
+
+    def bind_prelocked_matching_staff(self, staff_ids):
+        self._prelocked_matching_staff = tuple(staff_ids)
 
     def load(self, case_no, *, lock=False):
         lock_clause = " FOR UPDATE" if lock else ""
@@ -333,7 +336,7 @@ class MySqlServiceDateConfirmationRepository:
         plan_sync = None
         if sync_matching_plan:
             from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
-            plan_sync = sync_precontract_matching_plan_on_order_dates_change(self._connection, candidate.case_no, actor=actor)
+            plan_sync = sync_precontract_matching_plan_on_order_dates_change(self._connection, candidate.case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
             if plan_sync is not None:
                 from infrastructure.mysql.admin_command_repository import AdminCommandRepository
                 AdminCommandRepository(self._connection).save_receipt("service_date_matching_sync", idempotency_key, command_fingerprint, candidate.fingerprint.value, actor, reason, asdict(plan_sync))

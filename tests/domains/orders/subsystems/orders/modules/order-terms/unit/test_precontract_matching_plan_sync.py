@@ -57,6 +57,8 @@ class Database:
             self.current = [{"service_date":date(2027, 1, d)} for d in range(4,8)]
         elif sql.startswith("SELECT id,segment_id,response_type"):
             self.current = [{"id":31,"segment_id":None,"response_type":"customer_decision","response_value":"accepted"}] if self.accepted else []
+        elif sql.startswith("SELECT id FROM caregiver_matching_plan_events"):
+            self.current = []
         elif sql.startswith("SELECT MAX(version)"):
             self.current = [{"max_version":max(p["version"] for p in self.plans)}]
         elif sql.startswith("UPDATE caregiver_matching_plans"):
@@ -118,7 +120,7 @@ def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, con
     monkeypatch.setattr(release, "_load_lock_rows_for_update", lambda c,l: (
         db.locks[0], [{"id":16,"segment_id":11,"staff_id":3,"lock_date":date(2027,1,4),
                       "active_marker":1,"released_by":None,"released_at":None}]))
-    monkeypatch.setattr(release,"_load_deposit_settlement_projection",lambda *a: {"allocated_net_amount_ntd":0})
+    monkeypatch.setattr(release,"_load_deposit_settlement_projection",lambda *a,**kw: {"allocated_net_amount_ntd":0})
     monkeypatch.setattr(acquire,"_occupancy_conflicts",lambda c,s,*,ignored_lock_id:
                         [{"source_type":"schedule","lock_date":"2027-01-07"}] if conflicted else [])
     calls=[]
@@ -141,3 +143,34 @@ def test_version_conflict_prevents_mutation():
     with pytest.raises(ValueError,match="version_conflict"):
         sync(db, db.order["case_no"], actor="admin", expected_order_version=0, expected_plan_id=7, expected_plan_version=1)
     assert len(db.plans)==1
+
+
+def test_stale_prelocked_staff_scope_requires_retry_before_any_write():
+    db = Database()
+    before = deepcopy(db.plans)
+    with pytest.raises(ValueError, match="matching_plan_sync_staff_conflict"):
+        sync(db, db.order["case_no"], actor="fixture", prelocked_staff_ids=(99,))
+    assert db.plans == before and not db.events
+
+
+def test_accepted_successor_stage_stays_ready_without_fabricating_current_responses():
+    from subsystems.orders.stage_projection_query import _matching_stage, _client_review_stage
+    from infrastructure.mysql.matching_notification_repository import _contact_state
+    row = {"historical_binding_receipt_id":None,"historical_bound_staff_count":0,
+           "matching_plan_id":21,"matching_plan_version":2,"matching_plan_status":"accepted",
+           "matching_customer_decision":None,"matching_customer_decision_at":None,"waiting_deposit_lock_id":23,
+           "waiting_deposit_lock_created_at":None,"candidate_pool_id":None,"candidate_pool_candidate_count":0,
+           "willingness_count":0,"willingness_replied_count":0,"willingness_accepted_count":0,
+           "matching_created_at":None,"resume_sent_count":0,"matching_unwilling_count":0,
+           "resume_sent_at":None,"willingness_replied_at":None}
+    assert _matching_stage(row,"FAKE-655").status == "completed"
+    assert _client_review_stage(row,"FAKE-655").status == "completed"
+    plan = {"case_no":"FAKE-655","id":21,"communication_version":0,"status":"accepted","is_active":1,"order_status":"洽談中"}
+    segment = {"segment_id":22,"segment_order":1,"staff_id":3,"staff_name":"合成月嫂",
+               "assigned_start_date":"2027-01-04","assigned_end_date":"2027-01-07"}
+    history = {"prior_plan_id":7,"prior_segment_id":11,"prior_customer_decision":"accepted",
+               "prior_caregiver_willingness":"willing","responses":{},"legacy_willingness_event_id":None}
+    state = _contact_state(plan,[segment],[],[],history=history)
+    assert state.prior_matching_confirmation["prior_customer_decision"]=="accepted"
+    assert state.prior_matching_confirmation["prior_caregiver_willingness"]=="willing"
+    assert state.customer_decision.value=="pending" and not state.all_willing

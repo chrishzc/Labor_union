@@ -593,8 +593,9 @@ def _load_deposit_settlement_projection(
     cursor: Any,
     case_no: str,
     connection: Any,
+    *, confirmation_loader=None,
 ) -> DepositReleaseFacts:
-    confirmation = get_unreceived_deposit_confirmation(connection, case_no)
+    confirmation = (confirmation_loader or get_unreceived_deposit_confirmation)(connection, case_no)
     if not isinstance(confirmation, UnreceivedDepositConfirmation) or confirmation.case_no != case_no:
         raise ValueError("client finance deposit confirmation case_no mismatch")
     cursor.execute(

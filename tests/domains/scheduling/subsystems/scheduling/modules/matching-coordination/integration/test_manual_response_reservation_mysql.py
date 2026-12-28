@@ -57,12 +57,12 @@ def _seed(case_no, blocked=False):
             cursor.execute("INSERT INTO staff(name,status) VALUES ('合成驗收月嫂','active')")
             staff_id = cursor.lastrowid
             cursor.execute("INSERT INTO orders(case_no,client_id,status,start_date,end_date,service_days,service_hours_per_day) "
-                           "VALUES (%s,%s,'洽談中','2026-11-09','2026-11-28',20,9)", (case_no, client_id))
+                           "VALUES (%s,%s,'洽談中','2026-11-09',%s,20,9)", (case_no, client_id, DATES[-1]))
             cursor.execute("INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
-                           "VALUES (%s,1,'proposed',1,'2026-11-09','2026-11-28','synthetic')", (case_no,))
+                           "VALUES (%s,1,'proposed',1,'2026-11-09',%s,'synthetic')", (case_no, DATES[-1]))
             plan_id = cursor.lastrowid
             cursor.execute("INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
-                           "VALUES (%s,1,%s,'2026-11-09','2026-11-28')", (plan_id, staff_id))
+                           "VALUES (%s,1,%s,'2026-11-09',%s)", (plan_id, staff_id, DATES[-1]))
             segment_id = cursor.lastrowid
             cursor.execute("INSERT INTO caregiver_matching_plan_events(plan_id,segment_id,event_type,event_key,actor,payload) "
                            "VALUES (%s,%s,'willingness_changed',%s,'synthetic',%s)",

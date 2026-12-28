@@ -11,7 +11,7 @@ from typing import Any, Callable
 from domains.scheduling.assignment_plan import StaffOccupancyFact, service_shift_may_overlap
 from infrastructure.mysql.scheduling_occupancy_facts import (
     _effective_occupancy_rows, _legacy_assignment_rows, _unavailability_rows, _waiting_lock_rows,
-    historical_reservation_occupancy, load_case_service_time, load_historical_reservation_rows, occupancy_service_time,
+    historical_reservation_occupancy, load_historical_reservation_rows, occupancy_service_time,
 )
 
 from domains.scheduling.waiting_deposit_lock import (
@@ -303,8 +303,10 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
     """Read every occupancy owner under the mutex; each result is row-level."""
     staff_ids = tuple(snapshot["staff_ids"])
     wanted_rows = _proposed_occupancy_rows(snapshot)
-    service_time = load_case_service_time(cursor, snapshot["case_no"], lock=lock)
-    if service_time is None:
+    from infrastructure.mysql.scheduling_occupancy_facts import load_wanted_service_times, occupancy_service_time
+    service_dates = tuple(sorted({row["lock_date"] for row in wanted_rows if row["lock_kind"] != "buffer"}))
+    wanted_times = load_wanted_service_times(cursor, snapshot["case_no"], service_dates, lock=lock)
+    if any(wanted_times.get(day) is None for day in service_dates):
         raise ValueError("service_time_terms_incomplete")
     schedule_rows = _effective_occupancy_rows(cursor, staff_ids, lock)
     waiting_rows = tuple(row for row in _waiting_lock_rows(cursor, staff_ids, lock)
@@ -322,12 +324,12 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
         if wanted["lock_kind"] == "buffer":
             continue
         staff_id, day = wanted["staff_id"], wanted["lock_date"]
+        service_time = wanted_times[day]
         for source, rows in (("schedule", schedule_rows), ("active_lock", waiting_rows)):
             for row in rows:
                 if int(row["staff_id"]) != staff_id:
                     continue
-                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"],
-                                          None if row.get("service_hours_override") is not None else occupancy_service_time(row))
+                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"], occupancy_service_time(row))
                 if service_shift_may_overlap(day, service_time, fact):
                     conflicts.append({"staff_id": staff_id, "lock_date": day, "source_type": source, "source_id": row["source_id"]})
         for row in blocks:

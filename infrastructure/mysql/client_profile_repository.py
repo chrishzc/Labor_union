@@ -11,6 +11,7 @@ class MySqlClientProfileRepository:
 
     def __init__(self, connection: Any) -> None:
         self._connection = connection
+        self._prelocked_matching_staff = ()
 
     def load_email_fill_target(self, case_no: str, *, for_update: bool = False) -> dict[str, Any] | None:
         suffix = " FOR UPDATE" if for_update else ""
@@ -168,6 +169,10 @@ class MySqlClientProfileRepository:
             )
         return resulting_version
 
+    def prelock_matching_plans(self, case_no):
+        from infrastructure.mysql.precontract_matching_plan_sync import prelock_matching_staff
+        self._prelocked_matching_staff = prelock_matching_staff(self._connection, case_no, all_client_cases=True)
+
     def sync_matching_plans(self, client_id, *, actor):
         from dataclasses import asdict
         from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
@@ -176,7 +181,7 @@ class MySqlClientProfileRepository:
             cases = tuple(row["case_no"] for row in cursor.fetchall())
         results = []
         for case_no in cases:
-            result = sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor)
+            result = sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
             if result is not None:
                 results.append({"case_no":case_no, **asdict(result)})
         return results

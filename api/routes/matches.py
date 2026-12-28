@@ -747,6 +747,7 @@ def _contact_state_data(state) -> dict[str, Any]:
         },
         "segments": [_segment_state_data(segment) for segment in state.segments],
         "all_willing": state.all_willing,
+        "prior_matching_confirmation": getattr(state, "prior_matching_confirmation", None),
         "customer_decision": state.customer_decision.value,
         "customer_profiles_status": (
             state.customer_profiles_status.value

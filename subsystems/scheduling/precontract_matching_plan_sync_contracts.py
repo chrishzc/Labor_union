@@ -21,3 +21,23 @@ class MatchingPlanSyncResult:
         return cls(**{**payload,
                       "expected_service_dates": tuple(payload["expected_service_dates"]),
                       "matching_service_dates": tuple(payload["matching_service_dates"])})
+
+
+class MatchingPlanDatesStale(ValueError):
+    pass
+
+
+def allocate_expected_service_dates(expected, segments):
+    """Produce exactly one real segment owner per expected service date."""
+    allocations = []
+    owners = set()
+    for day in expected:
+        candidates = tuple(segment for segment in segments
+                           if segment["assigned_start_date"] <= day <= segment["assigned_end_date"])
+        if len(candidates) != 1:
+            raise MatchingPlanDatesStale("預期服務日期與目前月嫂區段不一致。")
+        owners.add(int(candidates[0]["id"]))
+        allocations.append((candidates[0], day))
+    if expected and owners != {int(segment["id"]) for segment in segments}:
+        raise MatchingPlanDatesStale("預期服務日期未完整涵蓋目前月嫂區段。")
+    return tuple(allocations)

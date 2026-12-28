@@ -172,6 +172,9 @@ class ClientProfileApplication:
                     current,
                     tuple(result.get("matching_plan_synces", ())),
                 )
+            prelock = getattr(repository, "prelock_matching_plans", None)
+            if prelock is not None and "service_type" in normalized:
+                prelock(case_identity)
             row = repository.load_profile_by_case_no(case_identity, for_update=True)
             profile = _require_profile(row)
             effective_changes = _with_derived_district(profile, normalized)
@@ -201,7 +204,7 @@ class ClientProfileApplication:
                 )
             sync = getattr(repository, "sync_matching_plans", None)
             plan_synces = tuple(sync(profile.client_id, actor=actor.actor_id)) if (
-                sync is not None and "service_type" in effective_changes
+                sync is not None and "service_type" in effective_changes and preview.before.get("service_type") != preview.requested.get("service_type")
             ) else ()
             result = {
                 "case_no": case_identity,
