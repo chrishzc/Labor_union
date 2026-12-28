@@ -87,13 +87,13 @@ class TermsAssignmentView(BaseModel):
 class MatchingPlanSyncView(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["synced", "conflict", "manual_required", "unchanged", "stale"]
-    reason: str | None = None
-    expected_service_dates: list[date] = Field(default_factory=list)
-    matching_service_dates: list[date] = Field(default_factory=list)
-    can_align: bool = False
-    plan_id: int | None = None
-    plan_version: int | None = None
-    matching_segment_id: int | None = None
+    reason: str | None
+    expected_service_dates: list[date]
+    matching_service_dates: list[date]
+    can_align: bool
+    plan_id: int | None = Field(gt=0)
+    plan_version: int | None = Field(ge=0)
+    matching_segment_id: int | None = Field(gt=0)
 
 
 class OrderTermsQueryView(BaseModel):
