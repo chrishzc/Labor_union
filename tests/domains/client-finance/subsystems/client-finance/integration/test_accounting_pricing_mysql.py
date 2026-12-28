@@ -5149,7 +5149,8 @@ def test_general_citizen_identity_upgrade_real_registry_apply_persists_accountin
             assert snapshot(case_no) == before_denial
 
 
-def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(database):
+@pytest.mark.parametrize("terms_apply", [False, True])
+def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(database, terms_apply):
     from domains.client_finance.ordered_service_pricing import ServicePricingPlan
     from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
     from infrastructure.mysql.pricing_configuration_repository import (
@@ -5168,21 +5169,23 @@ def test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer(d
         plans = (ServicePricingPlan(3, Decimal(24), self_pay),
                  ServicePricingPlan(17, Decimal(8), entitlement))
         with connection.cursor() as cursor:
-            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,"
+            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,lifecycle_version,"
                            "'補助市民' AS client_identity_status FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
             row = cursor.fetchone()
             assert load_case_ordered_service_plans(cursor, row) == ()
             event_id = _append_case_pricing_event(
                 cursor, case_no, row["pricing_revision"], ordered_plans_payload(entitlement, plans),
                 "synthetic-test", "ordered snapshot qualification",
+                terms_order_version=row["lifecycle_version"] if terms_apply else None,
             )
         connection.commit()
         with connection.cursor() as cursor:
-            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,"
+            cursor.execute("SELECT case_no,pricing_policy_id,pricing_override_event_id,pricing_revision,lifecycle_version,"
                            "'補助市民' AS client_identity_status FROM orders WHERE case_no=%s", (case_no,))
             saved = cursor.fetchone()
             assert saved["pricing_override_event_id"] == event_id
             assert saved["pricing_revision"] == row["pricing_revision"] + 1
+            assert saved["lifecycle_version"] == row["lifecycle_version"] + (0 if terms_apply else 1)
             assert load_case_ordered_service_plans(cursor, saved) == plans
             assert load_case_pricing(cursor, saved).identity_name == entitlement.identity_name
             from infrastructure.mysql.order_terms_read_model import load_order_facts

@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
 from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 from shared_kernel.money import MoneyNTD
 from shared_kernel.validation import (
@@ -115,6 +116,7 @@ class OrderTerms:
     service_time: ServiceTimeTerms
     requires_cooking: bool | None = None
     service_day_quotas: tuple[ServiceDayQuota, ...] = ()
+    ordered_pricing_choices: tuple[ServicePricingPlanChoice, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.planned_start_date, date):
@@ -136,6 +138,15 @@ class OrderTerms:
             isinstance(quota, ServiceDayQuota) for quota in self.service_day_quotas
         ):
             raise ValueError("order_service_day_quotas_invalid")
+        if not isinstance(self.ordered_pricing_choices, tuple) or not all(
+            isinstance(choice, ServicePricingPlanChoice) for choice in self.ordered_pricing_choices
+        ):
+            raise ValueError("pricing_service_plan_choices_invalid")
+        if self.ordered_pricing_choices:
+            quotas = tuple(choice.quota for choice in self.ordered_pricing_choices)
+            if self.service_day_quotas and quotas != self.service_day_quotas:
+                raise ValueError("pricing_service_plan_days_mismatch")
+            object.__setattr__(self, "service_day_quotas", quotas)
         if self.service_day_quotas:
             if sum(quota.service_days for quota in self.service_day_quotas) != self.service_days:
                 raise ValueError("pricing_service_plan_days_mismatch")
@@ -165,6 +176,8 @@ class OrderTerms:
                 {"service_days": quota.service_days, "daily_hours": str(quota.daily_hours)}
                 for quota in self.service_day_quotas
             ]} if self.service_day_quotas else {}),
+            **({"ordered_pricing_choices": [choice.canonical_payload()
+                for choice in self.ordered_pricing_choices]} if self.ordered_pricing_choices else {}),
         }
 
 

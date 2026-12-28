@@ -729,6 +729,7 @@ def build_client_finance_terms_impact(
 def payment_terms_inputs_changed(before: OrderTerms, after: OrderTerms) -> bool:
     return any(getattr(before, name) != getattr(after, name) for name in (
         "planned_start_date", "service_days", "service_hours_per_day", "floor_fee",
+        "service_day_quotas", "ordered_pricing_choices",
     ))
 
 

@@ -289,13 +289,24 @@ def load_case_ordered_service_plans(cursor, order_row, *, lock=False) -> tuple[S
     return plans
 
 
-def _append_case_pricing_event(cursor, case_no, revision, payload, actor, reason) -> int:
-    """Shared event+pointer writer; caller owns the same transaction and guards."""
+def _append_case_pricing_event(
+    cursor, case_no, revision, payload, actor, reason, *, terms_order_version: int | None = None,
+) -> int:
+    """Shared event+pointer writer; caller owns the same transaction and guards.
+
+    Standalone pricing commands advance the order lifecycle as before. When
+    Terms Apply owns that lifecycle transition, bind this write to its locked
+    version and leave the single lifecycle increment to the Terms writer.
+    """
     cursor.execute("INSERT INTO case_pricing_events(case_no,resulting_revision,pricing_json,actor,reason,created_at_utc) VALUES(%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))",
         (case_no, revision + 1, _json(payload), actor, reason))
     event_id = int(cursor.lastrowid)
-    cursor.execute("UPDATE orders SET pricing_override_event_id=%s,pricing_revision=pricing_revision+1,lifecycle_version=lifecycle_version+1 WHERE case_no=%s AND pricing_revision=%s",
-        (event_id, case_no, revision))
+    if terms_order_version is None:
+        cursor.execute("UPDATE orders SET pricing_override_event_id=%s,pricing_revision=pricing_revision+1,lifecycle_version=lifecycle_version+1 WHERE case_no=%s AND pricing_revision=%s",
+            (event_id, case_no, revision))
+    else:
+        cursor.execute("UPDATE orders SET pricing_override_event_id=%s,pricing_revision=pricing_revision+1 WHERE case_no=%s AND pricing_revision=%s AND lifecycle_version=%s",
+            (event_id, case_no, revision, terms_order_version))
     if cursor.rowcount != 1:
         raise PricingConflict("case_pricing_stale")
     return event_id

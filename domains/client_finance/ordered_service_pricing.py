@@ -54,6 +54,19 @@ class ServicePricingPlanChoice:
     def quota(self) -> ServiceDayQuota:
         return ServiceDayQuota(self.service_days, self.daily_hours)
 
+    @classmethod
+    def from_snapshot(cls, plan: ServicePricingPlan) -> "ServicePricingPlanChoice":
+        return cls(plan.service_days, plan.daily_hours, plan.terms.identity_name,
+                   plan.terms.client, plan.terms.payroll)
+
+    def canonical_payload(self) -> dict:
+        def rates(value: HourlyRates | None):
+            return {"covered": value.covered, "excess": value.excess} if value is not None else None
+
+        return {"service_days": self.service_days, "daily_hours": str(self.daily_hours),
+                "identity_name": self.identity_name, "client": rates(self.client),
+                "payroll": rates(self.payroll)}
+
 
 def resolve_ordered_pricing_plan_choices(
     choices: tuple[ServicePricingPlanChoice, ...],

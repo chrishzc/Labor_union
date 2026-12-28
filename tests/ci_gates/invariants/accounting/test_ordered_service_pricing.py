@@ -329,3 +329,26 @@ def test_selection_cannot_grant_identity_or_invent_unbound_self_pay_rates():
         resolve_ordered_pricing_plan_choices(
             (ServicePricingPlanChoice(1, D(8), "補助市民", HourlyRates(310, 350)),), SOCIAL, None,
         )
+
+
+def test_order_terms_plan_choice_rate_and_order_are_canonical_payment_inputs():
+    from datetime import time
+    from domains.client_finance.obligation_planning import payment_terms_inputs_changed
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from shared_kernel.money import MoneyNTD
+
+    choices = (ServicePricingPlanChoice(3, D(24), "非市民"),
+               ServicePricingPlanChoice(4, D(8), "補助市民"))
+    original = OrderTerms(date(2027, 5, 26), 7, 24, MoneyNTD(0),
+                          ServiceTimeTerms(time(8), time(8), 1),
+                          ordered_pricing_choices=choices)
+    rate_changed = replace(original, ordered_pricing_choices=(
+        replace(choices[0], client=HourlyRates(0, 360)), choices[1],
+    ))
+    assert original.agreed_service_hours == 104
+    assert payment_terms_inputs_changed(original, rate_changed)
+    assert rate_changed.canonical_payload()["ordered_pricing_choices"][0]["client"]["excess"] == 360
+    assert original.canonical_payload() != rate_changed.canonical_payload()
+    with pytest.raises(ValueError, match="pricing_service_plan_days_mismatch"):
+        replace(original, service_days=6)
