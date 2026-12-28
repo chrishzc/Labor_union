@@ -1,3 +1,4 @@
+import './LineActionPanels.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: LineIdentityMaintenanceActions.tsx
@@ -186,7 +187,7 @@ export function LineIdentityMaintenanceActions({
 
 
   return (
-    <div className="line-action-panel" data-control-id="line.identity.maintenance">
+    <div className="line-action-panel line-identity-maintenance-actions" data-control-id="line.identity.maintenance">
       {binding.status === 'bound' && (
         <section aria-labelledby="line-identity-replacement-title">
           <h4 id="line-identity-replacement-title">更正綁定對象</h4>
@@ -204,6 +205,7 @@ export function LineIdentityMaintenanceActions({
           <label htmlFor="line-identity-replacement-reason">更正原因（選填）</label>
           <textarea id="line-identity-replacement-reason" value={replacementReason} rows={3} maxLength={1000} disabled={replacementState === 'loading'} onChange={(event) => setReplacementReason(event.target.value)} />
           <button
+            className="line-primary-btn"
             type="button"
             disabled={!targetReference.trim() || replacementState === 'loading'}
             onClick={() => void previewReplacement()}
@@ -242,6 +244,7 @@ export function LineIdentityMaintenanceActions({
             onChange={(event) => setMaintenanceReason(event.target.value)}
           />
           <button
+            className="line-primary-btn"
             type="button"
             disabled={maintenanceState === 'loading'}
             onClick={() => void retryMenuRestore()}
@@ -272,6 +275,7 @@ export function LineIdentityMaintenanceActions({
             onChange={(event) => setMaintenanceReason(event.target.value)}
           />
           <button
+            className="line-primary-btn"
             type="button"
             disabled={maintenanceState === 'loading'}
             onClick={() => void retryMenuRestore()}

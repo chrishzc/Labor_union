@@ -87,6 +87,7 @@ describe('LINE 身分人工審核工作台', () => {
       target: { value: '管理員已人工核對資料' },
     });
     expect(client.applyReviewDecision).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '提交審核決定' })).toHaveClass('line-primary-btn');
     fireEvent.click(screen.getByRole('button', { name: '提交審核決定' }));
     await screen.findByText('審核決定已受理');
     expect(screen.getByRole('button', { name: '提交審核決定' })).toBeDisabled();

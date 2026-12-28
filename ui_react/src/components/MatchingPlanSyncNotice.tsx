@@ -1,3 +1,4 @@
+import './OrderActionPanels.css';
 import { useEffect, useRef, useState } from 'react';
 import { matchingPlanNeedsAttention, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { orderTermsMutationClient, type OrderTermsQuery } from '../api/orders/order_terms_mutation_client';
@@ -94,10 +95,10 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
     </> : result.status === 'synced' && <strong>已同步更新媒合方案區段至 {period(result.expected_service_dates)}</strong>}
     {state.error && <p role="alert">{state.error}</p>}
     <div className="order-case-action-row">
-      {canAlign && <button type="button" disabled={disabled || state.busy} onClick={() => void execute()}>
+      {canAlign && <button className="btn-primary-action" type="button" disabled={disabled || state.busy} onClick={() => void execute()}>
         {state.busy ? '正在對齊媒合方案…' : '一鍵對齊媒合方案區段'}</button>}
-      {state.error && state.result && <button type="button" disabled={disabled || state.busy} onClick={() => void execute(state.result)}>重新讀取媒合方案</button>}
-      {attention && <button type="button" disabled={disabled || state.busy} onClick={onOpenMatching}>前往調整媒合方案</button>}
+      {state.error && state.result && <button className="order-secondary-action" type="button" disabled={disabled || state.busy} onClick={() => void execute(state.result)}>重新讀取媒合方案</button>}
+      {attention && <button className={canAlign ? "order-secondary-action" : "btn-primary-action"} type="button" disabled={disabled || state.busy} onClick={onOpenMatching}>前往調整媒合方案</button>}
     </div>
   </section>;
 }

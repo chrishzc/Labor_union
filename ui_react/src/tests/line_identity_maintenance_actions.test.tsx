@@ -65,6 +65,7 @@ describe('LINE 身分維護操作', () => {
       target: { value: '先前綁定到錯誤客戶' },
     });
     expect(client.applyReplacement).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '儲存對象更正' })).toHaveClass('line-primary-btn');
     fireEvent.click(screen.getByRole('button', { name: '儲存對象更正' }));
     expect(screen.queryByRole('button', { name: '提交對象更正' })).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: '我已核對目前綁定與更正對象' })).not.toBeInTheDocument();

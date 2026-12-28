@@ -1,0 +1,72 @@
+/* Preserve the LINE Hub layout and distinguish the current mutation from supporting controls. */
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.line-action-panel.line-identity-maintenance-actions > section {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.line-action-panel.line-identity-maintenance-actions > section + section {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) :is(input:not([type='checkbox']), select, textarea) {
+  width: 100%;
+  min-width: 0;
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button:is(.line-primary-btn, .line-secondary-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  justify-self: start;
+  max-width: 100%;
+  min-height: var(--line-control-height);
+  padding: 9px 15px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button.line-primary-btn {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-color: var(--md-sys-color-primary);
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button.line-primary-btn:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-hover);
+  border-color: var(--md-sys-color-primary-hover);
+}
+
+/* The legacy LINE page uses !important on .line-secondary-btn; limit the override to these panels. */
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button.line-secondary-btn:not(:disabled),
+[data-control-id='line.identity.review-workbench'] button.line-secondary-btn:not(:disabled) {
+  background: var(--md-sys-color-surface-container) !important;
+  color: var(--md-sys-color-on-surface) !important;
+  border-color: var(--md-sys-color-outline) !important;
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button.line-secondary-btn:hover:not(:disabled),
+[data-control-id='line.identity.review-workbench'] button.line-secondary-btn:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high) !important;
+  color: var(--md-sys-color-primary) !important;
+  border-color: var(--md-sys-color-primary) !important;
+}
+
+.line-action-panel:is(.line-ticket-actions, .line-identity-maintenance-actions, .line-identity-review-detail) button:is(.line-primary-btn, .line-secondary-btn):disabled,
+[data-control-id='line.identity.review-workbench'] button.line-secondary-btn:disabled {
+  color: var(--md-sys-color-disabled) !important;
+  background: var(--md-sys-color-disabled-container) !important;
+  border-color: var(--md-sys-color-outline-variant) !important;
+  cursor: not-allowed;
+}

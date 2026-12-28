@@ -1,0 +1,149 @@
+/* Scoped presentation for case/date actions, without changing calendar controls. */
+.order-actual-start-panel,
+.order-information-sheets {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.order-actual-start-panel > label,
+.order-information-sheets > label,
+.order-actual-start-panel .actual-start-substitute-picker > label,
+.formal-recommendation .formal-recommendation-customer-info > details > label {
+  display: grid;
+  align-items: stretch;
+  gap: var(--space-2);
+  min-width: 0;
+  font-weight: 650;
+}
+
+.order-actual-start-panel > label > input {
+  width: min(100%, 16rem);
+}
+
+.order-actual-start-panel > label > textarea,
+.order-information-sheets > label > select,
+.order-actual-start-panel .actual-start-substitute-picker > label > select,
+.formal-recommendation .formal-recommendation-customer-info > details > label > textarea {
+  width: 100%;
+  min-width: 0;
+}
+
+.order-actual-start-panel > label > textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.order-actual-start-panel .actual-start-substitute-picker {
+  display: grid;
+  align-items: end;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.order-actual-start-panel .actual-start-conflicts > ul {
+  padding-inline-start: var(--space-5);
+}
+
+.order-actual-start-panel > button {
+  justify-self: start;
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send, .order-information-sheets) button:is(.btn-primary-action, .order-secondary-action) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 650;
+  text-align: center;
+  cursor: pointer;
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send, .order-information-sheets) button.btn-primary-action {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send, .order-information-sheets) button.btn-primary-action:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-hover);
+  border-color: var(--md-sys-color-primary-hover);
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send) button.order-secondary-action {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send) button.order-secondary-action:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-primary);
+}
+
+:is(.order-actual-start-panel, .matching-plan-sync-notice, .candidate-information-send, .order-information-sheets) button:is(.btn-primary-action, .order-secondary-action):disabled {
+  background: var(--md-sys-color-disabled-container);
+  color: var(--md-sys-color-disabled);
+  border-color: var(--md-sys-color-outline-variant);
+  cursor: not-allowed;
+}
+
+:is(.candidate-weekly-table, .order-information-sheets .formal-recommendation-weekly-preview) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+:is(.candidate-weekly-table, .order-information-sheets .formal-recommendation-weekly-preview) .candidate-weekly-data-table {
+  width: 100%;
+  min-width: 28rem;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  background: var(--md-sys-color-surface-container);
+}
+
+:is(.candidate-weekly-table, .order-information-sheets .formal-recommendation-weekly-preview) .candidate-weekly-data-table :is(th, td) {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  text-align: left;
+}
+
+:is(.candidate-weekly-table, .order-information-sheets .formal-recommendation-weekly-preview) .candidate-weekly-data-table th {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+}
+
+.formal-recommendation .formal-recommendation-inline-form > fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  min-width: 0;
+}
+
+.formal-recommendation .formal-recommendation-inline-form > fieldset > label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.formal-recommendation .formal-recommendation-customer-info > details > label {
+  margin-block: var(--space-2);
+}
+
+@media (max-width: 600px) {
+  .order-actual-start-panel .actual-start-substitute-picker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

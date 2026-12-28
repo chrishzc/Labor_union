@@ -435,6 +435,8 @@ describe('ContractExternalSigningActions', () => {
     await waitFor(()=>expect(contractExternalSigningClient.query).toHaveBeenCalledTimes(1));
     expect(within(documents).getAllByRole('button',{name:'核對資料'})[0]).toBeDisabled();
     expect(previewContractFields).not.toHaveBeenCalledWith('CASE-001','staff',41,expect.any(AbortSignal));
+    expect(within(banner).getByRole('button',{name:'一鍵對齊媒合方案區段'})).toHaveClass('btn-primary-action');
+    expect(within(banner).getByRole('button',{name:'前往調整媒合方案'})).toHaveClass('order-secondary-action');
     fireEvent.click(within(banner).getByRole('button',{name:'一鍵對齊媒合方案區段'}));
     await waitFor(()=>expect(submit).toHaveBeenCalledWith('CASE-001',
       {expected_order_version:4,expected_plan_id:8,expected_plan_version:2},expect.objectContaining({idempotencyKey:'matching-plan-sync:CASE-001:4:8:2'})));
@@ -456,6 +458,7 @@ describe('ContractExternalSigningActions', () => {
     render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={sync} onOpenMatching={open} onRefreshed={()=>undefined}/>);
     expect(screen.getByRole('alert',{name:'媒合方案日期同步'})).toHaveTextContent(sync.reason!);
     expect(screen.queryByRole('button',{name:'一鍵對齊媒合方案區段'})).not.toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'前往調整媒合方案'})).toHaveClass('btn-primary-action');
     fireEvent.click(screen.getByRole('button',{name:'前往調整媒合方案'}));
     expect(open).toHaveBeenCalledTimes(1);
     expect(submit).not.toHaveBeenCalled();
