@@ -17,7 +17,6 @@ from infrastructure.mysql.line_delivery_task_repository import MySqlLineDelivery
 from infrastructure.mysql.line_receipt_outbox_audit import MySqlLineAuditRepository, MySqlLineIdempotencyReceiptRepository
 from infrastructure.mysql.payment_reminder_notification_repository import MySqlPaymentReminderNotificationRepository
 from infrastructure.mysql.overdue_payment_query_repository import MySqlOverduePaymentQueryRepository
-from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from shared_kernel.identities import ActorContext, CorrelationId
 from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
 from subsystems.line.deposit_notifications import DepositNotificationApplication, REMINDER
@@ -37,7 +36,6 @@ def runtime(monkeypatch):
         CREATE TABLE finance_case_subsidy_plan_events(case_no TEXT,version INTEGER,scheme TEXT);
         CREATE TABLE finance_case_arrangement_events(case_no TEXT,version INTEGER,action TEXT);
         CREATE TABLE order_terms_apply_receipts(id INTEGER,case_no TEXT,result_snapshot TEXT);
-        CREATE TABLE finance_case_accounting_markers(case_no TEXT,accounting_snapshot TEXT);
         CREATE TABLE line_inbox_events(source_type TEXT,source_identity TEXT,event_type TEXT,occurred_at_utc TEXT);
         ALTER TABLE line_command_receipts ADD COLUMN correlation_id TEXT;
         ALTER TABLE line_command_receipts ADD COLUMN result_snapshot TEXT;
@@ -46,27 +44,7 @@ def runtime(monkeypatch):
     db.execute("UPDATE clients SET name='Synthetic signing date customer'")
     db.commit()
 
-    class Cursor(support["_Cursor"]):
-        def execute(self, sql, params=()):
-            # Only the unseeded Root-closed branch uses MySQL JSON_TABLE; use
-            # SQLite's JSON row iterator for this same predicate in the fixture.
-            for alias in ("o", "d"):
-                sql = sql.replace(
-                    root_obligation_is_open_sql(f"{alias}.case_no", f"{alias}.obligation_identity", include_legacy=True),
-                    f"""NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m
-                    WHERE m.case_no={alias}.case_no AND
-                    (JSON_EXTRACT(m.accounting_snapshot,'$.line_settlement_recorded') IS NULL OR EXISTS
-                    (SELECT 1 FROM json_each(m.accounting_snapshot,'$.amounts') j
-                    WHERE JSON_EXTRACT(j.value,'$.identity')={alias}.obligation_identity
-                    AND CAST(JSON_EXTRACT(j.value,'$.root_settled_ntd') AS INTEGER)>0)))""",
-                )
-            super().execute(sql, params)
-
-    class Connection(support["_Connection"]):
-        def cursor(self):
-            return Cursor(self.raw)
-
-    conn = Connection(db)
+    conn = support["_Connection"](db)
 
     # Ensure no anything except the disposable connection is opened even when
     # the card's bank display helper resolves the synthetic case.

@@ -44,6 +44,7 @@ from domains.scheduling.generation import (
 )
 from shared_kernel.money import MoneyNTD
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql, staff_payout_evidence_sql
+from infrastructure.mysql.deposit_gate_override_sql import deposit_gate_override_active_sql
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
@@ -1979,7 +1980,7 @@ _CLIENT_PAYMENT_TERMS_FIELDS = (
     "WHERE subsidy_return.case_no=a.case_no "
     "AND subsidy_return.obligation_type='subsidy_return' "
     "AND subsidy_return.status<>'cancelled') AS existing_subsidy_return_count,"
-    "(e.source_event_identity LIKE 'deposit-gate-override:%%') "
+    f"{deposit_gate_override_active_sql('e')} "
     "AS deposit_gate_override_active"
     "," + _FORMAL_CLIENT_CORRECTION_NET_SQL + " AS formal_correction_net_ntd"
 )

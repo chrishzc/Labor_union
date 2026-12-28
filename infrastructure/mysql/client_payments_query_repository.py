@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator, Mapping, TYPE_CHECKING
 from pymysql.err import OperationalError
 from pymysql.cursors import DictCursor
 from infrastructure.mysql.client_ledger_allocation_sql import valid_allocation_entry_sql
+from infrastructure.mysql.deposit_gate_override_sql import deposit_gate_override_active_sql
 from domains.client_finance.ledger_entry_types import (
     CLIENT_ALLOCATION_REVERSAL_TYPES,
     CLIENT_LEDGER_ENTRY_TYPES,
@@ -119,6 +120,8 @@ def query_case_payment_terms_batch(
                     order, days, _with_client_pricing(finance_source, source.pricing()), False,
                 )
                 terms = _current_terms_from_facts(order, service_end_date, facts, full_subsidy_cash.get(case_no))
+                if finance_source.deposit_gate_override_active:
+                    terms = replace(terms, deposit_gate_override_active=True)
             results[case_no] = terms
         except (LookupError, ValueError) as error:
             results[case_no] = error
@@ -185,7 +188,7 @@ def _query_current_case_payment_terms(
     if not _can_price_current_terms(order):
         return ClientCasePaymentTerms(service_end_date=service_end_date)
     cursor.execute(
-        'SELECT (e.source_event_identity LIKE \'deposit-gate-override:%%\') AS deposit_gate_override_active '
+        f"SELECT {deposit_gate_override_active_sql('e')} AS deposit_gate_override_active "
         'FROM client_finance_accounts a JOIN client_payment_terms t ON t.case_no=a.case_no '
         'JOIN client_payment_terms_events e ON e.id=t.current_event_id WHERE a.case_no=%s'
         + (' FOR UPDATE' if lock else ''), (case_no,))

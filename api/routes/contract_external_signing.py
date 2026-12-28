@@ -755,6 +755,7 @@ class ContractSigningDateStateView(BaseModel):
     service_days: int | None
     contract_signing_date: date | None
     deposit_due_date: date | None
+    first_payment_due_date: date | None
     deposit_due_date_frozen: bool
     deposit_freeze_reason: str | None
     deposit_settled: bool
@@ -1264,6 +1265,7 @@ def _public_signing_date_state(value) -> dict[str, Any]:
         "service_days": value.service_days,
         "contract_signing_date": value.contract_signing_date,
         "deposit_due_date": value.deposit_due_date,
+        "first_payment_due_date": value.first_payment_due_date,
         "deposit_due_date_frozen": value.deposit_due_date_frozen,
         "deposit_freeze_reason": value.deposit_freeze_reason,
         "deposit_settled": value.deposit_settled,

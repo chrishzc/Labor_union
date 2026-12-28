@@ -15,6 +15,7 @@ from infrastructure.mysql.client_reminder_collection import (
     reminder_subsidy_candidate_sql,
 )
 from infrastructure.mysql.replacement_matching_query import r04_successor_continuation_sql
+from infrastructure.mysql.deposit_gate_override_sql import deposit_gate_override_active_sql, deposit_gate_override_at_sql
 from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from subsystems.orders.stage_projection_query import MAXIMUM_PAGE_SIZE
 
@@ -144,8 +145,8 @@ SELECT o.case_no,
        COALESCE(deposit_fact.deposit_obligation_count, 0) AS deposit_obligation_count,
        COALESCE(deposit_fact.deposit_open_count, 0) AS deposit_open_count,
        deposit_fact.deposit_updated_at,
-       (payment_terms_event.source_event_identity LIKE 'deposit-gate-override:%%') AS deposit_gate_override_active,
-       payment_terms_event.created_at AS deposit_gate_override_at,
+       {deposit_gate_override_active_sql('payment_terms_event')} AS deposit_gate_override_active,
+       {deposit_gate_override_at_sql('payment_terms_event')} AS deposit_gate_override_at,
        confirmed.id AS confirmed_version_id,
        confirmed.version AS confirmed_version,
        confirmed.confirmed_at_utc AS confirmed_at,

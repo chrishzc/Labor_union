@@ -47,6 +47,7 @@ class ContractSigningDateState:
     is_archived: bool
     deposit_line_reminder_sent: bool
     default_sync_deposit_due_date: bool
+    first_payment_due_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +57,19 @@ class ContractSigningDateUpdateResult:
     cancelled_line_reminder_count: int
 
 
-def _state_from_facts(facts: Any) -> ContractSigningDateState:
-    frozen, freeze_reason = evaluate_deposit_due_date_freeze(
+def _deposit_freeze(facts: Any) -> tuple[bool, str | None]:
+    return evaluate_deposit_due_date_freeze(
         order_status=facts.order_status,
         deposit_settled=facts.deposit_settled,
         deposit_allocated_amount_ntd=facts.deposit_allocated_amount_ntd,
+        has_deposit_payment_history=facts.has_deposit_payment_history,
+        has_deposit_manual_override=facts.has_deposit_manual_override,
+        has_deposit_noncash_event=facts.has_deposit_noncash_event,
     )
+
+
+def _state_from_facts(facts: Any) -> ContractSigningDateState:
+    frozen, freeze_reason = _deposit_freeze(facts)
     return ContractSigningDateState(
         case_no=facts.case_no,
         order_status=facts.order_status,
@@ -76,6 +84,7 @@ def _state_from_facts(facts: Any) -> ContractSigningDateState:
         is_archived=facts.is_archived,
         deposit_line_reminder_sent=facts.deposit_line_reminder_sent,
         default_sync_deposit_due_date=not frozen and not facts.is_archived,
+        first_payment_due_date=facts.first_payment_due_date,
     )
 
 
@@ -127,11 +136,7 @@ class ContractSigningDateWorkflow:
                     code="contract_signing_matching_plan_stale",
                     message="媒合方案區段與訂單服務日期尚未對齊，請先對齊媒合方案後再登錄簽約日。",
                 )
-            frozen, _ = evaluate_deposit_due_date_freeze(
-                order_status=facts.order_status,
-                deposit_settled=facts.deposit_settled,
-                deposit_allocated_amount_ntd=facts.deposit_allocated_amount_ntd,
-            )
+            frozen, _ = _deposit_freeze(facts)
             target_due_date: date | None = None
             if (
                 not frozen
@@ -139,7 +144,7 @@ class ContractSigningDateWorkflow:
                 and contract_signing_date is not None
             ):
                 target_due_date = compute_deposit_due_date(
-                    contract_signing_date, facts.planned_start_date
+                    contract_signing_date, facts.planned_start_date, facts.first_payment_due_date
                 )
 
             due_updated, cancelled_count = self._repository.save_signing_date(

@@ -44,7 +44,7 @@ def signing_database(monkeypatch):
             cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
 
 
-def _seed(conn, case_no, identity, user, *, precontract=False):
+def _seed(conn, case_no, identity, user, *, precontract=False, with_deposit=True, first_due="2026-12-26"):
     with conn.cursor() as cursor:
         cursor.execute(
             "INSERT INTO clients(case_no,name,identity_status,created_at,line_user_id) "
@@ -69,26 +69,27 @@ def _seed(conn, case_no, identity, user, *, precontract=False):
         cursor.execute(
             "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
             "deposit_due_date,first_payment_due_date,second_payment_due_date,expected_account_version,source_event_identity,"
-            "idempotency_key,actor,reason) VALUES(%s,'synthetic',300,3,'2026-12-17','2026-12-26','2027-01-10',"
-            "0,'synthetic-terms','synthetic-terms','synthetic','seed expected dates')", (case_no,),
+            "idempotency_key,actor,reason) VALUES(%s,'synthetic',300,3,'2026-12-17',%s,'2027-01-10',"
+            "0,'synthetic-terms','synthetic-terms','synthetic','seed expected dates')", (case_no, first_due),
         )
         event_id = cursor.lastrowid
         cursor.execute(
             "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
             "deposit_due_date,first_payment_due_date,second_payment_due_date,current_event_id) "
-            "VALUES(%s,'synthetic',300,3,'2026-12-17','2026-12-26','2027-01-10',%s)", (case_no, event_id),
+            "VALUES(%s,'synthetic',300,3,'2026-12-17',%s,'2027-01-10',%s)", (case_no, first_due, event_id),
         )
-        cursor.execute(
-            "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
-            "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
-            "idempotency_key,actor,reason) VALUES(%s,%s,'deposit','receivable_from_client','established',0,12000,"
-            "'2026-12-17','synthetic-deposit',0,'synthetic-deposit','synthetic','seed obligation')", (identity, case_no),
-        )
-        cursor.execute(
-            "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
-            "due_date,status,current_event_id,projection_version) VALUES(%s,%s,'deposit','receivable_from_client',"
-            "12000,'2026-12-17','open',%s,1)", (identity, case_no, cursor.lastrowid),
-        )
+        if with_deposit:
+            cursor.execute(
+                "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+                "idempotency_key,actor,reason) VALUES(%s,%s,'deposit','receivable_from_client','established',0,12000,"
+                "'2026-12-17','synthetic-deposit',0,'synthetic-deposit','synthetic','seed obligation')", (identity, case_no),
+            )
+            cursor.execute(
+                "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+                "due_date,status,current_event_id,projection_version) VALUES(%s,%s,'deposit','receivable_from_client',"
+                "12000,'2026-12-17','open',%s,1)", (identity, case_no, cursor.lastrowid),
+            )
         cursor.execute("INSERT INTO line_platform_users(line_user_id,friend_status) VALUES(%s,'active')", (user,))
         cursor.execute(
             "INSERT INTO line_identity_role_bindings(line_user_id,subject_type,subject_reference,binding_status) "
@@ -247,3 +248,146 @@ def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signin
     with pytest.raises(ExternalSigningTypedError, match="請先對齊媒合方案"):
         save(date(2026, 12, 25))
     assert durable_rows() == after
+
+
+@pytest.mark.parametrize("mode", ["receipt_reversed", "manual", "noncash"])
+def test_signing_date_mysql_frozen_deposit_history_keeps_all_finance_projections(signing_database, mode):
+    conn, owned = signing_database
+    case_no = "126000125"
+    identity = case_no + ":deposit"
+    _seed(conn, case_no, identity, "U" + uuid4().hex)
+    with conn.cursor() as cursor:
+        if mode == "receipt_reversed":
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+                "idempotency_key,actor,reason) VALUES(%s,'receipt',12000,'2026-12-17','synthetic','receipt','synthetic','fixture')",
+                (case_no,),
+            )
+            receipt_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+                "VALUES(%s,%s,12000,1)", (receipt_id, identity),
+            )
+            cursor.execute(
+                "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+                "reversal_of_entry_id,idempotency_key,actor,reason) "
+                "VALUES(%s,'reversal',12000,'2026-12-18','synthetic',%s,'reverse','synthetic','fixture')",
+                (case_no, receipt_id),
+            )
+            cursor.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+                "VALUES(%s,%s,12000,1)", (cursor.lastrowid, identity),
+            )
+            reason = "deposit_payment_history_exists"
+        elif mode == "manual":
+            cursor.execute(
+                "INSERT INTO client_finance_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+                "VALUES(%s,%s,'manual',12000,12000)", (identity, case_no),
+            )
+            reason = "deposit_manual_override"
+        else:
+            cursor.execute(
+                "INSERT INTO client_finance_noncash_events(case_no,target_identity,target_kind,action,original_ntd,"
+                "amount_ntd,before_remaining_ntd,after_remaining_ntd,operation_key,command_digest,actor,reason,confirmed_on) "
+                "VALUES(%s,%s,'obligation','loss',12000,100,12000,11900,'synthetic-loss',%s,'synthetic','fixture','2026-12-17')",
+                (case_no, identity, "f" * 64),
+            )
+            reason = "deposit_noncash_disposition"
+    conn.commit()
+    def snapshots():
+        with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+            results = []
+            for table in ("client_finance_accounts", "client_payment_terms", "client_payment_terms_events",
+                          "client_obligations", "client_obligation_events", "client_finance_outbox", "line_delivery_tasks"):
+                cursor.execute(f"SELECT * FROM {table}")
+                results.append(tuple(cursor.fetchall()))
+            return results
+    before = snapshots()
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
+    state = workflow.query(case_no)
+    assert state.deposit_due_date_frozen and state.deposit_freeze_reason == reason
+    result = workflow.update(case_no, contract_signing_date=date(2026, 12, 20), sync_deposit_due_date=True,
+                             actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-frozen"))
+    assert result.state.contract_signing_date == date(2026, 12, 20)
+    assert result.state.deposit_due_date == date(2026, 12, 17)
+    assert not result.deposit_due_date_updated
+    assert snapshots() == before
+
+
+def test_signing_date_mysql_preserves_override_at_all_readers_and_single_root_version(signing_database):
+    from infrastructure.mysql.client_deposit_skip_repository import MySqlClientDepositSkipRepository, UnitOfWork
+    from infrastructure.mysql.client_payments_query_repository import query_case_payment_terms, query_case_payment_terms_batch
+    from infrastructure.mysql.order_terms_read_model import _select_client_payment_terms
+    from infrastructure.mysql.orders_stage_projection_repository import MySqlOrdersStageProjectionRepository
+    from subsystems.client_finance.deposit_skip_workflow import DepositSkipSelection, DepositSkipApplyRequest, DepositSkipWorkflow
+    from shared_kernel.identities import ExpectedVersion, IdempotencyKey
+
+    conn, owned = signing_database
+    case_no = "126000126"
+    _seed(conn, case_no, case_no + ":deposit", "U" + uuid4().hex, first_due="2026-12-23")
+    repository = MySqlClientDepositSkipRepository(conn)
+    skip = DepositSkipWorkflow(repository, lambda: UnitOfWork(conn))
+    selection = DepositSkipSelection(case_no)
+    candidate = skip.preview(selection)
+    receipt = skip.apply(DepositSkipApplyRequest(
+        selection, ExpectedVersion(candidate.expected_account_version), candidate.fingerprint,
+        IdempotencyKey("synthetic-override"), ActorContext("synthetic"), "確認免訂金後補簽約日",
+        CorrelationId("synthetic-override"),
+    ))
+    assert receipt.account_version == 2 and receipt.unpaid_progression_allowed
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT e.created_at FROM client_payment_terms t JOIN client_payment_terms_events e "
+                       "ON t.current_event_id=e.id WHERE t.case_no=%s", (case_no,))
+        override_at = cursor.fetchone()["created_at"]
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
+    result = workflow.update(case_no, contract_signing_date=date(2026, 12, 25), sync_deposit_due_date=True,
+                             actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-capped"))
+    assert result.deposit_due_date_updated
+    assert result.state.deposit_due_date == result.state.first_payment_due_date == date(2026, 12, 23)
+    with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+        assert MySqlClientDepositSkipRepository(reader).load(selection, for_update=False).override_active
+        assert _select_client_payment_terms(cursor, case_no, False)["deposit_gate_override_active"]
+        assert query_case_payment_terms(reader, case_no).deposit_gate_override_active
+        assert query_case_payment_terms_batch(reader, (case_no,))[case_no].deposit_gate_override_active
+        row, = MySqlOrdersStageProjectionRepository(reader).fetch_page(
+            after_case_no=None, page_size=1, case_nos=(case_no,),
+        )
+        assert row["deposit_gate_override_active"] and row["deposit_gate_override_at"] == override_at
+        cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s", (case_no,))
+        assert cursor.fetchone()["aggregate_version"] == 3
+        cursor.execute(
+            "SELECT expected_account_version,source_event_identity FROM client_payment_terms_events "
+            "WHERE case_no=%s ORDER BY id", (case_no,),
+        )
+        terms_events = tuple(cursor.fetchall())
+        assert [r["expected_account_version"] for r in terms_events] == [0, 1, 2]
+        assert terms_events[1]["source_event_identity"].startswith("deposit-gate-override:")
+        assert terms_events[2]["source_event_identity"].startswith("contract_signing_date:")
+        cursor.execute("SELECT expected_account_version,before_amount_ntd,after_amount_ntd FROM client_obligation_events "
+                       "WHERE case_no=%s AND event_type='adjusted'", (case_no,))
+        assert cursor.fetchone() == {"expected_account_version": 2, "before_amount_ntd": 12000, "after_amount_ntd": 12000}
+        cursor.execute("SELECT payload_snapshot FROM client_finance_outbox WHERE case_no=%s AND intent_type='projection_refresh'", (case_no,))
+        versions = sorted(json.loads(row["payload_snapshot"])["account_version"] for row in cursor.fetchall())
+        assert versions == [2, 3]
+
+
+def test_signing_date_mysql_terms_only_advances_root_and_outbox(signing_database):
+    conn, owned = signing_database
+    case_no = "126000127"
+    _seed(conn, case_no, case_no + ":deposit", "U" + uuid4().hex, with_deposit=False)
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
+    result = workflow.update(case_no, contract_signing_date=date(2026, 12, 20), sync_deposit_due_date=True,
+                             actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-terms-only"))
+    assert result.deposit_due_date_updated
+    with closing(pymysql.connect(**owned)) as reader, reader.cursor() as cursor:
+        cursor.execute(
+            "SELECT a.aggregate_version,t.deposit_due_date,e.expected_account_version FROM client_finance_accounts a "
+            "JOIN client_payment_terms t ON t.case_no=a.case_no JOIN client_payment_terms_events e ON e.id=t.current_event_id "
+            "WHERE a.case_no=%s", (case_no,),
+        )
+        assert cursor.fetchone() == {"aggregate_version": 2, "deposit_due_date": date(2026, 12, 22), "expected_account_version": 1}
+        cursor.execute("SELECT COUNT(*) n FROM client_obligation_events WHERE case_no=%s", (case_no,))
+        assert cursor.fetchone()["n"] == 0
+        cursor.execute("SELECT payload_snapshot FROM client_finance_outbox WHERE case_no=%s", (case_no,))
+        row, = cursor.fetchall()
+        assert json.loads(row["payload_snapshot"])["account_version"] == 2

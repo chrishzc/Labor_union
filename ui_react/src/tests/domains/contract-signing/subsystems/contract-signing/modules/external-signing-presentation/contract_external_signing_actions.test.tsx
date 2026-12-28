@@ -1054,6 +1054,7 @@ describe('ContractExternalSigningActions', () => {
       service_days: 15,
       contract_signing_date: null,
       deposit_due_date: '2026-12-20',
+      first_payment_due_date: '2027-01-18',
       deposit_due_date_frozen: false,
       deposit_freeze_reason: null,
       deposit_settled: false,
@@ -1097,12 +1098,49 @@ describe('ContractExternalSigningActions', () => {
     expect(onCommitted).toHaveBeenCalledOnce();
   });
 
+  it('caps the signing-date preview to the earlier first-payment deadline', async () => {
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue({
+      case_no: 'CASE-001', order_status: '訂單成立', planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05', service_days: 15, contract_signing_date: null,
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2026-12-23',
+      deposit_due_date_frozen: false, deposit_freeze_reason: null, deposit_settled: false,
+      is_archived: false, deposit_line_reminder_sent: false, default_sync_deposit_due_date: true,
+    });
+    render(<ContractExternalSigningActions caseNo="CASE-001" />);
+    await screen.findByText('尚未儲存簽約日期（不封鎖列印與送交）');
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '2026-12-25' } });
+    expect(screen.getByText(/儲存後訂金應繳日將為 2026-12-23（已依第一期應繳日 2026-12-23 上限截斷）/)).toBeVisible();
+  });
+
+  it.each([
+    ['deposit_payment_history_exists', '訂金已有收款或沖正紀錄'],
+    ['deposit_manual_override', '訂金金額已人工調整'],
+    ['deposit_noncash_disposition', '訂金已有非現金差額處置'],
+  ])('explains frozen deposit reason %s without preventing recording the signing date', async (reason, text) => {
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue({
+      case_no: 'CASE-001', order_status: '訂單成立', planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05', service_days: 15, contract_signing_date: null,
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2026-12-23',
+      deposit_due_date_frozen: true, deposit_freeze_reason: reason, deposit_settled: false,
+      is_archived: false, deposit_line_reminder_sent: false, default_sync_deposit_due_date: false,
+    });
+    render(<ContractExternalSigningActions caseNo="CASE-001" />);
+    expect(await screen.findByText(text + '，原訂金應繳日受保護不異動。')).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '2026-12-25' } });
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeEnabled();
+  });
+
   it('allows clearing a saved signing date even when matching dates block printing', async () => {
     const state = {
       case_no: 'CASE-001', order_status: '洽談中',
       planned_start_date: '2027-01-18', planned_end_date: '2027-02-05',
       service_days: 15, contract_signing_date: '2026-12-15',
-      deposit_due_date: '2026-12-20', deposit_due_date_frozen: false,
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2027-01-18', deposit_due_date_frozen: false,
       deposit_freeze_reason: null, deposit_settled: false, is_archived: false,
       deposit_line_reminder_sent: false, default_sync_deposit_due_date: true,
     };
@@ -1162,6 +1200,7 @@ describe('ContractExternalSigningActions', () => {
       service_days: 15,
       contract_signing_date: '2026-12-14',
       deposit_due_date: '2026-12-16',
+      first_payment_due_date: '2027-01-18',
       deposit_due_date_frozen: true,
       deposit_freeze_reason: 'deposit_already_settled_or_allocated',
       deposit_settled: true,
