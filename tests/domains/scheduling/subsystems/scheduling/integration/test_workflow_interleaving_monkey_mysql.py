@@ -28,6 +28,7 @@ from infrastructure.mysql.contract_full_preview_repository import _load_precontr
 from infrastructure.mysql.matching_coordination_repository import MySqlMatchingCoordinationRepository
 from infrastructure.mysql.matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from infrastructure.mysql.matching_successor_persistence_adapter import MatchingSuccessorPersistenceAdapter
+from infrastructure.mysql.nas_mutations import ensure_nas_procedures
 from infrastructure.mysql.order_cancellation_repository import MySqlOrderCancellationRepository
 from infrastructure.mysql.order_reopen_repository import MySqlOrderReopenRepository
 from infrastructure.mysql.orders_stage_projection_repository import MySqlOrdersStageProjectionRepository
@@ -86,6 +87,12 @@ def disposable_mysql(fixture_sources):
     assert _DATABASE.startswith("lu_test_")
     bootstrap(arguments)
     try:
+        # Fresh schema assembly intentionally leaves runtime NAS routines
+        # to the application bootstrap. Install those real procedures only
+        # in our own isolated schema before any owner workflow invokes them.
+        with closing(dates["_connect"](name)) as initialization:
+            ensure_nas_procedures(initialization)
+            initialization.commit()
         yield lambda: dates["_connect"](name)
     finally:
         # Only the schema created by this fixture is dropped.
@@ -178,6 +185,16 @@ class WorkflowScenario:
                 "WHERE o.case_no=%s", (self.case_no,),
             )
             row = dict(cursor.fetchone())
+            # MySQL COALESCE on an unsigned BIGINT can return Decimal.
+            # Domain commands and durable receipt JSON require actual ints,
+            # not strings/Decimals; refuse any nonintegral version.
+            for field in ("aggregate_version", "generation_counter", "lifecycle_version",
+                          "effective_generation_id", "assignment_count", "service_lock"):
+                value = row[field]
+                if value is not None:
+                    normalized = int(value)
+                    assert normalized == value and normalized >= 0, (field, value)
+                    row[field] = normalized
             row["blocker"] = candidate_matching_blocker(cursor, self.case_no, as_of_date=TODAY)
         return row
 
