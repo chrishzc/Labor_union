@@ -258,13 +258,11 @@ class PaymentReminderNotificationWorker:
                 payload=canonical_line_payload_json(configured_payload(unit,'payment-overdue-'+facts.payment.payment_stage,card,variables))
                 reference=source_reference(facts,recipient)+f':original:{original.task_id}'
                 key=f'payment-followup:{original.task_id}'
-                # Keep the original once-per-stage key, except when signing-date
-                # save explicitly cancelled an unattempted deposit followup.
-                # The replacement key is bound to the current due date and
-                # projection/event version; sent, attempted and unrelated
-                # cancelled snapshots continue to suppress automatic followup.
-                if (facts.payment.payment_stage == 'deposit'
-                        and unit.delivery_tasks.exists_for_key(IdempotencyKey(key))
+                # Only an audited due-date change may replace a never-attempted
+                # followup. Keep the historical replacement key namespace
+                # (including for deposit) to preserve installed replay fences.
+                # The reference binds date, event/projection version and recipient.
+                if (unit.delivery_tasks.exists_for_key(IdempotencyKey(key))
                         and repository.superseded_followup(identity, key)):
                     key += ':signing-date:' + sha256(reference.encode()).hexdigest()
             operation_key=IdempotencyKey(key)

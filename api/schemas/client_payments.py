@@ -64,6 +64,37 @@ class ClientFinancePageView(_StrictModel):
     cases: list[ClientFinanceCaseSummaryView]
 
 
+class InstallmentDueDateCandidateView(_StrictModel):
+    obligation_identity: str
+    obligation_type: Literal["first", "second"]
+    due_date: date | None
+
+
+class InstallmentDueDateQueryView(_StrictModel):
+    case_no: str
+    account_version: int = Field(ge=0)
+    service_start_date: date | None
+    candidates: list[InstallmentDueDateCandidateView]
+
+
+class InstallmentDueDateApplyBody(_StrictModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    obligation_identity: str = Field(min_length=1, max_length=191)
+    new_due_date: date = Field(ge=date(1000, 1, 1))
+    expected_account_version: int = Field(ge=0, strict=True)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class InstallmentDueDateReceiptView(_StrictModel):
+    case_no: str
+    obligation_identity: str
+    old_due_date: date | None
+    new_due_date: date
+    resulting_account_version: int = Field(ge=0)
+    changed: bool
+    cancelled_reminders: int = Field(ge=0)
+
+
 class HistoricalClientPaymentIntentBody(_StrictModel):
     case_no: str = Field(min_length=1, max_length=50)
     direction: Literal["receivable_from_client", "payable_to_client"]
@@ -137,6 +168,9 @@ class HistoricalClientPaymentReadbackView(_StrictModel):
 
 __all__ = [
     "ClientFinanceAllocationView",
+    "InstallmentDueDateApplyBody",
+    "InstallmentDueDateQueryView",
+    "InstallmentDueDateReceiptView",
     "ClientFinanceCaseSummaryView",
     "ClientFinanceCaseView",
     "ClientFinanceLedgerEntryView",

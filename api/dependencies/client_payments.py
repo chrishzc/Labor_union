@@ -39,8 +39,23 @@ def get_historical_client_payment_workflow():
         connection.close()
 
 
+def get_installment_due_date_application():
+    from infrastructure.mysql.client_installment_due_date_repository import MySqlInstallmentDueDateRepository
+    from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+    from subsystems.client_finance.installment_due_date_workflow import InstallmentDueDateApplication
+
+    connection = get_connection()
+    try:
+        yield InstallmentDueDateApplication(
+            MySqlInstallmentDueDateRepository(connection), lambda: MySqlUnitOfWork(connection),
+        )
+    finally:
+        connection.close()
+
+
 __all__ = [
     "ClientFinanceQueryApplication",
     "get_client_finance_query_application",
+    "get_installment_due_date_application",
     "get_historical_client_payment_workflow",
 ]

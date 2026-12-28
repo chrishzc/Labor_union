@@ -65,7 +65,8 @@
   - 服務本金固定為 `有效正式服務時數 × 有效服務單價`（雙胞胎 `450`）；服務前合法胎數更正同交易同步 open 義務，完工確認即凍結原本金；[歷史服務完成後更正](27_歷史訂單生命週期與服務天數帳務正式規格.md#historical-completed-fact-correction)只追加可追溯差額，不重造原期款。
 - **第一／二期到期日**：
   - 第一期到期日採 Orders 正式 `actual_start_date`（未確定時暫採預計開始日）；月嫂接受／工會代班保存實際開始日時同交易委派 Client Finance 同步第一、二期到期日（局部代班不重設第一期日）。
-  - 第二期有應付正額時，`client_payment_terms.second_payment_due_date` 固定為 `first_payment_due_date + 15 個曆日`（第二期金額為零時存 `NULL`）。
+  - 第二期有應付正額時，`client_payment_terms.second_payment_due_date` 預設為 `first_payment_due_date + 15 個曆日`（第二期金額為零時存 `NULL`）。
+  - **未收期款人工到期日更正**：正式非歷史案件的第一／二期有唯一、全額尚未核銷之 open 應收，且沒有該筆收款（含已沖正）、人工金額覆寫、非現金差額或其他既有帳務保護，且無結案標記時，system administrator 可經 `GET/POST /api/v1/client-payments/{case_no}/due-date-adjustments` 選擇該期到期日，填理由並以帳務版本與冪等鍵確認。只更新該期日期與相符 PaymentTerms，同交易追加事件、遞增帳務版本、寫入 outbox 並取消該期未曾嘗試寄出的舊日期提醒；不改其他期款、金額或已入帳事實。其他場合保留原到期日並拒絕寫入。
 - **雙方簽約完成與 LINE 通知資格**：
   - 訂金繳費提醒與各期逾期待辦須同時滿足「客戶及所有月嫂簽約完成」（同案 `order_contract_flow_events.event_type = contract_completed` 且 `contract_identity` 等於現行 Orders 契約識別），逾期於臺灣到期日隔天起且餘額為正成立。
   - 正式訂金核銷於 `orders_deposit_reconciled` outbox payload 保存 `line_deposit_notification=true`；第一期正式核銷於 `projection_refresh` 保存 `line_first_payment_notification=true`（供 LINE 衍生內部通知待辦）；第二期正式核銷保存 `line_second_payment_notification=true`。所有 Query 與歷史無標記資料均不觸發通知。

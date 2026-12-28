@@ -130,9 +130,14 @@ def persist_client_due_date_changes(
             (identity, case_no, stage, nominal, nominal, row["due_date"], due, event_key,
              row["source_obligation_identity"], version, event_key, actor, reason),
         )
-        ClientObligationWriter(cursor).replace_deposit_due_date(
-            identity, due, int(cursor.lastrowid), int(row["current_event_id"]),
-        )
+        try:
+            ClientObligationWriter(cursor).replace_deposit_due_date(
+                identity, due, int(cursor.lastrowid), int(row["current_event_id"]),
+            )
+        except RuntimeError as error:
+            if str(error) != "client_obligation_conflict":
+                raise
+            raise DueDateWriteConflict("client_obligation_conflict") from error
         changed_stages.add(stage)
 
     result_version = version + 1
@@ -147,17 +152,20 @@ def persist_client_due_date_changes(
         "VALUES(%s,'projection_refresh',%s,%s)",
         (case_no, key + ":outbox", json.dumps({"case_no": case_no, "account_version": result_version})),
     )
-    # Invalidate only old unsent reminders for affected obligations/stages.
-    # For a terms-only change, existing stage-linked reminders are stale too.
-    changed_ids = tuple(row["obligation_identity"] for row in rows
-                        if row["obligation_type"] in changed_stages)
+    # Invalidate only reminders whose obligation date changed. A terms-only
+    # repair with already-aligned obligations must not cancel current cards;
+    # their reference/key did not change and the worker could not requeue them.
+    reminder_stages = {row["obligation_type"] for row in changed_rows}
+    reminder_stages |= changed_stages - {row["obligation_type"] for row in rows}
+    changed_ids = tuple(row["obligation_identity"] for row in changed_rows)
+    first_ids = tuple(row["obligation_identity"] for row in changed_rows if row["obligation_type"] == "first")
     return DueDateWriteResult(
-        result_version, True, _cancel_unsent_reminders(cursor, case_no, changed_stages, changed_ids,
+        result_version, True, _cancel_unsent_reminders(cursor, case_no, reminder_stages, changed_ids, first_ids,
                                                       signing=key.startswith("contract_signing_date:")),
     )
 
 
-def _cancel_unsent_reminders(cursor, case_no, stages, identities, *, signing):
+def _cancel_unsent_reminders(cursor, case_no, stages, identities, first_ids, *, signing):
     predicates, args = [], []
     if identities:
         marks = ",".join("%s" for _ in identities)
@@ -167,6 +175,11 @@ def _cancel_unsent_reminders(cursor, case_no, stages, identities, *, signing):
             f"AND source_aggregate_identity IN ({marks}))"
         )
         args.extend(identities)
+    # Opening greeting includes the first-payment due date when its immutable
+    # reference binds that exact obligation. Preserve greeting-only tasks.
+    for identity in first_ids:
+        predicates.append("(source_aggregate_type='order_service_start_greeting' AND source_aggregate_identity=%s AND correlation_id LIKE %s)")
+        args.extend((case_no, f"opening-greeting:%:{sha256(identity.encode()).hexdigest()}:%"))
     if "deposit" in stages:
         predicates.append("(source_aggregate_type='client_deposit_reminder' AND SUBSTRING_INDEX(source_aggregate_identity,':',1)=%s)")
         args.append(case_no)
