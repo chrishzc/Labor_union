@@ -34,7 +34,9 @@ def test_candidate_contact_requires_current_r04_receipt_for_established_case(sta
     if status == '訂單成立':
         sql, args = cursor.queries[0]
         assert 'generation.id=aggregate.effective_generation_id' in sql
-        assert 'event.replacement_generation_id=generation.id' in sql
+        assert 'anchor.id=event.replacement_generation_id' in sql
+        assert 'generation.id>=anchor.id' in sql
+        assert 'history.generation_id>=anchor.id' in sql
         assert 'scheduling_service_before_replacement_receipts' in sql
         assert 'assignment.generation_id=generation.id' in sql
         assert args == ('2026-10-22', 'CASE-1')

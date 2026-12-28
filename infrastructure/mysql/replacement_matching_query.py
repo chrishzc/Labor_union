@@ -6,17 +6,86 @@ from domains.scheduling.matching_communication import CandidateMatchingError
 from shared_kernel.clock import SystemBusinessClock
 
 
-_CURRENT_R04_MATCHING_SQL = """
+# Continuation is a case-local lineage, not merely a newer global generation id.
+# The anchor's immutable generation/version is verified by each receipt path.
+def _generation_continuation_sql(anchor_id: str, anchor_number: str, anchor_version: str, event_time: str) -> str:
+    return f"""
+        (generation.id IS NOT NULL
+          AND generation.resulting_aggregate_version=aggregate.aggregate_version
+          AND generation.id>={anchor_id}
+          AND generation.generation_number>={anchor_number}
+          AND aggregate.aggregate_version>={anchor_version})
+        AND NOT EXISTS (
+            SELECT 1 FROM case_staff_assignments AS history
+            WHERE history.case_no=orders.case_no AND history.generation_id>={anchor_id}
+              AND history.status IN ('planned','active','completed')
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM order_lifecycle_control_events AS later_control
+            WHERE later_control.case_no=orders.case_no
+              AND later_control.control_type='cancellation'
+              AND later_control.control_key='order_cancelled' AND later_control.action='activate'
+              AND later_control.created_at>={event_time}
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM order_lifecycle_state_events AS later_state
+            WHERE later_state.case_no=orders.case_no
+              AND later_state.created_at>={event_time}
+              AND later_state.after_status NOT IN ('待補件','洽談中','訂單成立')
+        )
+    """
+
+
+def _empty_anchor_continuation_sql(event_time: str, anchor_version: str = "0") -> str:
+    # No effective generation existed at the event. Historical assignments
+    # from earlier generations do not invalidate it, but newly created ones do.
+    # Assignment timestamps have only second precision; equal seconds are
+    # conservatively treated as potentially new assignments.
+    return f"""
+        ((generation.id IS NULL AND COALESCE(aggregate.aggregate_version,0)={anchor_version})
+         OR (generation.id IS NOT NULL
+             AND generation.resulting_aggregate_version=aggregate.aggregate_version
+             AND aggregate.aggregate_version>={anchor_version}))
+        AND NOT EXISTS (
+            SELECT 1 FROM case_staff_assignments AS history
+            WHERE history.case_no=orders.case_no
+              AND history.status IN ('planned','active','completed')
+              AND (history.created_at IS NULL OR
+                   SUBSTR(CAST(history.created_at AS CHAR),1,19)>=SUBSTR(CAST({event_time} AS CHAR),1,19))
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM order_lifecycle_control_events AS later_control
+            WHERE later_control.case_no=orders.case_no
+              AND later_control.control_type='cancellation'
+              AND later_control.control_key='order_cancelled' AND later_control.action='activate'
+              AND later_control.created_at>={event_time}
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM order_lifecycle_state_events AS later_state
+            WHERE later_state.case_no=orders.case_no
+              AND later_state.created_at>={event_time}
+              AND later_state.after_status NOT IN ('待補件','洽談中','訂單成立')
+        )
+    """
+
+
+_CURRENT_R04_MATCHING_SQL = f"""
     EXISTS (
         SELECT 1 FROM scheduling_service_before_replacement_events AS event
         JOIN scheduling_service_before_replacement_receipts AS receipt
           ON receipt.replacement_event_id=event.id
+        JOIN scheduling_generations AS anchor
+          ON anchor.id=event.replacement_generation_id AND anchor.case_no=event.case_no
+          AND anchor.resulting_aggregate_version=event.resulting_aggregate_version
         WHERE event.case_no=orders.case_no AND event.scenario='R-04'
-          AND event.replacement_generation_id=generation.id
+          AND {_generation_continuation_sql("anchor.id", "anchor.generation_number", "anchor.resulting_aggregate_version", "event.created_at")}
     )
 """
 
-_CURRENT_REMATCH_MATCHING_SQL = """
+_REMATCH_GENERATION = "JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_generation_id'))"
+_REMATCH_VERSION = "JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_version'))"
+_REMATCH_EMPTY_VERSION = f"COALESCE(NULLIF(NULLIF(CAST({_REMATCH_VERSION} AS CHAR),'null'),''),'0')"
+_CURRENT_REMATCH_MATCHING_SQL = f"""
     EXISTS (
         SELECT 1 FROM order_lifecycle_state_events AS rematch
         WHERE rematch.case_no=orders.case_no
@@ -26,11 +95,26 @@ _CURRENT_REMATCH_MATCHING_SQL = """
               SELECT MAX(later.id) FROM order_lifecycle_state_events AS later
               WHERE later.case_no=orders.case_no AND later.trigger_event='service_before_rematch_started'
           )
-          AND (generation.id IS NULL OR generation.resulting_aggregate_version=aggregate.aggregate_version)
-          AND COALESCE(NULLIF(CAST(JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_generation_id')) AS CHAR),'null'),'')
-              =COALESCE(CAST(generation.id AS CHAR),'')
-          AND COALESCE(NULLIF(CAST(JSON_UNQUOTE(JSON_EXTRACT(rematch.facts_snapshot,'$.scheduling_version')) AS CHAR),'null'),'')
-              =COALESCE(CAST(aggregate.aggregate_version AS CHAR),'')
+          AND NOT EXISTS (
+              SELECT 1 FROM order_lifecycle_state_events AS later
+              WHERE later.case_no=rematch.case_no AND later.id>rematch.id
+                AND later.after_status NOT IN ('待補件','洽談中','訂單成立')
+          )
+          AND (
+              (
+                  COALESCE(NULLIF(CAST({_REMATCH_GENERATION} AS CHAR),'null'),'')=''
+                  AND SUBSTR({_REMATCH_EMPTY_VERSION},1,1)<>'-'
+                  AND CAST(CAST({_REMATCH_EMPTY_VERSION} AS UNSIGNED) AS CHAR)={_REMATCH_EMPTY_VERSION}
+                  AND {_empty_anchor_continuation_sql("rematch.created_at", f"CAST({_REMATCH_EMPTY_VERSION} AS UNSIGNED)")}
+              )
+              OR EXISTS (
+                  SELECT 1 FROM scheduling_generations AS anchor
+                  WHERE anchor.case_no=rematch.case_no
+                    AND CAST(anchor.id AS CHAR)=CAST({_REMATCH_GENERATION} AS CHAR)
+                    AND CAST(anchor.resulting_aggregate_version AS CHAR)=CAST({_REMATCH_VERSION} AS CHAR)
+                    AND {_generation_continuation_sql("anchor.id", "anchor.generation_number", "anchor.resulting_aggregate_version", "rematch.created_at")}
+              )
+          )
           AND NOT EXISTS (
               SELECT 1 FROM case_staff_assignments AS legacy
               WHERE legacy.case_no=orders.case_no AND legacy.generation_id IS NULL
@@ -39,9 +123,11 @@ _CURRENT_REMATCH_MATCHING_SQL = """
     )
 """
 
-_CURRENT_REOPEN_MATCHING_SQL = """
+_CURRENT_REOPEN_MATCHING_SQL = f"""
     EXISTS (
         SELECT 1 FROM order_reopen_apply_receipts AS reopen
+        JOIN order_lifecycle_state_events AS reopened
+          ON reopened.id=reopen.lifecycle_event_id AND reopened.case_no=reopen.case_no
         JOIN order_lifecycle_control_events AS cleared
           ON cleared.id=reopen.cancellation_control_event_id
           AND cleared.case_no=reopen.case_no AND cleared.control_type='cancellation'
@@ -66,19 +152,26 @@ _CURRENT_REOPEN_MATCHING_SQL = """
                 AND later.id>activated.id AND later.id<cleared.id
           )
           AND cancellation.official_service_day_count=0
+          AND NOT EXISTS (
+              SELECT 1 FROM order_lifecycle_state_events AS later
+              WHERE later.case_no=reopened.case_no AND later.id>reopened.id
+                AND later.after_status NOT IN ('待補件','洽談中','訂單成立')
+          )
           AND (
               (
-                  generation.id IS NULL AND COALESCE(aggregate.aggregate_version,0)=0
-                  AND cancellation.scheduling_version IS NULL
+                  cancellation.scheduling_version IS NULL
                   AND cancellation.scheduling_generation IS NULL
                   AND cancellation.scheduling_command_receipt_id IS NULL
+                  AND {_empty_anchor_continuation_sql("reopened.created_at")}
               )
-              OR (
-                  generation.generation_number=cancellation.scheduling_generation
-                  AND aggregate.aggregate_version=cancellation.scheduling_version
-                  AND generation.resulting_aggregate_version=cancellation.scheduling_version
-                  AND schedule_receipt.resulting_generation_id=generation.id
-                  AND schedule_receipt.resulting_scheduling_version=cancellation.scheduling_version
+              OR EXISTS (
+                  SELECT 1 FROM scheduling_generations AS anchor
+                  WHERE anchor.case_no=reopen.case_no
+                    AND anchor.id=schedule_receipt.resulting_generation_id
+                    AND anchor.generation_number=cancellation.scheduling_generation
+                    AND anchor.resulting_aggregate_version=cancellation.scheduling_version
+                    AND schedule_receipt.resulting_scheduling_version=cancellation.scheduling_version
+                    AND {_generation_continuation_sql("anchor.id", "anchor.generation_number", "anchor.resulting_aggregate_version", "reopened.created_at")}
               )
           )
     )

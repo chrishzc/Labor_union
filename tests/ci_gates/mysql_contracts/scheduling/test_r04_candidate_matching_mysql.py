@@ -124,6 +124,25 @@ def test_native_r04_clears_dates_and_opens_candidate_matching_in_mysql(disposabl
         assert candidate_matching_blocker(cursor, case, as_of_date=day) is None
         cursor.execute("SELECT status,effective_marker FROM scheduling_generations WHERE id=%s", (generation_id,))
         assert cursor.fetchone() == {"status": "cancelled", "effective_marker": None}
+        # Saving new planned dates may create another empty effective generation.
+        # Preserve the actual immutable R-04 receipt and use the same generation
+        # transition shape as the Scheduling writer.
+        cursor.execute("SELECT effective_generation_id,generation_counter,aggregate_version FROM scheduling_aggregates WHERE case_no=%s", (case,))
+        prior = cursor.fetchone()
+        next_counter = prior["generation_counter"] + 1
+        next_version = prior["aggregate_version"] + 1
+        cursor.execute(
+            "INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,status,effective_marker,created_by,change_reason) "
+            "VALUES(%s,%s,%s,'preparing',NULL,'synthetic','planned dates saved')",
+            (case, next_counter, next_version),
+        )
+        next_generation = cursor.lastrowid
+        cursor.execute("UPDATE scheduling_generations SET status='cancelled',effective_marker=NULL,cancelled_at=CURRENT_TIMESTAMP WHERE id=%s", (prior["effective_generation_id"],))
+        cursor.execute("UPDATE scheduling_generations SET status='effective',effective_marker=1 WHERE id=%s", (next_generation,))
+        cursor.execute("UPDATE scheduling_aggregates SET aggregate_version=%s,generation_counter=%s,effective_generation_id=%s WHERE case_no=%s",
+                       (next_version, next_counter, next_generation, case))
+        readback.commit()
+        assert candidate_matching_blocker(cursor, case, as_of_date=day) is None
 
     # The candidate availability read path uses the same actual SQL gate.
     availability_facts = MySqlSegmentedAvailabilityFactsRepository(
@@ -137,7 +156,7 @@ def test_native_r04_clears_dates_and_opens_candidate_matching_in_mysql(disposabl
     monkeypatch.setattr(candidate_contact_pool_workflow, "get_connection", lambda: pymysql.connect(**disposable_database))
     monkeypatch.setattr(candidate_contact_pool_workflow, "_require_current_candidate", lambda _case, staff, start, end: {
         "staff_id": staff, "case_period_start": start, "case_period_end": end,
-        "required_service_dates": [start], "supported_service_dates": [start], "source_scheduling_version": 9,
+        "required_service_dates": [start], "supported_service_dates": [start], "source_scheduling_version": next_version,
     })
     candidate_contact_pool_workflow.add_candidates(
         case, [{"staff_id": new_staff, "start_date": service_day.isoformat(), "end_date": service_day.isoformat()}],
