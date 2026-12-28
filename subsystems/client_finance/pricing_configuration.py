@@ -128,6 +128,8 @@ class CasePricingFacts:
     historical_payroll_rate: MoneyNTD | None = None
     historical_payroll: tuple["HistoricalPersonPricing", ...] = ()
     full_subsidy_client_cash: FullSubsidyClientCash | None = None
+    ordered_service_plans: tuple[ServicePricingPlan, ...] = ()
+    confirmed_plan_shortening: bool = False
 
 
 @dataclass(frozen=True)
@@ -388,11 +390,36 @@ def _holiday_schedule(facts: CasePricingFacts) -> tuple[tuple[Decimal, tuple[tup
     )
 
 
+def ordered_case_total_amount(
+    plans: tuple[ServicePricingPlan, ...], facts: CasePricingFacts, *, confirmed_shortening: bool = False,
+) -> int:
+    """Gross quote only, from the same plan/date allocation and price kernels."""
+    days = tuple(sorted(facts.days, key=lambda day: day.occurred_on))
+    rows = allocate_ordered_pricing_days(
+        plans, tuple(EffectivePricingDay(day.occurred_on, day.hours, day.double_pay) for day in days),
+        facts.terms, confirmed_shortening=confirmed_shortening,
+    )
+    by_date = {day.occurred_on: day for day in days}
+    gross = facts.floor_fee
+    for _, items in groupby(rows, key=lambda row: row.plan_index):
+        group = tuple(items)
+        terms, consumed = group[0].terms, group[0].consumed_before
+        gross += calculate_case_total_amount(terms, tuple((row.hours, row.double_pay) for row in group),
+                                             0, consumed=consumed)
+        holidays = tuple((day.hours, day.holiday_hour_segments or ((Decimal(0), day.holiday_hours),))
+                         for day in (by_date[row.occurred_on] for row in group))
+        gross += calculate_holiday_premium(terms, holidays, consumed=consumed)
+    return gross
+
+
 def case_total_amount(facts: CasePricingFacts) -> int | None:
     if facts.historical and facts.historical_service_hours is None:
         return None
     if facts.frozen_case_total is not None:
         return facts.frozen_case_total
+    if facts.ordered_service_plans:
+        return ordered_case_total_amount(facts.ordered_service_plans, facts,
+                                         confirmed_shortening=facts.confirmed_plan_shortening)
     if facts.historical_service_hours is not None:
         return facts.terms.calculate_total_for_volume(
             HistoricalAggregateVolume(facts.historical_service_hours), facts.floor_fee,
@@ -406,6 +433,10 @@ def pricing_impact(terms: CasePricingTerms, facts: CasePricingFacts, *,
         use_legacy_person_rates: bool = False) -> PricingImpact:
     if facts.historical and facts.historical_service_hours is None:
         return PricingImpact(None, None, None, None, None, None, None, None, None)
+    if facts.ordered_service_plans:
+        if terms != facts.terms:
+            raise PricingConflict("pricing_ordered_plan_use_terms_editor")
+        return _ordered_read_pricing_impact(facts)
     if terms != facts.terms:
         facts = replace(facts, frozen_amounts=None, frozen_case_total=None)
     base = _base_pricing_impact(terms, facts, use_legacy_person_rates=use_legacy_person_rates)
@@ -504,6 +535,26 @@ def ordered_pricing_impact(
     )
 
 
+def _ordered_read_pricing_impact(facts: CasePricingFacts) -> PricingImpact:
+    """Theoretical quote with the same protected amount precedence as legacy reads."""
+    quote = ordered_pricing_impact(
+        facts.ordered_service_plans,
+        replace(facts, frozen_amounts=None, frozen_case_total=None,
+                formal_client_amount=None, formal_staff_amount=None),
+        confirmed_shortening=facts.confirmed_plan_shortening,
+    )
+    gross = facts.frozen_case_total if facts.frozen_case_total is not None else quote.case_total_amount
+    if facts.frozen_amounts is not None:
+        customer, staff = facts.frozen_amounts
+        return replace(quote, client_amount=customer, staff_total_amount=staff,
+                       staff_covered_amount=None, staff_excess_amount=None, case_total_amount=gross,
+                       union_income_amount=gross - staff + facts.payroll_adjustment if gross is not None else None)
+    return replace(quote, case_total_amount=gross,
+                   union_income_amount=(gross - quote.staff_total_amount + facts.payroll_adjustment
+                                        if gross is not None and quote.staff_total_amount is not None
+                                        and quote.union_income_amount is not None else None))
+
+
 def current_pricing_impact(facts: CasePricingFacts) -> PricingImpact:
     result = pricing_impact(facts.terms, facts,
         use_legacy_person_rates=facts.historical_service_hours is not None and facts.source == 'legacy')
@@ -576,6 +627,8 @@ class PricingConfigurationApplication:
         return self._preview(facts, terms, expected_revision, plan)
 
     def _validate_case_terms(self, facts, terms, expected_revision):
+        if facts.ordered_service_plans:
+            raise PricingConflict("pricing_ordered_plan_use_terms_editor")
         if facts.revision != expected_revision:
             raise PricingConflict("case_pricing_stale")
         if terms.rule is not facts.terms.rule or terms.identity_name != facts.terms.identity_name:

@@ -33,6 +33,7 @@ from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from subsystems.client_finance.pricing_configuration import (
     CasePricingFacts, CasePricingKnownTerms, PolicyVersion, PricingCatalog, PricingConflict, PricingServiceDay, pricing_impact, pricing_payload,
     HistoricalAmountFacts, build_historical_deposit_floor_fee_plan, build_historical_repricing_plan,
+    ordered_case_total_amount,
     HistoricalPricingPerson, HistoricalPersonPricing, HistoricalAmountUpdate, HistoricalRepricingPlan,
     HistoricalBirthCorrectionPreview, HistoricalAccountingCarry, HistoricalRateAuthority,
     legacy_historical_service_salary,
@@ -499,6 +500,7 @@ _CASE_LIST_SHORTENING_AFTER = (
 )
 _CASE_LIST_SCALARS = (
     ",p.id AS bound_policy_id,p.policy_json,pricing_event.id AS pricing_event_id,pricing_event.pricing_json"
+    ",JSON_EXTRACT(pricing_event.pricing_json,'$.ordered_service_plans') AS ordered_service_plans_json"
     ",t.client_hourly_rate_ntd AS legacy_hourly_rate_ntd,e.id AS terms_event_id"
     ",historical_day.id AS historical_day_event_id,volume.total_actual_service_hours,"
     "volume.total_actual_service_days,historical_day.historical_floor_fee_ntd"
@@ -621,6 +623,39 @@ def _current_pricing_total(
 
     daily_hours = Decimal(str(order["service_hours_per_day"]))
     floor = int(order["floor_fee"])
+    from infrastructure.mysql.order_terms_read_model import _order_plans_from_row
+    plans = _order_plans_from_row(order)
+    if plans:
+        from domains.orders.service_day_quota import assign_service_day_quotas
+        from domains.client_finance.subsidy_coverage import allocate_subsidy_hours
+        if not days:
+            if not fallback_to_agreed_estimate:
+                return None
+            consumed = Decimal(0)
+            total = floor
+            for plan in plans:
+                volume = AgreedVolume(plan.service_days, plan.daily_hours)
+                allocation = allocate_subsidy_hours(volume, subsidy_limit=plan.terms.subsidy_hours,
+                                                    daily_subsidy_limit=plan.terms.daily_subsidy_hours,
+                                                    consumed=consumed)
+                total += calculate_case_total_amount(plan.terms, tuple((plan.daily_hours, False)
+                    for _ in range(plan.service_days)), 0, consumed=consumed)
+                consumed += allocation.covered_hours
+            return total
+        membership = assign_service_day_quotas(tuple(plan.quota for plan in plans),
+                                               tuple(day.service_date for day in days),
+                                               confirmed_shortening=shortening is not None)
+        effective_days = tuple(PricingServiceDay(day.service_date, day.hours(item.nominal_hours),
+                               day.is_double_pay, day.holiday_hours, day.holiday_hour_segments)
+                               for day, item in zip(days, membership, strict=True))
+        if shortening is not None:
+            start, end = order.get("actual_start_date"), order.get("actual_end_date")
+            if (start is None or end is None or any(not start <= day.occurred_on <= end for day in effective_days)
+                    or sum((day.hours for day in effective_days), Decimal(0)) != sum((item.nominal_hours for item in membership), Decimal(0))):
+                return None
+        facts = CasePricingFacts(str(order["case_no"]), int(order.get("pricing_revision", 0)), (), pricing,
+                                 _case_pricing_source(order), effective_days, floor)
+        return ordered_case_total_amount(plans, facts, confirmed_shortening=shortening is not None)
     if not days:
         if fallback_to_agreed_estimate:
             return pricing.calculate_total_for_volume(AgreedVolume(int(order["service_days"]), daily_hours), floor)
@@ -1856,12 +1891,15 @@ class MySqlPricingConfigurationRepository:
             frozen = load_frozen_holiday_amounts(cursor, case_no, lock=lock)
             shortening = find_service_shortening_pricing_basis(cursor, order, lock=lock) if frozen is not None else None
             frozen_total = load_frozen_holiday_case_total(cursor, case_no, shortening=shortening) if frozen is not None else None
-            days = tuple(PricingServiceDay(day.service_date, day.hours(finance.service_hours_per_day), day.is_double_pay,
+            ordered_hours = {row.occurred_on: row.hours for row in finance.ordered_allocations}
+            days = tuple(PricingServiceDay(day.service_date, ordered_hours.get(day.service_date, day.hours(finance.service_hours_per_day)), day.is_double_pay,
                 day.holiday_hours, day.holiday_hour_segments) for day in finance.charge_days)
             if not include_payroll:
                 return CasePricingFacts(
                     case_no, int(order.get("pricing_revision", 0)), (), terms, _case_pricing_source(order), days,
                     finance.floor_fee.amount, frozen_amounts=frozen, frozen_case_total=frozen_total,
+                    ordered_service_plans=finance.ordered_pricing_plans,
+                    confirmed_plan_shortening=finance.confirmed_plan_shortening,
                 )
             from infrastructure.mysql.payroll_rebuild_repository import _load_obligations
             staff_obligations = _load_obligations(cursor, case_no, lock)
@@ -1874,7 +1912,9 @@ class MySqlPricingConfigurationRepository:
             0,
             legacy_amount, frozen_amounts=frozen, frozen_case_total=frozen_total, formal_staff_amount=formal_staff,
             formal_client_amount=sum(item.contracted_amount.amount for item in finance.existing_obligations) if finance.existing_obligations else None,
-            full_subsidy_client_cash=finance.full_subsidy_client_cash)
+            full_subsidy_client_cash=finance.full_subsidy_client_cash,
+            ordered_service_plans=finance.ordered_pricing_plans,
+            confirmed_plan_shortening=finance.confirmed_plan_shortening)
 
     def _legacy_terms(self, cursor, order, finance):
         from infrastructure.mysql.effective_case_service_rate import load_explicit_case_service_rate
@@ -1890,6 +1930,8 @@ class MySqlPricingConfigurationRepository:
         return CasePricingTerms(identity, rule, cap, HourlyRates(client_rate, client_rate), HourlyRates(salary_rate, salary_rate))
 
     def save_case(self, facts, terms, actor, reason, key, *, identity_reclassification=False):
+        if facts.ordered_service_plans:
+            raise PricingConflict("pricing_ordered_plan_use_terms_editor")
         from domains.client_finance.obligation_planning import build_client_finance_terms_candidate
         from infrastructure.mysql.client_finance_terms_writer import persist_client_finance_terms_impact
         from infrastructure.mysql.order_terms_read_model import load_calculable_client_finance_facts, select_order

@@ -352,3 +352,29 @@ def test_order_terms_plan_choice_rate_and_order_are_canonical_payment_inputs():
     assert original.canonical_payload() != rate_changed.canonical_payload()
     with pytest.raises(ValueError, match="pricing_service_plan_days_mismatch"):
         replace(original, service_days=6)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_case_registry_gross_and_protected_pricing_read_use_ordered_plan(reverse):
+    from domains.client_finance.obligation_planning import ClientChargeDay
+    from infrastructure.mysql.pricing_configuration_repository import _current_pricing_total
+    from subsystems.client_finance.pricing_configuration import (
+        CasePricingFacts, PricingServiceDay, case_total_amount, current_pricing_impact,
+    )
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY), ServicePricingPlan(4, D(8), SOCIAL))
+    if reverse:
+        plans = plans[::-1]
+    days = _days(plans)
+    case = {"case_no":"SYNTH-READ", "service_days":7, "service_hours_per_day":float(plans[0].daily_hours),
+            "floor_fee":0, "ordered_service_plans":plans}
+    charge_days = tuple(ClientChargeDay(day.occurred_on, False) for day in days)
+    assert _current_pricing_total(case, SOCIAL, None, charge_days, False) == 34800
+    assert _current_pricing_total(case, SOCIAL, None, (), True) == 34800
+    facts = CasePricingFacts("SYNTH-READ", 0, (), SOCIAL, "manual",
+        tuple(PricingServiceDay(day.occurred_on, day.hours) for day in days), 0,
+        ordered_service_plans=plans)
+    assert case_total_amount(facts) == 34800
+    assert current_pricing_impact(facts).staff_total_amount == 32640
+    frozen = replace(facts, frozen_case_total=40000, frozen_amounts=(21000, 27000))
+    result = current_pricing_impact(frozen)
+    assert (result.case_total_amount, result.client_amount, result.staff_total_amount) == (40000, 21000, 27000)

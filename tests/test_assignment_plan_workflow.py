@@ -158,7 +158,7 @@ def test_assignment_plan_frozen_skips_downstream_ports_and_preserves_zero_versio
     from shared_kernel.money import MoneyNTD
     from subsystems.payroll.terms_impact import CasePayrollPolicyTerms, PayrollTermsSourceFacts
     from subsystems.scheduling.assignment_plan_impacts import (
-        FrozenClientFinanceAssignmentPayload,
+        FrozenClientFinanceAssignmentPayload, FrozenPayrollAssignmentPayload,
         build_client_finance_assignment_impact,
         build_orders_assignment_impact,
         build_payroll_assignment_impact,
@@ -190,7 +190,7 @@ def test_assignment_plan_frozen_skips_downstream_ports_and_preserves_zero_versio
 
     payroll_cand = build_payroll_assignment_impact(frozen_facts, type("S", (), {"case_no": "CASE-1", "generation_number": 3})(), candidate)
     assert payroll_cand.expected_version == 0 and payroll_cand.resulting_version == 0
-    assert payroll_cand.payload is None
+    assert isinstance(payroll_cand.payload, FrozenPayrollAssignmentPayload)
 
     # No-op MySQL impact ports must not touch connection when frozen
     class ExplodingConnection:
