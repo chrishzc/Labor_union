@@ -602,7 +602,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.queryView.current_dates);
 
       finishStartConfirmation(candidate);
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {
@@ -671,7 +673,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.queryView.current_dates);
 
       finishStartConfirmation();
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {
@@ -699,7 +703,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.current_dates);
 
       finishStartConfirmation();
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {

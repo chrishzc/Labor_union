@@ -101,10 +101,13 @@ export function ServiceDateVersionComparison({ caseNo, orderVersion, sync, disab
       || confirmed.matching_segment_id !== received.matching_segment_id)) {
       throw new Error('已收到媒合同步收據，但尚未讀回相符的新版本。');
     }
-    await onRefreshed(terms, received ?? confirmed);
+    const freezeReminder = observed.receiptView.accounting_freeze_reminder
+      ?? received?.accounting_freeze_reminder ?? confirmed.accounting_freeze_reminder;
+    const applied = received ?? confirmed;
+    await onRefreshed(terms, freezeReminder ? { ...applied, accounting_freeze_reminder: freezeReminder } : applied);
     if (current()) {
       setReadbackPending(false);
-      setError(matchingPlanSyncResultText(confirmed));
+      setError(matchingPlanSyncResultText(confirmed) + (freezeReminder ?? ''));
     }
   };
   const execute = async (dates: string[]) => {

@@ -94,6 +94,28 @@ describe('service date version comparison', () => {
     expect(ordersMutationClient.applyServiceDates).toHaveBeenCalledWith(CASE,
       expect.objectContaining({service_dates:retained}),expect.anything());
   });
+  it('displays the finance-freeze reminder even when matching dates remain aligned', () => {
+    mount({...synced, status:'unchanged', accounting_freeze_reminder:'帳務已凍結，未自動更新到期日。'});
+    expect(screen.getByText('帳務已凍結，未自動更新到期日。')).toBeInTheDocument();
+    expect(screen.queryByText('目前保留版本（舊確認版）')).not.toBeInTheDocument();
+    expect(ordersMutationClient.applyServiceDates).not.toHaveBeenCalled();
+  });
+  it('retains a finance freeze result when the latest matching query is unchanged', async () => {
+    const reminder = '帳務已凍結，未自動更新到期日。';
+    vi.mocked(ordersMutationClient.applyServiceDates).mockResolvedValueOnce({
+      case_no:CASE, order_version:6, scheduling_version:5, confirmed_version:3,
+      service_dates:suggested, preview_fingerprint:'a'.repeat(64), matching_plan_sync:synced,
+      accounting_freeze_reminder:reminder,
+    });
+    vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValueOnce(query).mockResolvedValueOnce(query)
+      .mockResolvedValue({...query, order_version:6, scheduling_version:5, current_version:3,current_dates:suggested});
+    vi.mocked(orderTermsMutationClient.query).mockResolvedValueOnce(terms(sync))
+      .mockResolvedValue(terms({...synced,status:'unchanged'},6));
+    const { refreshed } = mount();
+    fireEvent.click(await screen.findByRole('button',{name:'套用新版本並同步媒合方案'}));
+    await waitFor(()=>expect(refreshed).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({accounting_freeze_reminder:reminder})));
+    expect(ordersMutationClient.applyServiceDates).toHaveBeenCalledTimes(1);
+  });
   it('never applies a stale preview', async () => {
     vi.mocked(ordersMutationClient.previewServiceDates).mockResolvedValue({...preview(suggested),current_version:3});
     mount();

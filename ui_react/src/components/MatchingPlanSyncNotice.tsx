@@ -38,7 +38,7 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
 
   const state = operation.scope === scope ? operation : {scope, busy: false};
   const result = state.result ?? applyResult ?? sync;
-  if (!result || (!matchingPlanNeedsAttention(result) && result.status !== 'synced' && !state.error)) return null;
+  if (!result || (!matchingPlanNeedsAttention(result) && result.status !== 'synced' && !state.error && !result.accounting_freeze_reminder)) return null;
   const attention = matchingPlanNeedsAttention(result);
   const canAlign = !result.requires_date_reconfirmation && result.status === 'stale' && sync?.can_align === true && sync.plan_id !== null && sync.plan_version !== null
     && sync.matching_segment_id !== null && !state.result;
@@ -100,6 +100,7 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
     {attention && onOpenServiceDates && <ServiceDateVersionComparison caseNo={caseNo} orderVersion={orderVersion}
       sync={result} disabled={disabled || state.busy} onOpenServiceDates={onOpenServiceDates}
       onBusyChange={onBusyChange} onRefreshed={onRefreshed} />}
+    {result.accounting_freeze_reminder && <p role="alert">{result.accounting_freeze_reminder}</p>}
     {state.error && <p role="alert">{state.error}</p>}
     <div className="order-case-action-row">
       {canAlign && <button className="btn-primary-action" type="button" disabled={disabled || state.busy} onClick={() => void execute()}>
