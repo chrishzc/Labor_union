@@ -259,8 +259,18 @@ def _terms(exchange: _Exchange, connection) -> None:
     path = f"/api/v1/orders/{_TERMS_CASE}/terms"
     query = exchange.record("terms_query", path)
     assert query["terms"]["service_time"]["end_time"] == "17:00:00"
+    # A readback contains derived day quotas and defaults for plans, which are
+    # not command inputs for this ordinary unsegmented edit. Capture the same
+    # strict writable shape the React editor submits, rather than echoing the
+    # entire response into a permissive server input and failing Zod replay.
+    command_terms = {key: query["terms"][key] for key in (
+        "planned_start_date", "service_days", "service_hours_per_day",
+        "requires_cooking", "floor_fee_ntd", "service_time",
+    )}
+    assert query["terms"]["service_day_quotas"] == []
+    assert query["terms"]["ordered_pricing_choices"] == []
     before = _snapshot(connection)
-    partial = {**query["terms"], "service_time": {
+    partial = {**command_terms, "service_time": {
         "start_time": None, "end_time": None, "end_day_offset": None,
     }}
     rejected = exchange.record(
@@ -268,7 +278,7 @@ def _terms(exchange: _Exchange, connection) -> None:
     )
     assert rejected["code"] == "service_time_terms_incomplete"
     assert _snapshot(connection) == before
-    proposed = {**query["terms"], "service_time": {
+    proposed = {**command_terms, "service_time": {
         "start_time": "09:00:00", "end_time": "17:30:00", "end_day_offset": 0,
     }}
     preview = exchange.record("terms_preview", f"{path}/preview", body={"proposed_terms": proposed})
@@ -284,7 +294,9 @@ def _terms(exchange: _Exchange, connection) -> None:
         "requires_formal_apply": False,
     }, apply=True)
     assert receipt["order_version"] == query["order_version"] + 1
-    assert exchange.record("terms_readback", path)["terms"] == proposed
+    assert exchange.record("terms_readback", path)["terms"] == {
+        **proposed, "service_day_quotas": [], "ordered_pricing_choices": [],
+    }
 
 
 def _seed_confirmed_assignment_execution(
