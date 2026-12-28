@@ -2,12 +2,14 @@
 import json
 import re
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from domains.scheduling.matching_communication import CandidateMatchingError
 from infrastructure.mysql.replacement_matching_query import candidate_matching_blocker
+from infrastructure.mysql.service_before_replacement_repository import MySqlServiceBeforeReplacementRepository
+from shared_kernel.clock import FixedBusinessClock
 from subsystems.line.candidate_contact_coordination_worker import (
     CandidateContactCoordinationWorker, query_manual_followups,
 )
@@ -113,10 +115,74 @@ class _Store:
 
 
 @pytest.fixture
-def store():
+def store(monkeypatch):
+    monkeypatch.setattr("infrastructure.mysql.replacement_matching_query.SystemBusinessClock", lambda: FixedBusinessClock(NOW))
     store = _Store()
     yield store
     store.db.close()
+
+
+@pytest.mark.parametrize(("actual_start", "assignment_status", "expected"), [
+    ("2026-10-23", "planned", "candidate_matching_assignment_present"),
+    ("2026-10-23", None, None),
+    ("2026-10-22", "planned", "candidate_matching_service_started"),
+    ("2026-10-21", None, "candidate_matching_service_started"),
+])
+def test_candidate_matching_uses_taipei_service_day(store, actual_start, assignment_status, expected):
+    store.db.execute("UPDATE orders SET actual_start_date=?", (actual_start,))
+    if assignment_status:
+        store.db.execute("INSERT INTO case_staff_assignments VALUES (?,2,?)", (CASE, assignment_status))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE, as_of_date=date(2026, 10, 22)) == expected
+    assert query_manual_followups(lambda: store, NOW).total == (1 if expected is None else 0)
+
+
+def test_candidate_followup_uses_taipei_day_across_utc_midnight(store):
+    store.db.execute("UPDATE orders SET actual_start_date='2026-10-23'")
+    assert query_manual_followups(lambda: store, datetime(2026, 10, 22, 15, 59, tzinfo=timezone.utc)).total == 1
+    assert query_manual_followups(lambda: store, datetime(2026, 10, 22, 16, 0, tzinfo=timezone.utc)).total == 0
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE orders SET actual_end_date='2026-11-05'",
+    "UPDATE orders SET status='服務中'",
+    "UPDATE orders SET status='訂單完成'",
+    "INSERT INTO order_service_data_locks SELECT case_no FROM orders",
+])
+def test_other_service_facts_keep_matching_closed_with_future_start(store, change):
+    store.db.execute("UPDATE orders SET actual_start_date='2026-10-23'")
+    store.db.execute(change)
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE, as_of_date=date(2026, 10, 22)) == "candidate_matching_service_started"
+    assert query_manual_followups(lambda: store, NOW).total == 0
+
+
+@pytest.mark.parametrize(("locked", "status", "cleared"), [
+    (False, "訂單成立", True),
+    (True, "訂單成立", False),
+    (False, "服務中", False),
+    (False, "訂單完成", False),
+])
+def test_r04_date_cleanup_persists_only_unlocked_pre_service_dates(store, locked, status, cleared):
+    # The fixture represents the empty effective generation and R-04 receipt
+    # after the old generation has been withdrawn.
+    store.db.execute("UPDATE orders SET status=?,actual_start_date='2026-10-23',actual_end_date='2026-11-05'", (status,))
+    if locked:
+        store.db.execute("INSERT INTO order_service_data_locks VALUES (?)", (CASE,))
+    store.db.commit()
+    MySqlServiceBeforeReplacementRepository(store)._clear_r04_unstarted_service_dates(CASE)
+    before = tuple(store.db.execute("SELECT lifecycle_version,actual_start_date,actual_end_date FROM orders").fetchone())
+    assert before == ((2, None, None) if cleared else (1, "2026-10-23", "2026-11-05"))
+    with store.cursor() as cursor:
+        assert candidate_matching_blocker(cursor, CASE, as_of_date=date(2026, 10, 22)) == (None if cleared else "candidate_matching_service_started")
+    # No hidden commit; outer Unit of Work still owns transaction outcome.
+    store.db.rollback()
+    assert tuple(store.db.execute("SELECT lifecycle_version,actual_start_date,actual_end_date FROM orders").fetchone()) == (1, "2026-10-23", "2026-11-05")
+
+
+def test_r04_date_cleanup_without_dates_is_noop(store):
+    MySqlServiceBeforeReplacementRepository(store)._clear_r04_unstarted_service_dates(CASE)
+    assert tuple(store.db.execute("SELECT lifecycle_version,actual_start_date,actual_end_date FROM orders").fetchone()) == (1, None, None)
 
 
 def test_reminder_pagination_exposes_every_pool_and_keeps_full_total(store):
@@ -228,7 +294,7 @@ def test_current_rematch_starts_matching_only_with_bound_scheduling_state(store,
     ("INSERT INTO case_staff_assignments SELECT case_no,3,'replaced' FROM orders", "candidate_matching_data_needs_review"),
     ("INSERT INTO case_staff_assignments SELECT case_no,3,'unknown' FROM orders", "candidate_matching_data_needs_review"),
     ("INSERT INTO case_staff_assignments SELECT case_no,2,'planned' FROM orders", None),
-    ("UPDATE orders SET actual_start_date='2026-11-01'", "candidate_matching_service_started"),
+    ("UPDATE orders SET actual_start_date='2026-10-22'", "candidate_matching_service_started"),
     ("INSERT INTO order_service_data_locks SELECT case_no FROM orders", "candidate_matching_service_started"),
 ])
 def test_current_reopen_receipt_controls_query_and_apply(store, monkeypatch, change, blocker):

@@ -1,6 +1,7 @@
 """R-04 matching continuation for candidate contact and customer confirmation."""
 
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
@@ -29,14 +30,14 @@ class Cursor:
 ])
 def test_candidate_contact_requires_current_r04_receipt_for_established_case(status, blocker, allowed):
     cursor = Cursor({'blocker': blocker})
-    assert candidate_contact_open(cursor, 'CASE-1', status) is allowed
+    assert candidate_contact_open(cursor, 'CASE-1', status, as_of_date=date(2026, 10, 22)) is allowed
     if status == '訂單成立':
         sql, args = cursor.queries[0]
         assert 'generation.id=aggregate.effective_generation_id' in sql
         assert 'event.replacement_generation_id=generation.id' in sql
         assert 'scheduling_service_before_replacement_receipts' in sql
         assert 'assignment.generation_id=generation.id' in sql
-        assert args == ('CASE-1',)
+        assert args == ('2026-10-22', 'CASE-1')
     elif status not in {'洽談中', '訂單成立'}:
         assert not cursor.queries
 
@@ -81,8 +82,7 @@ def test_real_customer_confirmation_preview_uses_same_replacement_gate_as_send(r
             'blockers': [], 'order_information_1_ready': True, 'order_information_2_ready': True,
             'weekly_service_ready': True, 'weekly_service_row_count': 0,
             'order_information_1': [], 'order_information_2': [], 'weekly_service_rows': [],
-            'caregiver_resumes': [{'staff_id': 2, 'staff_name': 'Synthetic successor', 'ready': True,
-                                  'filename': 'synthetic-resume.pdf', 'version': 1, 'blocker': None}],
+            'caregiver_web_profiles': [{'id': 2, 'name': 'Synthetic successor'}],
         },
     )
     application = MatchingNotificationApplication(lambda: nullcontext(SimpleNamespace(matching_notifications=repository)),

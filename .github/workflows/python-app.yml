@@ -684,6 +684,9 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/official-service-date-correction/test_official_date_correction_api.py
           tests/domains/scheduling/subsystems/scheduling/modules/attendance-schedule-precision/test_actual_start_eligibility.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/regression/test_candidate_inquiry_planning_window.py
+          tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/integration/test_r04_candidate_followup_continuation.py
+          tests/domains/scheduling/subsystems/scheduling/modules/service-before-replacement/regression/test_r04_matching_continuation.py
+          tests/domains/scheduling/subsystems/scheduling/modules/service-before-replacement/regression/test_service_before_replacement_persistence.py
           tests/domains/scheduling/subsystems/scheduling/modules/matching-coordination/unit/test_segmented_availability_coverage.py
           tests/test_segmented_availability_query_port.py
           tests/domains/orders/subsystems/orders/modules/order-terms/unit/test_replacement_selectable_range.py

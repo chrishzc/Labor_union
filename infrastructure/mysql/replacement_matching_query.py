@@ -1,6 +1,9 @@
 """Project candidate matching eligibility from the current Orders and Scheduling facts."""
 
+from datetime import date
+
 from domains.scheduling.matching_communication import CandidateMatchingError
+from shared_kernel.clock import SystemBusinessClock
 
 
 _CURRENT_R04_MATCHING_SQL = """
@@ -83,7 +86,8 @@ _CURRENT_REOPEN_MATCHING_SQL = """
 
 _MATCHING_BLOCKER_SQL = """
     SELECT CASE
-        WHEN orders.actual_start_date IS NOT NULL OR orders.actual_end_date IS NOT NULL
+        WHEN (orders.actual_start_date IS NOT NULL AND orders.actual_start_date<=%s)
+          OR orders.actual_end_date IS NOT NULL
           OR orders.status IN ('服務中','訂單完成')
           OR EXISTS (
               SELECT 1 FROM order_service_data_locks AS service_lock
@@ -121,27 +125,29 @@ _MATCHING_BLOCKER_SQL = """
 """.format(rematch=_CURRENT_REMATCH_MATCHING_SQL, r04=_CURRENT_R04_MATCHING_SQL, reopen=_CURRENT_REOPEN_MATCHING_SQL)
 
 # The same SQL is used by the bounded follow-up scan and the case-scoped gates.
+# Its first placeholder is the Taipei business date (not the database server date).
 CANDIDATE_CONTACT_OPEN_SQL = f"(({_MATCHING_BLOCKER_SQL}) IS NULL)"
 
 
-def candidate_matching_blocker(cursor, case_no: str) -> str | None:
+def candidate_matching_blocker(cursor, case_no: str, *, as_of_date: date | None = None) -> str | None:
+    day = as_of_date if as_of_date is not None else SystemBusinessClock().today()
     cursor.execute(
         f"SELECT ({_MATCHING_BLOCKER_SQL}) AS blocker FROM orders WHERE orders.case_no=%s",
-        (case_no,),
+        (day.isoformat(), case_no),
     )
     row = cursor.fetchone()
     return row["blocker"] if row is not None else "candidate_contact_order_not_negotiating"
 
 
-def replacement_matching_open(cursor, case_no: str) -> bool:
-    return candidate_matching_blocker(cursor, case_no) is None
+def replacement_matching_open(cursor, case_no: str, *, as_of_date: date | None = None) -> bool:
+    return candidate_matching_blocker(cursor, case_no, as_of_date=as_of_date) is None
 
 
-def candidate_contact_open(cursor, case_no: str, order_status: str) -> bool:
-    return order_status in {"待補件", "洽談中", "訂單成立"} and candidate_matching_blocker(cursor, case_no) is None
+def candidate_contact_open(cursor, case_no: str, order_status: str, *, as_of_date: date | None = None) -> bool:
+    return order_status in {"待補件", "洽談中", "訂單成立"} and candidate_matching_blocker(cursor, case_no, as_of_date=as_of_date) is None
 
 
-def require_candidate_matching_open(cursor, case_no: str) -> None:
-    blocker = candidate_matching_blocker(cursor, case_no)
+def require_candidate_matching_open(cursor, case_no: str, *, as_of_date: date | None = None) -> None:
+    blocker = candidate_matching_blocker(cursor, case_no, as_of_date=as_of_date)
     if blocker is not None:
         raise CandidateMatchingError(blocker)
