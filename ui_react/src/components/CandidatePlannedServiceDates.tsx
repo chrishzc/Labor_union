@@ -14,6 +14,28 @@ const PENDING = new Set(['outcome_unknown', 'observation_failed', 'apply_pending
 const sameDates = (a: string[], b: string[]) => a.length === b.length && a.every((value, index) => value === b[index]);
 const message = (error: unknown) => error instanceof Error ? error.message : '預計日期操作失敗，請重新讀取。';
 
+/** Restore visible weekday selections from the saved dates, without changing the dates. */
+export function inferRestWeekdays(savedDates: string[]): number[] | null {
+  if (!savedDates.length) return null;
+  let minDate = Infinity;
+  let maxDate = -Infinity;
+  const workedWeekdays = new Set<number>();
+  for (const value of savedDates) {
+    const date = new Date(`${value}T00:00:00Z`);
+    const timestamp = date.getTime();
+    if (!Number.isFinite(timestamp) || date.toISOString().slice(0, 10) !== value) return null;
+    minDate = Math.min(minDate, timestamp);
+    maxDate = Math.max(maxDate, timestamp);
+    workedWeekdays.add((date.getUTCDay() + 6) % 7);
+  }
+  const seenWeekdays = new Set<number>();
+  for (let day = minDate; day <= maxDate && seenWeekdays.size < 7; day += 86_400_000) {
+    seenWeekdays.add((new Date(day).getUTCDay() + 6) % 7);
+  }
+  if (seenWeekdays.size < 7) return null;
+  return [...seenWeekdays].filter(day => !workedWeekdays.has(day)).sort((a, b) => a - b);
+}
+
 /** Only dates enter the existing Orders writer; weekday choices stay in this view. */
 export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, onPreview, onSharedPreview, onEditStateChange, onSaved }: {
   caseNo: string; candidateId?: number; startDate: string;
@@ -69,7 +91,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
         || terms.order_version !== saved.order_version || terms.scheduling_version !== saved.scheduling_version) {
         throw new Error('案件資料版本不同，請重新開啟每週服務時間說明。');
       }
-      setFacts({ terms, mode, dates: saved }); setDates(saved.current_dates); emitPreview(preview);
+      setFacts({ terms, mode, dates: saved }); setDates(saved.current_dates); setWeekdays(inferRestWeekdays(saved.current_dates)); emitPreview(preview);
     }).catch(reason => { if (!controller.signal.aborted) setError(message(reason)); })
       .finally(() => { if (!controller.signal.aborted) setBusy(null); });
     return () => { controller.abort(); currentIdentity.current = ''; sequence.current += 1; unsubscribe(); };
@@ -135,7 +157,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
         throw new Error('保存回讀與這次日期不同，請至服務安排讀取目前結果。');
       }
       if (currentIdentity.current !== identity) return;
-      setFacts({ ...facts, dates: saved }); setDates(saved.current_dates);
+      setFacts({ ...facts, dates: saved }); setDates(saved.current_dates); setWeekdays(inferRestWeekdays(saved.current_dates));
       onSaved?.();
       const preview = await loadWeekly();
       if (currentIdentity.current === identity) emitPreview(preview);
@@ -185,6 +207,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
     {unresolved && <p role="status">保存結果尚未完成回讀，請先接續原操作。</p>}
     {draft?.status === 'outcome_unknown' && <button type="button" disabled={busy !== null} onClick={() => void save('apply')}>接續保存預計日期</button>}
     {draft?.status === 'observation_failed' && <button type="button" disabled={busy !== null} onClick={() => void save('observe')}>重新取得保存結果</button>}
+    {facts && dates.length > 0 && sameDates(dates, facts.dates.current_dates) && <p role="status">已保存預計日期：共 {dates.length} 天</p>}
     <button type="button" className="candidate-save-planned-dates" disabled={!facts || busy !== null || unresolved || formal || !dates.length || sameDates(dates, facts.dates.current_dates)} onClick={() => void save()}>保存預計日期</button>
   </section>;
 }
