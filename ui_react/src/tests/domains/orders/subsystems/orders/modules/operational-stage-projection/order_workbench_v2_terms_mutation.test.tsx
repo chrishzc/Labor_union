@@ -349,6 +349,7 @@ describe('名冊沿用訂單條款操作', () => {
       message: '須先核對正式服務日期。',
     }));
     const panel = await openTermsPanel();
+    fireEvent.change(within(panel).getByLabelText('服務天數'), { target: { value: '21' } });
     fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
     expect(await within(panel).findByRole('alert')).toHaveTextContent('本案已有服務日期');
     expect(within(panel).getByRole('alert')).toHaveTextContent('本面板精算完整替代日期');
@@ -365,6 +366,7 @@ describe('名冊沿用訂單條款操作', () => {
       domainBlockers: ['service_time_recheck'],
     }));
     const panel = await openTermsPanel();
+    fireEvent.change(within(panel).getByLabelText('服務天數'), { target: { value: '21' } });
     fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
     const alert = await within(panel).findByRole('alert');
     expect(alert).toHaveTextContent('原因代碼：order_terms_unclassified_validation');
@@ -381,6 +383,7 @@ describe('名冊沿用訂單條款操作', () => {
       message: 'Orders Terms request was rejected.',
     }));
     const panel = await openTermsPanel();
+    fireEvent.change(within(panel).getByLabelText('服務天數'), { target: { value: '21' } });
     fireEvent.click(within(panel).getByRole('button', { name: '儲存服務條件' }));
     expect(await within(panel).findByRole('alert')).toHaveTextContent('請補齊開始與結束時間');
     expect(mocks.applyTerms).not.toHaveBeenCalled();
@@ -422,6 +425,7 @@ describe('名冊沿用訂單條款操作', () => {
     fireEvent.change(hoursInput, { target: { value: '7.5' } });
     expect(hoursInput).toHaveValue(7.5);
 
+    fireEvent.click(within(panel).getByRole('button', { name: '展開調整' }));
     // Change start time to 09:00 (09:00~17:00 = 8 hours)
     fireEvent.change(within(panel).getByLabelText('每日開始時間'), { target: { value: '09:00' } });
     expect(hoursInput).toHaveValue(7.5);
@@ -578,7 +582,7 @@ describe('Issue326 replacement dates and allocation from the Terms UI', () => {
   beforeEach(() => { vi.restoreAllMocks(); Object.values(mocks).forEach((mock) => mock.mockReset()); });
   it.each([[false, 'none'], [true, 'none'], [true, 'readback'], [true, 'unknown'], [true, 'leave']] as const)('40→30 handles save and navigation (assigned=%s, failure=%s)', async (assigned, failure) => {
     const dates = Array.from({ length: 30 }, (_, i) => `2026-10-${String(i + 1).padStart(2, '0')}`);
-    const query = { ...orderTerms(), terms: { ...orderTerms().terms, service_days: 40 }, confirmed_service_dates: [...dates, ...Array.from({ length: 10 }, (_, i) => `2026-11-${String(i+1).padStart(2,'0')}`)], confirmed_service_date_version: 1,
+    const query = { ...orderTerms(), service_mode: null, terms: { ...orderTerms().terms, service_days: 40 }, confirmed_service_dates: [...dates, ...Array.from({ length: 10 }, (_, i) => `2026-11-${String(i+1).padStart(2,'0')}`)], confirmed_service_date_version: 1,
       assignments: assigned ? [{ assignment_id: 9, staff_id: 3, service_days: 20 }, { assignment_id: 10, staff_id: 4, service_days: 20 }] : [] };
     const calculate = vi.spyOn(schedulePrecisionClient, 'calculate').mockResolvedValue({
       actual_start_date: '2026-10-01', actual_end_date: '2026-10-30', target_service_days: 30, total_calendar_days: 30, actual_work_days_count: 30, rest_days_count: 0, national_holidays_found: [], total_estimated_salary: null, weekly_stats: [],
@@ -602,14 +606,17 @@ describe('Issue326 replacement dates and allocation from the Terms UI', () => {
     render(<UnsavedChangesProvider><TermsDrawer /></UnsavedChangesProvider>);
     fireEvent.change(screen.getByLabelText('服務天數'), { target: { value: '30' } });
     expect(screen.getByRole('button', { name: '儲存服務條件' })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('替代日期排休方式'), { target: { value: '連續服務' } });
-    fireEvent.click(screen.getByRole('button', { name: '試算替代日期（選用）' }));
-    await screen.findByText(/替代服務日期（30 天）/);
-    expect(calculate).toHaveBeenCalledWith({ case_no: 'CASE-TERMS', actual_start_date: '2026-10-01', target_service_days: 30, service_mode: '連續服務' });
+    expect(screen.getByText('本案尚未設定排休方式，請先選擇。')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '連續服務' }));
+    await screen.findByText('依「連續服務」：2026-10-01 ～ 2026-10-30，共 30 天');
+    expect(calculate).toHaveBeenCalledWith({ case_no: 'CASE-TERMS', actual_start_date: '2026-10-01', target_service_days: 30, service_mode: '連續服務' }, { signal: expect.any(AbortSignal) });
     if (assigned) {
       expect(screen.getByRole('button', { name: '儲存服務條件' })).toBeDisabled();
+      expect(screen.getByText('已分配 40 / 30 天')).toBeInTheDocument();
       fireEvent.change(screen.getByLabelText('指派 9 新服務天數'), { target: { value: '12' } });
+      expect(screen.getByText('已分配 32 / 30 天')).toBeInTheDocument();
       fireEvent.change(screen.getByLabelText('指派 10 新服務天數'), { target: { value: '18' } });
+      expect(screen.getByText('已分配 30 / 30 天')).toBeInTheDocument();
     }
     fireEvent.change(screen.getByLabelText('條款變更原因'), { target: { value: '合成縮減服務驗收' } });
     fireEvent.click(screen.getByRole('button', { name: '儲存服務條件' }));

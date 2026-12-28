@@ -1168,6 +1168,28 @@
   background: #fff3ed;
   color: #914421;
 }
+.order-terms-details {
+  margin: 12px 0;
+  border: 1px solid #ebdcd0;
+  border-radius: 8px;
+  background: #faf6f0;
+  padding: 10px 12px;
+}
+.order-terms-details-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.order-terms-details-summary p { margin: 4px 0 0; color: #756358; font-size: .84rem; }
+.order-terms-details-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.order-terms-details-fields[hidden] { display: none; }
+.order-terms-change-reason { grid-column: span 2; }
+.order-terms-mode-options { display: flex; gap: 6px; flex-wrap: wrap; }
+.order-terms-mode-options button { font-size: .8rem; padding: 4px 8px; }
+.order-terms-mode-summary { margin: 0 0 6px; font-size: .85rem; color: #756358; }
+.order-terms-editor .order-v2-drawer-actions small { color: #756358; }
 .order-terms-schedule-summary {
   display: flex;
   flex-wrap: wrap;

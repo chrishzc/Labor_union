@@ -63,16 +63,18 @@ def _validated_detail(row: Mapping[str, object], expected_case_no: str) -> Order
     original = row.get("original_service_type", service_mode)
     if original is not None and (not isinstance(original, str) or len(original) > 100):
         raise OrderCalendarDetailContractError("invalid original service type")
+    if case_no != expected_case_no:
+        raise OrderCalendarDetailContractError("case identity drift")
+    return OrderCalendarDetail(case_no, normalize_service_mode(service_mode), original)
+
+
+def normalize_service_mode(service_mode: object) -> str | None:
     if service_mode is not None and not isinstance(service_mode, str):
         raise OrderCalendarDetailContractError("unsupported service mode")
     if isinstance(service_mode, str):
         service_mode = _LEGACY_SERVICE_MODE_ALIASES.get(service_mode, service_mode)
-    if case_no != expected_case_no:
-        raise OrderCalendarDetailContractError("case identity drift")
     # Unrecognized source text is display evidence, never an inferred calendar rule.
-    if service_mode not in SUPPORTED_SERVICE_MODES:
-        service_mode = None
-    return OrderCalendarDetail(case_no, service_mode, original)
+    return service_mode if service_mode in SUPPORTED_SERVICE_MODES else None
 
 
 __all__ = [
@@ -80,4 +82,5 @@ __all__ = [
     "OrderCalendarDetailContractError",
     "OrderCalendarDetailNotFoundError",
     "OrderCalendarDetailQueryService",
+    "normalize_service_mode",
 ]

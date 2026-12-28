@@ -288,6 +288,7 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_data_locked": registry.order.service_data_locked,
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
+        "service_mode": facts.service_mode,
         "floor_fee_correction_available": registry.order.service_data_locked or registry.order.historical_service_completed,
         "historical_terms_correction_available": registry.order.historical_terms_correction_available,
         "historical_accounting_pending": registry.historical_accounting_pending,

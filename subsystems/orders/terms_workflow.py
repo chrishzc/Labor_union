@@ -94,6 +94,7 @@ class OrderTermsQueryFacts:
     confirmed_service_dates: tuple[date, ...]
     service_quantity_lock_reason: str | None = None
     actual_start_date: date | None = None
+    service_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

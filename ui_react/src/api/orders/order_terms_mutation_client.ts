@@ -10,6 +10,7 @@ import { decodePayload } from '../shared/runtime_decoder';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiHttpError } from '../shared/typed_errors';
 import { decodeMutationError } from './order_mutation_errors';
+import { OrderServiceModeSchema } from './order_query_schemas';
 
 const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const TimeSchema = z.string().regex(/^\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/);
@@ -56,6 +57,7 @@ export const OrderTermsQuerySchema = z.strictObject({
   service_data_locked: z.boolean(),
   service_quantity_lock_reason: z.enum(['service_started', 'service_started_replacement_blocked']).nullish(),
   actual_start_date: DateSchema.nullish(),
+  service_mode: OrderServiceModeSchema.nullish(),
   floor_fee_correction_available: z.boolean().optional(),
   historical_terms_correction_available: z.boolean().optional(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),

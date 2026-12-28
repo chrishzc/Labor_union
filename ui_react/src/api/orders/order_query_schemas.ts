@@ -64,9 +64,11 @@ export const OrderDetailSchema = z.strictObject({
 });
 export type OrderDetail = z.infer<typeof OrderDetailSchema>;
 
+export const OrderServiceModeSchema = z.enum(['休周六', '休周日', '週休2日', '連續服務']);
+
 export const OrderCalendarDetailSchema = z.strictObject({
   case_no: z.string().min(1),
-  service_mode: z.enum(['休周六', '休周日', '週休2日', '連續服務']).nullable(),
+  service_mode: OrderServiceModeSchema.nullable(),
   original_service_type: z.string().nullable().optional(),
 });
 export type OrderCalendarDetail = z.infer<typeof OrderCalendarDetailSchema>;
@@ -98,6 +100,7 @@ export const OrderTermsSchema = z.strictObject({
   service_data_locked: z.boolean(),
   service_quantity_lock_reason: z.enum(['service_started', 'service_started_replacement_blocked']).nullish(),
   actual_start_date: DateOnlySchema.nullish(),
+  service_mode: OrderServiceModeSchema.nullish(),
   floor_fee_correction_available: z.boolean().optional(),
   historical_terms_correction_available: z.boolean().optional(),
   historical_accounting_pending: z.array(z.string().min(1)).optional(),

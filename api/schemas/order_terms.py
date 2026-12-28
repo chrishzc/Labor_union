@@ -66,6 +66,7 @@ class OrderTermsQueryView(BaseModel):
     service_data_locked: bool
     service_quantity_lock_reason: Literal["service_started", "service_started_replacement_blocked"] | None = None
     actual_start_date: date | None = None
+    service_mode: Literal["休周六", "休周日", "週休2日", "連續服務"] | None = None
     floor_fee_correction_available: bool = False
     historical_terms_correction_available: bool = False
     historical_accounting_pending: list[str] = Field(default_factory=list)

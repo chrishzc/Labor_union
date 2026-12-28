@@ -44,6 +44,7 @@ from infrastructure.mysql.accounting_due_date import effective_end_date_sql, sta
 from infrastructure.mysql.effective_case_service_rate import (
     load_explicit_case_service_rate,
 )
+from subsystems.orders.calendar_detail_query import normalize_service_mode
 from subsystems.orders.terms_workflow import (
     HistoricalFinancialVersions,
     OrderTermsQueryFacts, OrderTermsRegistryFacts, TermsWorkflowFacts,
@@ -107,7 +108,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
 def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
     """Read current terms without enforcing mutation eligibility."""
 
-    order_row = select_order(cursor, case_no, lock=False)
+    order_row = select_order(cursor, case_no, lock=False, include_service_mode=True)
     aggregate = select_scheduling_aggregate(cursor, case_no, lock=False)
     generation = _select_generation(cursor, aggregate, lock=False)
     assignments = _select_assignments(cursor, generation, lock=False)
@@ -125,6 +126,7 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
             _service_started(order_row["actual_start_date"], segments, order_row["status"]), order_row["status"],
         ),
         actual_start_date=order_row["actual_start_date"],
+        service_mode=normalize_service_mode(order_row.get("service_mode")),
     )
 
 
@@ -525,9 +527,11 @@ def load_terms_locked_facts(
     )
 
 
-def select_order(cursor: Any, case_no: str, *, lock: bool) -> Mapping[str, Any]:
+def select_order(cursor: Any, case_no: str, *, lock: bool, include_service_mode: bool = False) -> Mapping[str, Any]:
     lock_clause = " FOR UPDATE" if lock else ""
-    cursor.execute(_ORDER_SQL + lock_clause, (case_no,))
+    query = (_ORDER_SELECT + ",clients.service_type AS service_mode" + _ORDER_FROM + " WHERE o.case_no=%s"
+             if include_service_mode else _ORDER_SQL)
+    cursor.execute(query + lock_clause, (case_no,))
     order_row = cursor.fetchone()
     if not isinstance(order_row, Mapping):
         raise ValueError("order_not_found")
