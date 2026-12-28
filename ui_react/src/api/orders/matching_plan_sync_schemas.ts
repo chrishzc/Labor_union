@@ -11,6 +11,8 @@ export const MatchingPlanSyncSchema = z.strictObject({
   matching_service_dates: z.array(DateSchema),
   can_align: z.boolean(),
   requires_date_reconfirmation: z.boolean().optional(),
+  accounting_freeze_reminder: z.string().nullish(),
+  accounting_due_date_account_version: z.number().int().min(0).nullish(),
   plan_id: PlanIdSchema.nullable(),
   plan_version: VersionSchema.nullable(),
   matching_segment_id: PlanIdSchema.nullable(),

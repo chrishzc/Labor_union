@@ -924,3 +924,208 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
         assert tuple(day for _,day in projected["allocations"]) == chosen
     finally:
         connection.close()
+
+
+def test_confirmed_service_dates_sync_only_open_unfrozen_due_dates_and_replay():
+    """Actual confirmation writers, locks, finance events/outbox and reminders (P1-3)."""
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    database = f"{DATABASE}_date_due_sync"
+    bootstrap(_arguments(database))
+    conn = _connect(database)
+    try:
+        def seed_finance(case_no, frozen, has_second):
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,4)", (case_no,),
+                )
+                second = date(2026,10,3) if has_second else None
+                terms_key = f"{case_no}:override"
+                cursor.execute(
+                    "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
+                    "deposit_due_date,first_payment_due_date,second_payment_due_date,expected_account_version,source_event_identity,"
+                    "idempotency_key,actor,reason) VALUES(%s,'synthetic',300,1,'2026-09-06','2026-09-18',%s,3,%s,%s,"
+                    "'fixture','synthetic dates')", (case_no, second, f"deposit-gate-override:{terms_key}", terms_key),
+                )
+                cursor.execute(
+                    "INSERT INTO client_payment_terms(case_no,policy_version,client_hourly_rate_ntd,deposit_service_days,"
+                    "deposit_due_date,first_payment_due_date,second_payment_due_date,current_event_id) "
+                    "VALUES(%s,'synthetic',300,1,'2026-09-06','2026-09-18',%s,%s)", (case_no, second, cursor.lastrowid),
+                )
+                stages = {"deposit": date(2026,9,6), "first": date(2026,9,18)}
+                if second:
+                    stages["second"] = second
+                for stage, due in stages.items():
+                    identity = f"{case_no}:{stage}"
+                    cursor.execute(
+                        "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+                        "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,"
+                        "idempotency_key,actor,reason) VALUES(%s,%s,%s,'receivable_from_client','established',0,600,%s,"
+                        "%s,3,%s,'fixture','synthetic principal')",
+                        (identity, case_no, stage, due, identity, f"{identity}:seed"),
+                    )
+                    cursor.execute(
+                        "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+                        "due_date,status,current_event_id,projection_version) VALUES(%s,%s,%s,'receivable_from_client',"
+                        "600,%s,'open',%s,1)", (identity, case_no, stage, due, cursor.lastrowid),
+                    )
+                    cursor.execute(
+                        "INSERT INTO line_delivery_tasks(recipient_type,recipient_identity,message_kind,payload_snapshot,"
+                        "payload_fingerprint,scheduled_at_utc,source_aggregate_type,source_aggregate_identity,idempotency_key,"
+                        "correlation_id,processing_status,completed_attempts) VALUES('user','synthetic','text',"
+                        "'{\"type\":\"text\",\"text\":\"synthetic\"}',%s,'2026-09-02 01:00:00',"
+                        "'client_payment_initial_reminder',%s,%s,'synthetic','pending',0)",
+                        ("a"*64, identity, f"{identity}:reminder"),
+                    )
+                if frozen == "manual":
+                    cursor.execute(
+                        "INSERT INTO client_finance_amount_controls(obligation_identity,case_no,amount_mode,computed_ntd,effective_ntd) "
+                        "VALUES(%s,%s,'manual',600,600)", (f"{case_no}:first", case_no),
+                    )
+                elif frozen == "noncash":
+                    cursor.execute(
+                        "INSERT INTO client_finance_noncash_events(case_no,target_identity,target_kind,action,original_ntd,"
+                        "amount_ntd,before_remaining_ntd,after_remaining_ntd,operation_key,command_digest,actor,reason,confirmed_on) "
+                        "VALUES(%s,%s,'obligation','loss',600,100,600,500,%s,%s,'fixture','synthetic','2026-09-02')",
+                        (case_no, f"{case_no}:first", f"{case_no}:noncash", "b"*64),
+                    )
+                elif frozen == "reversed":
+                    cursor.execute(
+                        "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                        "reconciliation_reference,idempotency_key,actor,reason) VALUES(%s,'receipt',100,'2026-09-01',"
+                        "%s,%s,'fixture','synthetic')", (case_no, case_no, f"{case_no}:received"),
+                    )
+                    original = cursor.lastrowid
+                    cursor.execute(
+                        "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,"
+                        "allocation_ordinal) VALUES(%s,%s,100,1)", (original, f"{case_no}:deposit"),
+                    )
+                    cursor.execute(
+                        "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,"
+                        "reconciliation_reference,idempotency_key,actor,reason,reversal_of_entry_id) VALUES"
+                        "(%s,'reversal',100,'2026-09-02',%s,%s,'fixture','synthetic',%s)",
+                        (case_no, case_no, f"{case_no}:reversed", original),
+                    )
+                    cursor.execute(
+                        "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,"
+                        "allocation_ordinal) VALUES(%s,%s,100,1)", (cursor.lastrowid, f"{case_no}:deposit"),
+                    )
+            conn.commit()
+            return stages
+
+        def finance_snapshot(case_no):
+            with _connect(database) as reader, reader.cursor() as cursor:
+                return {
+                    "account": _read_rows(cursor, "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s", case_no),
+                    "terms": _read_rows(cursor, "SELECT deposit_due_date,first_payment_due_date,second_payment_due_date,"
+                                        "policy_version,client_hourly_rate_ntd,deposit_service_days FROM client_payment_terms WHERE case_no=%s", case_no),
+                    "obligations": _read_rows(cursor, "SELECT obligation_type,due_date,amount_due_ntd,status,projection_version "
+                                              "FROM client_obligations WHERE case_no=%s ORDER BY obligation_type", case_no),
+                    "term_events": _read_rows(cursor, "SELECT expected_account_version,source_event_identity "
+                                              "FROM client_payment_terms_events WHERE case_no=%s ORDER BY id", case_no),
+                    "obligation_events": _read_rows(cursor, "SELECT obligation_type,before_amount_ntd,after_amount_ntd,"
+                                                    "before_due_date,after_due_date,expected_account_version FROM client_obligation_events "
+                                                    "WHERE case_no=%s ORDER BY id", case_no),
+                    "outbox": _read_rows(cursor, "SELECT intent_type,intent_key FROM client_finance_outbox WHERE case_no=%s ORDER BY id", case_no),
+                    "reminders": _read_rows(cursor, "SELECT source_aggregate_identity,processing_status,completed_attempts,error_code "
+                                            "FROM line_delivery_tasks WHERE source_aggregate_identity IN "
+                                            "(SELECT obligation_identity FROM client_obligations WHERE case_no=%s) ORDER BY id", case_no),
+                }
+
+        for handoff, has_second in (("none",True),("none",False),("manual",True),("noncash",True),("reversed",True)):
+            case_no = f"SYN-DUE-{handoff}-{int(has_second)}"
+            _seed_order(conn, case_no, "洽談中")
+            old_stages = seed_finance(case_no, handoff, has_second)
+            before = finance_snapshot(case_no)
+            dates = (date(2026,9,5), date(2026,9,7))
+            workflow = _workflow(conn)
+            preview = workflow.preview(case_no, dates)
+            kwargs = dict(expected_order_version=1, expected_scheduling_version=0,
+                          preview_fingerprint=preview.candidate.fingerprint.value,
+                          actor="fixture", reason="核對服務日期", idempotency_key=f"{case_no}:confirm")
+            receipt = workflow.apply(case_no, dates, **kwargs)
+            after = finance_snapshot(case_no)
+            if handoff != "none":
+                assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+                assert after == before
+            else:
+                assert receipt.accounting_freeze_reminder is None
+                assert after["account"] == ((5,),)
+                expected = {"deposit": date(2026,9,5), "first": date(2026,9,5)}
+                if has_second:
+                    expected["second"] = date(2026,9,20)
+                assert after["terms"] == ((expected["deposit"], expected["first"], expected.get("second"), "synthetic",300,1),)
+                assert {row[0]: row[1:] for row in after["obligations"]} == {
+                    stage: (due,600,"open",2) for stage, due in expected.items()
+                }
+                assert after["term_events"][-1][0] == 4
+                assert after["term_events"][-1][1].startswith("service-date-due-sync:")
+                new_events = after["obligation_events"][len(before["obligation_events"]):]
+                assert {row[0]: row[1:] for row in new_events} == {
+                    stage: (600,600,old_stages[stage],due,4) for stage, due in expected.items()
+                }
+                assert len(after["outbox"]) == 1
+                assert all(row[1:] == ("cancelled",0,"superseded_by_payment_due_date") for row in after["reminders"])
+            assert workflow.apply(case_no, dates, **kwargs) == receipt
+            conn.commit()
+            assert finance_snapshot(case_no) == after
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT start_date,end_date FROM orders WHERE case_no=%s", (case_no,))
+                assert tuple(cursor.fetchone().values()) == dates
+            conn.commit()
+
+        # Real Terms Apply with no amount/input changes must not be rejected
+        # merely because accounts exist. It borrows the same date-only writer.
+        from infrastructure.mysql.order_terms_repository import MySqlOrderTermsRepository
+        from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
+        from subsystems.orders.terms_workflow import OrderTermsWorkflow, OrderTermsApplyRequest
+        from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+        from datetime import datetime, timezone
+        class Clock:
+            def now(self): return datetime(2026,9,1,tzinfo=timezone.utc)
+        for frozen, amount_impact in (("none",False),("manual",False),("none",True)):
+            case_no = f"SYN-TERMS-DUE-{frozen}-{int(amount_impact)}"
+            _seed_order(conn, case_no, "洽談中")
+            _seed_confirmed_dates(conn, case_no)
+            seed_finance(case_no, frozen, True)
+            before = finance_snapshot(case_no)
+            repo = MySqlOrderTermsRepository(conn)
+            terms = repo.load_order_terms(case_no).terms
+            if amount_impact:
+                from dataclasses import replace
+                from shared_kernel.money import MoneyNTD
+                terms = replace(terms, floor_fee=MoneyNTD(100))
+            wf = OrderTermsWorkflow(repo, lambda: MySqlUnitOfWork(conn), Clock())
+            selected = (date(2026,9,5), date(2026,9,7))
+            preview = wf.preview(case_no, terms, replacement_service_dates=selected)
+            if amount_impact:
+                assert preview.client_finance_impact.payment_terms.first_payment_due_date == selected[0]
+                assert preview.client_finance_impact.resulting_account_version == 5
+            else:
+                assert preview.client_finance_impact is None
+            req = OrderTermsApplyRequest(case_no, terms, ExpectedVersion(preview.order_version),
+                ExpectedVersion(preview.scheduling_version),
+                ExpectedVersion(preview.client_finance_version) if preview.client_finance_version is not None else None,
+                None, preview.fingerprint,
+                IdempotencyKey(f"{case_no}:terms"), ActorContext("fixture"),
+                "只改已確認服務日期", CorrelationId(f"{case_no}:terms"),
+                requires_formal_apply=True, replacement_service_dates=selected)
+            receipt = wf.apply(req)
+            after = finance_snapshot(case_no)
+            if frozen == "manual":
+                assert receipt.accounting_freeze_reminder == ACCOUNTING_FREEZE_REMINDER
+                assert after == before
+            else:
+                assert receipt.client_finance_version == 5
+                assert after["account"] == ((5,),)
+                assert len(after["term_events"]) == len(before["term_events"])+1
+                assert len(after["outbox"]) == 1
+                if not amount_impact:
+                    assert all(row[2:4] == (600,"open") for row in after["obligations"])
+                else:
+                    assert after["terms"][0][1] == selected[0]
+                    assert not after["term_events"][-1][1].startswith("service-date-due-sync:")
+            assert wf.apply(req) == receipt
+            conn.commit()
+            assert finance_snapshot(case_no) == after
+    finally:
+        conn.close()

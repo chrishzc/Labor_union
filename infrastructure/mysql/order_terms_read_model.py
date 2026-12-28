@@ -92,7 +92,8 @@ def load_actual_start_preview_facts(cursor: Any, case_no: str) -> TermsWorkflowF
 
 
 def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
-                             floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
+                             floor_fee_correction: bool = False, allow_started_service_change: bool = False,
+                             has_replacement_service_dates: bool = False) -> TermsWorkflowFacts:
     """Load only downstream facts that an Orders Terms preview can affect."""
 
     order_row = select_order(cursor, case_no, lock=False)
@@ -106,6 +107,7 @@ def load_terms_preview_facts(cursor: Any, case_no: str, proposed_terms=None, *,
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
         allow_started_service_change=allow_started_service_change,
+        has_replacement_service_dates=has_replacement_service_dates,
     )
 
 
@@ -516,6 +518,7 @@ def load_terms_locked_facts(
     proposed_terms: OrderTerms | None = None,
     floor_fee_correction: bool = False,
     allow_started_service_change: bool = False,
+    has_replacement_service_dates: bool = False,
 ) -> TermsWorkflowFacts:
     """Lock the current Terms impact set without requiring unrelated roots."""
 
@@ -533,6 +536,7 @@ def load_terms_locked_facts(
         proposed_terms=proposed_terms,
         floor_fee_correction=floor_fee_correction,
         allow_started_service_change=allow_started_service_change,
+        has_replacement_service_dates=has_replacement_service_dates,
     )
 
 
@@ -668,6 +672,7 @@ def _assemble_facts(
     office_first_schedule: bool = False,
     floor_fee_correction: bool = False,
     allow_started_service_change: bool = False,
+    has_replacement_service_dates: bool = False,
 ) -> TermsWorkflowFacts:
     current_order = _order_facts(order_row) if proposed_terms is not None else None
     proposed_terms, ordered_pricing_change = _prepare_ordered_terms(
@@ -769,7 +774,12 @@ def _assemble_facts(
                 cursor,
                 str(order_row["case_no"]),
                 lock,
-                allow_client_obligations=payment_inputs_changed,
+                # Pure replacement checks the existing amount/history boundary
+                # without constructing a new obligation amount candidate.
+                allow_client_obligations=(payment_inputs_changed or (
+                    has_replacement_service_dates and confirmed_service_date_version is not None
+                    and order_row.get("status") == OrderLifecycleStatus.DISCUSSION
+                )),
             )
             if finance_present and payment_inputs_changed:
                 client_finance = _load_client_finance(cursor, order_row, lock)
@@ -843,6 +853,12 @@ def _assemble_facts(
         confirmed_service_date_version,
         confirmed_service_dates,
     )
+    if (omit_preassignment_downstream and not assignment_rows and client_finance is not None
+            and proposed_terms is not None and confirmed_service_date_version is None):
+        projected_dates = _load_preassignment_finance_service_dates(
+            cursor, str(order_row["case_no"]), proposed_terms, lock=lock,
+        )
+        facts = replace(facts, preassignment_finance_service_dates=projected_dates)
     if proposed_terms is not None and proposed_terms.ordered_pricing_choices:
         facts = replace(facts, prepared_order_terms=proposed_terms, ordered_pricing_change=ordered_pricing_change)
     if omit_preassignment_downstream and assignment_rows and not omit_payroll_details:
@@ -852,6 +868,24 @@ def _assemble_facts(
                        early_end_reconciliation_allowed=early_end_allowed,
                        protected_payroll_obligation_ids=protected_payroll_ids)
     return replace(facts, accounting_frozen=True) if accounting_frozen else facts
+
+
+def _load_preassignment_finance_service_dates(cursor, case_no, proposed_terms, *, lock):
+    # This is the same candidate calendar resolver used by matching/contract.
+    # The caller already read confirmation; this branch has none.
+    cursor.execute(
+        "SELECT o.custom_rest_dates,c.service_type FROM orders o "
+        "JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s" + _lock_clause(lock),
+        (case_no,),
+    )
+    calendar = cursor.fetchone()
+    from infrastructure.mysql.contract_full_preview_repository import resolve_authoritative_precontract_service_dates
+    return resolve_authoritative_precontract_service_dates(
+        cursor,
+        {"case_no": case_no, "start_date": proposed_terms.planned_start_date,
+         "service_days": proposed_terms.service_days, **(calendar or {})},
+        lock=lock, prefer_confirmed_dates=False,
+    )
 
 
 def _is_accounting_frozen(cursor: Any, case_no: str, lock: bool) -> bool:

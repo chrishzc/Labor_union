@@ -14,6 +14,8 @@ class MatchingPlanSyncResult:
     plan_version: int | None = None
     matching_segment_id: int | None = None
     requires_date_reconfirmation: bool = False
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None
 
     @classmethod
     def from_snapshot(cls, payload):

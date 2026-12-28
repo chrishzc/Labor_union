@@ -95,6 +95,8 @@ class MatchingPlanSyncView(BaseModel):
     plan_version: int | None = Field(ge=0)
     matching_segment_id: int | None = Field(gt=0)
     requires_date_reconfirmation: bool = False
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None
 
 
 class OrderTermsQueryView(BaseModel):

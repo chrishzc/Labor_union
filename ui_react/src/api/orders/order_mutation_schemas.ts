@@ -241,6 +241,8 @@ export const ServiceDateConfirmationReceiptViewSchema = z
     service_dates: z.array(IsoDateSchema),
     preview_fingerprint: FingerprintSchema,
     matching_plan_sync: MatchingPlanSyncSchema.nullish(),
+    accounting_freeze_reminder: z.string().nullish(),
+    accounting_due_date_account_version: z.number().int().min(0).nullish(),
   })
   .strict();
 

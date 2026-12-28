@@ -255,7 +255,7 @@ def prelock_matching_staff(connection, case_no, *, all_client_cases=False):
 def sync_precontract_matching_plan_on_order_dates_change(
     connection, case_no, *, actor, expected_order_version=None,
     expected_plan_id=None, expected_plan_version=None, prelocked_staff_ids=None,
-    prefer_confirmed_dates=True,
+    prefer_confirmed_dates=True, sync_client_due_dates=True,
 ):
     from subsystems.scheduling.availability_lock_acquisition_workflow import (
         _occupancy_conflicts, _persist_acquired_lock,
@@ -438,7 +438,13 @@ def sync_precontract_matching_plan_on_order_dates_change(
         from infrastructure.mysql.service_date_confirmation_repository import (
             sync_negotiation_order_service_date_bounds,
         )
-        sync_negotiation_order_service_date_bounds(cursor, case_no, expected)
+        accounting = sync_negotiation_order_service_date_bounds(
+            cursor, case_no, expected, actor=actor,
+            mutation_identity=f"service-date-due-sync:matching:{event_ref}",
+            sync_client_due_dates=sync_client_due_dates,
+        )
         return MatchingPlanSyncResult("synced", f"已同步更新媒合方案區段至 {new_start}～{new_end}",
                                       tuple(str(day) for day in expected), (str(new_start),str(new_end)),
-                                      False,new_plan_id,new_version,new_segment_id)
+                                      False,new_plan_id,new_version,new_segment_id,
+                                      accounting_freeze_reminder=accounting.accounting_freeze_reminder,
+                                      accounting_due_date_account_version=accounting.accounting_due_date_account_version)

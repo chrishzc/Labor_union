@@ -174,3 +174,5 @@ class ServiceDateConfirmationReceiptView(BaseModel):
     service_dates: list[date]
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     matching_plan_sync: MatchingPlanSyncView | None = None
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None

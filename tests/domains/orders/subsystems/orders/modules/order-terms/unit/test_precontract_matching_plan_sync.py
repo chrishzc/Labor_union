@@ -90,8 +90,13 @@ class Database:
                 if row["plan_id"] == params[0] and row["interaction_status"] == "active":
                     row["interaction_status"] = "revoked"
         elif sql.startswith("UPDATE orders SET start_date"):
+            self.rowcount = int((self.order["start_date"], self.order["end_date"]) != params[:2])
             self.order.update(start_date=params[0],end_date=params[1])
-            self.order_bounds_writes += 1
+            self.order_bounds_writes += self.rowcount
+        elif sql.startswith(("SELECT aggregate_version FROM client_finance_accounts",
+                             "SELECT deposit_due_date,first_payment_due_date,second_payment_due_date",
+                             "SELECT id FROM order_lifecycle_state_events")):
+            self.current = []
         elif sql.startswith("INSERT INTO caregiver_matching_plans"):
             _, version, status, start, end, _ = params
             self.lastrowid += 1
@@ -218,9 +223,9 @@ def test_proposed_shortening_must_make_successor_with_exact_bounds_and_noop_repl
     assert db.segments[0] == original
     assert db.segments[-1]["assigned_end_date"] == db.order["end_date"] == date(2027,1,5)
     assert db.line_interactions[0]["interaction_status"] == "revoked"
-    assert db.order_bounds_writes == 1
+    assert db.order_bounds_writes == 0  # bounds already matched, no needless date/finance sync
     assert sync(db, db.order["case_no"], actor="fixture").status == "unchanged"
-    assert db.order_bounds_writes == 1 and len(db.plans) == 2
+    assert db.order_bounds_writes == 0 and len(db.plans) == 2
 
 
 @pytest.mark.parametrize("holiday", [date(2027, 6, 9), date(2027, 2, 1)])

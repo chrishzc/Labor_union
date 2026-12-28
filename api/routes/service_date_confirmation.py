@@ -527,6 +527,8 @@ def _apply_payload(receipt) -> dict[str, Any]:
         "service_dates": receipt.service_dates,
         "preview_fingerprint": receipt.fingerprint.value,
         "matching_plan_sync": asdict(receipt.matching_plan_sync) if receipt.matching_plan_sync is not None else None,
+        "accounting_freeze_reminder": receipt.accounting_freeze_reminder,
+        "accounting_due_date_account_version": receipt.accounting_due_date_account_version,
     }
 
 

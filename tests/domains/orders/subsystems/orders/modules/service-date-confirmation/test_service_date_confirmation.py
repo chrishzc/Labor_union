@@ -902,7 +902,10 @@ def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_v
             statements.append((sql, tuple(params)))
 
         def fetchone(self):
-            if statements[-1][0].startswith("SELECT id FROM caregiver_matching_plans"):
+            if statements[-1][0].startswith(("SELECT id FROM caregiver_matching_plans",
+                    "SELECT aggregate_version FROM client_finance_accounts",
+                    "SELECT deposit_due_date,first_payment_due_date,second_payment_due_date",
+                    "SELECT id FROM order_lifecycle_state_events")):
                 return None
             return {"next_version": 1, "version": 0}
 
@@ -934,4 +937,76 @@ def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_v
     assert "status='洽談中'" in sql
     assert "actual_start_date IS NULL" in sql
     assert "lifecycle_version" not in sql
-    assert params == (date(2026, 12, 30), date(2027, 1, 9), "115000215")
+    assert params == (date(2026, 12, 30), date(2027, 1, 9), "115000215", date(2026, 12, 30), date(2027, 1, 9))
+
+
+@pytest.mark.parametrize("frozen,changed,has_second", [
+    (False, True, True), (False, True, False), (True, True, True), (False, False, True),
+])
+def test_confirmed_bounds_finance_due_dates_only_on_changed_unfrozen_orders(monkeypatch, frozen, changed, has_second):
+    from infrastructure.mysql import accounting_freeze
+    from infrastructure.mysql import client_finance_due_date_writer
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+    from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+    writes = []
+    admin_receipts = {}
+    monkeypatch.setattr(accounting_freeze, "is_case_accounting_intervened", lambda *args, **kw: frozen)
+    monkeypatch.setattr(accounting_freeze, "has_root_accounting_marker", lambda *args, **kw: False)
+    monkeypatch.setattr(accounting_freeze, "has_staff_payout_history", lambda *args, **kw: False)
+    def persist(cursor, case_no, **kw):
+        writes.append(kw)
+        return client_finance_due_date_writer.DueDateWriteResult(5, True, 3)
+    monkeypatch.setattr(client_finance_due_date_writer, "persist_client_due_date_changes", persist)
+    monkeypatch.setattr(AdminCommandRepository, "save_receipt",
+                        lambda self, family, key, req, preview, actor, reason, data: admin_receipts.update({family: data}))
+
+    class Cursor:
+        lastrowid = 131
+        rowcount = 1
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params=()):
+            self.sql = sql
+            if sql.startswith("UPDATE orders SET start_date="):
+                self.rowcount = int(changed)
+        def executemany(self, sql, params): pass
+        def fetchone(self):
+            if self.sql.startswith("SELECT COALESCE(MAX(version)"):
+                return {"next_version": 2}
+            if self.sql.startswith("SELECT aggregate_version FROM client_finance_accounts"):
+                return {"aggregate_version": 4}
+            if self.sql.startswith("SELECT deposit_due_date,first_payment_due_date,second_payment_due_date"):
+                return {"deposit_due_date": date(2027,1,9), "first_payment_due_date": date(2027,1,18),
+                        "second_payment_due_date": date(2027,2,2)}
+            if self.sql.startswith("SELECT obligation_identity FROM client_obligations"):
+                return {"obligation_identity": "synthetic:second"} if has_second else None
+            return None
+        def fetchall(self): return ()
+    class Connection:
+        def cursor(self): return Cursor()
+    selected = (date(2027,1,8), date(2027,1,10))
+    candidate = ConfirmedServiceDateCandidate("SYN-DATE-DUE", 1, 0, selected, 2)
+    receipt = MySqlServiceDateConfirmationRepository(Connection()).save(
+        candidate, actor="fixture", reason="確認服務日", idempotency_key="syn-date-due",
+        command_fingerprint="b"*64,
+    )
+    reminder = ACCOUNTING_FREEZE_REMINDER if frozen else None
+    assert receipt.accounting_freeze_reminder == reminder
+    if changed:
+        assert admin_receipts == {"service_date_accounting_sync": {
+            "accounting_freeze_reminder": reminder,
+            "accounting_due_date_account_version": None if frozen else 5,
+        }}
+    else:
+        assert admin_receipts == {}
+    assert receipt.accounting_due_date_account_version == (5 if changed and not frozen else None)
+    if changed and not frozen:
+        expected = {"deposit": selected[0], "first": selected[0]}
+        if has_second:
+            expected["second"] = date(2027,1,23)
+        assert len(writes) == 1
+        assert writes[0]["due_dates"] == expected
+        assert writes[0]["expected_account_version"] == 4
+        assert writes[0]["mutation_identity"].startswith("service-date-due-sync:")
+    else:
+        assert writes == []
