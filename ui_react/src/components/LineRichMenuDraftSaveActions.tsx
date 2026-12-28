@@ -16,7 +16,7 @@ interface Props {
   onCancel: () => void;
   onBusyChange: (busy: boolean) => void;
   onReloadRequired: () => void;
-  onReloadConflict?: (signal: AbortSignal) => Promise<'preserved' | 'discarded' | 'cancelled'>;
+  onReloadConflict?: (signal: AbortSignal, discard: boolean) => Promise<'preserved' | 'discarded' | 'cancelled' | 'requires_confirmation'>;
   publicationAction: React.ReactNode;
 }
 
@@ -47,6 +47,7 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
   const [message, setMessage] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [stale, setStale] = useState(false);
+  const [reloadDiscardRequired, setReloadDiscardRequired] = useState(false);
   const request = useRef<AbortController | null>(null);
   const intent = useRef<{ signature: string; command: RichMenuDraftApplyRequest } | null>(null);
   const dirty = JSON.stringify(definition) !== JSON.stringify(draft.definition);
@@ -107,7 +108,7 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
       }
     } finally { finish(controller); }
   };
-  const reloadConflict = async () => {
+  const reloadConflict = async (discard = false) => {
     if (!onReloadConflict || busy) return;
     request.current?.abort();
     const controller = new AbortController();
@@ -115,9 +116,15 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
     setBusy(true);
     onBusyChange(true);
     try {
-      const result = await onReloadConflict(controller.signal);
+      const result = await onReloadConflict(controller.signal, discard);
       if (controller.signal.aborted) return;
       if (result === 'cancelled') return;
+      if (result === 'requires_confirmation') {
+        setReloadDiscardRequired(true);
+        setMessage('最新選單已被其他人修改。重新載入會放棄目前未儲存的草稿及備註。');
+        return;
+      }
+      setReloadDiscardRequired(false);
       intent.current = null;
       setStale(false);
       setFailed(false);
@@ -137,7 +144,10 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
   return <>
     {message && <div className={failed ? `line-error richmenu-save-message ${stale ? 'inline-alert-row' : ''}` : 'richmenu-save-message'} role={failed ? 'alert' : 'status'}>
       <span>{message}</span>
-      {stale && onReloadConflict && <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => void reloadConflict()}>重新載入</button>}
+      {stale && onReloadConflict && (reloadDiscardRequired ? <>
+        <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => { setReloadDiscardRequired(false); setMessage('已取消重新載入，原草稿仍保留；重新載入後才能儲存。'); }}>保留原輸入</button>
+        <button type="button" className="line-primary-btn" disabled={busy} onClick={() => void reloadConflict(true)}>放棄變更並重新載入</button>
+      </> : <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => void reloadConflict()}>重新載入</button>)}
     </div>}
     <label className="richmenu-form-field"><span>備註（選填）</span><input className="richmenu-form-input" maxLength={500} value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} /></label>
     <div className="richmenu-save-footer">

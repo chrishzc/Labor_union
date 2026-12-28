@@ -233,6 +233,42 @@ describe('LINE Rich Menu query 接線', () => {
 
 
 describe('Rich Menu shared draft persistence', () => {
+  it.each([false, true])('asks in-line before discarding changed Rich Menu content (discard=%s)', async discard => {
+    window.location.hash = '#line-management?tab=richmenu';
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
+    const deps = dependencies();
+    const original = RichMenuDraftSchema.parse(structuredClone(LINE_RICH_MENU_EDITABLE_DRAFT_FIXTURE));
+    const changed = structuredClone(original);
+    changed.revision += 1;
+    changed.publication_locks = changed.publication_locks.map(lock => ({ ...lock, configuration_revision: changed.revision }));
+    changed.definition.menus[0].appearance = { ...changed.definition.menus[0].appearance!, background_color: '#abcdef' };
+    vi.mocked(deps.richMenuDraft.query).mockResolvedValueOnce(original).mockResolvedValue(changed);
+    vi.mocked(deps.richMenuDraft.preview).mockRejectedValueOnce(new Error('Rich Menu 草稿版本已變更，請重新整理後再試。'));
+    render(<LineManagementPage scope="interface" lineIdentity={deps.identity} lineConfiguration={deps.configuration} richMenuDraft={deps.richMenuDraft} />);
+    fireEvent.change(await screen.findByLabelText('自訂選單底色'), { target: { value: '#123456' } });
+    fireEvent.change(screen.getByLabelText('備註（選填）'), { target: { value: '保留備註' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存草稿' }));
+    const alert = (await screen.findByText(/若其他人已修改選單/)).closest('[role=alert]') as HTMLElement;
+    fireEvent.click(within(alert).getByRole('button', { name: '重新載入' }));
+    await screen.findByText(/最新選單已被其他人修改/);
+    expect(screen.getByRole('button', { name: '儲存草稿' })).toBeDisabled();
+    expect(screen.getByLabelText('自訂選單底色')).toHaveValue('#123456');
+    fireEvent.click(screen.getByRole('button', { name: discard ? '放棄變更並重新載入' : '保留原輸入' }));
+    if (discard) {
+      await screen.findByText('已重新載入最新選單。');
+      expect(screen.getByLabelText('自訂選單底色')).toHaveValue('#abcdef');
+      expect(screen.getByLabelText('備註（選填）')).toHaveValue('');
+      expect(deps.richMenuDraft.query).toHaveBeenCalledTimes(3);
+    } else {
+      await screen.findByText(/已取消重新載入，原草稿仍保留/);
+      expect(screen.getByLabelText('自訂選單底色')).toHaveValue('#123456');
+      expect(screen.getByLabelText('備註（選填）')).toHaveValue('保留備註');
+      expect(screen.getByRole('button', { name: '儲存草稿' })).toBeDisabled();
+      expect(deps.richMenuDraft.query).toHaveBeenCalledTimes(2);
+    }
+    expect(deps.richMenuDraft.apply).not.toHaveBeenCalled();
+  });
+
   it('re-queries a version conflict and retains a draft when the server definition was unchanged', async () => {
     window.location.hash = '#line-management?tab=richmenu';
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
