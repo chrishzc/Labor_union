@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from itertools import groupby
 
 from domains.client_finance.difference_resolution import client_stage_balance
 from domains.client_finance.reconciliation import PaymentStage
@@ -18,7 +17,7 @@ from domains.orders.floor_fee import prorate_floor_fee
 from domains.client_finance.subsidy_advance import subsidy_advance_due_date
 from domains.client_finance.pricing_policy import CasePricingTerms, calculate_holiday_premium
 from domains.client_finance.ordered_service_pricing import (
-    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days,
+    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days, ordered_subsidy_return_amount,
 )
 from domains.orders.service_day_quota import assign_service_day_quotas
 from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
@@ -889,13 +888,7 @@ def build_client_finance_cancellation_impact(
 
 def _earned_subsidy_return(facts: ClientFinanceTermsFacts) -> int:
     if facts.ordered_pricing_plans:
-        # Each covered slice uses its original citizen refund rate; the shared
-        # allocator has already consumed the entitlement across all plans.
-        amount = 0
-        for _, members in groupby(facts.ordered_allocations, key=lambda row: row.plan_index):
-            group = tuple(members)
-            amount += group[0].terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
-        return amount
+        return ordered_subsidy_return_amount(facts.ordered_allocations)
     return facts.pricing.subsidy_return_for_volume(facts.charge_volume)
 
 

@@ -11,7 +11,7 @@ from decimal import Decimal
 from itertools import groupby
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
-from domains.client_finance.subsidy_coverage import DailyScheduleVolume, allocate_subsidy_hours
+from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleVolume, ServiceVolumeBasis, allocate_subsidy_hours
 from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 
 
@@ -127,6 +127,13 @@ def ordered_daily_hours(plans: tuple[ServicePricingPlan, ...]) -> tuple[Decimal,
     return quota_daily_hours(tuple(plan.quota for plan in plans))
 
 
+def _allocate_plan_coverage(plan: ServicePricingPlan, volume: ServiceVolumeBasis, consumed: Decimal):
+    return allocate_subsidy_hours(
+        volume, subsidy_limit=plan.terms.subsidy_hours,
+        daily_subsidy_limit=plan.terms.daily_subsidy_hours, consumed=consumed,
+    )
+
+
 def allocate_ordered_pricing_days(
     plans: tuple[ServicePricingPlan, ...],
     days: tuple[EffectivePricingDay, ...],
@@ -166,11 +173,8 @@ def allocate_ordered_pricing_days(
         # A self-pay plan contributes zero coverage regardless of earlier/later
         # eligibility. Reuse the same allocator and carry the actual consumed
         # coverage across every plan, including intervening self-pay plans.
-        allocation = allocate_subsidy_hours(
-            DailyScheduleVolume(tuple((day.hours, day.double_pay) for day in plan_days)),
-            subsidy_limit=plan.terms.subsidy_hours,
-            daily_subsidy_limit=plan.terms.daily_subsidy_hours,
-            consumed=remaining,
+        allocation = _allocate_plan_coverage(
+            plan, DailyScheduleVolume(tuple((day.hours, day.double_pay) for day in plan_days)), remaining,
         )
         for day, segment in zip(plan_days, allocation.segments, strict=True):
             result.append(AllocatedPricingDay(
@@ -180,3 +184,27 @@ def allocate_ordered_pricing_days(
             ))
             remaining += segment.covered_hours
     return tuple(result)
+
+
+def ordered_subsidy_return_amount(days: tuple[AllocatedPricingDay, ...]) -> int:
+    """Use the earned covered hours and bound client rates, not government pay."""
+    amount = 0
+    for _, members in groupby(days, key=lambda row: row.plan_index):
+        group = tuple(members)
+        amount += group[0].terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
+    return amount
+
+def ordered_agreed_subsidy_return_amount(
+    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms,
+) -> int:
+    """Before actual service exists, estimate from agreed volume, not invented dates."""
+    allocate_ordered_pricing_days(plans, (), entitlement, confirmed_shortening=True)
+    amount = 0
+    consumed = Decimal(0)
+    for plan in plans:
+        allocation = _allocate_plan_coverage(
+            plan, AgreedVolume(plan.service_days, plan.daily_hours), consumed,
+        )
+        amount += plan.terms.subsidy_return(allocation.covered_hours)
+        consumed = allocation.consumed_after
+    return amount
