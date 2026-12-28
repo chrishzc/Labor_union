@@ -10,6 +10,7 @@ export const MatchingPlanSyncSchema = z.strictObject({
   expected_service_dates: z.array(DateSchema),
   matching_service_dates: z.array(DateSchema),
   can_align: z.boolean(),
+  requires_date_reconfirmation: z.boolean().optional(),
   plan_id: PlanIdSchema.nullable(),
   plan_version: VersionSchema.nullable(),
   matching_segment_id: PlanIdSchema.nullable(),

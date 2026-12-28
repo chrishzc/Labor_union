@@ -5,7 +5,7 @@ import './UnsavedChanges.css';
 export type UnsavedChange = { label: string; before: string; after: string };
 type Entry = { name: string; changes: UnsavedChange[]; busy: boolean; review: () => void; discard: () => void; save?: () => Promise<void> | void };
 type Navigation = { proceed: () => void };
-type Guard = { update: (id: string, entry: Entry | null) => void; request: (proceed: () => void) => void; pending: boolean };
+type Guard = { update: (id: string, entry: Entry | null) => void; request: (proceed: () => void) => void; pending: boolean; hasPendingChanges: boolean };
 const GuardContext = createContext<Guard | null>(null);
 
 export function useUnsavedNavigation() {
@@ -14,7 +14,7 @@ export function useUnsavedNavigation() {
   const requestLeave = useCallback((proceed: () => void) => {
     if (request) request(proceed); else proceed();
   }, [request]);
-  return { requestLeave, pending: guard?.pending ?? false };
+  return { requestLeave, pending: guard?.pending ?? false, hasPendingChanges: guard?.hasPendingChanges ?? false };
 }
 
 export function useUnsavedChanges(name: string, changes: UnsavedChange[], options: { busy?: boolean; save?: Entry['save']; review?: () => void; discard?: () => void } = {}) {
@@ -149,7 +149,7 @@ export function UnsavedChangesProvider({ children }: { children: ReactNode }) {
     try { await entry.save(); setSaveFinished(true); }
     catch { setSaving(false); setSaveError('尚未完成儲存，請返回原畫面確認錯誤與變更內容。'); }
   };
-  const context = useMemo(() => ({ update, request, pending: navigation !== null }), [update, request, navigation]);
+  const context = useMemo(() => ({ update, request, pending: navigation !== null, hasPendingChanges: hasPending }), [update, request, navigation, hasPending]);
   return <GuardContext value={context}>{children}{navigation && createPortal(
     <dialog ref={dialog} className="unsaved-dialog" aria-labelledby="unsaved-title" onCancel={event => { event.preventDefault(); if (!busy) cancel(); }}>
       <h2 id="unsaved-title">尚有未儲存的變更</h2>

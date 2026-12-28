@@ -137,6 +137,21 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     });
   });
 
+  it('簽約前日期需重新確認時，明確開啟自訂日曆並只保存預計日期，不設定實際開始日', async () => {
+    actualStart = null;
+    currentQuery = { ...currentQuery, current_version: 2, current_dates: initialDates };
+    render(<OrderServiceDatesPanel caseNo={CASE} coordinatedStart plannedDateReconfirmation />);
+    await ready();
+    expect(screen.queryByLabelText('實際開始日')).not.toBeInTheDocument();
+    changeSelection();
+    await save();
+    await screen.findByText('服務日期已確認。');
+    expect(mocks.previewActualStart).not.toHaveBeenCalled();
+    expect(mocks.applyActualStart).not.toHaveBeenCalled();
+    expect(mocks.applyServiceDates).toHaveBeenCalledOnce();
+    expect(currentQuery.current_dates).toEqual(revisedDates);
+  });
+
   it('自動精算但不寫入，儲存時依序 Preview、Apply 並回讀正式日期', async () => {
     const onObserved = vi.fn();
     const onOpenActualStart = vi.fn();

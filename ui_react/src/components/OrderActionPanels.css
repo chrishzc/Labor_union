@@ -147,3 +147,25 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.service-date-version-comparison {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.service-date-version-comparison p { margin: 0; }
+.service-date-version-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: var(--space-2);
+}
+.service-date-version-pair > div {
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  min-width: 0;
+}
