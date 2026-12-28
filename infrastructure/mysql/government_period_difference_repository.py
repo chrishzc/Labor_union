@@ -60,10 +60,11 @@ def recorded_case_amount_control(connection,cursor,line):
     computed=None
     if row and row['status']=='成立後未服務':
         computed=project_receivable_estimate({'order_status':row['status']}).amount_ntd
-    elif end:
-        period=SubsidyPeriod('month',end.year,end.month)
-        source=next((s for s in _select_established_cases(connection,period.start,period.end) if s['case_no']==line.case_no),None)
-        if source:computed=project_receivable_estimate(source).amount_ntd
+    elif row:
+        # A segmented case's eligible service end can precede its order end.
+        # The frozen member remains unchanged; use the same scoped projection.
+        sources=_select_established_cases(connection,None,None,case_no=line.case_no)
+        if len(sources)==1:computed=project_receivable_estimate(sources[0]).amount_ntd
     cursor.execute('SELECT amount_mode,effective_ntd FROM government_subsidy_amount_controls WHERE case_no=%s',(line.case_no,))
     control=cursor.fetchone()
     mode=control['amount_mode'] if control else 'automatic'
@@ -207,12 +208,12 @@ def synchronize_government_case_amount(cursor,case_no,key,actor,reason):
         # It must not enter claim membership merely to correct an existing amount.
         computed=project_receivable_estimate({'order_status':order['status']}).amount_ntd
     else:
+        sources=_select_established_cases(cursor.connection,None,None,case_no=case_no,lock=False)
+        computed=project_receivable_estimate(sources[0]).amount_ntd if len(sources)==1 else None
+        if len(sources)==1:
+            end=sources[0]['actual_end_date']
         if end is None:
             return
-        period=SubsidyPeriod('month',end.year,end.month)
-        sources=_select_established_cases(cursor.connection,period.start,period.end,lock=False)
-        amounts={s['case_no']:project_receivable_estimate(s).amount_ntd for s in sources}
-        computed=amounts.get(case_no)
     if computed is None:
         return
     before=int(control['effective_ntd']) if control else int(frozen[0]['amount_ntd'])

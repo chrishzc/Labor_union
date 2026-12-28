@@ -6,6 +6,8 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Any
 from infrastructure.mysql.accounting_due_date import effective_end_date_sql
+from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
+from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
 from domains.government_subsidy.period_reconciliation import (
     PeriodReconciliationConflict, SubsidyPeriod, SubsidyPeriodLine,
 )
@@ -75,12 +77,21 @@ class MySqlGovernmentSubsidyPeriodRepository:
         placeholders = ",".join("%s" for _ in ESTABLISHED_ORDER_STATUSES)
         with self.connection.cursor() as cursor:
             cursor.execute(
-                f"SELECT {effective_end_date_sql('o')} AS service_end_date FROM orders o "
-                f"WHERE status IN ({placeholders}) AND {effective_end_date_sql('o')}<=%s "
+                f"SELECT {effective_end_date_sql('o')} AS service_end_date,o.case_no,o.status AS order_status,"
+                "o.pricing_override_event_id,o.pricing_policy_id FROM orders o "
+                f"WHERE status IN ({placeholders}) AND ({effective_end_date_sql('o')}<=%s "
+                "OR o.pricing_override_event_id IS NOT NULL) "
                 "ORDER BY case_no" + (" FOR UPDATE" if lock else ""),
                 (*ESTABLISHED_ORDER_STATUSES, paid_on),
             )
-            return tuple(sorted({row["service_end_date"] for row in cursor.fetchall()}))
+            dates = set()
+            for raw in cursor.fetchall():
+                row = dict(raw)
+                ordered = load_ordered_subsidy_source(cursor, row, lock=lock)
+                end = ordered.projection.service_end if ordered is not None else row["service_end_date"]
+                if end is not None and end <= paid_on:
+                    dates.add(end)
+            return tuple(sorted(dates))
 
     def bank_paid_on(self, bank_row_id):
         with self.connection.cursor() as cursor:
@@ -122,13 +133,17 @@ class MySqlGovernmentSubsidyPeriodRepository:
                     ' AND member.case_no IN (' + ','.join(['%s'] * len(lines)) + ')', tuple(line.case_no for line in lines))
                 blocked = [row['case_no'] for row in cursor.fetchall()]
             # Preserved legacy cash is evidence of payment, never permission to collect it again.
-            cursor.execute("SELECT DISTINCT item.case_no FROM subsidy_claim_batch_items item "
+            current_cases = tuple(by_case)
+            bound_cases = (" OR item.case_no IN (" + ",".join(["%s"] * len(current_cases)) + ")") if current_cases else ""
+            cursor.execute("SELECT DISTINCT item.case_no,o.pricing_override_event_id FROM subsidy_claim_batch_items item "
                 "JOIN government_subsidy_allocations allocation ON allocation.claim_item_id=item.id "
-                f"JOIN orders o ON o.case_no=item.case_no WHERE {effective_end_date_sql('o')}>=%s "
-                f"AND {effective_end_date_sql('o')}<%s GROUP BY item.case_no "
+                f"JOIN orders o ON o.case_no=item.case_no WHERE ({effective_end_date_sql('o')}>=%s "
+                f"AND {effective_end_date_sql('o')}<%s{bound_cases}) GROUP BY item.case_no,o.pricing_override_event_id "
                 "HAVING SUM(CASE WHEN allocation.allocation_type='receipt' THEN allocation.allocated_amount ELSE -allocation.allocated_amount END)>0",
-                (period.start, period.end))
-            blocked.extend(row['case_no'] for row in cursor.fetchall())
+                (period.start, period.end, *current_cases))
+            for row in cursor.fetchall():
+                if row["case_no"] in by_case or not load_case_ordered_service_plans(cursor, row, lock=lock):
+                    blocked.append(row["case_no"])
             cursor.execute('SELECT member.* FROM government_subsidy_period_members member '
                 'JOIN government_subsidy_period_entries entry ON entry.id=member.receipt_id WHERE ' + _ACTIVE +
                 ' AND member.service_end_date>=%s AND member.service_end_date<%s ORDER BY member.case_no', (period.start,period.end))
@@ -226,11 +241,13 @@ class MySqlGovernmentSubsidyPeriodRepository:
 
     def case_coverage(self, case_no: str) -> CasePeriodCoverage:
         with self.connection.cursor() as cursor:
-            cursor.execute(f"SELECT {effective_end_date_sql('o')} service_end_date FROM orders o WHERE case_no=%s",(case_no,))
+            cursor.execute(f"SELECT {effective_end_date_sql('o')} service_end_date,o.case_no,o.status AS order_status,"
+                           "o.pricing_override_event_id,o.pricing_policy_id FROM orders o WHERE case_no=%s",(case_no,))
             row = cursor.fetchone()
             if row is None:
                 raise PeriodReconciliationConflict('subsidy_case_not_found')
-            end = row['service_end_date']
+            ordered = load_ordered_subsidy_source(cursor, row)
+            end = ordered.projection.service_end if ordered is not None else row['service_end_date']
             cursor.execute('SELECT entry.id,entry.period_unit,entry.period_year,entry.period_index,entry.amount_ntd,'+_RECOVERED+' recovered_advance_ntd,member.service_end_date,member.amount_ntd member_amount_ntd '
                 'FROM government_subsidy_period_members member JOIN government_subsidy_period_entries entry ON entry.id=member.receipt_id '
                 'WHERE member.case_no=%s AND '+_ACTIVE+' ORDER BY entry.id',(case_no,))
