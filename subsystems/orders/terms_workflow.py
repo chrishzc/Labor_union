@@ -493,6 +493,7 @@ class OrderTermsWorkflow:
             if historical_contract and facts.planned_service_dates and (
                 proposed_terms.service_time != facts.order.terms.service_time
                 or proposed_terms.service_hours_per_day != facts.order.terms.service_hours_per_day
+                or proposed_terms.service_day_quotas != facts.order.terms.service_day_quotas
             ):
                 raise ValueError("historical_terms_scheduling_change_conflict")
             scheduling = build_preassignment_terms_candidate(
@@ -521,6 +522,7 @@ class OrderTermsWorkflow:
             and not allow_started_service_change
             and not floor_fee_correction
             and proposed_terms.service_days != facts.order.terms.service_days
+            and not (proposed_terms.service_day_quotas or facts.order.terms.service_day_quotas)
             and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
             and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
             and proposed_terms.service_time == facts.order.terms.service_time
@@ -550,6 +552,7 @@ class OrderTermsWorkflow:
             and not allow_started_service_change
             and proposed_terms.service_days == facts.order.terms.service_days
             and proposed_terms.service_days != schedule_days
+            and not (proposed_terms.service_day_quotas or facts.order.terms.service_day_quotas)
             and proposed_terms.planned_start_date == facts.order.terms.planned_start_date
             and proposed_terms.service_hours_per_day == facts.order.terms.service_hours_per_day
             and proposed_terms.service_time == facts.order.terms.service_time
@@ -572,6 +575,7 @@ class OrderTermsWorkflow:
         change_identity = f"terms:{scheduling.case_no}:{scheduling.generation_number}"
         reuses_assignments = bool(scheduling.assignments) and (
             proposed_terms.service_time == facts.order.terms.service_time
+            and proposed_terms.service_day_quotas == facts.order.terms.service_day_quotas
             and not _scheduling_replacement_required(facts.scheduling, scheduling, facts.planned_service_dates))
         actual_start = (
             min((day for assignment in scheduling.assignments for day in assignment.service_dates), default=None)
@@ -925,7 +929,8 @@ def _started_service_volume_changed(facts, after_terms, scheduling):
     """Compare financially meaningful effective shifts, not a bare date move."""
     before_terms = facts.order.terms
     if (before_terms.service_days != after_terms.service_days
-            or before_terms.service_hours_per_day != after_terms.service_hours_per_day):
+            or before_terms.service_hours_per_day != after_terms.service_hours_per_day
+            or before_terms.service_day_quotas != after_terms.service_day_quotas):
         return True
     holidays = set(getattr(facts.client_finance, "double_pay_dates", ())) | set(getattr(facts.payroll, "double_pay_dates", ()))
     before_shifts = []
@@ -976,6 +981,7 @@ def _validate_started_service_change(facts, terms, replacement_dates, allow_chan
         terms.service_days != current.service_days
         or terms.service_hours_per_day != current.service_hours_per_day
         or terms.service_time != current.service_time
+        or terms.service_day_quotas != current.service_day_quotas
         or replacement_dates is not None
     )
     lock_reason = service_quantity_lock_reason(facts.scheduling.service_started, facts.lifecycle.current_status)
@@ -984,7 +990,7 @@ def _validate_started_service_change(facts, terms, replacement_dates, allow_chan
                 or facts.lifecycle.actual_start_date is None):
             raise ValueError("started_service_change_unavailable")
         if replace(terms, service_days=current.service_days, service_hours_per_day=current.service_hours_per_day,
-                   service_time=current.service_time) != current:
+                   service_time=current.service_time, service_day_quotas=current.service_day_quotas) != current:
             raise ValueError("started_service_change_scope")
         if not quantity_changed:
             raise ValueError("started_service_change_required")
@@ -1149,7 +1155,10 @@ def _preview_result(
         proposed_terms,
     )
     scheduling_replacement_required = (
-        bool(scheduling.assignments) and proposed_terms.service_time != facts.order.terms.service_time
+        bool(scheduling.assignments) and (
+            proposed_terms.service_time != facts.order.terms.service_time
+            or proposed_terms.service_day_quotas != facts.order.terms.service_day_quotas
+        )
     ) or _scheduling_replacement_required(
         facts.scheduling,
         scheduling,

@@ -396,3 +396,30 @@ def test_started_shift_change_only_reconciles_when_payment_inputs_change(holiday
     assignment = AssignmentCandidate("candidate",1,7,1,start,moved,(start,moved),16,
                                      service_hours_overrides=((moved,4),) if override else ())
     assert _started_service_volume_changed(facts,terms,SimpleNamespace(assignments=(assignment,))) is changed
+
+
+def test_ordered_quota_switch_is_service_volume_change_and_requires_started_unlock():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from subsystems.orders.terms_workflow import (
+        _started_service_volume_changed, _validate_started_service_change,
+    )
+
+    start = date(2027, 5, 26)
+    terms = OrderTerms(start, 2, 24, MoneyNTD(0), ServiceTimeTerms(time(8), time(8), 1),
+                       service_day_quotas=(ServiceDayQuota(1, 24), ServiceDayQuota(1, 8)))
+    switched = replace(terms, service_day_quotas=tuple(reversed(terms.service_day_quotas)))
+    facts = SimpleNamespace(
+        order=SimpleNamespace(terms=terms),
+        scheduling=SimpleNamespace(service_started=True, segments=()),
+        lifecycle=SimpleNamespace(current_status=OrderLifecycleStatus.IN_SERVICE,
+                                  cancellation_effective=False, actual_start_date=start),
+        planned_service_dates=(), client_finance=None, payroll=None,
+    )
+    assert _started_service_volume_changed(facts, switched, SimpleNamespace(assignments=()))
+    with pytest.raises(ValueError, match="started_service_change_unlock_required"):
+        _validate_started_service_change(facts, switched, None, False)
+    _validate_started_service_change(facts, switched, None, True)
+    with pytest.raises(ValueError, match="started_service_change_scope"):
+        _validate_started_service_change(
+            facts, replace(switched, floor_fee=MoneyNTD(100)), None, True,
+        )
