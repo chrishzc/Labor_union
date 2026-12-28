@@ -329,7 +329,8 @@ def _occupancy_conflicts(cursor: Any, snapshot: dict[str, Any], *, lock: bool = 
             for row in rows:
                 if int(row["staff_id"]) != staff_id:
                     continue
-                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"], occupancy_service_time(row))
+                fact = StaffOccupancyFact(staff_id, row["occupancy_date"], row["case_no"],
+                                          None if row.get("service_hours_override") is not None else occupancy_service_time(row))
                 if service_shift_may_overlap(day, service_time, fact):
                     conflicts.append({"staff_id": staff_id, "lock_date": day, "source_type": source, "source_id": row["source_id"]})
         for row in blocks:
