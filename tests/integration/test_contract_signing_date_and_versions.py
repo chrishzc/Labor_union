@@ -156,6 +156,9 @@ def sqlite_db() -> sqlite3.Connection:
     raw.row_factory = sqlite3.Row
     raw.create_function("JSON_UNQUOTE", 1, lambda v: v)
     raw.create_function("JSON_EXTRACT", 2, lambda v, p: None if v is None else json.loads(v).get(p.replace("$.", "")))
+    raw.create_function("JSON_CONTAINS_PATH", 3, lambda v, mode, p: (
+        None if v is None else int(p.removeprefix("$.") in json.loads(v))
+    ))
     raw.create_function("CONCAT", -1, lambda *vals: "".join(str(v) for v in vals))
     raw.create_function("SUBSTRING_INDEX", 3, lambda val, delim, count: delim.join(str(val).split(delim)[:count]))
     raw.executescript(
@@ -663,7 +666,17 @@ def _seed_precontract_signing_guard(db, *, signing_date=None, plan_kind="stale")
         ALTER TABLE caregiver_matching_plan_segments ADD COLUMN assigned_end_date TEXT;
         CREATE TABLE staff (id INTEGER PRIMARY KEY);
         CREATE TABLE confirmed_service_date_versions (
-            id INTEGER PRIMARY KEY, case_no TEXT, version INTEGER, is_current INTEGER
+            id INTEGER PRIMARY KEY, case_no TEXT NOT NULL, version INTEGER NOT NULL,
+            is_current INTEGER, confirmed_at_utc TEXT NOT NULL
+        );
+        CREATE TABLE client_profile_admin_change_events (
+            id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL,
+            expected_version INTEGER NOT NULL, resulting_version INTEGER NOT NULL,
+            actor_id TEXT NOT NULL, reason TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE, correlation_id TEXT NOT NULL,
+            before_values_json TEXT NOT NULL CHECK (json_valid(before_values_json)),
+            after_values_json TEXT NOT NULL CHECK (json_valid(after_values_json)),
+            created_at_utc TEXT NOT NULL, UNIQUE(client_id, resulting_version)
         );
         CREATE TABLE confirmed_service_date_days (
             confirmed_version_id INTEGER, ordinal INTEGER, service_date TEXT
@@ -734,6 +747,37 @@ def test_signing_date_api_blocks_stale_or_manual_matching_plan_without_any_write
         error = result.json()["detail"]["error"]
         assert error["code"] == "contract_signing_matching_plan_stale"
         assert "請先對齊媒合方案" in error["message"]
+    assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_date_api_rejects_audited_rest_mode_change_after_date_confirmation(sqlite_db):
+    case_no = _seed_precontract_signing_guard(sqlite_db, plan_kind="aligned")
+    # Original daily confirmation aligns with the plan. The profile change
+    # is newer, so the retained dates must not silently permit signing.
+    sqlite_db.execute(
+        "INSERT INTO confirmed_service_date_versions(case_no,version,is_current,confirmed_at_utc) "
+        "VALUES(?,1,1,'2026-12-20 01:00:00.000000')", (case_no,),
+    )
+    sqlite_db.executemany(
+        "INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES(1,?,?)",
+        [(i + 1, (date(2027, 1, 18) + timedelta(days=i)).isoformat()) for i in range(15)],
+    )
+    sqlite_db.execute("UPDATE clients SET service_type='週休2日' WHERE case_no=?", (case_no,))
+    sqlite_db.execute(
+        "INSERT INTO client_profile_admin_change_events(client_id,expected_version,resulting_version,"
+        "actor_id,reason,idempotency_key,correlation_id,before_values_json,after_values_json,created_at_utc) "
+        "SELECT id,0,1,'synthetic','rest mode edit','synthetic-profile-change','synthetic-correlation',"
+        "?,?,'2026-12-20 02:00:00.000000' FROM clients WHERE case_no=?",
+        (json.dumps({"service_type": "連續服務"}), json.dumps({"service_type": "週休2日"}), case_no),
+    )
+    sqlite_db.commit()
+    before = _signing_effects(sqlite_db)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+        })
+        assert result.status_code == 409, result.text
+        assert result.json()["detail"]["error"]["code"] == "contract_signing_matching_plan_stale"
     assert _signing_effects(sqlite_db) == before
 
 
