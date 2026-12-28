@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
@@ -12,6 +12,11 @@ from domains.client_finance.subsidy_coverage import (
     SubsidyAllocationSegment,
     allocate_subsidy_hours,
 )
+from domains.client_finance.ordered_service_pricing import (
+    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days,
+)
+from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
+from domains.orders.service_day_quota import assign_service_day_quotas
 from domains.orders.floor_fee import (
     allocate_largest_remainder,
     prorate_floor_fee,
@@ -106,6 +111,9 @@ class PayrollTerms:
     contracted_service_days: int
     service_hours_per_day: Decimal | int
     floor_fee: MoneyNTD
+    ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
+    pricing_entitlement: CasePricingTerms | None = None
+    confirmed_plan_shortening: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.service_hours_per_day, float):
@@ -119,6 +127,11 @@ class PayrollTerms:
             "service hours per day",
         )
         _require_nonnegative_money(self.floor_fee, "floor fee")
+        if self.ordered_pricing_plans:
+            if self.pricing_entitlement is None:
+                raise ValueError("payroll_ordered_plan_entitlement_missing")
+            if sum(p.service_days for p in self.ordered_pricing_plans) != self.contracted_service_days:
+                raise ValueError("pricing_service_plan_days_mismatch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +182,8 @@ def build_case_payroll_candidate(
     _validate_service_ownership(effective_facts)
     rates = _index_rates(rate_snapshots, effective_facts)
     adjustment_totals = _index_adjustments(adjustments, effective_facts)
+    if terms.ordered_pricing_plans:
+        return _build_ordered_case_payroll(effective_facts, rates, terms)
     earned_floor_fee = _earned_floor_fee(terms, effective_facts)
     floor_allocations = _allocate_floor_fee(earned_floor_fee, effective_facts, terms)
     assignments = _build_assignment_candidates(
@@ -179,6 +194,109 @@ def build_case_payroll_candidate(
         adjustment_totals,
     )
     return _case_candidate(assignments, earned_floor_fee, effective_facts, rates, terms)
+
+
+def _ordered_payroll_allocation(facts, terms):
+    days = tuple(sorted(day for item in facts for day in item.service_dates))
+    membership = assign_service_day_quotas(
+        tuple(plan.quota for plan in terms.ordered_pricing_plans), days,
+        confirmed_shortening=terms.confirmed_plan_shortening,
+    )
+    nominal = {row.occurred_on: row.nominal_hours for row in membership}
+    overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
+    actual = {day: overrides.get(day, nominal[day]) for day in days}
+    allocation = allocate_ordered_pricing_days(
+        terms.ordered_pricing_plans,
+        tuple(EffectivePricingDay(day, actual[day]) for day in days),
+        terms.pricing_entitlement,
+        confirmed_shortening=terms.confirmed_plan_shortening,
+    )
+    return days, overrides, actual, allocation
+
+
+def ordered_payroll_fully_subsidized(terms: PayrollTerms, facts: tuple[OfficialAssignmentServiceFacts, ...]) -> bool:
+    """Use the same actual allocation for the existing funding date rule."""
+    _, _, _, allocation = _ordered_payroll_allocation(
+        tuple(item for item in facts if item.effective), terms,
+    )
+    covered = sum((row.covered_hours for row in allocation), Decimal(0))
+    excess = sum((row.excess_hours for row in allocation), Decimal(0))
+    return terms.pricing_entitlement.is_full_subsidy(
+        covered + excess, floor_fee=terms.floor_fee.amount, customer_self_pay_ntd=int(excess > 0),
+    ) is True
+
+
+def _build_ordered_case_payroll(facts, rates, terms):
+    """Price each financial service day once using the case-wide ordered allocation.
+
+    Assignment rates remain provenance for the existing writer; the plan's
+    immutable covered/excess rates own the amounts, never an average rate.
+    """
+    _, _, actual, allocation = _ordered_payroll_allocation(facts, terms)
+    by_date = {row.occurred_on: row for row in allocation}
+    earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
+    floor_by_assignment = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
+    projections = {}
+    for item in facts:
+        rows = tuple(by_date[day] for day in item.service_dates)
+        segments = item.holiday_hour_segments or tuple(
+            (day, Decimal(0), actual[day]) for day in item.service_dates if day in item.double_pay_dates
+        )
+        if any(offset + hours > actual[day] for day, offset, hours in segments):
+            raise ValueError("payroll_holiday_hours_exceed_service_hours")
+        regular_covered = sum((row.covered_hours * row.terms.payroll.covered for row in rows), Decimal(0))
+        regular_excess = sum((row.excess_hours * row.terms.payroll.excess for row in rows), Decimal(0))
+        # Preserve base precision: normal tier amounts must be integral NTD.
+        regular_covered, regular_excess = _whole_ntd(regular_covered), _whole_ntd(regular_excess)
+        premium_covered = premium_excess = Decimal(0)
+        for day, offset, hours in segments:
+            row = by_date[day]
+            covered = max(Decimal(0), min(hours, row.covered_hours - offset))
+            premium_covered += covered * row.terms.payroll.covered
+            premium_excess += (hours - covered) * row.terms.payroll.excess
+        premium = _whole_ntd(premium_covered + premium_excess)
+        projections[item.assignment_identity] = (
+            rows, regular_covered, regular_excess, premium_covered, premium,
+            sum((hours for _, _, hours in segments), Decimal(0)),
+        )
+
+    # As in the existing case pricing kernel, round only covered holiday
+    # premium, let excess absorb the remainder; allocate the rounding once at
+    # case level so multiple caregivers cannot create an extra dollar.
+    covered_premium = {identity: int(values[3]) for identity, values in projections.items()}
+    target = int(sum((row[3] for row in projections.values()), Decimal(0))
+                 .to_integral_value(rounding=ROUND_HALF_UP))
+    residual = target - sum(covered_premium.values())
+    financial_owners = {item.assignment_identity: item.financial_assignment_identity or item.assignment_identity
+                        for item in facts}
+    rank = sorted(projections, key=lambda identity: (
+        -(projections[identity][3] - covered_premium[identity]),
+        assignment_floor_fee_order(financial_owners[identity]), assignment_floor_fee_order(identity),
+    ))
+    for identity in rank[:residual]:
+        covered_premium[identity] += 1
+
+    assignments = []
+    for item in facts:
+        identity = item.assignment_identity
+        rows, covered_base, excess_base, _, premium, holiday_hours = projections[identity]
+        covered = covered_base + covered_premium[identity]
+        excess = excess_base + premium - covered_premium[identity]
+        salary = MoneyNTD(covered + excess)
+        fee = floor_by_assignment[identity]
+        assignments.append(AssignmentPayrollCandidate(
+            assignment_identity=identity, staff_id=item.staff_id,
+            official_service_day_count=len(rows),
+            actual_hours=sum((r.hours for r in rows), Decimal(0)),
+            double_pay_hours=holiday_hours,
+            hourly_rate=rates[identity].hourly_rate,
+            service_salary=salary, floor_fee_allocated=fee,
+            effective_adjustments=MoneyNTD(0), total_payable=salary + fee,
+            covered_salary=covered, excess_salary=excess,
+            directly_subsidized=any(r.terms.rule is IdentityRule.SOCIAL for r in rows),
+            tiered_pricing=True, covered_holiday_salary=covered_premium[identity],
+        ))
+    return _case_candidate(tuple(assignments), earned, facts, rates, terms)
 
 
 def _case_candidate(assignments, earned_floor_fee, facts, rates, terms):
@@ -242,10 +360,14 @@ def _hours_by_date(facts, default_hours):
     return {day: Decimal(str(overrides.get(day, default_hours))) for day in facts.service_dates}
 
 
-def _earned_floor_fee(terms, facts) -> MoneyNTD:
+def _earned_floor_fee(terms, facts, *, actual_hours_by_date=None) -> MoneyNTD:
     if any(item.service_hours_overrides for item in facts):
-        actual_hours = sum(sum(_hours_by_date(item, terms.service_hours_per_day).values()) for item in facts)
-        contracted_hours = Decimal(str(terms.service_hours_per_day)) * terms.contracted_service_days
+        if actual_hours_by_date is not None:
+            actual_hours = sum(actual_hours_by_date.values(), Decimal(0))
+            contracted_hours = sum((p.daily_hours * p.service_days for p in terms.ordered_pricing_plans), Decimal(0))
+        else:
+            actual_hours = sum(sum(_hours_by_date(item, terms.service_hours_per_day).values()) for item in facts)
+            contracted_hours = Decimal(str(terms.service_hours_per_day)) * terms.contracted_service_days
         if actual_hours > contracted_hours:
             raise ValueError("actual service days exceed contracted service days")
         fee = Decimal(terms.floor_fee.amount) * actual_hours / contracted_hours
@@ -265,7 +387,7 @@ def assignment_floor_fee_order(identity: str) -> tuple[int, int, str]:
     return (1, 0, identity)
 
 
-def _allocate_floor_fee(earned_floor_fee, facts, terms):
+def _allocate_floor_fee(earned_floor_fee, facts, terms, *, actual_hours_by_date=None):
     ordered = sorted(facts, key=lambda item: (
         assignment_floor_fee_order(item.financial_assignment_identity or item.assignment_identity),
         assignment_floor_fee_order(item.assignment_identity),
@@ -273,11 +395,15 @@ def _allocate_floor_fee(earned_floor_fee, facts, terms):
     width = len(str(len(ordered)))
     indexed = tuple((str(index).zfill(width), item) for index, item in enumerate(ordered))
     by_hours = any(item.service_hours_overrides for item in facts)
-    service_days = {
-        key: (int(sum(_hours_by_date(item, terms.service_hours_per_day).values()) * 2)
-              if by_hours else len(item.service_dates))
-        for key, item in indexed
-    }
+    def weight(item):
+        if not by_hours:
+            return len(item.service_dates)
+        actual = (sum(actual_hours_by_date[day] for day in item.service_dates)
+                  if actual_hours_by_date is not None
+                  else sum(_hours_by_date(item, terms.service_hours_per_day).values()))
+        return int(actual * 2)
+
+    service_days = {key: weight(item) for key, item in indexed}
     allocations = allocate_largest_remainder(earned_floor_fee, service_days)
     return {item.assignment_identity: allocations[key] for key, item in indexed}
 
@@ -391,6 +517,10 @@ def _candidate_payload(assignments, facts, rates, terms) -> dict[str, object]:
             "contracted_service_days": terms.contracted_service_days,
             "service_hours_per_day": terms.service_hours_per_day,
             "floor_fee_ntd": terms.floor_fee.amount,
+            **({"ordered_pricing_plans": tuple(asdict(plan) for plan in terms.ordered_pricing_plans),
+                "pricing_entitlement": asdict(terms.pricing_entitlement),
+                "confirmed_plan_shortening": terms.confirmed_plan_shortening}
+               if terms.ordered_pricing_plans else {}),
         },
     }
 

@@ -11,6 +11,8 @@ from decimal import Decimal
 from enum import StrEnum
 
 from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
+from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+from domains.client_finance.pricing_policy import CasePricingTerms
 from domains.orders.terms import OrderTerms
 from domains.payroll.calculation import (
     AssignmentRateSnapshot,
@@ -20,6 +22,7 @@ from domains.payroll.calculation import (
     PayrollPolicyKind,
     PayrollTerms,
     build_case_payroll_candidate,
+    ordered_payroll_fully_subsidized,
     rate_snapshot,
 )
 from domains.payroll.tiered_rates import TieredPayrollRate, funding_due_date
@@ -128,6 +131,9 @@ class PayrollTermsSourceFacts:
     project_due_dates: bool = False
     actual_service_end: date | None = None
     subsidy_hour_cap: Decimal | None = None
+    ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
+    pricing_entitlement: CasePricingTerms | None = None
+    confirmed_plan_shortening: bool = False
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -274,7 +280,7 @@ def build_payroll_early_end_impact(
     The caller snapshots exact principal mutability. The writer rechecks
     those same obligations under lock immediately before saving.
     """
-    facts = _impact_facts(source, scheduling, order_terms)
+    facts = _impact_facts(replace(source, confirmed_plan_shortening=True), scheduling, order_terms)
     payroll, rates = _calculate_payroll(facts)
     existing = facts.existing_obligations
     from domains.payroll.installments import (defer_unestablished_full_subsidy_funding,
@@ -439,7 +445,7 @@ def build_preassignment_payroll_noop(
 def build_payroll_cancellation_impact(source_facts: PayrollTermsSourceFacts, scheduling: SchedulingGenerationCandidate, order_terms: OrderTerms, change_identity: str) -> PayrollTermsImpactCandidate:
     if _has_handover_corrections(source_facts):
         return build_payroll_handover_impact(source_facts, scheduling, order_terms, change_identity)
-    facts = _impact_facts(replace(source_facts, project_due_dates=False), scheduling, order_terms)
+    facts = _impact_facts(replace(source_facts, project_due_dates=False, confirmed_plan_shortening=True), scheduling, order_terms)
     payroll, rates = _calculate_cancellation_payroll(facts, source_facts.case_policy)
     if any(item.payout_history_exists for item in facts.existing_obligations):
         # Preserve paid roots and adjust their legal entitlement, rather than
@@ -450,7 +456,7 @@ def build_payroll_cancellation_impact(source_facts: PayrollTermsSourceFacts, sch
 
 def calculate_assignment_payroll(source_facts, scheduling, order_terms):
     """Read-only owner calculation for a before/after service arrangement."""
-    facts = _impact_facts(source_facts, scheduling, order_terms)
+    facts = _impact_facts(replace(source_facts, confirmed_plan_shortening=True), scheduling, order_terms)
     payroll, _ = _calculate_cancellation_payroll(facts, source_facts.case_policy)
     return payroll
 
@@ -463,7 +469,7 @@ def build_payroll_handover_impact(source_facts, scheduling, order_terms, change_
     Staff Payables projects that root with these corrections; they are never a
     second independently payable bill.
     """
-    facts = _impact_facts(source_facts, scheduling, order_terms)
+    facts = _impact_facts(replace(source_facts, confirmed_plan_shortening=True), scheduling, order_terms)
     payroll, rates = _calculate_cancellation_payroll(facts, source_facts.case_policy)
     return _handover_candidate(facts, payroll, rates, change_identity,
                                funding_staff=funding_staff, settlement_amounts=settlement_amounts,
@@ -629,15 +635,24 @@ def _impact_facts(source: PayrollTermsSourceFacts, scheduling: SchedulingGenerat
     ends_on = source.actual_service_end or max(service_dates, default=None)
     due_date = source.staff_payment_due_date
     projected = None
+    payroll_terms = _payroll_terms(order_terms, source)
     if source.project_due_dates and ends_on is not None and can_project_unpaid_due_date(source):
-        projected = projected_staff_payment_due_date(
-            ends_on, identity_status=source.identity_status, subsidy_hour_cap=source.subsidy_hour_cap,
-            service_days=len(service_dates) or order_terms.service_days,
-            hours_per_day=order_terms.service_hours_per_day, floor_fee=order_terms.floor_fee.amount,
-        )
+        if source.ordered_pricing_plans and service_dates:
+            service_facts = tuple(
+                OfficialAssignmentServiceFacts(item.candidate_key, item.staff_id, item.service_dates,
+                    service_hours_overrides=item.service_hours_overrides)
+                for item in scheduling.assignments
+            )
+            projected = funding_due_date(ends_on, directly_subsidized=ordered_payroll_fully_subsidized(payroll_terms, service_facts))
+        else:
+            projected = projected_staff_payment_due_date(
+                ends_on, identity_status=source.identity_status, subsidy_hour_cap=source.subsidy_hour_cap,
+                service_days=len(service_dates) or order_terms.service_days,
+                hours_per_day=order_terms.service_hours_per_day, floor_fee=order_terms.floor_fee.amount,
+            )
         due_date = projected
     return PayrollTermsImpactFacts(
-        source.case_no, source.payroll_version, scheduling, _payroll_terms(order_terms),
+        source.case_no, source.payroll_version, scheduling, payroll_terms,
         source.source_terms, source.existing_obligations, due_date, projected,
     )
 
@@ -675,14 +690,20 @@ def projected_staff_payment_due_date(
     return funding_due_date(ends_on, directly_subsidized=directly_subsidized)
 
 
-def _payroll_terms(order_terms: OrderTerms) -> PayrollTerms:
+def _payroll_terms(order_terms: OrderTerms, source: PayrollTermsSourceFacts | None = None) -> PayrollTerms:
     service_hours = order_terms.service_hours_per_day
     if isinstance(service_hours, float):
         service_hours = Decimal(str(service_hours))
+    plans = source.ordered_pricing_plans if source is not None else ()
+    if source is not None and tuple(plan.quota for plan in plans) != order_terms.service_day_quotas:
+        raise ValueError("payroll_ordered_plan_terms_conflict")
     return PayrollTerms(
         order_terms.service_days,
         service_hours,
         order_terms.floor_fee,
+        ordered_pricing_plans=plans,
+        pricing_entitlement=source.pricing_entitlement if plans else None,
+        confirmed_plan_shortening=bool(plans and source.confirmed_plan_shortening),
     )
 
 

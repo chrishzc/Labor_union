@@ -220,7 +220,12 @@ def persist_payroll_installments(
         order = select_order(cursor, case_no, lock=True)
         pricing = load_case_pricing(cursor, order, lock=True)
         hours = sum((Decimal(str(item.actual_hours)) for item in candidate.assignments), Decimal(0))
-        funding_pending = (pricing.is_full_subsidy(hours) is True if pricing is not None else
+        # In a mixed case, a small total hour count does not by itself mean
+        # full subsidy; a self-pay plan deliberately contributes no coverage.
+        ordered = order.get("ordered_service_plans")
+        full_kwargs = ({"customer_self_pay_ntd": int(any(item.excess_salary for item in candidate.assignments))}
+                       if ordered else {})
+        funding_pending = (pricing.is_full_subsidy(hours, **full_kwargs) is True if pricing is not None else
             normalize_subsidy_policy_identity(str(order["client_identity_status"])) in {"補助市民", "原住民"})
         if funding_pending:
             return

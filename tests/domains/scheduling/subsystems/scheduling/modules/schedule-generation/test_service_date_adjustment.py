@@ -480,3 +480,60 @@ def test_holiday_financial_hours_respect_confirmed_daily_override():
     rows = _holiday_priced_rows(financial, effective, {101: 3}, (), Decimal(8), frozenset((day,)))
     assert rows[0]["service_hours_override"] == 4
     assert rows[0]["holiday_hour_segments"] == ((Decimal(0), Decimal(4)),)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_holiday_uses_financial_quota_hours_not_scalar_default(reverse):
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows
+    first, second = date(2027, 5, 26), date(2027, 5, 27)
+    quotas = (ServiceDayQuota(1, 24), ServiceDayQuota(1, 8))
+    if reverse:
+        quotas = tuple(reversed(quotas))
+    financial = ({"assignment_id": 101, "work_date": second}, {"assignment_id": 102, "work_date": first})
+    effective = tuple(dict(row, staff_id=3, service_hours_override=None) for row in financial)
+    rows = _holiday_priced_rows(financial, effective, {101:3,102:3}, (), Decimal(24),
+        frozenset((second,)), service_day_quotas=quotas)
+    assert rows[0]["holiday_hours"] == (24 if reverse else 8)
+    assert rows[1]["holiday_hours"] == 0
+
+
+def test_ordered_holiday_date_move_and_reverse_preserve_original_financial_tokens():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows
+    first, second, moved = date(2027,5,26), date(2027,5,27), date(2027,5,28)
+    quotas = (ServiceDayQuota(1,24), ServiceDayQuota(1,8))
+    financial = ({"assignment_id":101,"work_date":first},{"assignment_id":101,"work_date":second})
+    old = ServiceDay(second,3,None)
+    new = ServiceDay(moved,3,None)
+    receipts = (_holiday_mapping_receipt(1,(old,),(new,)),)
+    current = (dict(financial[0],staff_id=3,service_hours_override=None),
+               {"assignment_id":101,"work_date":moved,"staff_id":3,"service_hours_override":None})
+    forward = _holiday_priced_rows(financial,current,{101:3},receipts,Decimal(24),frozenset((moved,)),
+        service_day_quotas=quotas)
+    assert forward[1]["holiday_hour_segments"] == ((Decimal(0),Decimal(8)),)
+    reverse = receipts + (_holiday_mapping_receipt(2,(new,),(old,),reverse_id=1),)
+    restored = _holiday_priced_rows(financial,tuple(dict(row,staff_id=3,service_hours_override=None) for row in financial),
+        {101:3},reverse,Decimal(24),frozenset((second,)),service_day_quotas=quotas)
+    assert restored[1]["holiday_hour_segments"] == ((Decimal(0),Decimal(8)),)
+
+
+def test_ordered_holiday_merged_target_needs_explicit_conserved_hours_receipt():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _holiday_priced_rows, HolidayServiceAttributionError
+    first, second, target = date(2027,5,26), date(2027,5,27), date(2027,5,28)
+    quotas = (ServiceDayQuota(1,4), ServiceDayQuota(1,4))
+    financial = ({"assignment_id":101,"work_date":first}, {"assignment_id":101,"work_date":second})
+    removed = (ServiceDay(first,3,None), ServiceDay(second,3,None))
+    for override, error in ((None,"per_financial_source_to_target_hour_mapping"), (4,"receipt_conserved_service_hours")):
+        receipt = _holiday_mapping_receipt(1,removed,(ServiceDay(target,3,override),))
+        effective = ({"assignment_id":101,"work_date":target,"staff_id":3,"service_hours_override":override},)
+        with pytest.raises(HolidayServiceAttributionError) as failure:
+            _holiday_priced_rows(financial,effective,{101:3},(receipt,),Decimal(24),frozenset((target,)),
+                service_day_quotas=quotas)
+        assert failure.value.missing_mapping == (error,)
+    receipt = _holiday_mapping_receipt(1,removed,(ServiceDay(target,3,8),))
+    effective = ({"assignment_id":101,"work_date":target,"staff_id":3,"service_hours_override":8},)
+    rows = _holiday_priced_rows(financial,effective,{101:3},(receipt,),Decimal(24),frozenset((target,)),
+        service_day_quotas=quotas)
+    assert tuple(row["holiday_hours"] for row in rows) == (Decimal(4),Decimal(4))

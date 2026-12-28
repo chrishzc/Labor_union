@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from pymysql.err import IntegrityError
 
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
 from domains.scheduling.assignment_plan import shift_occupancy_conflict
 from domains.scheduling.service_date_adjustment import ServiceDateAdjustment, ServiceDay
 from infrastructure.mysql.matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
@@ -257,10 +258,13 @@ class _AttributedServiceDay:
 def load_holiday_priced_service_dates(
     cursor: DictCursor, generation_id: int, assignments: Sequence[Mapping[str, int]],
     service_days: int, hours_per_day: Decimal, *, lock: bool, include_service_hours: bool = False,
+    service_day_quotas: tuple[ServiceDayQuota, ...] = (),
+    confirmed_plan_shortening: bool = False,
 ) -> tuple[HolidayPricedServiceDate, ...]:
     """Replay explicit date receipts without transferring financial ownership."""
     financial = load_payroll_service_dates(
-        cursor, generation_id, assignments, service_days, lock=lock, include_service_hours=include_service_hours,
+        cursor, generation_id, assignments, service_days, lock=lock,
+        include_service_hours=include_service_hours or bool(service_day_quotas),
     )
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
@@ -288,7 +292,8 @@ def load_holiday_priced_service_dates(
     confirmation = cursor.fetchone()
     receipts = _load_formal_receipts(cursor, case["case_no"], confirmation, suffix)
     return _holiday_priced_rows(financial, effective,
-        {int(row["id"]): int(row["staff_id"]) for row in assignments}, receipts, hours_per_day, enabled)
+        {int(row["id"]): int(row["staff_id"]) for row in assignments}, receipts, hours_per_day, enabled,
+        service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening)
 
 
 def _attribution_integer(value: object, field: str) -> int:
@@ -334,7 +339,16 @@ def _holiday_priced_rows(
     financial: Sequence[Mapping[str, object]], effective: Sequence[Mapping[str, object]],
     assignment_staff: Mapping[int, int], receipts: Sequence[Mapping[str, object]],
     hours_per_day: Decimal, enabled_dates: frozenset[date],
+    *, service_day_quotas: tuple[ServiceDayQuota, ...] = (),
+    confirmed_plan_shortening: bool = False,
 ) -> tuple[HolidayPricedServiceDate, ...]:
+    nominal = {
+        row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
+            service_day_quotas,
+            tuple(sorted(_attribution_date(row.get("work_date")) for row in financial)),
+            confirmed_shortening=confirmed_plan_shortening,
+        )
+    } if service_day_quotas else {}
     ledger: dict[date, _AttributedServiceDay] = {}
     for index, row in enumerate(financial):
         assignment_id = _attribution_integer(row.get("assignment_id"), "financial_assignment")
@@ -344,7 +358,7 @@ def _holiday_priced_rows(
         day = ServiceDay(occurred_on, assignment_staff[assignment_id],
                          _attribution_override(row.get("service_hours_override")))
         ledger[occurred_on] = _AttributedServiceDay(
-            day, (_FinancialHourToken(index, Decimal(0), day.hours(hours_per_day)),),
+            day, (_FinancialHourToken(index, Decimal(0), day.hours(nominal.get(occurred_on, hours_per_day))),),
         )
     operations: dict[int, tuple[_AttributedServiceDay, ...]] = {}
     for receipt in receipts:
@@ -359,20 +373,38 @@ def _holiday_priced_rows(
         for day in removed:
             source = ledger.get(day.service_date)
             if (source is None or source.day.staff_id != day.staff_id
-                    or source.day.hours(hours_per_day) != day.hours(hours_per_day)):
+                    or (source.day.hours_override != day.hours_override if service_day_quotas
+                        else source.day.hours(hours_per_day) != day.hours(hours_per_day))):
                 raise HolidayServiceAttributionError("receipt_source_financial_pair", day.service_date.isoformat())
             sources.append(source)
         tokens = tuple(token for source in sources for token in source.tokens)
-        if sum((token.hours for token in tokens), Decimal(0)) != sum((day.hours(hours_per_day) for day in inserted), Decimal(0)):
-            raise HolidayServiceAttributionError("receipt_conserved_service_hours")
+        token_hours = sum((token.hours for token in tokens), Decimal(0))
         reverse_id = receipt.get("reverse_receipt_id")
+        if not service_day_quotas and token_hours != sum((day.hours(hours_per_day) for day in inserted), Decimal(0)):
+            raise HolidayServiceAttributionError("receipt_conserved_service_hours")
         if reverse_id is not None:
             restored = operations.get(_attribution_integer(reverse_id, "reverse_receipt_id"))
             if restored is None or {item.day for item in restored} != set(inserted):
                 raise HolidayServiceAttributionError("exact_reverse_financial_pair")
+            if service_day_quotas and tokens != tuple(token for item in restored for token in item.tokens):
+                raise HolidayServiceAttributionError("exact_reverse_financial_pair")
             replacements = restored
         elif len(inserted) == 1:
-            replacements = (_AttributedServiceDay(inserted[0], tokens),)
+            target = inserted[0]
+            if service_day_quotas:
+                # A date-only one-to-one move preserves the known source
+                # hours. For an explicit 4/8-hour target compare its real
+                # quantity; ambiguous legacy merge without an hours receipt
+                # cannot invent a plan duration.
+                if target.hours_override is not None:
+                    expected_hours = Decimal(target.hours_override)
+                elif len(sources) == 1 and sources[0].day.hours_override is None:
+                    expected_hours = token_hours
+                else:
+                    raise HolidayServiceAttributionError("per_financial_source_to_target_hour_mapping")
+                if token_hours != expected_hours:
+                    raise HolidayServiceAttributionError("receipt_conserved_service_hours")
+            replacements = (_AttributedServiceDay(target, tokens),)
         else:
             raise HolidayServiceAttributionError("per_financial_source_to_target_hour_mapping")
         for day in removed:
@@ -391,7 +423,8 @@ def _holiday_priced_rows(
         current[day] = ServiceDay(day, _attribution_integer(row.get("staff_id"), "effective_staff_binding"), override)
     if (set(current) != set(ledger) or any(
         current[day].staff_id != item.day.staff_id
-        or current[day].hours(hours_per_day) != item.day.hours(hours_per_day)
+        or (current[day].hours_override != item.day.hours_override if service_day_quotas
+            else current[day].hours(hours_per_day) != item.day.hours(hours_per_day))
         for day, item in ledger.items()
     )):
         raise HolidayServiceAttributionError("effective_day_to_receipt_chain")
@@ -560,6 +593,8 @@ class BatchHolidayServiceDates:
     def priced_days(
         self, generation_id: int, service_days: int, hours_per_day: Decimal,
         effective_schedules: Sequence[Mapping[str, Any]],
+        *, service_day_quotas: tuple[ServiceDayQuota, ...] = (),
+        confirmed_plan_shortening: bool = False,
     ) -> tuple[HolidayPricedServiceDate, ...]:
         all_assignments = self.assignments.get(generation_id, ())
         assignments = tuple(row for row in all_assignments if row["status"] not in {"cancelled", "replaced"})
@@ -578,7 +613,8 @@ class BatchHolidayServiceDates:
         )
         return _holiday_priced_rows(
             financial, effective, {int(row["id"]): int(row["staff_id"]) for row in assignments},
-            receipts, hours_per_day, self.enabled_dates,
+            receipts, hours_per_day, self.enabled_dates, service_day_quotas=service_day_quotas,
+            confirmed_plan_shortening=confirmed_plan_shortening,
         )
 
 
