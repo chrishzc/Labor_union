@@ -413,6 +413,35 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
       return false;
     }
   }, [staffId, directEditing]);
+  const reloadPreferenceConflict = async () => {
+    if (!snapshot) { await load(); return; }
+    const epoch = ++loadEpoch.current;
+    requestControllerRef.current?.abort();
+    const controller = new AbortController();
+    requestControllerRef.current = controller;
+    setApplying(true);
+    try {
+      const [next, choices] = await Promise.all([
+        staffCasePreferenceManualClient.query(staffId, { signal: controller.signal }),
+        staffCasePreferenceManualClient.queryOptions({ signal: controller.signal }),
+      ]);
+      if (epoch !== loadEpoch.current) return;
+      const unchanged = JSON.stringify(next.after) === JSON.stringify(snapshot.after);
+      if (!unchanged && !window.confirm('最新服務偏好已變更，重新載入會清除未儲存輸入，確定繼續？')) return;
+      if (!unchanged) { setDraft(next.after); setReason(''); }
+      applyIntentRef.current = null;
+      setSnapshot(next);
+      setOptions(choices);
+      setPreview(null);
+      setStatusError(false);
+      setStatus(unchanged ? '已重新載入，原輸入已保留。' : '已重新載入最新服務偏好。');
+      setPhase(directEditing ? 'editing' : 'ready');
+    } catch {
+      if (epoch === loadEpoch.current) setStatus('重新載入失敗，原輸入仍保留，請再試。');
+    } finally {
+      if (epoch === loadEpoch.current) setApplying(false);
+    }
+  };
   useEffect(() => {
     applyIntentRef.current = null;
     applyInFlightRef.current = null;
@@ -547,10 +576,13 @@ export function StaffCasePreferenceManualEditor({ staffId, surfaceId = 'staff.dr
       <div className="staff-op-actions">
         {editing && <button type="button" className="staff-secondary-btn" disabled={locked} onClick={() => { applyIntentRef.current = null; if (snapshot) setDraft(snapshot.after); setPreview(null); setReason(''); setStatus('已取消變更。'); setStatusError(false); setPhase(directEditing ? 'editing' : 'ready'); }}>取消變更</button>}
         {editing && <button type="button" className="staff-primary-btn" aria-describedby={saveGuidanceId} disabled={locked} onClick={() => void doApply()}>儲存服務偏好</button>}
-        {phase === 'error' && <button type="button" className="staff-secondary-btn" onClick={() => void load()}>重新查詢</button>}
+
       </div>
       {preview && <StaffCasePreferenceManualPreview preview={preview} />}
-      {status && <p role={statusError ? 'alert' : 'status'} className={statusError ? 'staff-op-error' : undefined}>{status}</p>}
+      {status && <div role={statusError ? 'alert' : 'status'} className={statusError ? `staff-op-error ${phase === 'error' ? 'inline-alert-row' : ''}` : undefined}>
+        <span>{status}</span>{phase === 'error' && snapshot && <span>重新載入若發現服務偏好已被修改，須先確認是否放棄原輸入。</span>}
+        {phase === 'error' && <button type="button" className="staff-secondary-btn" disabled={applying} onClick={() => void reloadPreferenceConflict()}>重新查詢</button>}
+      </div>}
       {qualificationEditor && importedInformation}
     </section>
   </>;
@@ -938,7 +970,7 @@ const StaffRosterPage: React.FC = () => {
       if (isCurrentAvailabilityQuery(generation, controller.signal)) {
         setAvailability({ status: 'ready', data: adaptStaffAvailabilityBlocks(blocks) });
         setAvailabilityAction(initialActionState());
-        setEndPauseBlockId(null);
+        if (availabilityAction.phase !== 'stale') setEndPauseBlockId(null);
       }
     } catch (error) {
       if (error instanceof StaffAvailabilityAbortedError || !isCurrentAvailabilityQuery(generation, controller.signal)) return;
@@ -1088,7 +1120,7 @@ const StaffRosterPage: React.FC = () => {
     }
   };
 
-  const requeryLifecycle = async (staffId: number, signal?: AbortSignal, generation?: number): Promise<boolean> => {
+  const requeryLifecycle = async (staffId: number, signal?: AbortSignal, generation?: number, preserveDraft = false): Promise<boolean> => {
     const view = await staffLifecycleClient.query(staffId, { signal });
     if (generation !== undefined && !isCurrentSlice(generation, signal)) return false;
     if (!mountedRef.current || signal?.aborted === true) return false;
@@ -1099,7 +1131,7 @@ const StaffRosterPage: React.FC = () => {
       notifyStaffDirectoryChanged(staffId);
       setDirectorySearch((current) => ({ ...current, items: current.items.filter((staff) => staff.id !== staffId) }));
     }
-    setLifecycleReasonCode('');
+    if (!preserveDraft) setLifecycleReasonCode('');
     return true;
   };
 
@@ -1109,7 +1141,7 @@ const StaffRosterPage: React.FC = () => {
     const { generation, controller } = beginSliceRequest();
     setLifecycle({ status: 'loading' });
     try {
-      const updated = await requeryLifecycle(currentStaffId, controller.signal, generation);
+      const updated = await requeryLifecycle(currentStaffId, controller.signal, generation, lifecycleAction.phase === 'stale');
       if (!updated || !isCurrentSlice(generation, controller.signal)) return;
       setLifecycleAction({ ...initialActionState(), action: null });
     } catch (error) {
@@ -1372,8 +1404,11 @@ const StaffRosterPage: React.FC = () => {
       </>}
       {availabilityAction.preview && ['preview_ready', 'apply_pending', 'receipt_received', 'requery_loading'].includes(availabilityAction.phase) && <div className="staff-action-status">正在儲存並更新暫停紀錄…</div>}
       {availabilityAction.phase === 'observed' && availabilityAction.receipt && <div className="staff-action-status" role="status" aria-label="不可服務期間變更結果">{availabilityAction.receipt.action === 'cancel' ? '這筆暫停紀錄已取消，不再影響接案。' : availabilityAction.receipt.action === 'end_pause' ? `已設定 ${availabilityAction.payload?.resume_date} 起恢復接案。` : '暫停紀錄已儲存。'}</div>}
-      {availabilityAction.message && availabilityAction.phase !== 'observed' && <div className={`staff-action-status ${availabilityAction.phase === 'error' || availabilityAction.phase === 'stale' ? 'error' : ''}`} role="status">{availabilityAction.message}</div>}
-      {(availabilityAction.phase === 'stale' || availabilityAction.phase === 'observation_failed') && <button type="button" className="staff-next-btn" onClick={() => void queryAvailability()}>重新載入紀錄</button>}
+      {availabilityAction.phase === 'stale' ? <div className="staff-action-status error inline-alert-row" role="alert">
+        <span>資料已更新，請重新載入（已輸入內容將保留）。</span>
+        <button type="button" className="staff-next-btn" disabled={availability.status === 'loading'} onClick={() => void queryAvailability()}>重新載入紀錄</button>
+      </div> : availabilityAction.message && availabilityAction.phase !== 'observed' && <div className={`staff-action-status ${availabilityAction.phase === 'error' ? 'error' : ''}`} role="status">{availabilityAction.message}</div>}
+      {availabilityAction.phase === 'observation_failed' && <button type="button" className="staff-next-btn" onClick={() => void queryAvailability()}>重新載入紀錄</button>}
       {availabilityAction.phase === 'outcome_unknown' && <button type="button" className="staff-next-btn" onClick={() => void submitAvailability(true)}>以相同內容重試</button>}
       {selectedEndPauseBlock && <section className="staff-holiday-op-card" data-surface-id="staff.availability.end-pause" aria-label="恢復接案設定">
         <h3 className="staff-op-title">恢復接案</h3>
@@ -1875,7 +1910,7 @@ const StaffRosterPage: React.FC = () => {
                         </>
                       )}
 
-                      {(lifecycleAction.phase === 'stale' || lifecycleAction.phase === 'observation_failed') && (
+                      {lifecycleAction.phase === 'observation_failed' && (
                         <button type="button" className="staff-secondary-btn" onClick={() => void refreshLifecycleAfterStale()}>
                           重新查詢任職狀態
                         </button>
@@ -1892,8 +1927,13 @@ const StaffRosterPage: React.FC = () => {
                         ✅ <strong>變更檢查結果：</strong>{lifecycleAction.action === 'retirement' ? '辦理退役' : '辦理復職'} ｜ 生效時間：{lifecycleEffectiveAt} ｜ 變更後狀態：<strong>{lifecycleAction.preview.after_state === 'retired' ? '已退役' : '在職'}</strong>
                       </div>
                     )}
-                    {lifecycleAction.message && (
-                      <div className={`staff-action-status ${lifecycleAction.phase === 'error' || lifecycleAction.phase === 'stale' ? 'error' : ''}`} role="status" style={{ marginTop: '6px' }}>
+                    {lifecycleAction.phase === 'stale' ? (
+                      <div role="alert" className="staff-action-status error inline-alert-row">
+                        <span>資料已更新，請重新載入（已輸入內容將保留）。</span>
+                        <button type="button" className="staff-secondary-btn" disabled={lifecycle.status === 'loading'} onClick={() => void refreshLifecycleAfterStale()}>重新查詢任職狀態</button>
+                      </div>
+                    ) : lifecycleAction.message && (
+                      <div className={`staff-action-status ${lifecycleAction.phase === 'error' ? 'error' : ''}`} role="status" style={{ marginTop: '6px' }}>
                         {lifecycleAction.message}
                       </div>
                     )}

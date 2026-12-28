@@ -129,6 +129,7 @@ describe('Staff current six-relation preference flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
     expect(await screen.findByRole('combobox', { name: '可承接區域值1' })).toBeEnabled();
     expect(staffCasePreferenceManualClient.query).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('接案條件備註（選填）')).toHaveValue('測試 stale');
     expect(screen.queryByText('服務偏好已儲存。')).not.toBeInTheDocument();
   });
 });

@@ -909,6 +909,17 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
               && (activePublicationLock?.state === 'editable' || activePublicationLock?.state === 'published') && <LineRichMenuDraftSaveActions
                 publicationAction={null}
                 draft={richMenuDraftSnapshot} definition={localDefinition} client={richMenuDraft} onBusyChange={setRichMenuBusy} onReloadRequired={() => setRichMenuReloadRequired(true)}
+                onReloadConflict={async (signal) => {
+                  const fresh = await richMenuDraft.query({ signal });
+                  if (signal.aborted) return 'cancelled';
+                  const unchanged = JSON.stringify(fresh.definition) === JSON.stringify(richMenuDraftSnapshot.definition);
+                  if (!unchanged && richMenuDirty && !window.confirm('最新選單已被其他人修改。重新載入會放棄目前未儲存的草稿及備註，確定繼續？')) return 'cancelled';
+                  if (!unchanged) setRichMenuLocalDefinition(null);
+                  setRichMenuDraftSnapshot(fresh);
+                  setRichMenuConfiguration(loadedState(adaptLineRichMenuDraft(fresh)));
+                  setRichMenuReloadRequired(false);
+                  return unchanged ? 'preserved' : 'discarded';
+                }}
                 onCancel={() => { setRichMenuLocalDefinition(null); setActiveSimLiff(null); setSimChatMessages([]); }} onApplied={(readback) => {
                   setRichMenuLocalDefinition(null); setRichMenuReloadRequired(false); setRichMenuDraftSnapshot(readback); setRichMenuConfiguration(loadedState(adaptLineRichMenuDraft(readback)));
                 }} />}

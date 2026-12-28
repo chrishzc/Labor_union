@@ -233,6 +233,30 @@ describe('LINE Rich Menu query 接線', () => {
 
 
 describe('Rich Menu shared draft persistence', () => {
+  it('re-queries a version conflict and retains a draft when the server definition was unchanged', async () => {
+    window.location.hash = '#line-management?tab=richmenu';
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));
+    const deps = dependencies();
+    const original = RichMenuDraftSchema.parse(structuredClone(LINE_RICH_MENU_EDITABLE_DRAFT_FIXTURE));
+    const fresh = { ...original, revision: original.revision + 1, publication_locks: original.publication_locks.map(lock => ({ ...lock, configuration_revision: original.revision + 1 })) };
+    vi.mocked(deps.richMenuDraft.query).mockResolvedValueOnce(original).mockResolvedValue(fresh);
+    vi.mocked(deps.richMenuDraft.preview).mockRejectedValueOnce(new Error('Rich Menu 草稿版本已變更，請重新整理後再試。'));
+    render(<LineManagementPage scope="interface" lineIdentity={deps.identity} lineConfiguration={deps.configuration} richMenuDraft={deps.richMenuDraft} />);
+    fireEvent.change(await screen.findByLabelText('自訂選單底色'), { target: { value: '#123456' } });
+    fireEvent.change(screen.getByLabelText('備註（選填）'), { target: { value: '保留備註' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存草稿' }));
+    const alert = (await screen.findByText(/若其他人已修改選單/)).closest('[role=alert]') as HTMLElement;
+    expect(alert).toHaveClass('inline-alert-row');
+    expect(screen.getByRole('button', { name: '儲存草稿' })).toBeDisabled();
+    fireEvent.click(within(alert).getByRole('button', { name: '重新載入' }));
+    await screen.findByText('已重新載入，原輸入已保留。請再次確認儲存。');
+    expect(deps.richMenuDraft.query).toHaveBeenCalledTimes(2);
+    expect(deps.richMenuDraft.apply).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('自訂選單底色')).toHaveValue('#123456');
+    expect(screen.getByLabelText('備註（選填）')).toHaveValue('保留備註');
+    expect(screen.getByRole('button', { name: '儲存草稿' })).toBeEnabled();
+  });
+
   it('keeps appearance and button edits across work pages, saves once, then reloads the persisted background after remount', async () => {
     window.location.hash = '#line-management?tab=richmenu';
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected network')));

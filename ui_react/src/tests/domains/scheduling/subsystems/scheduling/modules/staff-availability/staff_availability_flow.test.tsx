@@ -172,10 +172,14 @@ describe('Staff availability flow', () => {
   });
   it('keeps typed stale conflicts and requires a fresh record read', async () => {
     await open(); await add();
+    fireEvent.change(area().getByLabelText('新增暫停備註（選填）'), { target: { value: '保留草稿' } });
     vi.mocked(staffAvailabilityClient.previewChange).mockRejectedValue(new StaffAvailabilityConflictError({ code: 'staff_availability_stale', message: '資料版本已更新' }));
     fireEvent.click(area().getByRole('button', { name: '儲存新增' }));
+    expect(await area().findByRole('alert')).toHaveClass('inline-alert-row');
     fireEvent.click(await area().findByRole('button', { name: '重新載入紀錄' }));
     await waitFor(() => expect(staffAvailabilityClient.getAllBlocks).toHaveBeenCalledTimes(2));
+    expect(area().getByLabelText('新增暫停備註（選填）')).toHaveValue('保留草稿');
+    expect(area().getByLabelText('開始日期')).toHaveValue('2026-10-01');
     expect(staffAvailabilityClient.applyChange).not.toHaveBeenCalled();
   });
   it('retries an uncertain Apply with the same payload and idempotency key', async () => {

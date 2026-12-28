@@ -46,7 +46,7 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function commandFailure(error: unknown, creating: boolean): { message: string; unknown: boolean; replayBlocked?: boolean } {
+function commandFailure(error: unknown, creating: boolean): { message: string; unknown: boolean; replayBlocked?: boolean; versionConflict?: boolean } {
   if (error instanceof ZodError || error instanceof ApiHttpError && error.status === 422) {
     return { message: '請確認帳號操作的必填欄位與格式。原輸入已保留。', unknown: false };
   }
@@ -55,7 +55,7 @@ function commandFailure(error: unknown, creating: boolean): { message: string; u
     if (error.status === 403) return { message: '僅限最高權限管理員使用。請核對登入權限。', unknown: false };
     if (error.status === 409) {
       switch (error.code) {
-        case 'admin_version_conflict': return { message: '帳號版本已變更，請重新整理清冊後再操作。', unknown: false };
+        case 'admin_version_conflict': return { message: '帳號版本已變更，請重新載入（已輸入內容將保留）。', unknown: false, versionConflict: true };
         case 'admin_account_conflict':
           if (creating) return { message: '帳號可能已存在，請重新整理清冊確認帳號名稱或改用其他名稱。', unknown: false };
           break;
@@ -91,6 +91,8 @@ export const AccountManagementPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<Tab>('users');
   const [usersState, setUsersState] = useState(initialUsersState);
   const [commandState, setCommandState] = useState(initialCommandState);
+  const [commandVersionConflict, setCommandVersionConflict] = useState(false);
+  const [conflictReloadBusy, setConflictReloadBusy] = useState(false);
   const [commandTarget, setCommandTarget] = useState<'create' | { user: AccountDirectoryRow; action: AccountAction } | null>(null);
   const [commandReason, setCommandReason] = useState('');
   const saveValidation = useSaveValidation();
@@ -122,6 +124,7 @@ export const AccountManagementPage: React.FC = () => {
   }, []);
   const openCommand = (target: NonNullable<typeof commandTarget>) => {
     clearDraft();
+    setCommandVersionConflict(false);
     setCommandState(initialCommandState);
     setActiveTab('users');
     setCommandTarget(target);
@@ -176,11 +179,41 @@ export const AccountManagementPage: React.FC = () => {
         if (failure.unknown) pendingCreates.current.set(createUsernameForCommand, { identity, canReplay: false, replayBlocked: failure.replayBlocked ?? false });
         else pendingCreates.current.delete(createUsernameForCommand);
       }
+      setCommandVersionConflict(Boolean(failure.versionConflict));
       setCommandState({ status: 'error', data: null, error: failure.message });
     } finally {
       commandInFlight.current = false;
     }
   }, [clearDraft, loadUsers]);
+
+  const reloadConflictedCommand = async () => {
+    if (conflictReloadBusy || commandTarget === null) return;
+    setConflictReloadBusy(true);
+    try {
+      const rows = await loadUsers();
+      if (!rows) return;
+      if (commandTarget !== 'create') {
+        const fresh = rows.find(row => row.id === commandTarget.user.id);
+        if (!fresh) {
+          setCommandState({ status: 'error', data: null, error: '重新載入後找不到原帳號，不能繼續操作。已輸入內容仍保留。' });
+          return;
+        }
+        if (fresh.isRoot) {
+          setCommandState({ status: 'error', data: null, error: '帳號已成為受保護的 Root 帳號，不能繼續操作。已輸入內容仍保留。' });
+          return;
+        }
+        if (commandTarget.action === 'enabled' && fresh.enabled !== commandTarget.user.enabled) {
+          setCommandState({ status: 'error', data: null, error: '帳號啟用狀態已變更，請核對清冊後重新選擇操作。已輸入內容仍保留。' });
+          return;
+        }
+        setCommandTarget({ ...commandTarget, user: fresh });
+      }
+      setCommandVersionConflict(false);
+      setCommandState(initialCommandState);
+    } finally {
+      setConflictReloadBusy(false);
+    }
+  };
 
   const createAccount = useCallback(() => {
     const reason = commandReason.trim();
@@ -299,12 +332,12 @@ export const AccountManagementPage: React.FC = () => {
             </button>
           </div>
 
-          <Drawer isOpen={commandTarget !== null} onClose={() => { setCommandTarget(null); clearDraft(); }} closeDisabled={commandState.status === 'loading'} closeLabel="關閉帳號操作" title={commandTarget === 'create' ? '建立工作人員帳號' : '帳號安全操作'}>
+          <Drawer isOpen={commandTarget !== null} onClose={() => { setCommandTarget(null); clearDraft(); }} closeDisabled={commandState.status === 'loading' || conflictReloadBusy} closeLabel="關閉帳號操作" title={commandTarget === 'create' ? '建立工作人員帳號' : '帳號安全操作'}>
             <div className="account-form-panel-header">
               <h3 className="account-form-panel-title">{commandTarget === 'create' ? '新帳號資料' : commandTarget ? `${commandTarget.user.displayName}（${commandTarget.user.username}）` : ''}</h3>
               {commandTarget && commandTarget !== 'create' && <p>本次操作：{({ password: '重設密碼', mfa: '重設驗證器', sessions: '強制登出', enabled: commandTarget.user.enabled ? '停權' : '啟用' })[commandTarget.action]}</p>}
             </div>
-            <fieldset className="account-form-grid" disabled={commandState.status === 'loading'}>
+            <fieldset className="account-form-grid" disabled={commandState.status === 'loading' || conflictReloadBusy}>
               {commandTarget === 'create' && <>
               <div className="account-field-item">
                 <label htmlFor="account-create-username">新帳號</label>
@@ -366,12 +399,15 @@ export const AccountManagementPage: React.FC = () => {
               備註可留白；建立或重設密碼至少需要 10 個字元。
             </p>
             {saveValidation.feedback}
-            {commandState.status === 'error' && <div role="alert">{commandState.error}</div>}
+            {commandState.status === 'error' && <div role="alert" className={commandVersionConflict ? 'inline-alert-row' : undefined}>
+              <span>{commandState.error}</span>
+              {commandVersionConflict && <button type="button" className="account-secondary-btn" disabled={conflictReloadBusy} onClick={() => void reloadConflictedCommand()}>重新載入</button>}
+            </div>}
             {commandTarget === 'create' && pendingCreates.current.has(pendingCreateUsername) && (
               <button type="button" className="account-secondary-btn" disabled={usersState.status === 'loading' || commandState.status === 'loading'}
                 onClick={() => void checkPendingCreate(pendingCreateUsername)}>核對帳號清冊</button>
             )}
-            <button type="button" className="account-primary-btn" aria-describedby="account-command-disabled-reason" disabled={commandState.status === 'loading'} onClick={() => {
+            <button type="button" className="account-primary-btn" aria-describedby="account-command-disabled-reason" disabled={commandState.status === 'loading' || commandVersionConflict || conflictReloadBusy} onClick={() => {
               if (!saveValidation.validate([
                 ...(commandTarget === 'create' ? [
                   { value: createUsername, label: '新帳號', ref: usernameRef },
