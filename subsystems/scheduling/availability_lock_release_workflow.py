@@ -801,6 +801,27 @@ def release_caregiver_availability_lock(
     )
 
 
+def _persist_released_lock_rows(cursor, lock_id, plan_id, actor, expected_day_count):
+    cursor.execute(
+        "UPDATE caregiver_availability_lock_days "
+        "SET active_marker = NULL, released_by = %s, released_at = CURRENT_TIMESTAMP "
+        "WHERE lock_id = %s AND active_marker = 1",
+        (actor, lock_id),
+    )
+    if cursor.rowcount != expected_day_count:
+        raise ValueError("lock day update rowcount mismatch")
+
+    cursor.execute(
+        "UPDATE caregiver_availability_locks "
+        "SET status = 'released', is_active = NULL, released_by = %s, released_at = CURRENT_TIMESTAMP "
+        "WHERE id = %s AND plan_id = %s AND status = 'active' AND is_active = 1",
+        (actor, lock_id, plan_id),
+    )
+    if cursor.rowcount != 1:
+        raise ValueError("lock header update rowcount mismatch")
+
+
+
 def _release_caregiver_availability_lock_in_transaction(
     connection: Any,
     cursor: Any,
@@ -879,23 +900,7 @@ def _release_caregiver_availability_lock_in_transaction(
             expected_fingerprint,
             deposit_projection if isinstance(deposit_projection, UnreceivedDepositConfirmation) else None,
         )
-        cursor.execute(
-            "UPDATE caregiver_availability_lock_days "
-            "SET active_marker = NULL, released_by = %s, released_at = CURRENT_TIMESTAMP "
-            "WHERE lock_id = %s AND active_marker = 1",
-            (request["actor"], request["lock_id"]),
-        )
-        if cursor.rowcount != len(snapshot["lock_rows"]):
-            raise ValueError("lock day update rowcount mismatch")
-
-        cursor.execute(
-            "UPDATE caregiver_availability_locks "
-            "SET status = 'released', is_active = NULL, released_by = %s, released_at = CURRENT_TIMESTAMP "
-            "WHERE id = %s AND plan_id = %s AND status = 'active' AND is_active = 1",
-            (request["actor"], request["lock_id"], request["plan_id"]),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("lock header update rowcount mismatch")
+        _persist_released_lock_rows(cursor, request["lock_id"], request["plan_id"], request["actor"], len(snapshot["lock_rows"]))
 
         cursor.execute(
             "UPDATE caregiver_matching_plans "

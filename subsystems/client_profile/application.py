@@ -170,6 +170,7 @@ class ClientProfileApplication:
                     idempotency_key.value,
                     True,
                     current,
+                    tuple(result.get("matching_plan_synces", ())),
                 )
             row = repository.load_profile_by_case_no(case_identity, for_update=True)
             profile = _require_profile(row)
@@ -198,12 +199,18 @@ class ClientProfileApplication:
                     prepared_pricing, actor_id=actor.actor_id,
                     reason=clean_reason or f"管理員確認補助資格更正為{normalized['identity_status']}", key=idempotency_key.value,
                 )
+            sync = getattr(repository, "sync_matching_plans", None)
+            plan_synces = tuple(sync(profile.client_id, actor=actor.actor_id)) if (
+                sync is not None and "service_type" in effective_changes
+            ) else ()
             result = {
                 "case_no": case_identity,
                 "client_id": profile.client_id,
                 "resulting_version": resulting_version,
                 "changed_fields": sorted(effective_changes),
             }
+            if plan_synces:
+                result["matching_plan_synces"] = plan_synces
             repository.save_admin_receipt(
                 idempotency_key=idempotency_key.value,
                 command_fingerprint=command_fingerprint.value,
@@ -222,6 +229,7 @@ class ClientProfileApplication:
             idempotency_key.value,
             False,
             fresh,
+            plan_synces,
         )
 
 

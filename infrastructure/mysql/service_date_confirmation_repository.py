@@ -5,6 +5,10 @@ Description: 實作 confirmed service dates persistence 與 typed borrowed owner
 
 from __future__ import annotations
 
+from dataclasses import asdict, replace
+import json
+from subsystems.scheduling.precontract_matching_plan_sync_contracts import MatchingPlanSyncResult
+
 from domains.scheduling.assignment_plan import first_shift_conflict
 from infrastructure.mysql.scheduling_occupancy_facts import load_case_service_time, load_occupancy_snapshot
 
@@ -270,11 +274,19 @@ class MySqlServiceDateConfirmationRepository:
             ):
                 raise ValueError("service_date_confirmation_idempotency_conflict")
             dates = self._dates(cursor, row["id"], lock=for_update)
-        return _receipt(row, dates)
+        receipt = _receipt(row, dates)
+        from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+        stored = AdminCommandRepository(self._connection).load_receipt("service_date_matching_sync", idempotency_key)
+        if stored:
+            if stored["request_fingerprint"] != command_fingerprint:
+                raise ValueError("service_date_confirmation_idempotency_conflict")
+            value = stored["result_snapshot"]
+            receipt = replace(receipt, matching_plan_sync=MatchingPlanSyncResult.from_snapshot(json.loads(value) if isinstance(value, str) else value))
+        return receipt
 
     def save(
         self, candidate, *, actor, reason, idempotency_key, command_fingerprint,
-        staff_ids: tuple[int | None, ...] = (),
+        staff_ids: tuple[int | None, ...] = (), sync_matching_plan: bool = True,
     ):
         if staff_ids and len(staff_ids) != len(candidate.service_dates):
             raise ValueError("service_date_confirmation_staff_count_mismatch")
@@ -318,6 +330,13 @@ class MySqlServiceDateConfirmationRepository:
             sync_negotiation_order_service_date_bounds(
                 cursor, candidate.case_no, candidate.service_dates,
             )
+        plan_sync = None
+        if sync_matching_plan:
+            from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
+            plan_sync = sync_precontract_matching_plan_on_order_dates_change(self._connection, candidate.case_no, actor=actor)
+            if plan_sync is not None:
+                from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+                AdminCommandRepository(self._connection).save_receipt("service_date_matching_sync", idempotency_key, command_fingerprint, candidate.fingerprint.value, actor, reason, asdict(plan_sync))
         return ServiceDateConfirmationReceipt(
             candidate.case_no,
             version,
@@ -325,6 +344,7 @@ class MySqlServiceDateConfirmationRepository:
             candidate.scheduling_version,
             candidate.service_dates,
             candidate.fingerprint,
+            matching_plan_sync=plan_sync,
         )
 
     @staticmethod

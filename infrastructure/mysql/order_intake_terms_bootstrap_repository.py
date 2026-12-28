@@ -86,6 +86,10 @@ class MySqlOrderIntakeTermsBootstrapRepository:
             service_end_day_offset=row['service_end_day_offset'],
         )
 
+    def sync_matching_plan(self, case_no, *, actor):
+        from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
+        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor)
+
     def update_early_terms(
         self,
         case_no: str,

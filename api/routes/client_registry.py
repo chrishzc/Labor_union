@@ -401,6 +401,7 @@ def apply_client_profile(
             idempotency_key=receipt.idempotency_key,
             replayed=receipt.replayed,
             readback=dict(receipt.readback.values),
+            matching_plan_synces=receipt.matching_plan_synces,
         ), message="客戶主檔已更新")
     except Exception as error:
         _raise_owner_error(error, correlation_id, "客戶主檔更新失敗。")

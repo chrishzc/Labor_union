@@ -98,6 +98,7 @@ class OrderTermsQueryFacts:
     actual_start_date: date | None = None
     service_mode: str | None = None
     ordered_pricing_options: tuple[CasePricingTerms, ...] = ()
+    matching_plan_sync: Any | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +210,7 @@ class OrderTermsReceipt:
     official_service_hours: float | int
     preview_fingerprint: Any
     accounting_freeze_reminder: str | None = field(default=None, kw_only=True)
+    matching_plan_sync: Any | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,10 +408,8 @@ class OrderTermsWorkflow:
         preview = self._fresh_preview(request, facts, staff_ids)
         receipt = _build_receipt(preview)
         if preview.requires_formal_apply:
-            self._persist(request, preview, command_fingerprint, receipt)
-        else:
-            self._persist_ordinary(request, preview, receipt)
-        return receipt
+            return self._persist(request, preview, command_fingerprint, receipt)
+        return self._persist_ordinary(request, preview, receipt)
 
     def _claim_or_replay(self, request, command_fingerprint):
         claim_state = self._repository.claim_command(request, command_fingerprint)
@@ -776,6 +776,15 @@ class OrderTermsWorkflow:
             )
         )
 
+        return self._sync_matching_plan(request, receipt)
+
+    def _sync_matching_plan(self, request, receipt):
+        sync = getattr(self._repository, "sync_matching_plan", None)
+        if sync is None:
+            return receipt
+        result = sync(request.case_no, actor=request.actor.actor_id)
+        return replace(receipt, matching_plan_sync=result)
+
     def _persist(self, request, preview, command_fingerprint, receipt):
         event_id = self._repository.append_terms_event(request, preview)
         if preview.historical_correction is not None:
@@ -855,6 +864,7 @@ class OrderTermsWorkflow:
         # effective order dates, so do not read the pre-shortening projection.
         if _started_service_reconciled(preview) or preview.ordered_pricing_change is not None:
             self._persist_financial_impacts(request, preview, event_id, assignment_resolution)
+        receipt = self._sync_matching_plan(request, receipt)
         self._repository.save_receipt(
             OrderTermsReceiptPersistenceCommand(
                 key=request.idempotency_key,
@@ -890,6 +900,7 @@ class OrderTermsWorkflow:
                 ),
             )
         )
+        return receipt
 
     def _persist_financial_impacts(self, request, preview, event_id, assignment_resolution):
         if preview.client_finance_impact is not None and _client_finance_impact_mutates(preview.client_finance_impact):

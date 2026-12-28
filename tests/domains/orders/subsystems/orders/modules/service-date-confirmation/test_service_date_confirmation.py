@@ -902,7 +902,12 @@ def test_saving_confirmed_service_dates_syncs_negotiation_order_bounds_without_v
             statements.append((sql, tuple(params)))
 
         def fetchone(self):
+            if statements[-1][0].startswith("SELECT id FROM caregiver_matching_plans"):
+                return None
             return {"next_version": 1, "version": 0}
+
+        def fetchall(self):
+            return []
 
     class Connection:
         def cursor(self):

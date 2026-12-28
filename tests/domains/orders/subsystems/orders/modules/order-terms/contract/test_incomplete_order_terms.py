@@ -165,6 +165,8 @@ class _QueryCursor(_OrderCursor):
         if "FROM orders o JOIN clients" in sql:
             assert "clients.service_type AS service_mode" in sql
             super().execute(sql, parameters)
+        elif "FROM caregiver_matching_plans " in sql:
+            self.current = None
         elif "FROM scheduling_aggregates " in sql and self.row.get("scheduled"):
             self.current = {
                 "case_no": self.row["case_no"], "aggregate_version": 3,

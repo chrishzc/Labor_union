@@ -168,6 +168,19 @@ class MySqlClientProfileRepository:
             )
         return resulting_version
 
+    def sync_matching_plans(self, client_id, *, actor):
+        from dataclasses import asdict
+        from infrastructure.mysql.precontract_matching_plan_sync import sync_precontract_matching_plan_on_order_dates_change
+        with self._connection.cursor() as cursor:
+            cursor.execute("SELECT case_no FROM orders WHERE client_id=%s AND status='洽談中' ORDER BY case_no", (client_id,))
+            cases = tuple(row["case_no"] for row in cursor.fetchall())
+        results = []
+        for case_no in cases:
+            result = sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor)
+            if result is not None:
+                results.append({"case_no":case_no, **asdict(result)})
+        return results
+
     def save_admin_receipt(self, *, idempotency_key: str, command_fingerprint: str, preview_fingerprint: str, actor_id: str, reason: str, result: Mapping[str, Any]) -> None:
         with self._connection.cursor() as cursor:
             cursor.execute(

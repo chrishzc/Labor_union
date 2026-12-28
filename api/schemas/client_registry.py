@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.schemas.accounting_pricing import HistoricalRepricingPlanView
 from api.schemas.import_field_issues import ImportFieldIssueView
-from api.schemas.order_terms import OrderTermsQueryView
+from api.schemas.order_terms import OrderTermsQueryView, MatchingPlanSyncView
 from subsystems.case_import.beclass_correction_workflow import BeClassBirthCountCorrectionMode
 
 
@@ -333,6 +333,10 @@ class RegistryMutationPreviewView(_StrictViewModel):
     identity_pricing_impact: IdentityPricingImpactView | None = None
 
 
+class ClientMatchingPlanSyncView(MatchingPlanSyncView):
+    case_no: str
+
+
 class RegistryMutationReceiptView(_StrictViewModel):
     owner: Literal["client_profile", "client_beclass"]
     aggregate_identity: str
@@ -343,6 +347,7 @@ class RegistryMutationReceiptView(_StrictViewModel):
     replayed: bool
     readback: dict[str, str | bool | int | float | None]
     accounting_pending: tuple[str, ...] = ()
+    matching_plan_synces: tuple[ClientMatchingPlanSyncView, ...] = ()
 
 
 __all__ = [name for name in globals() if name.endswith("View") or name.endswith("Request")]

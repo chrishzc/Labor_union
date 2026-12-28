@@ -61,6 +61,7 @@ class ServiceDateConfirmationReceipt:
     scheduling_version: int
     service_dates: tuple[date, ...]
     fingerprint: PreviewFingerprint
+    matching_plan_sync: object | None = None
 
 
 class ServiceDateConfirmationRepository(Protocol):

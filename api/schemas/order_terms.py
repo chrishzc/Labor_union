@@ -84,6 +84,18 @@ class TermsAssignmentView(BaseModel):
     service_dates: list[date] = Field(default_factory=list)
 
 
+class MatchingPlanSyncView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["synced", "conflict", "manual_required", "unchanged", "stale"]
+    reason: str | None = None
+    expected_service_dates: list[date] = Field(default_factory=list)
+    matching_service_dates: list[date] = Field(default_factory=list)
+    can_align: bool = False
+    plan_id: int | None = None
+    plan_version: int | None = None
+    matching_segment_id: int | None = None
+
+
 class OrderTermsQueryView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -98,6 +110,7 @@ class OrderTermsQueryView(BaseModel):
     actual_start_date: date | None = None
     service_mode: Literal["休周六", "休周日", "週休2日", "連續服務"] | None = None
     ordered_pricing_options: list[ServicePricingOptionView] = Field(default_factory=list)
+    matching_plan_sync: MatchingPlanSyncView | None = None
     floor_fee_correction_available: bool = False
     historical_terms_correction_available: bool = False
     historical_accounting_pending: list[str] = Field(default_factory=list)
@@ -160,6 +173,7 @@ class OrderTermsReceiptView(BaseModel):
     official_service_hours: float = Field(ge=0, multiple_of=0.5)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     accounting_freeze_reminder: str | None = None
+    matching_plan_sync: MatchingPlanSyncView | None = None
 
 
 class OrderTermsTypedErrorView(BaseModel):

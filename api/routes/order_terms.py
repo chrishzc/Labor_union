@@ -22,7 +22,7 @@ from api.schemas.base import BaseResponse
 from api.schemas.order_terms import (
     OrderTermsPreviewView,
     OrderTermsQueryView,
-    OrderTermsReceiptView, ServicePricingChoiceView, ServicePricingRateView,
+    OrderTermsReceiptView, ServicePricingChoiceView, ServicePricingRateView, MatchingPlanSyncView,
 )
 from domains.orders.terms import OrderTerms, ServiceTimeTerms
 from domains.client_finance.ordered_service_pricing import ServicePricingPlanChoice
@@ -273,6 +273,29 @@ def apply_order_terms(
     )
 
 
+class MatchingPlanSyncBody(BaseModel):
+    expected_order_version: int = Field(ge=0)
+    expected_plan_id: int = Field(gt=0)
+    expected_plan_version: int = Field(gt=0)
+
+
+@router.post("/{case_no}/terms/sync-matching-plan", response_model=BaseResponse[MatchingPlanSyncView])
+def align_matching_plan(
+    body: MatchingPlanSyncBody,
+    case_no: str = Path(..., min_length=1, max_length=50),
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)] = ...,
+    correlation_id: Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)] = ...,
+    principal: AdminPrincipal = Depends(require_system_admin),
+    application: OrderTermsApplication = Depends(get_order_terms_application),
+):
+    return _call_endpoint(
+        lambda: application.align_matching_plan(case_no, actor=str(principal.username or "").strip(),
+                                                key=IdempotencyKey(idempotency_key).value, **body.model_dump()),
+        "已核對媒合方案服務日期",
+        CorrelationId(correlation_id),
+    )
+
+
 def _apply_request(case_no, body, key, correlation, principal):
     actor_id = str(principal.username or "").strip()
     return OrderTermsApplyRequest(
@@ -313,6 +336,7 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
         "service_mode": facts.service_mode,
+        "matching_plan_sync": _materialize(facts.matching_plan_sync),
         "ordered_pricing_options": [
             {"identity_name": item.identity_name, "client": _materialize(item.client),
              "payroll": _materialize(item.payroll), "subsidy_hours": str(item.subsidy_hours),

@@ -5,6 +5,9 @@ Description: 實作 Orders Terms transaction 與 typed borrowed owner read adapt
 
 from __future__ import annotations
 
+from dataclasses import asdict, replace
+from infrastructure.mysql.precontract_matching_plan_sync import (MatchingPlanSyncResult, query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change)
+
 from collections.abc import Mapping
 from datetime import date
 import json
@@ -55,7 +58,11 @@ class MySqlOrderTermsRepository:
 
     def load_for_query(self, case_no: str) -> OrderTermsQueryFacts:
         with self._connection.cursor() as cursor:
-            return load_terms_query_facts(cursor, case_no)
+            facts = load_terms_query_facts(cursor, case_no)
+            return replace(facts, matching_plan_sync=query_precontract_matching_plan(cursor, case_no))
+
+    def sync_matching_plan(self, case_no, *, actor):
+        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor)
 
     def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
@@ -240,6 +247,7 @@ class MySqlOrderTermsRepository:
             reason=request.reason,
             idempotency_key=cast(IdempotencyKey, request.idempotency_key).value,
             command_fingerprint=command_fingerprint.value,
+            sync_matching_plan=False,
         )
         MySqlMatchingScheduleConfirmationRepository(
             self._connection
@@ -494,6 +502,7 @@ def _stored_receipt(row: Mapping[str, Any]) -> StoredTermsReceipt:
         accounting_freeze_reminder=_optional_text(
             payload, "accounting_freeze_reminder"
         ),
+        matching_plan_sync=MatchingPlanSyncResult.from_snapshot(payload.get("matching_plan_sync")),
     )
     _validate_receipt_columns(row, receipt)
     return StoredTermsReceipt(
@@ -520,6 +529,8 @@ def _receipt_payload(receipt: OrderTermsReceipt) -> dict[str, object]:
     }
     if receipt.accounting_freeze_reminder is not None:
         payload["accounting_freeze_reminder"] = receipt.accounting_freeze_reminder
+    if receipt.matching_plan_sync is not None:
+        payload["matching_plan_sync"] = asdict(receipt.matching_plan_sync)
     return payload
 
 
@@ -552,7 +563,7 @@ def _validate_receipt_columns(row, receipt) -> None:
 
 def _require_exact_receipt_keys(payload: Mapping[str, Any]) -> None:
     keys = set(payload)
-    optional = {"accounting_freeze_reminder", "split_shortening_coverage_target",
+    optional = {"matching_plan_sync", "accounting_freeze_reminder", "split_shortening_coverage_target",
                 "early_end_accounting_reconciled", "early_end_split_basis", "early_end_funding_review_ntd",
                 "started_service_accounting_reconciled", "started_service_refund_deferred",
                 "started_service_refund_basis", "started_service_funding_review_ntd",
