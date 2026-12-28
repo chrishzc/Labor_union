@@ -44,6 +44,31 @@ def accepted_alignment(cursor, case_no, plan_id, expected, *, covered, lock):
     return covered, None
 
 
+def _precontract_edit_blocker(cursor, order, *, lock):
+    if order["contract_signing_date"] is not None:
+        return "本案已登錄簽約日，不可自動變更媒合方案。"
+    suffix = " FOR UPDATE" if lock else ""
+    for sql in (
+        "SELECT id FROM precontract_service_commitments WHERE case_no=%s LIMIT 1",
+        "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
+        "SELECT id FROM contract_signing_events WHERE case_no=%s AND event_type='signed_received' LIMIT 1",
+    ):
+        cursor.execute(sql + suffix, (order["case_no"],))
+        if cursor.fetchone():
+            return "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
+    return None
+
+
+def _reconfirmation_required(cursor, order, plan, segments, suggested, reason, *, lock):
+    # Only enable the date-choice actions when precontract edits are legal.
+    # Actual sync still uses its ordinary occupancy, deposit and version guards.
+    blocker = _precontract_edit_blocker(cursor, order, lock=lock)
+    return (
+        order, {**plan, "requires_date_reconfirmation": blocker is None and bool(suggested)},
+        segments, suggested, "manual_required", blocker or reason,
+    )
+
+
 def _load(cursor, case_no, *, lock, prefer_confirmed_dates=True):
     from infrastructure.mysql.contract_full_preview_repository import (
         resolve_authoritative_precontract_service_dates,
@@ -76,8 +101,21 @@ def _load(cursor, case_no, *, lock, prefer_confirmed_dates=True):
         "WHERE plan_id=%s ORDER BY segment_order" + suffix, (plan["id"],),
     )
     segments = tuple(cursor.fetchall())
+    from infrastructure.mysql.precontract_date_reconfirmation import requires_precontract_date_reconfirmation
+    if requires_precontract_date_reconfirmation(cursor, order, lock=lock):
+        suggested = resolve_authoritative_precontract_service_dates(
+            cursor, order, lock=lock, prefer_confirmed_dates=False,
+        )
+        return _reconfirmation_required(
+            cursor, order, plan, segments, suggested,
+            "排休方式已變更，原確認日期與新建議日期不同，請重新確認服務日期。",
+            lock=lock,
+        )
+    # Explicit profile edits evaluate the new formula above. A retained
+    # valid confirmation must not be overwritten on an equivalent alias
+    # change or when the new formula agrees; missing/invalid dates fall back.
     expected = resolve_authoritative_precontract_service_dates(
-        cursor, order, lock=lock, prefer_confirmed_dates=prefer_confirmed_dates,
+        cursor, order, lock=lock, prefer_confirmed_dates=True,
     )
     if not expected:
         return order, plan, segments, expected, "manual_required", "訂單服務日期或排休方式尚未完整，請先核對。"
@@ -87,21 +125,16 @@ def _load(cursor, case_no, *, lock, prefer_confirmed_dates=True):
             cursor, case_no, plan["id"], expected, covered=covered, lock=lock,
         )
         if reason:
-            return order, plan, segments, expected, "manual_required", reason
+            return _reconfirmation_required(
+                cursor, order, plan, segments, expected, reason, lock=lock,
+            )
     if covered:
         return order, plan, segments, expected, "unchanged", None
     if len(segments) != 1:
         return order, plan, segments, expected, "manual_required", "媒合方案為多月嫂或缺少區段，請先調整各月嫂服務日期。"
-    if order["contract_signing_date"] is not None:
-        return order, plan, segments, expected, "manual_required", "本案已登錄簽約日，不可自動變更媒合方案。"
-    for sql in (
-        "SELECT id FROM precontract_service_commitments WHERE case_no=%s LIMIT 1",
-        "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
-        "SELECT id FROM contract_signing_events WHERE case_no=%s AND event_type='signed_received' LIMIT 1",
-    ):
-        cursor.execute(sql + suffix, (case_no,))
-        if cursor.fetchone():
-            return order, plan, segments, expected, "manual_required", "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
+    blocker = _precontract_edit_blocker(cursor, order, lock=lock)
+    if blocker:
+        return order, plan, segments, expected, "manual_required", blocker
     return order, plan, segments, expected, "stale", "訂單預期服務日期與目前媒合方案區段不一致。"
 
 
@@ -115,6 +148,7 @@ def _view(plan, segments, expected, status, reason):
         status == "stale", int(plan["id"]) if plan else None,
         int(plan["version"]) if plan else None,
         int(segments[0]["id"]) if len(segments) == 1 else None,
+        requires_date_reconfirmation=bool(plan and plan.get("requires_date_reconfirmation", False)),
     )
 
 

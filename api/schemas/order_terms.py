@@ -94,6 +94,7 @@ class MatchingPlanSyncView(BaseModel):
     plan_id: int | None = Field(gt=0)
     plan_version: int | None = Field(ge=0)
     matching_segment_id: int | None = Field(gt=0)
+    requires_date_reconfirmation: bool = False
 
 
 class OrderTermsQueryView(BaseModel):

@@ -276,9 +276,14 @@ def _load_precontract_plan(connection, case_no, case):
         segments = tuple(cursor.fetchall() or ())
         if not segments:
             return None
-        expected_service_dates = resolve_authoritative_precontract_service_dates(
-            cursor, {**case, "case_no": case_no},
-        )
+        from infrastructure.mysql.precontract_date_reconfirmation import requires_precontract_date_reconfirmation
+        order = {**case, "case_no": case_no}
+        if requires_precontract_date_reconfirmation(cursor, order):
+            raise FullContractPreviewError(
+                "contract_preview_service_dates_stale",
+                "排休方式已變更，原確認日期與新建議日期不同，請重新確認服務日期。",
+            )
+        expected_service_dates = resolve_authoritative_precontract_service_dates(cursor, order)
         from subsystems.scheduling.precontract_matching_plan_sync_contracts import (
             MatchingPlanDatesStale, allocate_expected_service_dates,
         )

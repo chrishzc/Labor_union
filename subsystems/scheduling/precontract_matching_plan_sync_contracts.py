@@ -13,6 +13,7 @@ class MatchingPlanSyncResult:
     plan_id: int | None = None
     plan_version: int | None = None
     matching_segment_id: int | None = None
+    requires_date_reconfirmation: bool = False
 
     @classmethod
     def from_snapshot(cls, payload):
