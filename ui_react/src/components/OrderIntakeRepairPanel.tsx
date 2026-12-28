@@ -615,6 +615,7 @@ export function OrderIntakeRepairPanel({
         </div>}
       </header>
 
+      {controlsLocked && <div className="inline-reason is-error" role="status">其他操作進行中，暫時鎖定</div>}
       {loading && <div role="status">正在檢查目前可用的補件流程…</div>}
       {visibleError && <div role="alert" style={{ color: '#991b1b' }}>{visibleError}</div>}
       {notice && <div role="status" style={{ color: '#166534' }}>{notice}</div>}
@@ -683,8 +684,8 @@ export function OrderIntakeRepairPanel({
           {repairAllowed && missingName && (
             <div style={{ borderTop: '1px solid #fed7aa', paddingTop: '10px', display: 'grid', gap: '6px' }}>
               <label style={{ display: 'grid', gap: '4px', fontSize: '0.82rem' }}>
-                客戶姓名
-                <input
+                <span className="field-label-inline">客戶姓名{!controlsLocked && !clientName.trim() && <span className="req-pill" aria-hidden="true">必填</span>}</span>
+                <input aria-label="客戶姓名"
                   data-intake-field="client_name"
                   value={clientName}
                   maxLength={100}
@@ -737,13 +738,13 @@ export function OrderIntakeRepairPanel({
               </div>}
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', minWidth: 0 }}>
                 {(missingStartDate || editingTerms) && <label style={{ display: 'grid', gap: '4px', fontSize: '0.82rem', minWidth: 0 }}>
-                  約定服務開始日
-                  <input {...issueProps('planned_start_date')} data-intake-field="start_date" type="date" value={startDate} style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }} disabled={controlsLocked} onChange={(event) => { setStartDate(event.target.value); setTermsPreview(null); }} />
+                  <span className="field-label-inline">約定服務開始日{!controlsLocked && !startDate && <span className="req-pill" aria-hidden="true">必填</span>}</span>
+                  <input aria-label="約定服務開始日" {...issueProps('planned_start_date')} data-intake-field="start_date" type="date" value={startDate} style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }} disabled={controlsLocked} onChange={(event) => { setStartDate(event.target.value); setTermsPreview(null); }} />
                   {issueMessage('planned_start_date')}
                 </label>}
                 {(missingServiceDays || editingTerms) && <label style={{ display: 'grid', gap: '4px', fontSize: '0.82rem', minWidth: 0 }}>
-                  服務天數
-                  <input {...issueProps('service_days')} data-intake-field="service_days" type="number" min="1" value={serviceDays} style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }} disabled={controlsLocked} onChange={(event) => { setServiceDays(event.target.value); setTermsPreview(null); }} />
+                  <span className="field-label-inline">服務天數{!controlsLocked && Number(serviceDays) <= 0 && <span className="req-pill" aria-hidden="true">需 &gt; 0</span>}</span>
+                  <input aria-label="服務天數" {...issueProps('service_days')} data-intake-field="service_days" type="number" min="1" value={serviceDays} style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }} disabled={controlsLocked} onChange={(event) => { setServiceDays(event.target.value); setTermsPreview(null); }} />
                   {issueMessage('service_days')}
                 </label>}
               </div>

@@ -506,22 +506,23 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
         <>
           {!serviceEndCaseNo && !lockedObligations && <>{kind !== 'staff_payout' ? <>
             <label>搜尋案件<input type="search" maxLength={50} placeholder="輸入部分案件編號或客戶姓名" value={caseSearch} onChange={(event) => { caseRequest.current?.abort(); setCaseSearch(event.target.value); setCaseSearching(true); setCases([]); setCaseCursor(null); setTarget(''); setOptions([]); setSelected([]); invalidate(); }} /></label>
-            <label>案件編號<select value={target} disabled={caseSearching} onChange={(event) => { setTarget(event.target.value); setOptions([]); setSelected([]); invalidate(); }}><option value="">請選擇案件</option>{cases.map(item => <option key={item.case_no} value={item.case_no}>{item.case_no}｜{item.client_name}</option>)}</select></label>
+            <label><span className="field-label-inline">案件編號{!target && <span className="req-pill" aria-hidden="true">先選案件</span>}</span><select aria-label="案件編號" value={target} disabled={caseSearching} onChange={(event) => { setTarget(event.target.value); setOptions([]); setSelected([]); invalidate(); }}><option value="">請選擇案件</option>{cases.map(item => <option key={item.case_no} value={item.case_no}>{item.case_no}｜{item.client_name}</option>)}</select></label>
             {caseSearching && <p role="status">正在搜尋案件…</p>}
             {caseError && <div role="alert">{caseError}<button type="button" onClick={() => void loadCases(caseSearch.trim())}>重新載入案件</button></div>}
             {!caseSearching && !caseError && !cases.length && <p role="status">找不到符合的案件，請改用其他編號或客戶姓名搜尋。</p>}
             {caseCursor && <button type="button" disabled={caseSearching} onClick={() => void loadCases(caseSearch.trim(), caseCursor)}>載入更多案件</button>}
           </> : <label>月嫂<select aria-label="月嫂" value={target} onChange={(event) => { if (retryCommand) return; setTarget(event.target.value); setOptions([]); setSelected([]); invalidate(); }}><option value="">請選擇</option>{staff.map((person) => <option key={person.id} value={person.id}>{person.label}</option>)}</select></label>}
-          <button type="button" disabled={!target.trim()} onClick={() => void load()}>查詢待核銷款項</button>
+          <button type="button" className={target.trim() ? "finance-btn-primary" : undefined} disabled={!target.trim()} onClick={() => void load()}>查詢待核銷款項</button>
           {kind === 'client_receipt' && target && bankRow && (
             <button type="button" onClick={() => { invalidate(); setGroupOpen(true); }}>核對同案多筆入款</button>
           )}
           </>}
           {options.map((item) => <label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={!!lockedObligations} onChange={() => { if (retryCommand) return; setSelected((items) => items.includes(item.id) ? items.filter((id) => id !== item.id) : [...items, item.id]); invalidate(); }} />{item.label}</label>)}
-          {kind === 'staff_payout' && bankRow && <button type="button" disabled={!selected.length} onClick={() => setPayoutTarget({ staffId: Number(target), obligationIdentity: selected[0], obligationIdentities: selected })}>處理付款不足或超額</button>}
+          {(serviceEndCaseNo || options.length > 0) && <>
           {(kind === 'client_refund' || kind === 'client_subsidy_return') && <><label>退款核銷方式<select value={refundMode} onChange={(event) => { setRefundMode(event.target.value as keyof typeof refundModes); invalidate(); }}>{Object.entries(refundModes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>{refundMode === 'overage' && <p>銀行多退的金額會另列待追回款；原銀行支出保留全額。</p>}</>}
           <label>更正原因（選填）<input maxLength={500} value={reason} onChange={(event) => { if (retryCommand) return; setReason(event.target.value); invalidate(); }} /></label>
-          <button type="button" disabled={!serviceEndCaseNo && !selected.length} onClick={() => void review()}>預覽核銷</button>
+          <div className="inline-alert-row">{!serviceEndCaseNo && !selected.length && <span className="inline-reason is-error" id="correction-selection-reason">請勾選款項</span>}{kind === 'staff_payout' && bankRow && <button aria-describedby={!selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!selected.length} onClick={() => setPayoutTarget({ staffId: Number(target), obligationIdentity: selected[0], obligationIdentities: selected })}>處理付款不足或超額</button>}<button aria-describedby={!serviceEndCaseNo && !selected.length ? "correction-selection-reason" : undefined} type="button" disabled={!serviceEndCaseNo && !selected.length} onClick={() => void review()}>預覽核銷</button></div>
+          </>}
         </>
       )}
     </fieldset>

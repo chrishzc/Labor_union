@@ -17,6 +17,23 @@ const copy = <T,>(value: T): T => structuredClone(value);
 const defaultDepositDays = { citizen: 5, social: 0, non_citizen: 5 };
 type Pending = { policy: PricingPolicy; revision: number; reason: string; key: string };
 
+function policySaveError(error: ApiHttpError): string {
+  if (error.status === 409) return '政策已被其他人更新，請重新載入後核對草稿。';
+  if (error.status === 401 || error.status === 403) return `權限不足（${error.status}）：目前帳號僅可檢視，請聯絡工會管理員。`;
+  if (error.status === 400 || error.status === 422) {
+    const typed = error.typedError;
+    const detail = typeof error.raw === 'object' && error.raw !== null && 'detail' in error.raw ? error.raw.detail : undefined;
+    // Only display the intended message/field descriptions, never raw validation input or context.
+    const messages = typed
+      ? [typed.message, ...typed.field_errors.map(({ field, message }) => `${field}：${message}`)]
+      : typeof detail === 'string' ? [detail]
+      : Array.isArray(detail) ? detail.flatMap(item => item && typeof item === 'object' && typeof item.msg === 'string' ? [item.msg] : [])
+      : [];
+    return `欄位錯誤（${error.status}）：${messages.filter(Boolean).join('；') || '請確認欄位格式與數值。'}`;
+  }
+  return '儲存未完成，請確認欄位與權限。';
+}
+
 export function AccountingParametersPage() {
   const [catalog, setCatalog] = useState<PricingCatalog | null>(null);
   const [draft, setDraft] = useState<PricingPolicy>(initialPricingPolicy);
@@ -31,7 +48,11 @@ export function AccountingParametersPage() {
   const { requestLeave } = useUnsavedNavigation();
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline) || reason !== '';
   const busy = status === 'saving' || status === 'unknown';
-  const subsidyError = draft.identities.map(pricingTermsError).find(Boolean) || (draft.twins_client.covered !== draft.twins_payroll.covered ? '雙胞胎補助內的客戶時薪與月嫂時薪必須相等。' : draft.twins_client.covered <= 0 ? '雙胞胎補助內時薪必須為正整數。' : '');
+  const subsidyError = draft.identities.map(item => {
+    const error = pricingTermsError(item);
+    return error && item.rule !== 'non_citizen' && item.client.covered !== item.payroll.covered
+      ? `${item.identity_name}：補助內時薪必須相等（${item.client.covered} ≠ ${item.payroll.covered}）。` : error;
+  }).find(Boolean) || (draft.twins_client.covered !== draft.twins_payroll.covered ? `雙胞胎補助內時薪必須相等（${draft.twins_client.covered} ≠ ${draft.twins_payroll.covered}）。` : draft.twins_client.covered <= 0 ? '雙胞胎補助內時薪必須為正整數。' : '');
   const validationError = !pending && (subsidyError || (validationAttempted && !PricingPolicySchema.safeParse(draft).success
     ? '請確認生效日期、補助時數與時薪。用盡後時薪須為正整數，訂金天數須留空或填非負整數。' : ''));
   const unsavedRef = useUnsavedChanges('帳務參數設定', dirty ? [{ label: '計價政策與訂金天數', before: '已載入的參數', after: '有未儲存的政策調整' }] : [], {
@@ -66,7 +87,7 @@ export function AccountingParametersPage() {
       setMessage(`版本 ${receipt.revision} 已儲存；依生效日期套用新案件。`);
     } catch (error) {
       if (!applied && error instanceof ApiHttpError && error.status < 500) {
-        setPending(null); setStatus('error'); setMessage(error.status === 409 ? '政策已被其他人更新，請重新載入後核對草稿。' : '儲存未完成，請確認欄位與權限。');
+        setPending(null); setStatus('error'); setMessage(policySaveError(error));
       } else { setStatus('unknown'); setMessage('儲存結果尚未確認。請按「重試原儲存」確認同一筆修改。'); }
     }
   };
@@ -76,13 +97,14 @@ export function AccountingParametersPage() {
     <tr><th rowSpan={2}>身分</th><th rowSpan={2}>補助上限（小時）</th><th rowSpan={2}>每日最高補助時數上限（小時）</th><th colSpan={2}>客戶收費時薪（元）</th><th colSpan={2}>月嫂薪資時薪（元）</th><th className="pricing-deposit-heading" rowSpan={2}>訂金天數</th></tr>
     <tr><th>補助內</th><th>用盡後</th><th>補助內</th><th>用盡後</th></tr></thead><tbody>{policy.identities.map((item, index) => <tr key={item.identity_name}>
       <th scope="row">{readOnly ? pricingIdentityLabel(item) : item.identity_name}
+        {item.rule === 'non_citizen' && '（不適用補助）'}
         {readOnly && pricingIdentityLabel(item) !== item.identity_name && <div className="pricing-note">原版本名稱：{item.identity_name}</div>}
       </th>
-      <td><span className="pricing-mobile-label" aria-hidden="true">補助上限（小時）</span><input aria-label={`${item.identity_name} 補助上限`} type="number" min="0" step="0.5" value={item.subsidy_hours} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { subsidy_hours: Number(event.target.value) })} /></td>
-      <td><span className="pricing-mobile-label" aria-hidden="true">每日最高補助時數上限（小時）</span><input aria-label={`${item.identity_name} 每日最高補助時數上限`} type="number" min="0" max="24" step="0.5" value={item.daily_subsidy_hours ?? defaultDailySubsidyHours(item.identity_name, item.rule)} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { daily_subsidy_hours: Number(event.target.value) })} /></td>
+      <td><span className="pricing-mobile-label" aria-hidden="true">補助上限（小時）{item.rule === 'non_citizen' && '（不適用補助）'}</span><input title={item.rule === 'non_citizen' ? '不適用補助' : undefined} aria-label={`${item.identity_name} 補助上限`} type="number" min="0" step="0.5" value={item.subsidy_hours} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { subsidy_hours: Number(event.target.value) })} /></td>
+      <td><span className="pricing-mobile-label" aria-hidden="true">每日最高補助時數上限（小時）{item.rule === 'non_citizen' && '（不適用補助）'}</span><input title={item.rule === 'non_citizen' ? '不適用補助' : undefined} aria-label={`${item.identity_name} 每日最高補助時數上限`} type="number" min="0" max="24" step="0.5" value={item.daily_subsidy_hours ?? defaultDailySubsidyHours(item.identity_name, item.rule)} disabled={readOnly || item.rule === 'non_citizen'} onChange={event => update(index, { daily_subsidy_hours: Number(event.target.value) })} /></td>
       {(['client', 'payroll'] as const).flatMap(owner => (['covered', 'excess'] as const).map(tier => {
         const label = `${owner === 'client' ? '客戶' : '月嫂'}${tier === 'covered' ? '補助內' : '用盡後'}時薪`;
-        return <td key={`${owner}-${tier}`}><span className="pricing-mobile-label" aria-hidden="true">{label}</span><input aria-label={`${item.identity_name} ${label}`} type="number" min={tier === 'covered' && item.subsidy_hours === 0 ? 0 : 1} step="1" value={item[owner][tier]} disabled={readOnly || (item.rule === 'non_citizen' && tier === 'covered')} onChange={event => update(index, { [owner]: { ...item[owner], [tier]: Number(event.target.value) } })} /></td>;
+        return <td key={`${owner}-${tier}`}><span className="pricing-mobile-label" aria-hidden="true">{label}{item.rule === 'non_citizen' && tier === 'covered' && '（不適用補助）'}</span><input title={item.rule === 'non_citizen' && tier === 'covered' ? '不適用補助' : undefined} aria-label={`${item.identity_name} ${label}`} type="number" min={tier === 'covered' && item.subsidy_hours === 0 ? 0 : 1} step="1" value={item[owner][tier]} disabled={readOnly || (item.rule === 'non_citizen' && tier === 'covered')} onChange={event => update(index, { [owner]: { ...item[owner], [tier]: Number(event.target.value) } })} /></td>;
       }))}
       <td><span className="pricing-mobile-label" aria-hidden="true">訂金天數</span><input className="pricing-deposit-input" aria-label={`${item.identity_name} 訂金天數`} aria-describedby="pricing-deposit-help"
         type="number" min="0" max="2147483647" step="1"
@@ -100,7 +122,6 @@ export function AccountingParametersPage() {
     {tab === 'pricing' && catalog?.versions[0]?.policy.identities.some(item => pricingIdentityLabel(item) !== item.identity_name) &&
       <p className="pricing-notice">已依一般市民／補助市民名稱建立新稿，原時數與費率保留。請儲存新版本供新案件使用；既有版本與案件設定維持原紀錄。</p>}
     {message && <p className="pricing-status" role={status === 'error' || status === 'unknown' ? 'alert' : 'status'}>{message}</p>}
-    {tab === 'pricing' && validationError && <p role="alert" className="pricing-status">{validationError}</p>}
     {status === 'loading' && <p role="status">正在讀取政策版本…</p>}
     {tab === 'history' && catalog && <section className="pricing-section"><h2>版本紀錄</h2>{catalog.versions.length === 0 ? <p>尚未建立政策版本。</p> : <div className="pricing-table-wrap pricing-history-wrap" tabIndex={0} role="region" aria-label="版本紀錄表格"><table className="pricing-table"><thead><tr><th>版本</th><th>生效日期</th><th>操作人</th><th>變更說明</th></tr></thead><tbody>{catalog.versions.map(item => <tr className="pricing-history-row" key={item.revision}><td><button onClick={() => setViewVersion(item.revision)}>版本 {item.revision}</button></td><td>{item.policy.effective_on}</td><td>{item.actor}</td><td>{item.reason}</td></tr>)}</tbody></table></div>}</section>}
     {shown && catalog && <><label className="pricing-field">生效日期<input type="date" required value={shown.effective_on} disabled={busy || status === 'loading' || tab === 'history'} onChange={event => setDraft(current => ({ ...current, effective_on: event.target.value }))} /></label>
@@ -110,7 +131,7 @@ export function AccountingParametersPage() {
         <p className="pricing-note">請到「帳務中心」開啟案件明細，設定補助款歸屬。</p>
       </section>
       <section className="pricing-section"><h2>雙胞胎費率</h2><div className="pricing-table-wrap"><table className="pricing-table"><thead><tr><th>客戶補助內時薪</th><th>客戶用盡後時薪</th><th>月嫂補助內時薪</th><th>月嫂用盡後時薪</th></tr></thead><tbody><tr>{(['twins_client', 'twins_payroll'] as const).flatMap(owner => (['covered', 'excess'] as const).map(tier => <td key={`${owner}-${tier}`}><input aria-label={`雙胞胎${owner === 'twins_client' ? '客戶' : '月嫂'}${tier === 'covered' ? '補助內' : '用盡後'}時薪`} type="number" min="1" step="1" value={shown[owner][tier]} disabled={busy || status === 'loading' || tab === 'history'} onChange={event => setDraft(current => ({ ...current, [owner]: { ...current[owner], [tier]: Number(event.target.value) } }))} /></td>))}</tr></tbody></table></div><p className="pricing-note">單胞胎依身分設定；雙胞胎優先套用此處費率，補助上限仍依身分。</p></section>
-      {tab === 'pricing' && <><section className="pricing-section"><label className="pricing-field">變更說明（選填）<textarea maxLength={500} value={reason} disabled={busy || status === 'loading'} onChange={event => setReason(event.target.value)} /></label></section><div className="pricing-actions"><button disabled={busy} onClick={() => requestLeave(() => undefined)}>取消修改</button><button className="pricing-primary" disabled={status === 'saving' || (!pending && !!subsidyError)} onClick={() => void save()}>{status === 'saving' ? '儲存中…' : pending ? '重試原儲存' : '儲存新版本'}</button></div></>}
+      {tab === 'pricing' && <><section className="pricing-section"><label className="pricing-field">變更說明（選填）<textarea maxLength={500} value={reason} disabled={busy || status === 'loading'} onChange={event => setReason(event.target.value)} /></label></section><div className="pricing-actions"><button disabled={busy} onClick={() => requestLeave(() => undefined)}>取消修改</button>{validationError && <span id="pricing-validation-reason" role="alert" className="inline-reason is-error">{validationError}</span>}<button aria-describedby={validationError ? "pricing-validation-reason" : undefined} className="pricing-primary" disabled={status === 'saving' || (!pending && !!subsidyError)} onClick={() => void save()}>{status === 'saving' ? '儲存中…' : pending ? '重試原儲存' : '儲存新版本'}</button></div></>}
     </>}
   </div></div>;
 }
