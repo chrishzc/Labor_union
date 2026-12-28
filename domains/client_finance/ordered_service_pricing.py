@@ -5,12 +5,12 @@ calendar. Eligibility and the subsidy budget belong to the existing case
 pricing authority; choosing a self-pay plan cannot create a new entitlement.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from itertools import groupby
 
-from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
+from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import DailyScheduleVolume, allocate_subsidy_hours
 from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 
@@ -28,6 +28,66 @@ class ServicePricingPlan:
     @property
     def quota(self) -> ServiceDayQuota:
         return ServiceDayQuota(self.service_days, self.daily_hours)
+
+
+@dataclass(frozen=True, slots=True)
+class ServicePricingPlanChoice:
+    """User-entered volume and optional rates; entitlement is never an input."""
+
+    service_days: int
+    daily_hours: Decimal
+    identity_name: str
+    client: HourlyRates | None = None
+    payroll: HourlyRates | None = None
+
+    def __post_init__(self) -> None:
+        quota = ServiceDayQuota(self.service_days, self.daily_hours)
+        if not isinstance(self.identity_name, str) or not self.identity_name or self.identity_name.strip() != self.identity_name:
+            raise ValueError("pricing_identity_name_required")
+        if self.client is not None and not isinstance(self.client, HourlyRates):
+            raise ValueError("pricing_hourly_rate_invalid")
+        if self.payroll is not None and not isinstance(self.payroll, HourlyRates):
+            raise ValueError("pricing_hourly_rate_invalid")
+        object.__setattr__(self, "daily_hours", quota.daily_hours)
+
+    @property
+    def quota(self) -> ServiceDayQuota:
+        return ServiceDayQuota(self.service_days, self.daily_hours)
+
+
+def resolve_ordered_pricing_plan_choices(
+    choices: tuple[ServicePricingPlanChoice, ...],
+    entitlement: CasePricingTerms,
+    policy: PricingPolicy | None,
+    *,
+    twins: bool = False,
+) -> tuple[ServicePricingPlan, ...]:
+    """Bind each selected plan to the immutable case policy or its exact entitlement.
+
+    A change in pricing mode never reclassifies the client's case or grants
+    subsidy. Rates may be overridden under the existing pricing permission;
+    subsidy limits and deposit policy are read only from the bound authority.
+    """
+    if not choices:
+        raise ValueError("pricing_service_plans_required")
+    plans = []
+    for choice in choices:
+        if choice.identity_name == entitlement.identity_name:
+            terms = entitlement
+        elif choice.identity_name == "非市民" and policy is not None:
+            terms = policy.for_case(choice.identity_name, twins=twins)
+        else:
+            raise ValueError("pricing_service_plan_entitlement_mismatch")
+        terms = replace(
+            terms,
+            client=choice.client if choice.client is not None else terms.client,
+            payroll=choice.payroll if choice.payroll is not None else terms.payroll,
+        )
+        terms.validate_subsidy_rates()
+        plans.append(ServicePricingPlan(choice.service_days, choice.daily_hours, terms))
+    result = tuple(plans)
+    allocate_ordered_pricing_days(result, (), entitlement, confirmed_shortening=True)
+    return result
 
 
 @dataclass(frozen=True, slots=True)

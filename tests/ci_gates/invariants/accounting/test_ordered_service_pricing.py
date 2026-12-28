@@ -290,3 +290,42 @@ def test_existing_client_obligation_planner_confirmed_shortening_retains_survivi
     with pytest.raises(ValueError, match="pricing_service_plan_days_mismatch"):
         build_client_finance_terms_candidate(replace(facts, confirmed_plan_shortening=False),
                                              "unconfirmed-shortening")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_selection_resolves_rates_from_case_bound_entitlement_and_policy(reverse):
+    from domains.client_finance.ordered_service_pricing import (
+        ServicePricingPlanChoice, resolve_ordered_pricing_plan_choices,
+    )
+    from domains.client_finance.pricing_policy import PricingPolicy
+    citizen = CasePricingTerms("一般市民", IdentityRule.CITIZEN, D(40),
+                               HourlyRates(300, 300), HourlyRates(300, 300))
+    policy = PricingPolicy(date(2026, 1, 1), (citizen, SOCIAL, SELF_PAY),
+                           HourlyRates(330, 330), HourlyRates(330, 330))
+    entitlement = replace(SOCIAL, subsidy_hours=D(96), deposit_service_days=4)
+    choices = (ServicePricingPlanChoice(3, D(24), "非市民", HourlyRates(0, 360), HourlyRates(0, 320)),
+               ServicePricingPlanChoice(4, D(8), "補助市民"))
+    if reverse:
+        choices = choices[::-1]
+    plans = resolve_ordered_pricing_plan_choices(choices, entitlement, policy)
+    self_pay = next(plan for plan in plans if plan.terms.rule is IdentityRule.NON_CITIZEN)
+    eligible = next(plan for plan in plans if plan.terms.rule is IdentityRule.SOCIAL)
+    assert self_pay.terms.client.excess == 360
+    assert self_pay.terms.subsidy_hours == 0
+    assert eligible.terms == entitlement
+    assert tuple(plan.quota for plan in plans) == tuple(choice.quota for choice in choices)
+
+
+def test_selection_cannot_grant_identity_or_invent_unbound_self_pay_rates():
+    from domains.client_finance.ordered_service_pricing import (
+        ServicePricingPlanChoice, resolve_ordered_pricing_plan_choices,
+    )
+    for entitlement, identity in ((SELF_PAY, "補助市民"), (SOCIAL, "一般市民"), (SOCIAL, "非市民")):
+        with pytest.raises(ValueError, match="pricing_service_plan_entitlement_mismatch"):
+            resolve_ordered_pricing_plan_choices(
+                (ServicePricingPlanChoice(1, D(8), identity),), entitlement, None,
+            )
+    with pytest.raises(ValueError, match="pricing_covered_rates_must_match"):
+        resolve_ordered_pricing_plan_choices(
+            (ServicePricingPlanChoice(1, D(8), "補助市民", HourlyRates(310, 350)),), SOCIAL, None,
+        )
