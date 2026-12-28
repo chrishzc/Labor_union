@@ -17,6 +17,7 @@ from infrastructure.mysql.scheduling_occupancy_facts import (
     FORMAL_SHIFT_SOURCE_CONFIRMED_SQL,
     FORMAL_SHIFT_SOURCE_JOINS,
     load_historical_reservation_rows, occupancy_service_time, resolve_effective_occupancy_row_times,
+    resolve_waiting_lock_row_times,
 )
 from domains.orders.terms import canonical_service_mode
 
@@ -243,13 +244,14 @@ class MySqlSegmentedAvailabilityFactsRepository:
     def _load_active_lock_rows(self, cursor: Any, window_start: str, window_end: str) -> list[dict[str, Any]]:
         cursor.execute(
             "SELECT d.staff_id,d.lock_date,d.active_marker,p.case_no,o.status AS order_status,o.actual_start_date,"
-            "o.service_start_time,o.service_end_time,o.service_end_day_offset FROM caregiver_availability_lock_days d "
+            "o.service_start_time,o.service_end_time,o.service_end_day_offset,o.pricing_override_event_id,h.id AS lock_id FROM caregiver_availability_lock_days d "
             "INNER JOIN caregiver_availability_locks h ON h.id = d.lock_id "
             "JOIN caregiver_matching_plans p ON p.id=h.plan_id JOIN orders o ON o.case_no=p.case_no "
             "WHERE h.status = 'active' AND h.is_active = 1 AND d.lock_date BETWEEN %s AND %s",
             (window_start, window_end),
         )
-        return [{**row, "service_time": read_service_time_terms(row)} for row in cursor.fetchall() or ()]
+        rows = resolve_waiting_lock_row_times(cursor, tuple(cursor.fetchall() or ()), lock=False)
+        return [{**row, "service_time": occupancy_service_time(row)} for row in rows]
 
     def _load_recommended_plan_rows(
         self, cursor: Any, case_no: str, window_start: str, window_end: str,

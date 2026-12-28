@@ -9,6 +9,8 @@ from pymysql.cursors import DictCursor
 from pymysql.err import OperationalError
 
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.service_day_quota import assign_service_day_quotas
+from domains.orders.terms import ServiceTimeTerms
 from domains.scheduling.assignment_plan import StaffOccupancyFact
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 
@@ -65,6 +67,78 @@ def load_case_service_day_quotas(cursor, case_no, *, lock):
         return ()
     from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
     return tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, row, lock=lock))
+
+
+def load_wanted_service_times(cursor, case_no, service_dates: tuple[date, ...], *, lock) -> dict[date, ServiceTimeTerms]:
+    """Read requested whole-case confirmed dates, not a staff-local day subset.
+
+    Callers already validate the proposed lock's complete current confirmation.
+    A segmented plan requires exact quota/date conservation; an incomplete
+    proposal is rejected rather than padded by the root scalar.
+    """
+    cursor.execute(
+        "SELECT service_start_time,service_end_time,service_end_day_offset,case_no,pricing_override_event_id "
+        "FROM orders WHERE case_no=%s" + _lock_suffix(lock),
+        (case_no,),
+    )
+    row = cursor.fetchone()
+    service_time = read_service_time_terms(row) if row is not None else None
+    if service_time is None:
+        raise ValueError("service_time_terms_incomplete")
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+    plans = load_case_ordered_service_plans(cursor, row, lock=lock) if row.get("pricing_override_event_id") is not None else ()
+    if not plans:
+        return dict.fromkeys(service_dates, service_time)
+    allocation = assign_service_day_quotas(tuple(plan.quota for plan in plans), service_dates)
+    return {item.occurred_on: service_time.for_daily_hours(item.nominal_hours) for item in allocation}
+
+
+def resolve_waiting_lock_row_times(cursor, rows, *, lock):
+    """Resolve held lock occupancy using its complete persisted service days.
+
+    Lock-day rows contain only service dates (buffer reservations are derived
+    by the existing waiting lock workflow). Never allocate a filtered staff
+    subset. If historic or stale lock days cannot conserve the current plan,
+    retain a conservative 24h bound rather than guessing membership.
+    """
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+
+    cache = {}
+    result = []
+    for row in rows:
+        if row.get("pricing_override_event_id") is None or row.get("active_marker", 1) != 1:
+            result.append(row)
+            continue
+        key = (row["case_no"], row["lock_id"])
+        if key not in cache:
+            plans = load_case_ordered_service_plans(cursor, row, lock=lock)
+            if not plans:
+                cache[key] = (None, False)
+            else:
+                cursor.execute(
+                    "SELECT lock_date FROM caregiver_availability_lock_days "
+                    "WHERE lock_id=%s AND active_marker=1 ORDER BY lock_date,id" + _lock_suffix(lock),
+                    (row["lock_id"],),
+                )
+                dates = tuple(item["lock_date"] for item in cursor.fetchall())
+                try:
+                    allocated = assign_service_day_quotas(tuple(plan.quota for plan in plans), dates)
+                    cache[key] = ({item.occurred_on: item.nominal_hours for item in allocated}, False)
+                except ValueError:
+                    # No exact allocation can be proven from this historical lock.
+                    cache[key] = ({}, True)
+        nominal, conservative = cache[key]
+        if nominal is None:
+            result.append(row)
+            continue
+        day = row.get("occupancy_date", row.get("lock_date"))
+        conservative = conservative or day not in nominal
+        service_time = read_service_time_terms(row)
+        result.append(dict(row, resolved_service_time=(
+            service_time.for_daily_hours(24 if conservative else nominal[day])
+            if service_time is not None else None
+        ), resolved_service_time_conservative=conservative))
+    return tuple(result)
 
 
 def occupancy_service_time(row):
@@ -143,7 +217,7 @@ def load_occupancy_snapshot(
         )
         for row in schedules
     ) + tuple(
-        StaffOccupancyFact(int(row["staff_id"]), row["occupancy_date"], str(row["case_no"]), read_service_time_terms(row),
+        StaffOccupancyFact(int(row["staff_id"]), row["occupancy_date"], str(row["case_no"]), occupancy_service_time(row),
                            reservation_only=True)
         for row in waiting
     ) + _unavailability_occupancy(cursor, staff_ids, lock) + _legacy_assignment_occupancy(cursor, staff_ids, lock)
@@ -302,7 +376,7 @@ def _waiting_lock_rows(cursor, staff_ids, lock):
     placeholders = ",".join("%s" for _ in staff_ids)
     cursor.execute(
         "SELECT d.id AS source_id,d.staff_id,d.lock_date AS occupancy_date,p.case_no,l.id AS lock_id,"
-        "o.service_start_time,o.service_end_time,o.service_end_day_offset "
+        "o.service_start_time,o.service_end_time,o.service_end_day_offset,o.pricing_override_event_id "
         "FROM caregiver_availability_lock_days d "
         "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
         "JOIN caregiver_matching_plan_segments s ON s.id=d.segment_id "
@@ -313,7 +387,7 @@ def _waiting_lock_rows(cursor, staff_ids, lock):
         "ORDER BY d.staff_id,d.lock_date,p.case_no" + _lock_suffix(lock),
         staff_ids,
     )
-    return tuple(cursor.fetchall())
+    return resolve_waiting_lock_row_times(cursor, tuple(cursor.fetchall()), lock=lock)
 
 
 def _unavailability_occupancy(cursor, staff_ids, lock):
