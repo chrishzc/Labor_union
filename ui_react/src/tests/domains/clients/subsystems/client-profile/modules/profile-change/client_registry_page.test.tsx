@@ -941,7 +941,7 @@ describe('Client registry owner editing', () => {
     render(<ClientRegistryDetailEditor detail={initial} onRefresh={async () => initial} onStateChange={onStateChange} />);
 
     const beclass = (await screen.findByRole('heading', { name: '報名問卷資料（BeClass）' })).closest('section') as HTMLElement;
-    expect(within(beclass).getByText('資料來源：後台人工補登（無 BeClass 匯入紀錄）')).toBeInTheDocument();
+    expect(within(beclass).getByText('資料來源：無 BeClass 匯入紀錄（僅支援後台人工補登；LINE 身分綁定不會自動產生問卷）')).toBeInTheDocument();
     expect(within(beclass).queryByRole('textbox', { name: '報名姓名' })).not.toBeInTheDocument();
     expect(within(beclass).getByRole('textbox', { name: '報名註記' })).toHaveValue('');
     const birth = within(beclass).getByRole('combobox', { name: /胎數（單胞胎／雙胞胎）/ });

@@ -294,7 +294,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     const unavailable = section !== 'profile' && detail.beclass.status !== 'ready';
     return <section className="registry-editor" aria-label={title[section]}>
       <h3>{title[section]}</h3>
-      <small>資料來源：{section === 'profile' ? '客戶主檔' : detail.beclass.source_kind === 'admin_manual' ? '後台人工補登（無 BeClass 匯入紀錄）' : 'BeClass 有效修正資料；保留原始匯入內容'}</small>
+      <small>資料來源：{section === 'profile' ? '客戶主檔' : detail.beclass.source_kind === 'admin_manual' ? '無 BeClass 匯入紀錄（僅支援後台人工補登；LINE 身分綁定不會自動產生問卷）' : 'BeClass 有效修正資料；保留原始匯入內容'}</small>
       {section === 'profile' && <p className="registry-section-note">基本資料空白時帶入報名資料，儲存後更新主檔。</p>}
       {section === 'profile' && !detail.client.field_capabilities.identity_status?.editable && <dl className="registry-information-fields"><div><dt>補助身分（唯讀）</dt><dd className={(detail.import_field_issues ?? []).some(issue => issue.owner === 'client_profile' && issue.field === 'identity_status') ? 'source-issue' : undefined}>{display(detail.client.values.identity_status)}{(detail.import_field_issues ?? []).filter(issue => issue.owner === 'client_profile' && issue.field === 'identity_status').map(issue => <small key={`${issue.source}-${issue.code}`}> {issue.message}</small>)}</dd></div></dl>}
       {section === 'beclass' && <><p>退款帳戶：{detail.beclass.status !== 'ready' ? '來源待確認' : detail.beclass.values?.refund_account_status === 'complete' ? '已登錄' : '待補齊'}</p><p>缺少銀行或帳號時為待補，儲存不會更動既有退款快照。</p></>}
