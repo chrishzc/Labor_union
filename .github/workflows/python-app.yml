@@ -424,15 +424,15 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/test_assignment_plan_durable_mysql_e2e.py
-      - name: Run disposable MySQL holiday repricing and payment protection
+      - name: Run disposable MySQL holiday repricing, ordered plan saving and payment protection
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
           APP_ENV: development
           PRICING_MYSQL: "1"
         run: >-
-          python -m pytest -q
+          python -m pytest -vv
           tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
-          -k holiday
+          -k "holiday or test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer or test_ordered_plans_real_terms_preview_apply_readback_and_replay"
       - name: Verify staff payout due evidence in a consistent disposable MySQL snapshot
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
