@@ -467,17 +467,24 @@
 .gantt-search-box input {
   border: none;
   outline: none;
+  padding: 0;
+  border-radius: 0;
   font-size: 0.85rem;
+  line-height: inherit;
   width: 100%;
   color: #1e1b19;
 }
 
 .gantt-search-box button {
+  display: inline-block;
+  padding: 0;
   border: none;
+  border-radius: 0;
   background: none;
   color: #9ca3af;
   cursor: pointer;
   font-size: 0.85rem;
+  font-weight: inherit;
 }
 
 .gantt-status-pills {
