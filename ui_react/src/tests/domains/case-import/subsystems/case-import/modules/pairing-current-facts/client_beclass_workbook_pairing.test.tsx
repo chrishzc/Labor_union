@@ -119,6 +119,9 @@ it('groups shared cases in a drawer, retains links across groups and closing, an
   fireEvent.click(screen.getByRole('button', { name: '確認匯入' }));
 
   expect(await screen.findByText('人工綁定明細（4 筆）')).toBeVisible();
+  const bindingTable = screen.getByText('人工綁定明細（4 筆）').closest('details')?.querySelector('table');
+  expect(bindingTable).toHaveClass('import-result-details-table');
+  expect(bindingTable?.parentElement).toHaveClass('import-details-scroll');
   expect(screen.getByRole('row', { name: /BC-FIRST.*HCM-B/ })).toBeVisible();
   expect(screen.getByRole('row', { name: /BC-FIRST.*HCM-C/ })).toBeVisible();
   expect(screen.getByRole('row', { name: /BC-SECOND/ })).toHaveTextContent('HCM-A');

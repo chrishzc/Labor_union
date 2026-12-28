@@ -34,6 +34,22 @@ describe('Ubuntu 維運', () => {
     await act(async () => { render(<UnsavedChangesProvider><UbuntuOpsPage /></UnsavedChangesProvider>); });
   }
 
+  it('維運頁以專用卡片、主次按鈕與表單樣式呈現原有操作', async () => {
+    await open();
+    expect(document.querySelectorAll('.ubuntu-ops-page .ubuntu-ops-card')).toHaveLength(3);
+    expect(screen.getByRole('button', { name: '立即執行備份' })).toHaveClass('ubuntu-ops-primary');
+    expect(screen.getByRole('button', { name: '重新整理備份狀態' })).toHaveClass('ubuntu-ops-secondary');
+    expect(screen.getByRole('button', { name: '儲存雲端設定' })).toHaveClass('ubuntu-ops-primary');
+    expect(screen.getByRole('button', { name: '測試連線' })).toHaveClass('ubuntu-ops-secondary');
+    expect(screen.getByRole('button', { name: '手動更新至 1.1.0' })).toHaveClass('ubuntu-ops-primary');
+    expect(screen.getByLabelText('共用雲端硬碟 ID')).toHaveClass('ubuntu-ops-input');
+    expect(screen.getByLabelText('上傳 Service Account JSON')).toHaveClass('ubuntu-ops-file');
+    fireEvent.click(screen.getByRole('button', { name: '立即執行備份' }));
+    expect(screen.getByRole('button', { name: '確認開始備份' })).toHaveClass('ubuntu-ops-primary');
+    expect(screen.getByRole('button', { name: '取消' })).toHaveClass('ubuntu-ops-secondary');
+    expect(api.run).not.toHaveBeenCalled();
+  });
+
   it('一般管理員可操作備份和雲端硬碟', async () => {
     vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
     vi.mocked(api.run).mockResolvedValue({ accepted: true });

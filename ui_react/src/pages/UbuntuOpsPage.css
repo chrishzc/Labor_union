@@ -1,0 +1,208 @@
+.ubuntu-ops-page {
+  display: grid;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: 960px;
+  min-width: 0;
+  padding-bottom: var(--space-8);
+  color: var(--md-sys-color-on-surface);
+}
+
+.ubuntu-ops-card {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-6);
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  overflow-wrap: anywhere;
+}
+
+.ubuntu-ops-card h2 {
+  font-size: 1.125rem;
+  font-weight: 700;
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ubuntu-ops-card p,
+.ubuntu-ops-card li {
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.ubuntu-ops-card p[role="alert"] {
+  color: var(--md-sys-color-error);
+}
+
+.ubuntu-ops-card p[role="status"] {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.ubuntu-ops-card .ubuntu-ops-error {
+  padding: var(--space-3);
+  background: var(--md-sys-color-error-container);
+  border-radius: var(--radius-sm);
+}
+
+.ubuntu-ops-archives {
+  list-style-position: inside;
+  color: var(--md-sys-color-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+
+.ubuntu-ops-archives:empty {
+  display: none;
+}
+
+.ubuntu-ops-card form {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-4);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ubuntu-ops-form-row,
+.ubuntu-ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ubuntu-ops-form-row {
+  align-items: end;
+}
+
+.ubuntu-ops-actions {
+  align-items: center;
+}
+
+.ubuntu-ops-field {
+  display: grid;
+  gap: var(--space-1);
+  flex: 1 1 12rem;
+  min-width: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.ubuntu-ops-toggle + .ubuntu-ops-field {
+  flex: 0 1 14rem;
+}
+
+.ubuntu-ops-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 40px;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.ubuntu-ops-checkbox {
+  accent-color: var(--md-sys-color-primary);
+  cursor: pointer;
+}
+
+.ubuntu-ops-checkbox:disabled {
+  cursor: not-allowed;
+}
+
+.ubuntu-ops-input,
+.ubuntu-ops-file {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.875rem;
+  font-weight: 400;
+}
+
+.ubuntu-ops-file::file-selector-button {
+  margin-inline-end: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface-container-high);
+  font: inherit;
+  cursor: pointer;
+}
+
+.ubuntu-ops-primary,
+.ubuntu-ops-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 40px;
+  max-width: 100%;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ubuntu-ops-primary {
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.ubuntu-ops-primary:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-hover);
+  border-color: var(--md-sys-color-primary-hover);
+}
+
+.ubuntu-ops-secondary:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-primary);
+}
+
+.ubuntu-ops-page :is(.ubuntu-ops-primary, .ubuntu-ops-secondary, .ubuntu-ops-input, .ubuntu-ops-file):disabled,
+.ubuntu-ops-file:disabled::file-selector-button {
+  background: var(--md-sys-color-disabled-container);
+  border-color: var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-disabled);
+  cursor: not-allowed;
+}
+
+.ubuntu-ops-confirm {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface);
+}
+
+@media (max-width: 600px) {
+  .ubuntu-ops-card {
+    padding: var(--space-4);
+  }
+
+  .ubuntu-ops-form-row .ubuntu-ops-field,
+  .ubuntu-ops-form-row .ubuntu-ops-toggle,
+  .ubuntu-ops-form-row .ubuntu-ops-toggle + .ubuntu-ops-field {
+    flex: 1 1 100%;
+  }
+
+  .ubuntu-ops-form-row :is(.ubuntu-ops-primary, .ubuntu-ops-secondary),
+  .ubuntu-ops-actions :is(.ubuntu-ops-primary, .ubuntu-ops-secondary) {
+    flex: 1 1 auto;
+  }
+}
