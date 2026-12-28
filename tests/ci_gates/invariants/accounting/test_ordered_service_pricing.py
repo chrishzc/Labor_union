@@ -184,3 +184,47 @@ def test_ordered_pricing_carries_consumed_subsidy_and_charges_floor_only_once():
     assert result.client_amount == 10800
     assert result.staff_total_amount == 13560
     assert result.case_total_amount == 14400
+
+
+def test_shared_quota_assigns_dates_and_derives_true_24h_to_8h_interval():
+    from datetime import time
+    from domains.orders.service_day_quota import assign_service_day_quotas
+    from domains.orders.terms import ServiceTimeTerms
+
+    plans = (ServicePricingPlan(2, D(24), SELF_PAY), ServicePricingPlan(3, D(8), SOCIAL))
+    days = _days(plans, "休周日")
+    membership = assign_service_day_quotas(tuple(plan.quota for plan in plans),
+                                          tuple(day.occurred_on for day in days))
+    time_terms = ServiceTimeTerms(time(8), time(8), 1)
+    intervals = [time_terms.for_daily_hours(row.nominal_hours).service_interval(row.occurred_on)
+                 for row in membership]
+    assert [int((end - start).total_seconds() / 3600) for start, end in intervals] == [24, 24, 8, 8, 8]
+    assert intervals[1][1] == intervals[2][0]
+    assert intervals[-1][1].date() == membership[-1].occurred_on
+    assert ServiceTimeTerms(None, None, None).for_daily_hours(D(8)).complete is False
+
+
+def test_existing_generation_uses_quota_hours_across_caregivers_without_second_calendar():
+    from datetime import time
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from domains.scheduling.generation import (
+        EffectiveAssignmentSegment, SchedulingGenerationFacts, build_generation_candidate,
+    )
+    from shared_kernel.money import MoneyNTD
+
+    plans = (ServicePricingPlan(3, D(24), SELF_PAY), ServicePricingPlan(4, D(8), SOCIAL))
+    dates = tuple(day.occurred_on for day in _days(plans, "休周日"))
+    terms = OrderTerms(dates[0], len(dates), 24, MoneyNTD(0), ServiceTimeTerms(time(8), time(8), 1),
+                       service_day_quotas=tuple(plan.quota for plan in plans))
+    root = SchedulingGenerationFacts("synthetic-case", 1, 1, (
+        EffectiveAssignmentSegment(1, 1, 1, 2, dates[0], dates[1], dates[:2]),
+        EffectiveAssignmentSegment(2, 2, 2, 5, dates[2], dates[-1], dates[2:]),
+    ))
+    gen = build_generation_candidate(root, terms, dates)
+    assert tuple(day for assignment in gen.assignments for day in assignment.service_dates) == dates
+    assert [assignment.actual_hours for assignment in gen.assignments] == [48, 56]
+    assert terms.agreed_service_hours == 104
+    assert terms.canonical_payload()["service_day_quotas"] == [
+        {"service_days": 3, "daily_hours": "24"}, {"service_days": 4, "daily_hours": "8"},
+    ]
+    assert "service_day_quotas" not in replace(terms, service_day_quotas=()).canonical_payload()

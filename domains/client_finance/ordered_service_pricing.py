@@ -8,9 +8,11 @@ pricing authority; choosing a self-pay plan cannot create a new entitlement.
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from itertools import groupby
 
 from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
 from domains.client_finance.subsidy_coverage import DailyScheduleVolume, allocate_subsidy_hours
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,12 +22,12 @@ class ServicePricingPlan:
     terms: CasePricingTerms
 
     def __post_init__(self) -> None:
-        hours = Decimal(str(self.daily_hours))
-        if type(self.service_days) is not int or self.service_days <= 0:
-            raise ValueError("pricing_service_days_invalid")
-        if not hours.is_finite() or not 0 < hours <= 24 or hours * 2 != (hours * 2).to_integral_value():
-            raise ValueError("pricing_service_hours_invalid")
-        object.__setattr__(self, "daily_hours", hours)
+        quota = self.quota
+        object.__setattr__(self, "daily_hours", quota.daily_hours)
+
+    @property
+    def quota(self) -> ServiceDayQuota:
+        return ServiceDayQuota(self.service_days, self.daily_hours)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,9 +51,7 @@ class AllocatedPricingDay:
 
 def ordered_daily_hours(plans: tuple[ServicePricingPlan, ...]) -> tuple[Decimal, ...]:
     """The existing calendar calculates this many work dates; no dates are stored here."""
-    if not plans:
-        raise ValueError("pricing_service_plans_required")
-    return tuple(plan.daily_hours for plan in plans for _ in range(plan.service_days))
+    return quota_daily_hours(tuple(plan.quota for plan in plans))
 
 
 def allocate_ordered_pricing_days(
@@ -68,14 +68,11 @@ def allocate_ordered_pricing_days(
     the surviving prefix; callers must establish the existing shortening
     authorization and preserve protected facts before invoking that path.
     """
-    if not plans:
-        raise ValueError("pricing_service_plans_required")
-    dates = tuple(day.occurred_on for day in days)
-    if any(type(day) is not date for day in dates) or dates != tuple(sorted(set(dates))):
-        raise ValueError("pricing_service_dates_invalid")
-    expected_days = sum(plan.service_days for plan in plans)
-    if len(days) > expected_days or (len(days) != expected_days and not confirmed_shortening):
-        raise ValueError("pricing_service_plan_days_mismatch")
+    membership = assign_service_day_quotas(
+        tuple(plan.quota for plan in plans), tuple(day.occurred_on for day in days),
+        confirmed_shortening=confirmed_shortening,
+    )
+    by_date = {day.occurred_on: day for day in days}
 
     for plan in plans:
         if plan.terms.rule is not IdentityRule.NON_CITIZEN and (
@@ -90,12 +87,9 @@ def allocate_ordered_pricing_days(
     if not remaining.is_finite() or remaining < 0:
         raise ValueError("pricing_subsidy_hours_invalid")
     result: list[AllocatedPricingDay] = []
-    offset = 0
-    for index, plan in enumerate(plans):
-        plan_days = days[offset:offset + plan.service_days]
-        offset += plan.service_days
-        if not plan_days:
-            break
+    for index, members in groupby(membership, key=lambda row: row.quota_index):
+        plan = plans[index]
+        plan_days = tuple(by_date[row.occurred_on] for row in members)
         # A self-pay plan contributes zero coverage regardless of earlier/later
         # eligibility. Reuse the same allocator and carry the actual consumed
         # coverage across every plan, including intervening self-pay plans.

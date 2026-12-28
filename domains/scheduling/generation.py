@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
 from datetime import date, timedelta
+from decimal import Decimal
 
 from domains.orders.terms import OrderTerms
 from shared_kernel.validation import (
@@ -197,10 +198,11 @@ def build_generation_candidate(
 ) -> SchedulingGenerationCandidate:
     _validate_generation_inputs(facts, terms, planned_service_dates)
     preserve_assignment_dates = preserve_assignment_dates or any(segment.service_hours_overrides for segment in facts.segments)
+    nominal_hours = terms.nominal_hours_by_date(planned_service_dates) if terms.service_day_quotas else None
     assignments = (
-        tuple(_build_assignment(facts, terms, segment, segment.official_service_dates)
+        tuple(_build_assignment(facts, terms, segment, segment.official_service_dates, nominal_hours)
               for segment in _ordered_segments(facts))
-        if preserve_assignment_dates else _build_assignments(facts, terms, planned_service_dates)
+        if preserve_assignment_dates else _build_assignments(facts, terms, planned_service_dates, nominal_hours)
     )
     if preserve_assignment_dates and tuple(sorted(
         day for assignment in assignments for day in assignment.service_dates
@@ -283,8 +285,13 @@ def _validate_generation_inputs(
         raise ValueError("scheduling_segments_required")
     overrides = dict(item for segment in facts.segments for item in segment.service_hours_overrides)
     if overrides:
-        total = sum(overrides.get(day, terms.service_hours_per_day) for day in planned_service_dates)
-        if total != terms.service_days * terms.service_hours_per_day:
+        if terms.service_day_quotas:
+            nominal = terms.nominal_hours_by_date(planned_service_dates)
+            total = sum(overrides.get(day, nominal[day]) for day in planned_service_dates)
+        else:
+            total = sum(overrides.get(day, terms.service_hours_per_day) for day in planned_service_dates)
+        expected = terms.agreed_service_hours if terms.service_day_quotas else terms.service_days * terms.service_hours_per_day
+        if total != expected:
             raise ValueError("scheduling_reallocation_required")
     else:
         if sum(segment.service_day_count for segment in facts.segments) != terms.service_days:
@@ -338,6 +345,7 @@ def _build_assignments(
     facts: SchedulingGenerationFacts,
     terms: OrderTerms,
     planned_service_dates: tuple[date, ...],
+    nominal_hours: Mapping[date, Decimal] | None = None,
 ) -> tuple[AssignmentCandidate, ...]:
     assignments: list[AssignmentCandidate] = []
     offset = 0
@@ -345,7 +353,7 @@ def _build_assignments(
         segment_dates = planned_service_dates[
             offset : offset + segment.service_day_count
         ]
-        assignments.append(_build_assignment(facts, terms, segment, segment_dates))
+        assignments.append(_build_assignment(facts, terms, segment, segment_dates, nominal_hours))
         offset += segment.service_day_count
     return tuple(assignments)
 
@@ -355,10 +363,16 @@ def _build_assignment(
     terms: OrderTerms,
     segment: EffectiveAssignmentSegment,
     service_dates: tuple[date, ...],
+    nominal_hours: Mapping[date, Decimal] | None = None,
 ) -> AssignmentCandidate:
     candidate_key = (
         f"{facts.case_no}:g{facts.generation_number + 1}:a{segment.sequence}"
     )
+    overrides = dict(segment.service_hours_overrides)
+    if nominal_hours is not None and not set(service_dates).issubset(nominal_hours):
+        raise ValueError("replacement_assignment_dates_invalid")
+    actual_hours = sum(overrides.get(day, terms.service_hours_per_day if nominal_hours is None else float(nominal_hours[day]))
+                       for day in service_dates)
     return AssignmentCandidate(
         candidate_key=candidate_key,
         source_assignment_id=segment.assignment_id,
@@ -367,7 +381,7 @@ def _build_assignment(
         assigned_start_date=segment.assigned_start_date,
         assigned_end_date=segment.assigned_end_date,
         service_dates=service_dates,
-        actual_hours=sum(dict(segment.service_hours_overrides).get(day, terms.service_hours_per_day) for day in service_dates),
+        actual_hours=actual_hours,
         service_hours_overrides=segment.service_hours_overrides,
     )
 
