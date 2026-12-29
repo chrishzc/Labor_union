@@ -684,3 +684,26 @@ it.each(['synced','conflict','manual_required'] as const)('surfaces %s in the te
   expect(await submittedTerms()).not.toHaveProperty('ordered_pricing_choices');
   expect(vi.mocked(orderTermsMutationClient.apply).mock.calls[0][1].proposed_terms.service_days).toBe(4);
 });
+
+it.each([
+  ['confirmed_dates_mismatch', '前往確認服務日期', 'service'],
+  ['order_dates_incomplete', '前往核對服務需求', 'intake'],
+  ['signing_or_commitment_locked', '前往查看契約與簽署', 'contracts'],
+  ['multi_caregiver_or_missing_segments', '前往調整媒合方案', 'recommendation'],
+] as const)('routes the terms panel warning %s to %s in the workbench', (reason_code, label, work) => {
+  const oldHash = window.location.hash;
+  const query = queryFixture();
+  const input = OrderTermsQuerySchema.parse({...query, matching_plan_sync:{
+    status:'manual_required', reason:'測試後端阻擋原因', reason_code,
+    expected_service_dates:['2026-10-01','2026-10-02'], matching_service_dates:['2026-10-03','2026-10-04'],
+    can_align:false, plan_id:7, plan_version:1, matching_segment_id:8,
+  }});
+  try {
+    render(<OrderTermsMutationPanel caseNo={input.case_no} query={input}/>);
+    fireEvent.click(screen.getByRole('button',{name:label}));
+    expect(window.location.hash).toBe(`#order-workbench-v2?case=${encodeURIComponent(input.case_no)}&work=${work}`);
+    expect(orderTermsMutationClient.apply).not.toHaveBeenCalled();
+  } finally {
+    window.location.hash = oldHash;
+  }
+});

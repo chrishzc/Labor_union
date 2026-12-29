@@ -305,6 +305,27 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     } finally {align.mockRestore();read.mockRestore();}
   });
 
+  it.each([
+    ['confirmed_dates_mismatch', '前往確認服務日期', /確認服務日期與排班/],
+    ['order_dates_incomplete', '前往核對服務需求', /確認客戶與服務需求/],
+    ['signing_or_commitment_locked', '前往查看契約與簽署', /辦理契約與簽署/],
+  ] as const)('opens the correct work group for %s', async (reason_code, label, groupName) => {
+    const caseNo = 'CASE-ROUTE-' + reason_code;
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', {lifecycle:'洽談中'})]));
+    setOwnerFacts(caseNo);
+    clientMocks.getOrderTerms.mockResolvedValue({...terms(caseNo), matching_plan_sync: {
+      status:'manual_required', reason:'測試後端阻擋原因', reason_code,
+      expected_service_dates:['2026-10-01','2026-10-02'], matching_service_dates:['2026-10-03','2026-10-04'],
+      can_align:false, plan_id:7, plan_version:1, matching_segment_id:8,
+    }});
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={vi.fn()}/>);
+    const banner = await screen.findByRole('alert',{name:'媒合方案日期同步'});
+    const button = within(banner).getByRole('button',{name:label});
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getByRole('button',{name:groupName})).toHaveAttribute('aria-current','page'));
+  });
+
   it('通知回讀不刷新案件核心、契約與正式排班', async () => {
     const caseNo = 'CASE-LOCAL-NOTICE';
     const observed = vi.fn();

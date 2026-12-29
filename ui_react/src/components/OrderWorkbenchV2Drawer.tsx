@@ -683,7 +683,9 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
         disabled={navigationLocked || factsRefreshing || candidateAddState.dirty || recommendationState.dirty || serviceConfirmationState.dirty}
         onBusyChange={setMatchingSyncBusy}
         onRefreshed={(observed, result) => { setTerms({status:'ready', data:observed}); setMatchingSyncResult({caseNo, result}); refreshFacts(); }}
-        onOpenServiceDates={() => openGroup('service')}
+        onOpenServiceDates={() => requestLeave(() => openGroup('service'))}
+        onOpenIntake={() => requestLeave(() => openGroup('intake'))}
+        onOpenContracts={() => requestLeave(() => openGroup('contracts'))}
         onOpenMatching={() => requestLeave(() => openGroup('recommendation'))} />}
       {factsRefreshing && <p role="status" className="order-case-read-status">正在更新案件資料…</p>}
       {timeline.status === 'error' && <div role="alert" className="order-v2-drawer-error">案件進度暫時無法取得，請稍後重新整理。</div>}

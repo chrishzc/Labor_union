@@ -5,7 +5,7 @@ import { MatchingPlanSyncNotice } from '../../../../../../../components/Matching
 import { orderMutationFlowStore } from '../../../../../../../adapters/orders/order_mutation_flow_store';
 import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
 import { orderTermsMutationClient, type OrderTermsQuery } from '../../../../../../../api/orders/order_terms_mutation_client';
-import type { MatchingPlanSync } from '../../../../../../../api/orders/matching_plan_sync_schemas';
+import { MatchingPlanSyncSchema, type MatchingPlanSync } from '../../../../../../../api/orders/matching_plan_sync_schemas';
 import type { ServiceDateConfirmationQueryView, ServiceDateConfirmationPreviewView } from '../../../../../../../api/orders/order_mutation_schemas';
 
 const CASE = 'ANONYMOUS-DATE-COMPARE';
@@ -154,6 +154,85 @@ describe('service date version comparison', () => {
     mount();
     expect(await screen.findByRole('button',{name:'套用新版本並同步媒合方案'})).toBeDisabled();
     expect(orderMutationFlowStore.getServiceDatesDraft(CASE)).toBe(draft);
+    expect(ordersMutationClient.applyServiceDates).not.toHaveBeenCalled();
+  });
+});
+
+describe('matching plan warning routes', () => {
+  const manual = {...sync, requires_date_reconfirmation: false};
+  function mountWarning(input: MatchingPlanSync, targets = true) {
+    const matching = vi.fn(), service = vi.fn(), intake = vi.fn(), contracts = vi.fn();
+    render(<MatchingPlanSyncNotice caseNo={CASE} orderVersion={5} sync={input}
+      onOpenMatching={matching} onRefreshed={vi.fn()} {...(targets ? {
+        onOpenServiceDates: service, onOpenIntake: intake, onOpenContracts: contracts,
+      } : {})} />);
+    return { matching, service, intake, contracts };
+  }
+
+  it('accepts the structured reason code and legacy payloads through the strict public schema', () => {
+    expect(MatchingPlanSyncSchema.parse({...manual, reason_code:'confirmed_dates_mismatch'})).toHaveProperty('reason_code', 'confirmed_dates_mismatch');
+    expect(MatchingPlanSyncSchema.parse({...manual, reason_code:null})).toHaveProperty('reason_code', null);
+    expect(MatchingPlanSyncSchema.parse(manual)).not.toHaveProperty('reason_code');
+  });
+
+  it.each([
+    ['confirmed_dates_mismatch', '前往確認服務日期', 'service'],
+    ['order_dates_incomplete', '前往核對服務需求', 'intake'],
+    ['signing_or_commitment_locked', '前往查看契約與簽署', 'contracts'],
+    ['multi_caregiver_or_missing_segments', '前往調整媒合方案', 'matching'],
+    ['lock_or_plan_inconsistent', '前往調整媒合方案', 'matching'],
+  ] as const)('routes %s by structured reason even without matching legacy text', (reason_code, label, target) => {
+    const input = {...manual, reason:'測試後端提供的阻擋原因', reason_code};
+    const callbacks = mountWarning(input);
+    expect(screen.getByText('測試後端提供的阻擋原因')).toBeInTheDocument();
+    expect(screen.queryByText('目前區段尚未完整涵蓋預期服務日，會影響契約生成。')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', {name:label}));
+    for (const [key, callback] of Object.entries(callbacks)) expect(callback).toHaveBeenCalledTimes(key === target ? 1 : 0);
+    expect(ordersMutationClient.applyServiceDates).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['已確認的服務日期與新日期不同，請先重新確認服務日期。', '前往確認服務日期', 'service'],
+    ['訂單服務日期或排休方式尚未完整，請先核對。', '前往核對服務需求', 'intake'],
+    ['本案已進入簽約或已確認服務，不可自動更換媒合方案。', '前往查看契約與簽署', 'contracts'],
+    ['本案已登錄簽約日，不可自動變更媒合方案。', '前往查看契約與簽署', 'contracts'],
+    ['無法識別的既有原因', '前往調整媒合方案', 'matching'],
+  ] as const)('uses safe fallback routing for legacy reason %s', (reason, label, target) => {
+    const callbacks = mountWarning({...manual, reason});
+    fireEvent.click(screen.getByRole('button', {name:label}));
+    expect(callbacks[target]).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to the legacy recommendation callback when the target callback is unavailable', () => {
+    const input = {...manual, reason_code:'order_dates_incomplete'};
+    const {matching} = mountWarning(input, false);
+    fireEvent.click(screen.getByRole('button', {name:'前往核對服務需求'}));
+    expect(matching).toHaveBeenCalledOnce();
+  });
+
+  it('shows availability conflict details and suggests date validation or replacement without implying missing coverage', () => {
+    const input = {...manual, status:'conflict' as const, reason_code:'caregiver_schedule_conflict', reason:'月嫂新檔期有衝突（2027-02-05），請調整媒合方案。'};
+    const {matching} = mountWarning(input);
+    expect(screen.getByText(input.reason)).toBeInTheDocument();
+    expect(screen.getByText('請確認新服務日期或至推薦頁辦理換人。')).toBeInTheDocument();
+    expect(screen.queryByText('目前區段尚未完整涵蓋預期服務日，會影響契約生成。')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', {name:'前往調整媒合方案'}));
+    expect(matching).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a one-click alignment only for a safe stale result', () => {
+    const input = {...manual, status:'stale' as const, reason:'待對齊', reason_code:'dates_out_of_sync', can_align:true};
+    mountWarning(input);
+    expect(screen.getByRole('button', {name:'一鍵對齊媒合方案區段'})).toBeEnabled();
+    expect(screen.getByText('目前媒合方案區段／檔期與訂單預期服務日期不一致，請先一鍵對齊後再核對或列印契約。')).toBeInTheDocument();
+  });
+
+  it('preserves the explicit date comparison with reconfirmation and routes the accompanying action safely', async () => {
+    const input = {...sync, reason_code:'confirmed_dates_mismatch'};
+    const callbacks = mountWarning(input);
+    await screen.findByRole('button', {name:'套用新版本並同步媒合方案'});
+    fireEvent.click(screen.getByRole('button', {name:'前往確認服務日期'}));
+    expect(callbacks.service).toHaveBeenCalledOnce();
     expect(ordersMutationClient.applyServiceDates).not.toHaveBeenCalled();
   });
 });

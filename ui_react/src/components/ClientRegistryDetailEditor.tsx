@@ -1,4 +1,4 @@
-import { matchingPlanSyncResultText, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
+import { matchingPlanSyncResultText, matchingPlanSyncNextStep, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { useUnsavedChanges } from './UnsavedChanges';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
@@ -362,10 +362,13 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
         </div>}
         {action.preview?.historical_impact && <HistoricalCorrectionAccounting impact={action.preview.historical_impact} />}
         {action.message && <p role="status">{action.message}</p>}
-        {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=><p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
-          案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
-          {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=recommendation`}>前往調整媒合方案</a>}
-        </p>)}
+        {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=>{
+          const nextStep = matchingPlanSyncNextStep(sync);
+          return <p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
+            案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
+            {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=${nextStep.work}`}>{nextStep.label}</a>}
+          </p>;
+        })}
         {!action.preview?.historical_impact && <HistoricalAccountingPending pending={action.accountingPending} />}
         {section === 'profile' && <>
           {actions.identity.message && <p role="status">{actions.identity.message}</p>}

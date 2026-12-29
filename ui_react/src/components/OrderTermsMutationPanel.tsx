@@ -888,6 +888,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
           await onObserved?.();
         }}
         onOpenServiceDates={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service`; })}
+        onOpenIntake={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=intake`; })}
+        onOpenContracts={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=contracts`; })}
         onOpenMatching={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=recommendation`; })} />
       <p className="order-v2-drawer-note">原條件：{currentQuery.terms.service_days} 天・{persistedChoices ? `分段合計 ${orderedPlanSummary(persistedChoices).serviceHours} 小時` : `每日 ${currentQuery.terms.service_hours_per_day} 小時`}・{currentQuery.service_mode ?? '排休尚未設定'}</p>
       {closedService && (

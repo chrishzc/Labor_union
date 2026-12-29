@@ -1,7 +1,7 @@
 import './OrderActionPanels.css';
 import { ServiceDateVersionComparison } from './ServiceDateVersionComparison';
 import { useEffect, useRef, useState } from 'react';
-import { matchingPlanNeedsAttention, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
+import { matchingPlanNeedsAttention, matchingPlanSyncNextStep, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { orderTermsMutationClient, type OrderTermsQuery } from '../api/orders/order_terms_mutation_client';
 import { formatOrderMutationError } from '../api/orders/order_mutation_errors';
 
@@ -18,12 +18,14 @@ interface Props {
   onRefreshed: (query: OrderTermsQuery, result: MatchingPlanSync) => void | Promise<void>;
   onOpenMatching: () => void;
   onOpenServiceDates?: () => void;
+  onOpenIntake?: () => void;
+  onOpenContracts?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }
 
 type Operation = { result?: MatchingPlanSync; error?: string; busy: boolean; scope: string };
 
-export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult, disabled, onRefreshed, onOpenMatching, onOpenServiceDates, onBusyChange }: Props) {
+export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult, disabled, onRefreshed, onOpenMatching, onOpenServiceDates, onOpenIntake, onOpenContracts, onBusyChange }: Props) {
   const scope = `${caseNo}:${orderVersion}:${sync?.plan_id ?? ''}:${sync?.plan_version ?? ''}`;
   const [operation, setOperation] = useState<Operation>({scope, busy: false});
   const controller = useRef<AbortController | null>(null);
@@ -40,8 +42,12 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
   const result = state.result ?? applyResult ?? sync;
   if (!result || (!matchingPlanNeedsAttention(result) && result.status !== 'synced' && !state.error && !result.accounting_freeze_reminder)) return null;
   const attention = matchingPlanNeedsAttention(result);
-  const canAlign = !result.requires_date_reconfirmation && result.status === 'stale' && sync?.can_align === true && sync.plan_id !== null && sync.plan_version !== null
+  const canAlign = !result.requires_date_reconfirmation && result.status === 'stale' && result.can_align && sync?.can_align === true && sync.plan_id !== null && sync.plan_version !== null
     && sync.matching_segment_id !== null && !state.result;
+  const nextStep = matchingPlanSyncNextStep(result);
+  const openNextStep = (nextStep.work === 'service' ? onOpenServiceDates
+    : nextStep.work === 'intake' ? onOpenIntake
+      : nextStep.work === 'contracts' ? onOpenContracts : onOpenMatching) ?? onOpenMatching;
   const execute = async (previous?: MatchingPlanSync) => {
     if (commandActive.current || disabled || (!previous && (!canAlign || !sync || sync.plan_id === null || sync.plan_version === null))) return;
     commandActive.current = true;
@@ -90,14 +96,15 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
     aria-label="媒合方案日期同步" role={attention ? 'alert' : 'status'}>
     {attention ? <>
       {result.requires_date_reconfirmation ? <strong>服務日期需要重新確認</strong> : <>
-        <strong>媒合方案區段與訂單預期服務日期不一致</strong>
+        <strong>{result.status === 'conflict' ? '月嫂檔期有衝突'
+          : result.status === 'manual_required' ? '媒合方案需要人工處理' : '媒合方案區段與訂單預期服務日期不一致'}</strong>
         <p>訂單預期日期：{period(result.expected_service_dates)}</p>
         <p>媒合方案日期：{period(result.matching_service_dates, false)}</p>
-        <p>目前區段尚未完整涵蓋預期服務日，會影響契約生成。</p>
       </>}
       {result.reason && <p>{result.reason}</p>}
+      <p>{canAlign ? '目前媒合方案區段／檔期與訂單預期服務日期不一致，請先一鍵對齊後再核對或列印契約。' : nextStep.guidance}</p>
     </> : result.status === 'synced' && <strong>已同步更新媒合方案區段至 {period(result.expected_service_dates)}</strong>}
-    {attention && onOpenServiceDates && <ServiceDateVersionComparison caseNo={caseNo} orderVersion={orderVersion}
+    {attention && onOpenServiceDates && nextStep.work !== 'contracts' && nextStep.work !== 'intake' && <ServiceDateVersionComparison caseNo={caseNo} orderVersion={orderVersion}
       sync={result} disabled={disabled || state.busy} onOpenServiceDates={onOpenServiceDates}
       onBusyChange={onBusyChange} onRefreshed={onRefreshed} />}
     {result.accounting_freeze_reminder && <p role="alert">{result.accounting_freeze_reminder}</p>}
@@ -106,7 +113,7 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
       {canAlign && <button className="btn-primary-action" type="button" disabled={disabled || state.busy} onClick={() => void execute()}>
         {state.busy ? '正在對齊媒合方案…' : '一鍵對齊媒合方案區段'}</button>}
       {state.error && state.result && <button className="order-secondary-action" type="button" disabled={disabled || state.busy} onClick={() => void execute(state.result)}>重新讀取媒合方案</button>}
-      {attention && !result.requires_date_reconfirmation && <button className={canAlign ? "order-secondary-action" : "btn-primary-action"} type="button" disabled={disabled || state.busy} onClick={onOpenMatching}>前往調整媒合方案</button>}
+      {attention && <button className={canAlign || result.requires_date_reconfirmation ? "order-secondary-action" : "btn-primary-action"} type="button" disabled={disabled || state.busy} onClick={openNextStep}>{nextStep.label}</button>}
     </div>
   </section>;
 }
