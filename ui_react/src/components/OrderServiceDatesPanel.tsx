@@ -12,6 +12,7 @@ import type {
 import { ordersMutationClient, saveHistoricalSchedule } from '../api/orders/order_mutation_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { holidayClient } from '../api/scheduling/holiday_client';
+import type { HolidayRow } from '../api/scheduling/holiday_schemas';
 import type { AssignmentPlan } from '../api/orders/order_query_schemas';
 import { assertServiceDateAdjustmentObserved, OrderServiceDateAdjustment, type ServiceDateAdjustmentObservation } from './OrderServiceDateAdjustment';
 import {
@@ -83,9 +84,18 @@ const REST_WEEKDAYS = [
   { value: 6, label: '星期日' },
 ];
 
-// A presentation-only comparison over the already saved range. The default precision
-// flow treats all public holidays as rest days. Only the owner calculator generates
-// replacement dates; this check never supplies dates to a mutation.
+type PrecisionHoliday = SchedulePrecisionResult['national_holidays_found'][number];
+type HolidayChoice = { caseNo: string; holidays: PrecisionHoliday[]; restDates: string[] };
+function restoreHolidayChoices(rows: readonly HolidayRow[], dates: readonly string[]): PrecisionHoliday[] {
+  return rows.map(row => ({ date: row.holiday_date, name: row.holiday_name, is_worked: dates.includes(row.holiday_date) }));
+}
+function restoredHolidayRestDates(holidays: readonly PrecisionHoliday[], weekdays: readonly number[]): string[] {
+  return holidays.filter(day => !day.is_worked && !weekdays.includes((new Date(`${day.date}T00:00:00Z`).getUTCDay() + 6) % 7))
+    .map(day => day.date);
+}
+
+// A presentation-only comparison over the already saved range, retaining its holiday
+// choices. Only the owner calculator generates replacement dates.
 function differsFromDefaultRest(
   saved: readonly string[], start: string, targetDays: number, mode: ServiceMode, holidays: readonly string[],
 ): boolean {
@@ -176,6 +186,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const [serviceMode, setServiceMode] = useState<ServiceMode | null>(null);
   const [originalServiceType, setOriginalServiceType] = useState<string | null>(null);
   const [restWeekdays, setRestWeekdays] = useState<number[] | null>(null);
+  const [holidayChoice, setHolidayChoice] = useState<HolidayChoice | null>(null);
   const [selectedDates, setSelectedDates] = useState<string[]>([]);
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -269,6 +280,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     setServiceMode(null);
     setOriginalServiceType(null);
     setRestWeekdays(null);
+    setHolidayChoice(null);
     setSelectedDates([]);
 
     setError(null);
@@ -315,7 +327,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   };
 
   const loadServiceDates = async (mode: DateLoadMode, inputDate?: string, weekdayOverride = restWeekdays, replaceManualDates = false,
-    adjustmentObservation?: ServiceDateAdjustmentObservation, useOriginalServiceMode = false) => {
+    adjustmentObservation?: ServiceDateAdjustmentObservation, useOriginalServiceMode = false, holidayOverride?: string[]) => {
     const pending = recoveryFromServiceDatesDraft(caseNo);
     if (actionInFlight.current.has(caseNo) || startUnresolved
       || (pending !== null && !(mode === 'resume' && pending.kind === 'superseded'))
@@ -379,6 +391,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       let nextStartPreview: ActualStartPreview | null = null;
       let range = serviceDates.selectable_dates;
       let recommendation: string[] = [];
+      let calculatedHolidayRestDates: string[] = [];
       if (mode === 'calculate') {
         const basisDate = inputDate ?? currentStart.current_actual_start_date ?? currentStart.planned_start_date;
         basis = { date: basisDate, confirmed: basisDate === currentStart.current_actual_start_date };
@@ -391,13 +404,31 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
           if (weekdayOverride === null && modeValue === null) {
             throw new Error('請對照原始服務方式，人工選定休假星期；無固定週休請點選「無固定週休」。');
           }
+          // The saved dates, not the global holiday default, determine which holidays
+          // were resting. A first calculation without saved dates uses the Step 2
+          // default (work on national holidays unless a fixed weekday is resting).
+          const sameSourceVersion = queryView?.case_no === caseNo && queryView.order_version === serviceDates.order_version
+            && queryView.scheduling_version === serviceDates.scheduling_version && queryView.current_version === serviceDates.current_version;
+          const sourceDates = sameSourceVersion && selectedDates.length > 0 ? selectedDates : serviceDates.current_dates;
+          const knownRestDates = holidayOverride ?? (sameSourceVersion ? holidayRestDates : null);
+          if (knownRestDates !== null) calculatedHolidayRestDates = knownRestDates;
+          else if (sourceDates.length > 0) {
+            const ordered = [...sourceDates].sort();
+            const priorStart = sameSourceVersion && startDate ? startDate : currentStart.current_actual_start_date ?? currentStart.planned_start_date;
+            const first = priorStart <= ordered[0] ? priorStart : ordered[0];
+            const calendar = await holidayClient.query({ from_date: first, to_date: ordered.at(-1)! }, { signal: controller.signal });
+            if (!current()) return;
+            const priorWeekdays = (sameSourceVersion ? restWeekdays : null) ?? STANDARD_REST_WEEKDAYS[calendarDetail.service_mode ?? '連續服務'];
+            calculatedHolidayRestDates = restoredHolidayRestDates(restoreHolidayChoices(calendar.holidays, sourceDates), priorWeekdays);
+          }
           calculated = await schedulePrecisionClient.calculate({
             case_no: caseNo,
             actual_start_date: basis.date,
             target_service_days: serviceDates.contracted_service_days,
             service_mode: modeValue ?? calendarDetail.original_service_type ?? '人工排休',
             ...(weekdayOverride !== null ? { custom_rest_weekdays: weekdayOverride } : {}),
-          });
+            custom_holiday_rest_dates: calculatedHolidayRestDates,
+          }, { signal: controller.signal });
           if (!current()) return;
           if (calculated.actual_start_date !== basis.date || calculated.target_service_days !== serviceDates.contracted_service_days) {
             throw new Error('精算結果與此次開始日或合約天數不一致，請重新精算。');
@@ -422,8 +453,12 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
             throw new Error('開始日核對結果已變更，請重新精算。');
           }
           if (!nextReset && nextStartPreview.operation === 'reschedule') {
-            if (weekdayOverride !== null && !sameServiceDates(recommendation, nextStartPreview.actual_start.official_service_dates)) {
-              throw new Error('人工選定的休假星期與既有正式重排不同，請使用既有排班異動流程；尚未保存。');
+            if (!sameServiceDates(recommendation, nextStartPreview.actual_start.official_service_dates)) {
+              if (weekdayOverride !== null || holidayOverride !== undefined) {
+                throw new Error(holidayOverride !== undefined ? '人工選定的國定假日與既有正式重排不同，請使用既有排班異動流程；尚未保存。' : '人工選定的休假星期與既有正式重排不同，請使用既有排班異動流程；尚未保存。');
+              }
+              // Never display holiday choices from a different suggested calendar.
+              calculated = null;
             }
             recommendation = nextStartPreview.actual_start.official_service_dates;
           }
@@ -471,6 +506,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSuggestedDates(nextSuggestions);
       setManualNeedsReview(reviewNeeded);
       setPrecision(calculated); setServiceMode(modeValue);
+      if (calculated) {
+        setHolidayChoice({ caseNo, holidays: calculated.national_holidays_found, restDates: calculatedHolidayRestDates });
+      } else setHolidayChoice(null);
       setHasManualChanges(keepDraft || (mode === 'calculate' && hasManualChanges && !replaceManualDates));
       setBasisNotice(basis === null || nextStartPreview?.service_date_adjustment_reset ? null
         : `${basis.confirmed ? '已依正式實際開始日更新' : '已依此次輸入開始日試算'}服務日期，請核對後再確認。${hasManualChanges && !replaceManualDates ? '先前人工選日已保留，請選擇採用新建議或重新核對人工選日。' : ''}`);
@@ -567,6 +605,11 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     if (checked) nextSet.add(date);
     else nextSet.delete(date);
     const nextDates = [...nextSet].sort();
+    if (visibleHolidays.some(day => day.date === date)) {
+      const nextRest = new Set(holidayRestDates ?? []);
+      if (checked) nextRest.delete(date); else nextRest.add(date);
+      setHolidayChoice({ caseNo, holidays: visibleHolidays, restDates: [...nextRest].sort() });
+    }
     selectServiceDates(caseNo, nextDates);
     setSelectedDates(nextDates);
 
@@ -688,7 +731,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       if (!current()) return;
       setQueryView(dates); setSelectedDates(dates.current_dates); setActualStart(start);
       setStartDate(start.current_actual_start_date ?? start.planned_start_date);
-      setPrecision(null); setSuggestedDates([]); setRestWeekdays(null); setReason('');
+      setPrecision(null); setSuggestedDates([]); setRestWeekdays(null); setHolidayChoice(null); setReason('');
       setAdjustmentCase(null); setOfficeStaff(null); setOfficeEditingOverride(null);
       setSavedSchedule(null);
       finishStartConfirmation();
@@ -909,35 +952,79 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     && !needsBasisUpdate && !inputInvalid && !manualNeedsReview && !startUnresolved && !actualStart?.service_data_locked;
   const canSaveSchedule = canSave && !!startDate && scheduleSegments !== null
     && scheduleDates.length === requiredDateCount;
-  const [comparisonHolidays, setComparisonHolidays] = useState<{ key: string; dates: readonly string[] } | null>(null);
+  const [comparisonHolidays, setComparisonHolidays] = useState<{ key: string; rows: readonly HolidayRow[] } | null>(null);
+  const [holidayReadFailure, setHolidayReadFailure] = useState<string | null>(null);
+  const [holidayReadAttempt, setHolidayReadAttempt] = useState(0);
   const originalMode = normalizeOriginalServiceMode(originalServiceType);
-  const canCompareSavedDates = queryView?.case_no === caseNo && queryView.current_version !== null
+  const canEditHolidayChoices = queryView?.case_no === caseNo && actualStart?.case_no === caseNo
+    && effectiveServiceDates === null && !actualStart.service_data_locked && !resetPending && !hasAdjustedDays
+    && !adjustmentEditing && !multiCaregiverEditing && !plannedReconfirmationBlocked && !scheduleRecovery
+    && !isRecoveryActive && !startUnresolved && view === 'dates' && !adjustmentOnly
+    && (!coordinatedStart || plannedDateReconfirmation || schedulePending || queryView.bound_staff.length > 0);
+  const canCompareSavedDates = canEditHolidayChoices && queryView.current_version !== null
     && queryView.current_dates.length > 0 && sameServiceDates(selectedDates, queryView.current_dates)
-    && actualStart?.case_no === caseNo && !actualStart.service_data_locked && originalMode !== null
-    && effectiveServiceDates === null && !isRecoveryActive && !startUnresolved && !scheduleRecovery
-    && !plannedReconfirmationBlocked && !resetPending && !hasAdjustedDays && !adjustmentEditing && !multiCaregiverEditing
-    && !manualNeedsReview && !inputInvalid && !needsBasisUpdate && working === null && view === 'dates'
-    && !adjustmentOnly && (!coordinatedStart || plannedDateReconfirmation || schedulePending || queryView.bound_staff.length > 0)
+    && originalMode !== null && !manualNeedsReview && !inputInvalid && !needsBasisUpdate && working === null
     && Boolean(startDate);
-  const savedRangeEnd = canCompareSavedDates ? [...selectedDates].sort().at(-1)! : '';
-  const comparisonKey = canCompareSavedDates && startDate <= savedRangeEnd
-    ? JSON.stringify([caseNo, startDate, savedRangeEnd, queryView.order_version, queryView.scheduling_version, queryView.current_version, projectionRevision])
+  const scopedHolidayChoice = holidayChoice?.caseNo === caseNo ? holidayChoice : null;
+  const savedRangeEnd = canEditHolidayChoices && selectedDates.length > 0 ? [...selectedDates].sort().at(-1)! : '';
+  const savedRangeStart = savedRangeEnd && startDate <= selectedDates[0] ? startDate : selectedDates[0];
+  // Use the existing read-only holiday calendar query for the entire saved span.
+  // No calculation, write, or unsaved field is changed during readback.
+  const comparisonKey = canEditHolidayChoices && savedRangeStart && savedRangeStart <= savedRangeEnd && !scopedHolidayChoice && working === null && !inputInvalid
+    ? JSON.stringify([caseNo, savedRangeStart, savedRangeEnd, queryView.order_version, queryView.scheduling_version, queryView.current_version, projectionRevision])
     : null;
   useEffect(() => {
     if (!comparisonKey) return;
     const controller = new AbortController();
-    void holidayClient.query({ from_date: startDate, to_date: savedRangeEnd }, { signal: controller.signal })
+    setHolidayReadFailure(null);
+    void holidayClient.query({ from_date: savedRangeStart, to_date: savedRangeEnd }, { signal: controller.signal })
       .then(calendar => {
-        if (!controller.signal.aborted) setComparisonHolidays({ key: comparisonKey, dates: calendar.holidays.map(holiday => holiday.holiday_date) });
+        if (!controller.signal.aborted) setComparisonHolidays({ key: comparisonKey, rows: calendar.holidays });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setComparisonHolidays(null);
+        if (!controller.signal.aborted) {
+          setComparisonHolidays(null); setHolidayReadFailure(comparisonKey);
+        }
       });
     return () => controller.abort();
-  }, [comparisonKey, startDate, savedRangeEnd]);
+  }, [comparisonKey, savedRangeStart, savedRangeEnd, holidayReadAttempt]);
+  const currentHolidayRows = comparisonKey !== null && comparisonHolidays?.key === comparisonKey ? comparisonHolidays.rows : null;
+  const visibleHolidays = scopedHolidayChoice?.holidays ?? (currentHolidayRows ? restoreHolidayChoices(currentHolidayRows, selectedDates) : []);
+  const fixedRestWeekdays = restWeekdays ?? (serviceMode ? STANDARD_REST_WEEKDAYS[serviceMode] : []);
+  const holidayRestDates = scopedHolidayChoice?.restDates ?? (currentHolidayRows
+    ? restoredHolidayRestDates(visibleHolidays, fixedRestWeekdays) : null);
   const savedDatesDifferFromDefault = canCompareSavedDates && originalMode !== null
-    && (startDate > savedRangeEnd || (comparisonKey !== null && comparisonHolidays?.key === comparisonKey
-      && differsFromDefaultRest(selectedDates, startDate, requiredDateCount, originalMode, comparisonHolidays.dates)));
+    && (startDate > savedRangeEnd || (holidayRestDates !== null
+      && differsFromDefaultRest(selectedDates, startDate, requiredDateCount, originalMode, holidayRestDates)));
+  const holidaySettings = canEditHolidayChoices && <>
+    {visibleHolidays.length > 0 && <fieldset aria-label="國定假日出勤設定" className="candidate-holiday-settings"
+      disabled={saving || working !== null || needsBasisUpdate || manualNeedsReview || inputInvalid || (serviceMode === null && restWeekdays === null)}>
+      <legend>國定假日</legend>
+      {visibleHolidays.map(day => {
+        const rest = holidayRestDates?.includes(day.date) ?? false;
+        const name = day.name ?? '國定假日';
+        const weekday = (new Date(`${day.date}T00:00:00Z`).getUTCDay() + 6) % 7;
+        const changeHoliday = (shouldRest: boolean) => {
+          const next = new Set(holidayRestDates ?? []);
+          if (shouldRest) next.add(day.date); else next.delete(day.date);
+          const restDates = [...next].sort();
+          setHolidayChoice({ caseNo, holidays: visibleHolidays, restDates });
+          void loadServiceDates('calculate', startDate || undefined, restWeekdays, true, undefined, false, restDates);
+        };
+        return <div className="candidate-holiday-day" key={day.date}>
+          <div><strong>{day.date}（{REST_WEEKDAYS[weekday].label.slice(-1)}） {name}</strong>
+            {!rest && fixedRestWeekdays.includes(weekday) && <span>（依固定週休仍放假）</span>}</div>
+          <div className="candidate-holiday-choices" role="radiogroup" aria-label={`${day.date} ${name}出勤`}>
+            <label><input type="radio" name={`step5-holiday-${caseNo}-${day.date}`} checked={!rest} onChange={() => changeHoliday(false)} /><span>上班</span></label>
+            <label><input type="radio" name={`step5-holiday-${caseNo}-${day.date}`} checked={rest} onChange={() => changeHoliday(true)} /><span>休假</span></label>
+          </div>
+        </div>;
+      })}
+      <p>個別選擇國定假日是否服務。固定週休仍依上方設定。</p>
+    </fieldset>}
+    {comparisonKey !== null && holidayReadFailure === comparisonKey && <p role="status">未能讀取已保存期間的國定假日。重新精算時須再讀取假日，原服務日期可繼續核對。
+      <button type="button" onClick={() => setHolidayReadAttempt(value => value + 1)}>重新讀取國定假日</button></p>}
+  </>;
   const missingOfficeDates = multiCaregiverEditing && selectedOfficeStaff.length > 1
     && scheduleDates.some(date => !selectedOfficeStaff.some(person => person.staff_id === scheduleAllocation[date]));
   const emptyOfficeBlock = multiCaregiverEditing && selectedOfficeStaff.length > 1
@@ -1064,6 +1151,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       </fieldset>
         </div>}
       </div>}
+      {holidaySettings}
       {actualStart?.service_data_locked && <p role="status">服務資料已鎖定，目前只能查看正式日期。</p>}
 
 
@@ -1101,6 +1189,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
             setError('原人工選日包含新範圍以外的日期，請調整選日或採用新建議。'); return;
           }
           setManualNeedsReview(false); setError(null);
+          setHolidayChoice(null); setPrecision(null);
           const calculation = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.calculation;
           if (calculation) orderMutationFlowStore.setServiceDatesCalculation(caseNo, { ...calculation, needsManualReview: false });
         }}>保留人工選日並重新核對</button>
@@ -1174,7 +1263,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
               const segmentIndex = assignmentPlan?.assignments.findIndex(segment => segment.official_service_dates.includes(date)) ?? -1;
               const adjusted = adjustment?.days.find(value => value.service_date === date && value.hours_override !== null);
               const person = adjustment?.staff.find(value => value.staff_id === adjusted?.staff_id);
-              return { holidayName: day?.holiday_name, rest: day?.is_rest_day, laterSegment: segmentIndex % 2 === 1,
+              return { holidayName: day?.holiday_name ?? visibleHolidays.find(value => value.date === date)?.name ?? undefined, rest: day?.is_rest_day, laterSegment: segmentIndex % 2 === 1,
                 annotation: adjusted ? `${person?.staff_name ?? ''}・${adjusted.service_hours} 小時・${coordinatedServiceTime}` : undefined };
             }}
             showHolidaySelectionHint={effectiveServiceDates === null}

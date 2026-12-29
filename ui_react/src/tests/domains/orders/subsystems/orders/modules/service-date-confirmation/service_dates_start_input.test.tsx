@@ -101,6 +101,111 @@ beforeEach(() => {
   });
 });
 
+describe('Step 5 國定假日個別出勤', () => {
+  const holiday = '2026-10-02';
+  const calendarRow = { holiday_date: holiday, holiday_name: '測試節日', is_double_pay_default: true };
+  function calculateHoliday({ actual_start_date, custom_holiday_rest_dates = [] }: { actual_start_date: string; custom_holiday_rest_dates?: string[] }) {
+    const rest = custom_holiday_rest_dates.includes(holiday);
+    const selected = days(actual_start_date, rest ? 4 : 3).filter(date => !rest || date !== holiday);
+    return { ...result(actual_start_date), actual_end_date: selected.at(-1),
+      national_holidays_found: [{ date: holiday, name: '測試節日', is_worked: !rest }],
+      day_by_day: days(actual_start_date, rest ? 4 : 3).map((date, index) => ({
+        date, day_num: index + 1, is_work_day: selected.includes(date), is_rest_day: !selected.includes(date),
+        holiday_name: date === holiday ? '測試節日' : null,
+      })),
+    };
+  }
+  it('已保存假日休假在首次載入可見，改週休保留休假，改上班只預覽不寫入', async () => {
+    actual = '2026-10-01'; confirmedVersion = 1; confirmedDates = ['2026-10-01', '2026-10-03', '2026-10-04'];
+    mocks.holidayQuery.mockResolvedValue({ holidays: [calendarRow] });
+    mocks.calculate.mockImplementation(async request => calculateHoliday(request));
+    render(<OrderServiceDatesPanel caseNo={CASE} />);
+    const group = await screen.findByRole('radiogroup', { name: `${holiday} 測試節日出勤` });
+    expect(within(group).getByRole('radio', { name: '休假' })).toBeChecked();
+    expect(mocks.calculate).not.toHaveBeenCalled();
+    expect(orderMutationFlowStore.getServiceDatesDraft(CASE)?.selectedDates).toEqual(confirmedDates);
+    fireEvent.click(screen.getByRole('button', { name: '無固定週休' }));
+    await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({
+      custom_rest_weekdays: [], custom_holiday_rest_dates: [holiday],
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) })));
+    await waitForSelectedDates(confirmedDates);
+    fireEvent.click(within(await screen.findByRole('radiogroup', { name: `${holiday} 測試節日出勤` })).getByRole('radio', { name: '上班' }));
+    await waitForSelectedDates(days(actual, 3));
+    expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ custom_holiday_rest_dates: [] }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(screen.getByRole('button', { name: `服務日期 ${holiday}` })).toHaveAttribute('aria-pressed', 'true');
+    expect(mocks.previewDates).not.toHaveBeenCalled(); expect(mocks.applyDates).not.toHaveBeenCalled(); expect(mocks.applyStart).not.toHaveBeenCalled();
+  });
+  it('無保存日期以明確空休假清單精算，假日改休假即更新日曆', async () => {
+    mocks.calculate.mockImplementation(async request => calculateHoliday(request));
+    render(<OrderServiceDatesPanel caseNo={CASE} />);
+    const group = await screen.findByRole('radiogroup', { name: `${holiday} 測試節日出勤` });
+    expect(within(group).getByRole('radio', { name: '上班' })).toBeChecked();
+    expect(mocks.calculate).toHaveBeenCalledWith(expect.objectContaining({ custom_holiday_rest_dates: [] }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    fireEvent.click(within(group).getByRole('radio', { name: '休假' }));
+    await waitForSelectedDates(['2026-10-01', '2026-10-03', '2026-10-04']);
+    expect(screen.getByRole('button', { name: `服務日期 ${holiday}` })).toHaveAttribute('aria-pressed', 'false');
+    expect(mocks.applyDates).not.toHaveBeenCalled();
+  });
+  it('固定週休日恰逢國定假日不誤判為人工休假，取消固定週休後仍按上班試算', async () => {
+    const saturday = '2026-10-03';
+    actual = '2026-10-01'; confirmedVersion = 1; confirmedDates = ['2026-10-01', '2026-10-02', '2026-10-04'];
+    serviceMode = '休周六';
+    mocks.holidayQuery.mockResolvedValue({ holidays: [{ ...calendarRow, holiday_date: saturday }] });
+    render(<OrderServiceDatesPanel caseNo={CASE} />);
+    const group = await screen.findByRole('radiogroup', { name: `${saturday} 測試節日出勤` });
+    expect(within(group).getByRole('radio', { name: '上班' })).toBeChecked();
+    expect(screen.getByText('（依固定週休仍放假）')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '無固定週休' }));
+    await waitForSelectedDates(days(actual, 3));
+    expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ custom_rest_weekdays: [], custom_holiday_rest_dates: [] }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+  it('簽約前日期重新確認可調假日，不觸發實際開始日操作', async () => {
+    confirmedVersion = 1; confirmedDates = ['2026-10-01', '2026-10-03', '2026-10-04'];
+    mocks.holidayQuery.mockResolvedValue({ holidays: [calendarRow] });
+    mocks.calculate.mockImplementation(async request => calculateHoliday(request));
+    render(<OrderServiceDatesPanel caseNo={CASE} plannedDateReconfirmation coordinatedStart />);
+    const group = await screen.findByRole('radiogroup', { name: `${holiday} 測試節日出勤` });
+    expect(within(group).getByRole('radio', { name: '休假' })).toBeChecked();
+    fireEvent.click(within(group).getByRole('radio', { name: '上班' }));
+    await waitForSelectedDates(days('2026-10-01', 3));
+    expect(mocks.previewStart).not.toHaveBeenCalled(); expect(mocks.applyStart).not.toHaveBeenCalled();
+    expect(mocks.previewDates).not.toHaveBeenCalled(); expect(mocks.applyDates).not.toHaveBeenCalled();
+  });
+  it.each(['locked', 'formal'] as const)('既有 %s 守門仍不能以假日按鈕改正式日期', async protection => {
+    actual = '2026-10-01'; confirmedVersion = 1; confirmedDates = ['2026-10-01', '2026-10-03', '2026-10-04'];
+    mocks.holidayQuery.mockResolvedValue({ holidays: [calendarRow] });
+    mocks.getStart.mockImplementation(async () => ({ ...startQuery(), service_data_locked: protection === 'locked', has_formal_assignments: protection === 'formal' }));
+    mocks.getDates.mockImplementation(async () => ({ ...datesQuery(), ...(protection === 'formal' ? { effective_service_dates: confirmedDates } : {}) }));
+    render(<OrderServiceDatesPanel caseNo={CASE} />);
+    await waitForSelectedDates(confirmedDates);
+    expect(screen.queryByRole('radiogroup', { name: `${holiday} 測試節日出勤` })).not.toBeInTheDocument();
+    expect(mocks.calculate).not.toHaveBeenCalled(); expect(mocks.applyDates).not.toHaveBeenCalled();
+  });
+  it('切換案件時中斷舊假日重算，舊結果不覆蓋新案件日曆', async () => {
+    mocks.calculate.mockImplementation(async request => calculateHoliday(request));
+    const panel = render(<OrderServiceDatesPanel caseNo={CASE} />);
+    const group = await screen.findByRole('radiogroup', { name: `${holiday} 測試節日出勤` });
+    let finish!: (value: ReturnType<typeof calculateHoliday>) => void;
+    let signal!: AbortSignal;
+    mocks.calculate.mockImplementationOnce((_request, options) => {
+      signal = options.signal;
+      return new Promise(resolve => { finish = resolve; });
+    });
+    fireEvent.click(within(group).getByRole('radio', { name: '休假' }));
+    await waitFor(() => expect(signal).toBeDefined());
+    const newCase = 'ANOTHER-CASE';
+    mocks.getDates.mockResolvedValue({ ...datesQuery(), case_no: newCase, current_version: 2, current_dates: days('2026-10-01', 3) });
+    mocks.getStart.mockResolvedValue({ ...startQuery(), case_no: newCase });
+    mocks.getCalendar.mockResolvedValue({ case_no: newCase, service_mode: '連續服務' });
+    panel.rerender(<OrderServiceDatesPanel caseNo={newCase} />);
+    await waitFor(() => expect(orderMutationFlowStore.getServiceDatesDraft(newCase)?.selectedDates).toEqual(days('2026-10-01', 3)));
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish(calculateHoliday({ actual_start_date: '2026-10-01', custom_holiday_rest_dates: [holiday] })));
+    expect(orderMutationFlowStore.getServiceDatesDraft(newCase)?.selectedDates).toEqual(days('2026-10-01', 3));
+    expect(mocks.applyDates).not.toHaveBeenCalled();
+  });
+});
+
 describe('步驟 5 已儲存服務日期偏離原訂排休', () => {
   const first = '2027-06-28';
   const standard = days(first, 5);
@@ -134,7 +239,7 @@ describe('步驟 5 已儲存服務日期偏離原訂排休', () => {
     fireEvent.click(screen.getByRole('button', { name: action }));
     await waitFor(() => expect(screen.getByLabelText('此次選定服務日期摘要')).toHaveTextContent('2027-07-02'));
     expectCalendarSelection(standard);
-    expect(mocks.calculate).toHaveBeenCalledExactlyOnceWith({ case_no: CASE, actual_start_date: first, target_service_days: 5, service_mode: '週休2日' });
+    expect(mocks.calculate).toHaveBeenCalledExactlyOnceWith({ case_no: CASE, actual_start_date: first, target_service_days: 5, service_mode: '週休2日', custom_holiday_rest_dates: [] }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(screen.queryByText(notice)).not.toBeInTheDocument();
     expect(mocks.previewDates).not.toHaveBeenCalled();
     expect(mocks.applyDates).not.toHaveBeenCalled();
@@ -178,7 +283,7 @@ describe('步驟 5 已儲存服務日期偏離原訂排休', () => {
     fireEvent.click(await screen.findByRole('button', { name: action }));
     await waitFor(() => expect(screen.getByLabelText('此次選定服務日期摘要')).toHaveTextContent('2027-07-05'));
     expectCalendarSelection(originalDates);
-    expect(mocks.calculate).toHaveBeenCalledExactlyOnceWith({ case_no: CASE, actual_start_date: first, target_service_days: 5, service_mode: '週休2日' });
+    expect(mocks.calculate).toHaveBeenCalledExactlyOnceWith({ case_no: CASE, actual_start_date: first, target_service_days: 5, service_mode: '週休2日', custom_holiday_rest_dates: ['2027-07-02'] }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(mocks.applyStart).not.toHaveBeenCalled();
     expect(mocks.applyDates).not.toHaveBeenCalled();
   });
@@ -569,7 +674,7 @@ async function input(date: string, firstServiceDate = date) {
   await waitFor(() => expect(screen.getByLabelText('實際開始日')).toHaveValue('2026-10-01'));
   await waitFor(() => expect(screen.getByLabelText('實際開始日')).toBeEnabled());
   fireEvent.change(screen.getByLabelText('實際開始日'), { target: { value: date } });
-  await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: date })));
+  await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: date }), expect.objectContaining({ signal: expect.any(AbortSignal) })));
   await waitFor(() => expect(screen.getByLabelText('此次選定服務日期摘要')).toHaveTextContent(firstServiceDate));
 }
 
@@ -613,7 +718,7 @@ describe('#335 direct start input and existing writer integration', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: '星期五' }));
     fireEvent.click(screen.getByRole('checkbox', { name: '星期日' }));
     await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith({ case_no: CASE,
-      actual_start_date: '2026-10-01', target_service_days: 3, service_mode: '休五、日', custom_rest_weekdays: [4, 6] }));
+      actual_start_date: '2026-10-01', target_service_days: 3, service_mode: '休五、日', custom_rest_weekdays: [4, 6], custom_holiday_rest_dates: [] }, expect.objectContaining({ signal: expect.any(AbortSignal) })));
     await waitFor(() => expect(screen.getByRole('button', { name: '服務日期 2026-10-05' })).toHaveAttribute('aria-pressed', 'true'));
     expect(screen.getByRole('button', { name: '服務日期 2026-10-02' })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '服務日期 2026-10-04' })).toHaveAttribute('aria-pressed', 'false');
@@ -666,7 +771,7 @@ describe('#335 direct start input and existing writer integration', () => {
     const onObserved = vi.fn();
     const view = render(<OrderServiceDatesPanel caseNo={CASE} onObserved={onObserved} />);
     await input(date);
-    expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: date }));
+    expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: date }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(screen.getByLabelText('此次選定服務日期摘要')).toHaveTextContent(days(date, 3)[2]);
     expect(screen.getByRole('button', { name: `服務日期 ${date}` })).toHaveAttribute('aria-pressed', 'true');
     expect(mocks.applyStart).not.toHaveBeenCalled(); expect(mocks.applyDates).not.toHaveBeenCalled();
@@ -822,7 +927,7 @@ describe('#335 direct start input and existing writer integration', () => {
 
   it.each(['休周六', '休周日', '週休2日', '連續服務'])('沿用 server 的 %s 計算契約', async (mode) => {
     serviceMode = mode; render(<OrderServiceDatesPanel caseNo={CASE} />); await input('2026-09-28');
-    expect(mocks.calculate).toHaveBeenCalledWith({ case_no: CASE, actual_start_date: '2026-09-28', target_service_days: 3, service_mode: mode });
+    expect(mocks.calculate).toHaveBeenCalledWith({ case_no: CASE, actual_start_date: '2026-09-28', target_service_days: 3, service_mode: mode, custom_holiday_rest_dates: [] }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(within(screen.getByLabelText('此次選定服務日期摘要')).getByText('3 / 3 天')).toBeInTheDocument();
   });
 
