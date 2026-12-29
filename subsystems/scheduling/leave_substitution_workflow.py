@@ -398,7 +398,7 @@ class LeaveSubstitutionWorkflow:
         # lawful owner-changing candidate, never a new physical day count,
         # determines which unprotected payee receives a source slice.
         if candidate.financial_service_slices and facts.impact_facts is not None:
-            enabled = set(facts.impact_facts.payroll.double_pay_dates)
+            enabled = {row.holiday_date for row in holiday_facts.holidays if row.is_double_pay_default}
             slices = tuple(replace(row, double_pay=row.effective_date in enabled)
                            for row in candidate.financial_service_slices)
             candidate = replace(candidate, financial_service_slices=slices,
