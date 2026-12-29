@@ -533,7 +533,18 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
     }
   };
 
+  const freshSendPeriodBlocked = (candidate: CandidateContact): boolean => {
+    if (!workbench || candidate.status !== 'active' || !availabilityFailure) return false;
+    const period = availabilityFailure.period;
+    return !period || candidate.service_start_date !== period.planned_start_date
+      || candidate.service_end_date !== period.planned_end_date;
+  };
+
   const resendInformation = async (candidateId: number) => {
+    const candidate = state.status === 'ready' && state.data.case_no === caseNo
+      ? state.data.candidates.find(candidate => candidate.id === candidateId)
+      : undefined;
+    if (!candidate || freshSendPeriodBlocked(candidate)) return;
     if (orderMutationFlowStore.getCandidateInformation(caseNo, candidateId)) return;
     setSendError(null);
     try {
@@ -727,12 +738,13 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
   const renderSendButton = (candidate: CandidateContact) => {
     const pending = orderMutationFlowStore.getCandidateInformation(caseNo, candidate.id);
     const label = candidate.information.package?.status === 'failed' ? '重送通知' : '寄送通知';
-    return <button type="button" className="btn-primary-action"
+    const periodBlocked = freshSendPeriodBlocked(candidate);
+    return <><button type="button" className="btn-primary-action"
       aria-label={`${label}（${candidate.staff_name}）`}
-      disabled={pending !== undefined || candidate.line_recipient_ready === false}
+      disabled={pending !== undefined || candidate.line_recipient_ready === false || periodBlocked}
       onClick={() => { void resendInformation(candidate.id); }}>
       {pending?.status === 'applying' || pending?.status === 'observing' ? '寄送處理中…' : label}
-    </button>;
+    </button>{periodBlocked && <span className="inline-reason">請先重新查詢檔期，成功後再寄送通知。</span>}</>;
   };
   const renderDeliveryAlert = (candidate: CandidateContact) => {
     const status = candidate.information.package?.status;
