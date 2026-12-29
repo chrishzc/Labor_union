@@ -312,3 +312,39 @@ def test_terms_changed_floor_fee_allocates_once_to_retained_source_day_counts():
         original_assignment_floor_fees=dict(originals)) == {
         "assignment:1": MoneyNTD(500), "assignment:2": MoneyNTD(167), "assignment:3": MoneyNTD(334),
     }
+
+
+def test_verified_slice_holiday_remainder_stays_with_same_staff_after_id_resolution():
+    from dataclasses import replace
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+
+    policy = CasePricingTerms("一般市民", IdentityRule.CITIZEN, D(40),
+        HourlyRates(275, 275), HourlyRates(275, 275), daily_subsidy_hours=D("3.5"))
+    plans = (ServicePricingPlan(4, D(8), policy),)
+    a, b, c, d, e, f = (date(2027, 1, 4) + timedelta(days=i) for i in range(6))
+    parts = (
+        FinancialServiceSlice("assignment:1", a, D(8), D(0), D(4), a, 2, "PREVIEW:z", 2, True, 2),
+        FinancialServiceSlice("assignment:1", a, D(8), D(4), D(4), e, 2, "PREVIEW:z", 2, False, 2),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(8), b, 2, "PREVIEW:z", 2, False, 2),
+        FinancialServiceSlice("assignment:3", c, D(8), D(0), D(4), c, 3, "PREVIEW:a", 3, True, 3),
+        FinancialServiceSlice("assignment:3", c, D(8), D(4), D(4), f, 3, "PREVIEW:a", 3, False, 3),
+        FinancialServiceSlice("assignment:3", d, D(8), D(0), D(8), d, 3, "PREVIEW:a", 3, False, 3),
+    )
+    preview = (
+        OfficialAssignmentServiceFacts("PREVIEW:a", 3, (c, d, f)),
+        OfficialAssignmentServiceFacts("PREVIEW:z", 2, (a, b, e)),
+    )
+    terms = PayrollTerms(4, D(8), MoneyNTD(0), plans, policy, financial_service_slices=parts)
+    def outcome(facts, current_terms):
+        rates = tuple(rate_snapshot(row.assignment_identity, "synthetic", PayrollPolicyKind.CITIZEN) for row in facts)
+        candidate = build_case_payroll_candidate(facts, rates, current_terms)
+        assert candidate.total_payable == MoneyNTD(11000)
+        return {row.staff_id: row.covered_holiday_salary for row in candidate.assignments}
+    assert outcome(preview, terms) == {2: 963, 3: 962}
+    mapping = {"PREVIEW:a": "assignment:20", "PREVIEW:z": "assignment:10"}
+    persisted = tuple(sorted(
+        (replace(row, assignment_identity=mapping[row.assignment_identity]) for row in preview),
+        key=lambda row: row.assignment_identity))
+    persisted_terms = replace(terms, financial_service_slices=tuple(
+        replace(part, payee_assignment_identity=mapping[part.payee_assignment_identity]) for part in parts))
+    assert outcome(persisted, persisted_terms) == {2: 963, 3: 962}

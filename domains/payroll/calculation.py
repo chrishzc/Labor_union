@@ -338,10 +338,20 @@ def _build_ordered_case_payroll(facts, rates, terms):
     residual = target - sum(covered_premium.values())
     financial_owners = {item.assignment_identity: item.financial_assignment_identity or item.assignment_identity
                         for item in facts}
-    rank = sorted(projections, key=lambda identity: (
-        -(projections[identity][3] - covered_premium[identity]),
-        assignment_floor_fee_order(financial_owners[identity]), assignment_floor_fee_order(identity),
-    ))
+    if slices:
+        slice_order = {
+            identity: min((part.payee_staff_id, part.source_date, part.offset)
+                          for part in slices if part.payee_assignment_identity == identity)
+            for identity in projections
+        }
+        rank = sorted(projections, key=lambda identity: (
+            -(projections[identity][3] - covered_premium[identity]), slice_order[identity],
+        ))
+    else:
+        rank = sorted(projections, key=lambda identity: (
+            -(projections[identity][3] - covered_premium[identity]),
+            assignment_floor_fee_order(financial_owners[identity]), assignment_floor_fee_order(identity),
+        ))
     for identity in rank[:residual]:
         covered_premium[identity] += 1
 
