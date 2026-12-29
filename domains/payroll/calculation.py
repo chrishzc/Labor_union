@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
+from fractions import Fraction
+from math import lcm
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -120,6 +123,7 @@ class PayrollTerms:
     confirmed_plan_shortening: bool = False
     allocate_by_hours: bool | None = None
     financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.service_hours_per_day, float):
@@ -135,6 +139,17 @@ class PayrollTerms:
         _require_nonnegative_money(self.floor_fee, "floor fee")
         if self.financial_service_slices and not self.ordered_pricing_plans:
             raise ValueError("payroll_financial_slice_ordered_plans_required")
+        if self.original_assignment_floor_fees:
+            if not self.financial_service_slices:
+                raise ValueError("payroll_financial_slice_original_floor_fee_unexpected")
+            keys = tuple(identity for identity, _ in self.original_assignment_floor_fees)
+            if len(keys) != len(set(keys)):
+                raise ValueError("payroll_financial_slice_original_floor_fee_conflict")
+            for identity, amount in self.original_assignment_floor_fees:
+                _validate_identity(identity, "original assignment identity")
+                _require_nonnegative_money(amount, "original assignment floor fee")
+            if sum(amount.amount for _, amount in self.original_assignment_floor_fees) > self.floor_fee.amount:
+                raise ValueError("payroll_financial_slice_original_floor_fee_mismatch")
         if self.ordered_pricing_plans:
             if self.pricing_entitlement is None:
                 raise ValueError("payroll_ordered_plan_entitlement_missing")
@@ -271,12 +286,16 @@ def _build_ordered_case_payroll(facts, rates, terms):
     by_date = {row.occurred_on: row for row in allocation}
     slices = terms.financial_service_slices
     if slices:
-        # Nonzero floor fee apportionment must be determined by the verified
-        # financial owner policy, not inferred from this physical split.
-        if not terms.floor_fee.is_zero:
-            raise ValueError("payroll_financial_slice_floor_fee_basis_required")
-        earned = MoneyNTD(0)
-        floor_by_assignment = {item.assignment_identity: MoneyNTD(0) for item in facts}
+        # Preserve the authoritative integral allocation of each original
+        # assignment. It may be less than the contract fee after legitimate
+        # shortening/overrides; never infer it from the changed physical days.
+        original = dict(terms.original_assignment_floor_fees)
+        if not original and terms.floor_fee.is_zero:
+            original = {part.source_assignment_identity: MoneyNTD(0) for part in slices}
+        earned = MoneyNTD(sum(amount.amount for amount in original.values()))
+        floor_by_assignment = allocate_financial_slice_floor_fee(
+            earned, slices, original_assignment_floor_fees=original,
+        )
     else:
         earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
         floor_by_assignment = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
@@ -438,6 +457,47 @@ def assignment_floor_fee_order(identity: str) -> tuple[int, int, str]:
     return (1, 0, identity)
 
 
+def allocate_financial_slice_floor_fee(
+    earned_floor_fee: MoneyNTD,
+    slices: tuple[FinancialServiceSlice, ...],
+    *,
+    original_assignment_floor_fees: Mapping[str, MoneyNTD],
+) -> dict[str, MoneyNTD]:
+    """Transfer only original financial-day fractions of each integral owner fee.
+
+    This does not establish fee entitlement or authorize changes to paid,
+    manual or closed obligations. Unrelated original assignments retain the
+    exact amount previously allocated to them.
+    """
+    from domains.orders.financial_service_slices import validate_financial_service_slices
+
+    _require_nonnegative_money(earned_floor_fee, "earned floor fee")
+    validate_financial_service_slices(slices)
+    originals = {part.source_assignment_identity for part in slices}
+    if set(original_assignment_floor_fees) != originals:
+        raise ValueError("payroll_financial_slice_original_floor_fee_required")
+    for amount in original_assignment_floor_fees.values():
+        _require_nonnegative_money(amount, "original assignment floor fee")
+    if sum(amount.amount for amount in original_assignment_floor_fees.values()) != earned_floor_fee.amount:
+        raise ValueError("payroll_financial_slice_original_floor_fee_mismatch")
+    result: dict[str, MoneyNTD] = {}
+    for source in sorted(originals, key=assignment_floor_fee_order):
+        parts = tuple(part for part in slices if part.source_assignment_identity == source)
+        weights: dict[str, Fraction] = {}
+        for part in parts:
+            owner = part.payee_assignment_identity
+            weights[owner] = weights.get(owner, Fraction(0)) + Fraction(part.hours) / Fraction(part.source_day_hours)
+        ordered = sorted(weights, key=assignment_floor_fee_order)
+        width = len(str(len(ordered)))
+        indexed = tuple((str(index).zfill(width), owner) for index, owner in enumerate(ordered))
+        denominator = lcm(*(weight.denominator for weight in weights.values()))
+        integer_weights = {key: int(weights[owner] * denominator) for key, owner in indexed}
+        allocations = allocate_largest_remainder(original_assignment_floor_fees[source], integer_weights)
+        for key, owner in indexed:
+            result[owner] = result.get(owner, MoneyNTD(0)) + allocations[key]
+    return result
+
+
 def _allocate_floor_fee(earned_floor_fee, facts, terms, *, actual_hours_by_date=None):
     ordered = sorted(facts, key=lambda item: (
         assignment_floor_fee_order(item.financial_assignment_identity or item.assignment_identity),
@@ -571,6 +631,8 @@ def _candidate_payload(assignments, facts, rates, terms) -> dict[str, object]:
             **({"allocate_by_hours": terms.allocate_by_hours} if terms.allocate_by_hours is not None else {}),
             **({"financial_service_slices": tuple(part.canonical_payload() for part in terms.financial_service_slices)}
                if terms.financial_service_slices else {}),
+            **({"original_assignment_floor_fees": tuple((identity, amount.amount) for identity, amount in sorted(terms.original_assignment_floor_fees))}
+               if terms.original_assignment_floor_fees else {}),
             **({"ordered_pricing_plans": tuple(asdict(plan) for plan in terms.ordered_pricing_plans),
                 "pricing_entitlement": asdict(terms.pricing_entitlement),
                 "confirmed_plan_shortening": terms.confirmed_plan_shortening}

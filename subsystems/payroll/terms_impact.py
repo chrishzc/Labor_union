@@ -137,6 +137,7 @@ class PayrollTermsSourceFacts:
     confirmed_plan_shortening: bool = False
     allocate_by_hours: bool | None = None
     financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -709,6 +710,7 @@ def _payroll_terms(order_terms: OrderTerms, source: PayrollTermsSourceFacts | No
         confirmed_plan_shortening=bool(plans and source.confirmed_plan_shortening),
         allocate_by_hours=source.allocate_by_hours if source else None,
         financial_service_slices=source.financial_service_slices if source else (),
+        original_assignment_floor_fees=source.original_assignment_floor_fees if source else (),
     )
 
 

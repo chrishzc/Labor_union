@@ -171,3 +171,94 @@ def test_terms_source_slices_keep_client_and_payroll_financial_bases_in_sync():
         allocate_by_hours=False, financial_service_slices=slices))
     assert payroll.financial_service_slices == slices
     assert payroll.allocate_by_hours is False
+
+
+def test_floor_fee_preserves_unaffected_original_assignment_integer_amount():
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from domains.payroll.calculation import allocate_financial_slice_floor_fee
+
+    a, b, c, d = (date(2027, 1, 4) + timedelta(days=i) for i in range(4))
+    parts = (
+        FinancialServiceSlice("assignment:1", a, D(13), D(0), D(13), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
+        FinancialServiceSlice("assignment:3", d, D(8), D(0), D(8), d, 3, "assignment:3", 3, False, 3),
+    )
+    original = {"assignment:1": MoneyNTD(67), "assignment:3": MoneyNTD(34)}
+    expected = {"assignment:1": MoneyNTD(50), "assignment:2": MoneyNTD(17), "assignment:3": MoneyNTD(34)}
+    assert allocate_financial_slice_floor_fee(MoneyNTD(101), parts, original_assignment_floor_fees=original) == expected
+    assert allocate_financial_slice_floor_fee(MoneyNTD(101), parts[::-1], original_assignment_floor_fees=original) == expected
+    with pytest.raises(ValueError, match="payroll_financial_slice_original_floor_fee_required"):
+        allocate_financial_slice_floor_fee(MoneyNTD(101), parts, original_assignment_floor_fees={})
+    with pytest.raises(ValueError, match="payroll_financial_slice_original_floor_fee_mismatch"):
+        allocate_financial_slice_floor_fee(MoneyNTD(100), parts, original_assignment_floor_fees=original)
+    with pytest.raises(ValueError, match="financial_service_slice_source_coverage"):
+        allocate_financial_slice_floor_fee(MoneyNTD(101), parts[:-2], original_assignment_floor_fees=original)
+
+    # One-dollar tie is stable under numeric (rather than lexical) ID order.
+    same_day = (
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 10, "assignment:10", 10, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
+    )
+    assert allocate_financial_slice_floor_fee(MoneyNTD(1), same_day,
+        original_assignment_floor_fees={"assignment:1": MoneyNTD(1)}) == {
+        "assignment:2": MoneyNTD(1), "assignment:10": MoneyNTD(0),
+    }
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_original_daily_floor_fee_is_split_into_two_equal_parts_in_payroll(reverse):
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+
+    plans = (ServicePricingPlan(24, D(13), SELF), ServicePricingPlan(20, D(8), GENERAL))
+    if reverse:
+        plans = plans[::-1]
+    original_hours = tuple(h for plan in plans for h in [plan.daily_hours] * plan.service_days)
+    start = date(2027, 1, 4)
+    split_index = original_hours.index(D(8))
+    dates = tuple(start + timedelta(days=i) for i in range(44))
+    secondary_date = dates[-1] + timedelta(days=1)
+    parts = []
+    for i, (day, hours) in enumerate(zip(dates, original_hours)):
+        if i == split_index:
+            parts.extend((
+                FinancialServiceSlice("assignment:1", day, D(8), D(0), D(4), day, 1, "assignment:1", 1, False, 1),
+                FinancialServiceSlice("assignment:1", day, D(8), D(4), D(4), secondary_date, 2, "assignment:2", 2, False, 1),
+            ))
+        else:
+            parts.append(FinancialServiceSlice("assignment:1", day, hours, D(0), hours, day, 1, "assignment:1", 1, False, 1))
+    facts = (OfficialAssignmentServiceFacts("assignment:1", 1, dates),
+             OfficialAssignmentServiceFacts("assignment:2", 2, (secondary_date,)))
+    rates = tuple(rate_snapshot(f.assignment_identity, "synthetic", PayrollPolicyKind.CITIZEN) for f in facts)
+    terms = PayrollTerms(44, plans[0].daily_hours, MoneyNTD(4400), plans, GENERAL,
+        financial_service_slices=tuple(parts), original_assignment_floor_fees=(("assignment:1", MoneyNTD(4400)),))
+    candidate = build_case_payroll_candidate(facts, rates, terms)
+    assert candidate.earned_floor_fee == MoneyNTD(4400)
+    assert tuple(row.floor_fee_allocated.amount for row in candidate.assignments) == (4350, 50)
+    assert sum(row.actual_hours for row in candidate.assignments) == D(472)
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="payroll_financial_slice_original_floor_fee_required"):
+        build_case_payroll_candidate(facts, rates, replace(terms, original_assignment_floor_fees=()))
+
+
+def test_whole_day_merge_preserves_original_multi_staff_floor_fee_allocations():
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+
+    a, b, c, d = (date(2027, 1, 4) + timedelta(days=i) for i in range(4))
+    plans = (ServicePricingPlan(2, D(4), SELF), ServicePricingPlan(2, D(4), GENERAL))
+    slices = (
+        FinancialServiceSlice("assignment:1", a, D(4), D(0), D(4), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(4), D(0), D(4), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:3", c, D(4), D(0), D(4), c, 3, "assignment:3", 3, False, 3),
+        FinancialServiceSlice("assignment:3", d, D(4), D(0), D(4), d, 3, "assignment:3", 3, False, 3),
+    )
+    facts = (OfficialAssignmentServiceFacts("assignment:1", 1, (a,), service_hours_overrides=((a, 8),)),
+             OfficialAssignmentServiceFacts("assignment:3", 3, (c, d)))
+    rates = tuple(rate_snapshot(f.assignment_identity, "synthetic", PayrollPolicyKind.CITIZEN) for f in facts)
+    terms = PayrollTerms(4, 4, MoneyNTD(101), plans, GENERAL,
+        financial_service_slices=slices,
+        original_assignment_floor_fees=(("assignment:1", MoneyNTD(51)), ("assignment:3", MoneyNTD(50))))
+    candidate = build_case_payroll_candidate(facts, rates, terms)
+    assert candidate.earned_floor_fee == MoneyNTD(101)
+    assert tuple(row.floor_fee_allocated.amount for row in candidate.assignments) == (51, 50)
+    assert tuple(row.actual_hours for row in candidate.assignments) == (D(8), D(8))
