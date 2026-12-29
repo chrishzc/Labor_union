@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
 
-from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot
+from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot, build_acquired_event_payload
 from subsystems.scheduling.ports import unconfigured_connection_factory
 from subsystems.scheduling.occupancy_mutex import lock_staff_occupancy_mutex
 from subsystems.scheduling.matching_plan_protection import (
@@ -196,6 +196,80 @@ def _snapshot_lock_rows(lock_days: list[dict[str, Any]]) -> list[dict[str, Any]]
 def _assert_lock_rows_match(expected: list[dict[str, Any]], actual: list[dict[str, Any]], field_name: str) -> None:
     if _snapshot_lock_rows(actual) != expected:
         raise ValueError(f"{field_name} must match plan snapshot")
+
+
+def _acquired_lock_snapshot(
+    cursor: Any,
+    snapshot: dict[str, Any],
+    lock_row: dict[str, Any],
+    lock_days: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Use immutable acquisition facts rather than inferring reserved workdays."""
+    lock_id = lock_row["id"]
+    cursor.execute(
+        "SELECT event.id,event.lock_id,event.event_type,event.event_key,event.actor,event.reason,event.payload,"
+        "lock_header.created_by AS lock_created_by "
+        "FROM caregiver_availability_lock_events event "
+        "JOIN caregiver_availability_locks lock_header ON lock_header.id=event.lock_id "
+        "WHERE event.lock_id=%s AND event.event_type='lock_acquired' ORDER BY event.id FOR UPDATE",
+        (lock_id,),
+    )
+    events = _assert_row_list(cursor.fetchall(), "acquired lock events")
+    if not events:
+        # Preserve exact full-calendar legacy locks; a sparse or out-of-range
+        # lock without its acquired receipt is not sufficient evidence.
+        _assert_lock_rows_match(snapshot["lock_rows"], lock_days, "lock rows")
+        return snapshot
+    if len(events) != 1:
+        raise ValueError("acquired lock event must be unique")
+    event = _exact_row(events[0], frozenset({
+        "id", "lock_id", "event_type", "event_key", "actor", "reason", "payload", "lock_created_by",
+    }), "acquired lock event")
+    _positive_int(event["id"], "acquired lock event id")
+    if (
+        event["lock_id"] != lock_id
+        or event["event_type"] != "lock_acquired"
+        or event["reason"] is not None
+        or event["actor"] != event["lock_created_by"]
+    ):
+        raise ValueError("acquired lock event identity mismatch")
+    payload = _normalize_event_payload(event["payload"])
+    if set(payload) not in (set(snapshot) | {"actor", "lock_id"},
+                            set(snapshot) | {"actor", "lock_id", "preview_fingerprint"}):
+        raise ValueError("acquired lock event payload fields mismatch")
+    effective_snapshot = {key: payload[key] for key in snapshot}
+    request = {
+        "case_no": snapshot["case_no"],
+        "plan_id": snapshot["plan_id"],
+        "lock_id": lock_id,
+        "event_key": event["event_key"],
+        "actor": event["actor"],
+    }
+    try:
+        canonical = build_acquired_event_payload(request, effective_snapshot)
+        if "preview_fingerprint" in payload:
+            canonical["preview_fingerprint"] = PreviewFingerprint(payload["preview_fingerprint"]).value
+    except (TypeError, ValueError) as exc:
+        raise ValueError("acquired lock event payload invalid") from exc
+    if canonical != payload:
+        raise ValueError("acquired lock event payload mismatch")
+    binding_keys = ("segment_id", "segment_order", "staff_id")
+    def bindings(value):
+        return [tuple(segment[key] for key in binding_keys) for segment in value["segments"]]
+    if (
+        bindings(effective_snapshot) != bindings(snapshot)
+        or effective_snapshot["staff_ids"] != snapshot["staff_ids"]
+        or (len(snapshot["segments"]) != 1 and effective_snapshot["segments"] != snapshot["segments"])
+    ):
+        raise ValueError("acquired lock event segment binding mismatch")
+    # The acquisition owner may rebind a single-caregiver interval to the
+    # confirmed service dates without rewriting immutable plan segments.
+    if {(row["segment_id"], row["staff_id"]) for row in effective_snapshot["lock_rows"]} != {
+        (segment["segment_id"], segment["staff_id"]) for segment in effective_snapshot["segments"]
+    }:
+        raise ValueError("acquired lock event does not cover every segment")
+    _assert_lock_rows_match(effective_snapshot["lock_rows"], lock_days, "acquired lock rows")
+    return effective_snapshot
 
 
 def _assert_lock_days_active(lock_days: list[dict[str, Any]]) -> None:
@@ -670,7 +744,9 @@ def preview_caregiver_availability_lock_release(
         )
         if lock_row["plan_id"] != request["plan_id"]:
             raise ValueError("lock plan_id mismatch")
-        _assert_lock_rows_match(snapshot["lock_rows"], lock_days, "lock rows")
+        snapshot = _acquired_lock_snapshot(cursor, snapshot, lock_row, lock_days)
+        if lock_row["status"] == "active":
+            _assert_lock_days_active(lock_days)
         return _build_release_preview(
             request,
             order_row,
@@ -864,16 +940,9 @@ def _release_caregiver_availability_lock_in_transaction(
             raise ValueError("mutex result does not match lock staff")
 
         order_row = _load_order_snapshot(cursor, request["case_no"])
-        deposit_projection = _load_deposit_settlement_projection(
-            cursor,
-            request["case_no"],
-            connection,
-        )
-
         plan_row, _segment_rows, snapshot = _load_plan_snapshot(
             cursor, request["case_no"], request["plan_id"]
         )
-        _assert_lock_rows_match(snapshot["lock_rows"], pre_lock_rows, "lock rows")
         if pre_lock_row["plan_id"] != request["plan_id"]:
             raise ValueError("lock plan_id mismatch")
 
@@ -884,10 +953,10 @@ def _release_caregiver_availability_lock_in_transaction(
         if _snapshot_staff_ids(lock_days) != staff_ids:
             raise ValueError("locked lock staff mismatch")
 
+        snapshot = _acquired_lock_snapshot(cursor, snapshot, lock_row, lock_days)
         existing_event = _load_existing_event(cursor, request["event_key"], request["lock_id"])
         if existing_event is not None:
             _assert_order_row(order_row, request["case_no"])
-            _assert_zero_deposit(deposit_projection)
             return _existing_result(
                 request=request,
                 event_row=existing_event,
@@ -901,6 +970,9 @@ def _release_caregiver_availability_lock_in_transaction(
         cancellation_blocker = ordinary_matching_plan_blocker(cursor, request["case_no"])
         if cancellation_blocker:
             raise ValueError(cancellation_blocker)
+        deposit_projection = _load_deposit_settlement_projection(
+            cursor, request["case_no"], connection,
+        )
         fresh_preview = _build_release_preview(
             _normalize_preview_request(
                 request["case_no"],

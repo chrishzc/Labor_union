@@ -244,3 +244,92 @@ def test_real_finance_arriving_between_release_and_cancel_is_rechecked(configure
             assert (cursor.fetchone()["total"] or 0) == allocated
             cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_matching_plan_events WHERE plan_id=%s AND event_type='plan_cancelled'", (plan,))
             assert cursor.fetchone()["event_count"] == (0 if blocker else 1)
+
+
+def _acquire_sparse_confirmed_lock(connection):
+    """Use the real acquisition snapshot/date binding and lock-event writer."""
+    from subsystems.scheduling import availability_lock_acquisition_workflow as acquisition
+
+    case, plan, segment, staff, _, version = _seed_case(connection, accepted=False)
+    confirmed = (date(2027, 6, 28), date(2027, 6, 30), date(2027, 7, 3))
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE orders SET service_days=3,end_date=%s WHERE case_no=%s", (confirmed[-1], case))
+        cursor.execute(
+            "INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
+            "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id)"
+            " VALUES (%s,1,1,0,3,%s,1,%s)", (case, "a"*64, _ACTOR),
+        )
+        confirmed_version = cursor.lastrowid
+        cursor.executemany(
+            "INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES (%s,%s,%s)",
+            [(confirmed_version, i, day) for i, day in enumerate(confirmed, 1)],
+        )
+        order, plan_row, segments = acquisition._lock_snapshot(cursor, case, plan)
+        snapshot = acquisition._canonical_snapshot(case, plan, order, plan_row, segments)
+        bound = acquisition._with_current_confirmed_service_dates(cursor, case, snapshot, for_update=True)
+        assert snapshot["case_end_date"] == "2027-07-02"
+        assert bound["case_end_date"] == "2027-07-03"
+        assert [row["lock_date"] for row in bound["lock_rows"]] == [d.isoformat() for d in confirmed]
+        receipt = acquisition._persist_acquired_lock(
+            cursor, dict(case_no=case, plan_id=plan, event_key=uuid4().hex, actor=_ACTOR), bound,
+        )
+    connection.commit()
+    return case, plan, segment, staff, receipt["lock_id"], version, bound
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_sparse_acquired_workdays_bound_to_original_receipt(configured_database, tamper):
+    with closing(pymysql.connect(**configured_database)) as connection:
+        case, plan, segment, staff, lock, _, bound = _acquire_sparse_confirmed_lock(connection)
+        with connection.cursor() as cursor:
+            # A subsequent planned date update must not change the existing
+            # original acquisition evidence used when releasing this lock.
+            cursor.execute("UPDATE confirmed_service_date_versions SET is_current=NULL,invalidated_at_utc=UTC_TIMESTAMP() WHERE case_no=%s", (case,))
+            cursor.execute("UPDATE orders SET service_days=4,end_date='2027-07-05' WHERE case_no=%s", (case,))
+            if tamper:
+                _insert_day(cursor, lock, segment, staff, "2027-07-01")
+        connection.commit()
+        if tamper:
+            with pytest.raises(ValueError, match="acquired lock rows must match"):
+                release.preview_caregiver_availability_lock_release(case, plan, lock)
+            with pytest.raises(ValueError, match="acquired lock rows must match"):
+                release.release_caregiver_availability_lock(case, plan, lock, uuid4().hex, _ACTOR, "tamper")
+        else:
+            preview = release.preview_caregiver_availability_lock_release(case, plan, lock)
+            assert preview["apply_allowed"] and preview["service_day_count"] == 3
+            key = uuid4().hex
+            receipt = _release(case, plan, lock, preview, key)
+            assert receipt["lock_rows"] == bound["lock_rows"]
+            # A lost response can safely replay the same successful release
+            # even when a new deposit arrives before the caller resumes.
+            with connection.cursor() as cursor:
+                _seed_late_deposit(cursor, case, allocated=1000, projected=True)
+            connection.commit()
+            replay = _release(case, plan, lock, preview, key)
+            assert replay["result"] == "existing"
+            assert replay["lock_rows"] == receipt["lock_rows"]
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+            assert cursor.fetchone() == ({"status": "active", "is_active": 1} if tamper else {"status": "released", "is_active": None})
+            cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
+            assert cursor.fetchone()["active_count"] == (4 if tamper else 0)
+            cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_availability_lock_events WHERE lock_id=%s AND event_type='lock_released'", (lock,))
+            assert cursor.fetchone()["event_count"] == (0 if tamper else 1)
+
+
+def test_sparse_acquired_paid_case_reports_deposit_blocker_without_releasing(configured_database):
+    with closing(pymysql.connect(**configured_database)) as connection:
+        case, plan, _, _, lock, _, _ = _acquire_sparse_confirmed_lock(connection)
+        with connection.cursor() as cursor:
+            _seed_late_deposit(cursor, case, allocated=1000, projected=True)
+        connection.commit()
+        preview = release.preview_caregiver_availability_lock_release(case, plan, lock)
+        assert not preview["apply_allowed"]
+        assert preview["blockers"] == ["deposit_not_zero"] and preview["service_day_count"] == 3
+        with pytest.raises(ValueError, match="existing deposit net amount must be zero"):
+            _release(case, plan, lock, preview, uuid4().hex)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+            assert cursor.fetchone() == {"status": "active", "is_active": 1}
+            cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
+            assert cursor.fetchone()["active_count"] == 3

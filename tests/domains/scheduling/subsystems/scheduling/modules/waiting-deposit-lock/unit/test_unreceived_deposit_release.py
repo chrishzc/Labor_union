@@ -27,6 +27,7 @@ class _Cursor:
         if self.protected and self.protected in self.last_sql:
             return {'id': 1}
         return None
+    def fetchall(self): return []
     def close(self): pass
 
 
@@ -119,7 +120,7 @@ def test_exact_replay_keeps_original_finance_proof_and_does_not_write_again(setu
     workflow.release_caregiver_availability_lock(**REQUEST, expected_preview_fingerprint=preview['preview_fingerprint'])
     payload = connection._cursor.writes[-1][1][-1]
     state['event'] = dict(id=60, lock_id=20, event_type='lock_released', event_key='release-1', actor='operator', reason=REQUEST['reason'], payload=payload)
-    state['confirmation'] = UnreceivedDepositConfirmation('CASE', 1, (), (), ())
+    state['confirmation'] = UnreceivedDepositConfirmation('CASE', 2, ('deposit:1',), (7,), (9,))
     plan.update(status='proposed')
     lock.update(status='released', is_active=None, released_by='operator', released_at=datetime(2026, 10, 14))
     for row in days: row.update(active_marker=None, released_by='operator', released_at=datetime(2026, 10, 14))
