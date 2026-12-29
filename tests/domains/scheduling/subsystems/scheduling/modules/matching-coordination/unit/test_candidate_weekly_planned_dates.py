@@ -140,7 +140,10 @@ def test_shared_weekly_endpoint_uses_bound_ordered_quota_on_service_days(monkeyp
                 return {"pricing_json": ordered_plans_payload(eligible, plans)}
             return {"case_no": "CASE-PLAN", "pricing_override_event_id": 42,
                     "service_start_date": start, "service_days": 44,
-                    "service_hours_per_day": float(plans[0].daily_hours), "custom_rest_dates": [rest.isoformat()]}
+                    "service_hours_per_day": float(plans[0].daily_hours),
+                    "custom_rest_dates": [rest.isoformat(), "2027-05-20"],
+                    "segment_id": 10, "staff_id": 100, "staff_name": "合成月嫂", "client_name": "合成客戶",
+                    "assigned_start_date": start, "assigned_end_date": dates[-1], "weekly_rest_days": "[5,6]"}
 
         def fetchall(self):
             if "FROM holidays" in self.sql:
@@ -155,6 +158,10 @@ def test_shared_weekly_endpoint_uses_bound_ordered_quota_on_service_days(monkeyp
             pass
 
     monkeypatch.setattr(candidate_contact_pool.workflow, "get_connection", OrderedConnection)
+    monkeypatch.setattr(candidate_contact_pool.workflow, "search_candidate_inquiry_availability",
+                        lambda *args, **kwargs: {"conflicts": []})
+    monkeypatch.setattr(candidate_contact_pool.workflow, "search_segmented_caregiver_availability",
+                        lambda *args, **kwargs: {"conflicts": []})
     app = FastAPI()
     app.include_router(candidate_contact_pool.router)
     app.dependency_overrides[candidate_contact_pool.require_line_matching_reader] = lambda: SimpleNamespace(username="reader")
@@ -171,6 +178,20 @@ def test_shared_weekly_endpoint_uses_bound_ordered_quota_on_service_days(monkeyp
     assert response.status_code == 200, response.text
     weekly = response.json()["data"]
     assert weekly["date_basis"] == basis
+    candidate_path = "/api/v1/orders/CASE-PLAN/candidate-contact-pool/candidates/10/weekly-service/preview"
+    candidate_response = (client.post(candidate_path, json={"service_dates": [d.isoformat() for d in dates]})
+                          if basis == "draft" else client.get(candidate_path))
+    assert candidate_response.status_code == 200, candidate_response.text
+    candidate = candidate_response.json()["data"]
+    assert candidate["date_basis"] == basis
+    assert candidate["projected_service_days"] == 44
+    assert sum(row["weekly_hours"] for row in candidate["rows"]) == 472
+    assert {row["staff_name"] for row in candidate["rows"]} == {"合成月嫂"}
+    assert [row["service_hours_per_day"] for row in candidate["rows"] for _ in range(row["weekly_work_days"])] == [
+        float(plan.daily_hours) for plan in plans for _ in range(plan.service_days)
+    ]
+    if basis != "planned":
+        assert [{k: v for k, v in row.items() if k != "staff_name"} for row in candidate["rows"]] == weekly["rows"]
     if basis == "planned":
         assert weekly["rows"] == []
         assert weekly["warnings"]

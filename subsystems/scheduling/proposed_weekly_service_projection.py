@@ -84,26 +84,49 @@ class ProposedWeeklyServiceRow:
     week_end_date: date
     weekly_work_days: int
     weekly_hours: float | int
+    service_hours_per_day: float | int
+
+
+def _segment_work_dates(segment: ProposedServiceSegment) -> frozenset[date]:
+    if segment.service_dates is not None:
+        return segment.service_dates
+    return frozenset(day for day in _dates_between(segment.start_date, segment.end_date)
+                     if day.weekday() not in segment.weekly_rest_days
+                     and day not in segment.special_rest_dates)
+
+
+def _ordered_hours_by_date(service_day_quotas, service_dates):
+    # Partial draft or planned dates still have their existing count warning.
+    # Never invent hours for extra dates beyond the bound plan.
+    allocation = assign_service_day_quotas(
+        service_day_quotas, tuple(sorted(service_dates)), confirmed_shortening=True,
+    )
+    return {day.occurred_on: float(day.nominal_hours) for day in allocation}
 
 
 def project_proposed_weekly_service(
-    segments: Iterable[ProposedServiceSegment],
+    segments: Iterable[ProposedServiceSegment], *,
+    service_day_quotas: tuple[ServiceDayQuota, ...] = (),
 ) -> tuple[ProposedWeeklyServiceRow, ...]:
-    """Count only actual proposed work dates in each calendar week."""
+    """Count actual proposed work dates; allocate ordered hours once per case."""
+    segment_dates = [(segment, _segment_work_dates(segment)) for segment in segments]
+    if service_day_quotas:
+        all_dates = frozenset(day for _, dates in segment_dates for day in dates)
+        ordered_hours = _ordered_hours_by_date(service_day_quotas, all_dates)
     rows: list[ProposedWeeklyServiceRow] = []
-    for segment in segments:
-        for week_start in _week_starts(segment.start_date, segment.end_date):
-            week_end = sunday_of(week_start)
-            start, end = max(segment.start_date, week_start), min(segment.end_date, week_end)
-            work_days = sum(
-                1 for value in _dates_between(start, end)
-                if (value in segment.service_dates if segment.service_dates is not None
-                    else value.weekday() not in segment.weekly_rest_days
-                    and value not in segment.special_rest_dates)
-            )
+    for segment, dates in segment_dates:
+        if service_day_quotas:
+            hours_by_date = {day: ordered_hours[day] for day in dates}
+            default_hours = (hours_by_date[min(dates)] if dates else float(service_day_quotas[0].daily_hours))
+        else:
+            hours_by_date = dict.fromkeys(dates, segment.service_hours_per_day)
+            default_hours = segment.service_hours_per_day
+        for week_start, week_end, hours, days in _weekly_hours_rows(
+            segment.start_date, segment.end_date, hours_by_date, default_hours,
+        ):
             rows.append(ProposedWeeklyServiceRow(
                 segment.segment_id, segment.staff_id, week_start, week_end,
-                work_days, work_days * segment.service_hours_per_day,
+                days, days * hours, hours,
             ))
     return tuple(rows)
 
@@ -127,35 +150,31 @@ def project_order_weekly_service(
         raise ValueError("order_service_hours_invalid")
     first_work_date = min(service_dates)
     start_date = min(service_start_date, first_work_date) if service_start_date is not None else first_work_date
-    if service_day_quotas:
-        # The draft/saved set can be an incomplete prefix; its existing warning
-        # still prevents sending. Never invent hours for days beyond the quotas.
-        allocation = assign_service_day_quotas(
-            service_day_quotas, tuple(sorted(service_dates)), confirmed_shortening=True,
-        )
-        hours_by_date = {day.occurred_on: float(day.nominal_hours) for day in allocation}
-    else:
-        hours_by_date = dict.fromkeys(service_dates, hours_per_day)
+    hours_by_date = (_ordered_hours_by_date(service_day_quotas, service_dates)
+                     if service_day_quotas else dict.fromkeys(service_dates, hours_per_day))
+    default_hours = float(service_day_quotas[0].daily_hours) if service_day_quotas else hours_per_day
+    return tuple({
+        "serial_number": index,
+        "week_start_date": start.isoformat(),
+        "week_end_date": end.isoformat(),
+        "service_hours_per_day": hours,
+        "weekly_work_days": days,
+        "weekly_hours": days * hours,
+    } for index, (start, end, hours, days) in enumerate(
+        _weekly_hours_rows(start_date, max(service_dates), hours_by_date, default_hours), start=1,
+    ))
 
-    rows = []
-    current_hours = float(service_day_quotas[0].daily_hours) if service_day_quotas else hours_per_day
-    for start in _week_starts(start_date, max(service_dates)):
+
+def _weekly_hours_rows(start_date, end_date, hours_by_date, current_hours):
+    """Keep a scalar-hours row per contiguous duration, including empty weeks."""
+    ordered_dates = sorted(hours_by_date)
+    for start in _week_starts(start_date, end_date):
         end = sunday_of(start)
-        work_hours = (hours_by_date[day] for day in sorted(hours_by_date) if start <= day <= end)
-        # Keep the existing scalar-hours row contract: a mixed-duration week
-        # has one row per consecutive duration, not an invented average.
+        work_hours = (hours_by_date[day] for day in ordered_dates if start <= day <= end)
         groups = [(hours, sum(1 for _ in members)) for hours, members in groupby(work_hours)]
         for hours, days in groups or [(current_hours, 0)]:
-            rows.append({
-                "serial_number": len(rows) + 1,
-                "week_start_date": start.isoformat(),
-                "week_end_date": end.isoformat(),
-                "service_hours_per_day": hours,
-                "weekly_work_days": days,
-                "weekly_hours": days * hours,
-            })
+            yield start, end, hours, days
             current_hours = hours
-    return tuple(rows)
 
 
 def _dates_between(start: date, end: date):
