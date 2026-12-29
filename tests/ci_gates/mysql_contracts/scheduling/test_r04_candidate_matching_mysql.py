@@ -257,8 +257,11 @@ def test_native_new_recommendation_revokes_only_replaced_cards(disposable_databa
     # availability search so this case only varies the replaced recommendation.
     monkeypatch.setattr(matching_plan_workflow, "search_segmented_caregiver_availability", lambda **kwargs: {
         "feasibility": "complete", "conflicts": [],
-        "complete_combinations": [[{"segment_index": 1, "staff_id": new_staff,
-                                    "start_date": day.isoformat(), "end_date": day.isoformat()}]],
+        "complete_combinations": [[
+            {"segment_index": index, "staff_id": segment["staff_id"],
+             "start_date": segment["assigned_start_date"], "end_date": segment["assigned_end_date"]}
+            for index, segment in enumerate(segments)
+        ]],
     })
     args = (case, segments, "synthetic", "2026-08-31")
     result = matching_plan_workflow.create_matching_plan_version(*args, facts_port=None, event_key=f"rec:{case}:1")
