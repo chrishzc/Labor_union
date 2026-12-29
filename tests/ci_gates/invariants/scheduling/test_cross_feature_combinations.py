@@ -452,7 +452,12 @@ def test_financial_source_split_below_cap_does_not_double_funding_or_rewrite_pai
     assert (staff8.covered_salary,staff8.excess_salary) == (0,2560)
     assert (staff7.double_pay_hours,staff8.double_pay_hours) == (0,4)
     assert payroll.total_payable == MoneyNTD(7820)
-    original_rows, claim = _coverage(plans, policy, (a,b), (13,8))
+    from domains.client_finance.ordered_service_pricing import allocate_financial_service_slices
+    original_rows, pieces = allocate_financial_service_slices(plans,slices,policy)
+    claim = project_ordered_subsidy(original_rows)
+    assert [(piece.plan_index,piece.covered_hours,piece.excess_hours) for _,piece in pieces] == [
+        (0,0,13),(1,4,0),(1,0,4),
+    ]
     assert original_rows[1].covered_hours == 4
     assert (claim.covered_hours,claim.amount_ntd) == (4,1100)
     # Direct owner ledger impact, with the full cash amount already paid.
