@@ -30,7 +30,8 @@ from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from shared_kernel.money import MoneyNTD
 from subsystems.client_finance.deposit_reversal_workflow import (
-    DepositReversalApplyRequest, DepositReversalSelection, DepositReversalWorkflow,
+    DEPOSIT_REVERSAL_STALE, DepositReversalApplyRequest, DepositReversalError,
+    DepositReversalSelection, DepositReversalWorkflow,
 )
 from subsystems.client_finance.deposit_skip_workflow import DepositSkipSelection
 from subsystems.client_finance.client_refund_reversal_workflow import (
@@ -392,3 +393,177 @@ def test_late_receipt_legacy_missing_reversal_allocation_rolls_back_entire_trans
         }
         cursor.execute("SELECT COUNT(*) AS n FROM client_finance_outbox")
         assert cursor.fetchone()["n"] == 0
+
+
+def _apply_individual_deposit(connection, ledger_id, key):
+    repository = MySqlClientDepositReversalRepository(connection)
+    workflow = DepositReversalWorkflow(repository, lambda: ClientDepositReversalMySqlUnitOfWork(connection))
+    selection = DepositReversalSelection(CASE, ledger_id, date(2026, 8, 4))
+    preview = workflow.preview(selection)
+    request = DepositReversalApplyRequest(
+        selection, ExpectedVersion(preview.account_version), preview.fingerprint,
+        IdempotencyKey(key), ACTOR, "verified individual original receipt", CORRELATION,
+    )
+    repository.bind_apply_request(request)
+    try:
+        receipt = workflow.apply(request)
+        assert workflow.apply(request) == receipt
+    finally:
+        repository.clear_apply_request()
+    return preview, receipt
+
+
+@pytest.mark.parametrize("reverse_small_first", [True, False])
+def test_individual_deposit_reverses_each_original_without_repricing_or_duplicate_lifecycle(database, reverse_small_first):
+    connection = database
+    with connection.cursor() as cursor:
+        _order(cursor, "服務中")
+        _obligation(cursor, DEPOSIT, "deposit", 2600, 0)
+        _obligation(cursor, FIRST, "first", 3000, 0)
+        small = _receipt(cursor, ((DEPOSIT, 600),), "small")
+        large = _receipt(cursor, ((DEPOSIT, 2000),), "large")
+        untouched = _receipt(cursor, ((FIRST, 3000),), "unchanged-first")
+        other_case = "126000002"
+        cursor.execute("INSERT INTO clients(case_no,name,identity_status) VALUES(%s,'Synthetic peer','一般市民')", (other_case,))
+        cursor.execute(
+            "INSERT INTO orders(case_no,client_id,status,service_days) VALUES(%s,%s,'訂單成立',20)",
+            (other_case, cursor.lastrowid),
+        )
+        cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (other_case,))
+        cursor.execute(
+            "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+            "idempotency_key,actor,reason) VALUES(%s,'receipt',400,'2026-08-01',%s,'other-receipt','synthetic','other case')",
+            (other_case, "c"*64),
+        )
+        cross_case_receipt = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO client_deposit_settlement_projection(case_no,deposit_obligation_identity,settlement_state,"
+            "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,projection_version,latest_ledger_entry_id) "
+            "VALUES(%s,%s,'settled',2600,2600,%s,%s,1,%s)", (CASE, DEPOSIT, "a"*64, "a"*64, large),
+        )
+    connection.commit()
+    repository = MySqlClientDepositReversalRepository(connection)
+    initial = repository.query_candidates(CASE)
+    assert [(item.original_ledger_entry_id, item.amount_ntd) for item in initial.candidates] == [(small,600),(large,2000)]
+    assert initial.deposit_settled is True and initial.deposit_nominal_ntd == 2600
+    first, second = (small,large) if reverse_small_first else (large,small)
+    first_amount = 600 if reverse_small_first else 2000
+    workflow = DepositReversalWorkflow(repository, lambda: ClientDepositReversalMySqlUnitOfWork(connection))
+    with pytest.raises(ValueError, match="deposit_reversal_target_invalid"):
+        workflow.preview(DepositReversalSelection(CASE,cross_case_receipt,date(2026,8,4)))
+    stale_selection = DepositReversalSelection(CASE,second,date(2026,8,4))
+    stale_preview = workflow.preview(stale_selection)
+    stale = DepositReversalApplyRequest(
+        stale_selection, ExpectedVersion(stale_preview.account_version), stale_preview.fingerprint,
+        IdempotencyKey("stale-second"), ACTOR, "stale preview", CORRELATION,
+    )
+    preview, receipt = _apply_individual_deposit(connection, first, "reversal-one")
+    assert receipt.reversal_amount_ntd == first_amount and receipt.lifecycle_intent.value == "deposit_reversed"
+    assert preview.candidate.after_amount_due_ntd == first_amount
+    assert preview.candidate.after_net_received_ntd == 2600 - first_amount
+    after_first = repository.query_candidates(CASE)
+    assert after_first.deposit_settled is False
+    assert [item.original_ledger_entry_id for item in after_first.candidates] == [second]
+    repository.bind_apply_request(stale)
+    try:
+        with pytest.raises(DepositReversalError) as blocked:
+            workflow.apply(stale)
+        assert blocked.value.error.code == DEPOSIT_REVERSAL_STALE
+    finally:
+        repository.clear_apply_request()
+    with pytest.raises(ValueError, match="deposit_reversal_target_invalid"):
+        workflow.preview(DepositReversalSelection(CASE,first,date(2026,8,4)))
+    preview, receipt = _apply_individual_deposit(connection, second, "reversal-two")
+    assert receipt.lifecycle_intent is None and receipt.anomaly_code is None
+    assert preview.candidate.reversed_settlement_identity is None and preview.candidate.lifecycle_impact is None
+    assert repository.query_candidates(CASE).candidates == ()
+    connection.rollback()
+    with connection.cursor() as cursor:
+        assert _cash(cursor, DEPOSIT) == 0 and _cash(cursor, FIRST) == 3000
+        cursor.execute(
+            "SELECT o.amount_due_ntd,o.status,e.after_amount_ntd FROM client_obligations o "
+            "JOIN client_obligation_events e ON e.id=o.current_event_id WHERE o.obligation_identity=%s", (DEPOSIT,),
+        )
+        assert cursor.fetchone() == {"amount_due_ntd":2600,"status":"open","after_amount_ntd":2600}
+        projection = _read_projection(cursor)
+        assert projection["settlement_state"] == "unsettled" and projection["allocated_net_amount_ntd"] == 0
+        assert projection["projection_version"] == 3
+        cursor.execute("SELECT contracted_amount_ntd FROM client_deposit_settlement_projection WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["contracted_amount_ntd"] == 2600
+        cursor.execute(
+            "SELECT reversal_of_entry_id,amount_ntd FROM client_ledger_entries WHERE entry_type='reversal' ORDER BY id")
+        assert cursor.fetchall() == [
+            {"reversal_of_entry_id":first,"amount_ntd":first_amount},
+            {"reversal_of_entry_id":second,"amount_ntd":2600-first_amount},
+        ]
+        cursor.execute("SELECT id,entry_type,amount_ntd FROM client_ledger_entries WHERE id=%s",(untouched,))
+        assert cursor.fetchone() == {"id":untouched,"entry_type":"receipt","amount_ntd":3000}
+        cursor.execute("SELECT intent_type,payload_snapshot FROM client_finance_outbox ORDER BY id")
+        outbox = cursor.fetchall()
+        assert [row["intent_type"] for row in outbox] == [
+            "orders_deposit_reversed", "anomaly_review_required", "projection_refresh",
+        ]
+        payload = json.loads(outbox[0]["payload_snapshot"])
+        assert payload["preserve_service_state"] is True and payload["reversed_settlement_identity"] == "a"*64
+        cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["aggregate_version"] == 3
+        cursor.execute("SELECT status FROM orders WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["status"] == "服務中"
+
+
+@pytest.mark.parametrize("existing_projection", [True, False])
+def test_unsettled_partial_deposit_reversal_with_or_without_prior_projection(database, existing_projection):
+    connection = database
+    with connection.cursor() as cursor:
+        _order(cursor, "訂單成立")
+        _obligation(cursor, DEPOSIT, "deposit", 2600, 2000)
+        source = _receipt(cursor, ((DEPOSIT, 600),), "partial")
+        if existing_projection:
+            # Legitimate earlier unsettled zero projection followed by a
+            # partial receipt; projection did not need to mark settled.
+            cursor.execute(
+                "INSERT INTO client_deposit_settlement_projection(case_no,deposit_obligation_identity,settlement_state,"
+                "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,projection_version,latest_ledger_entry_id) "
+                "VALUES(%s,%s,'unsettled',2600,0,NULL,%s,1,NULL)", (CASE, DEPOSIT, "b"*64),
+            )
+    connection.commit()
+    _, receipt = _apply_individual_deposit(connection, source, "partial-reversal")
+    assert receipt.lifecycle_intent is None
+    with connection.cursor() as cursor:
+        assert _cash(cursor, DEPOSIT) == 0
+        projection = _read_projection(cursor)
+        assert projection["settlement_state"] == "unsettled" and projection["allocated_net_amount_ntd"] == 0
+        assert projection["settlement_identity"] is None
+        cursor.execute("SELECT status,amount_due_ntd FROM client_obligations WHERE obligation_identity=%s",(DEPOSIT,))
+        assert cursor.fetchone() == {"status":"open","amount_due_ntd":2600}
+        cursor.execute("SELECT intent_type FROM client_finance_outbox ORDER BY id")
+        assert cursor.fetchall() == [{"intent_type":"projection_refresh"}]
+
+
+def test_individual_reversal_legacy_missing_allocation_is_fail_closed(database):
+    connection = database
+    with connection.cursor() as cursor:
+        _order(cursor, "訂單成立")
+        _obligation(cursor, DEPOSIT, "deposit", 2600, 2000)
+        legacy = _receipt(cursor, ((DEPOSIT, 2000),), "legacy")
+        cursor.execute(
+            "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+            "idempotency_key,actor,reason,reversal_of_entry_id) "
+            "VALUES(%s,'reversal',2000,'2026-08-02',%s,'legacy-reversal','synthetic','missing allocation',%s)",
+            (CASE, "a"*64, legacy),
+        )
+        target = _receipt(cursor, ((DEPOSIT, 600),), "target")
+    connection.commit()
+    repository = MySqlClientDepositReversalRepository(connection)
+    workflow = DepositReversalWorkflow(repository, lambda: ClientDepositReversalMySqlUnitOfWork(connection))
+    with pytest.raises(ValueError, match="deposit_reversal_source_allocation_requires_review"):
+        repository.query_candidates(CASE)
+    with pytest.raises(ValueError, match="deposit_reversal_source_allocation_requires_review"):
+        workflow.preview(DepositReversalSelection(CASE,target,date(2026,8,4)))
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM client_ledger_entries WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["n"] == 3
+        cursor.execute("SELECT COUNT(*) AS n FROM client_finance_outbox WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["n"] == 0
+        cursor.execute("SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s",(CASE,))
+        assert cursor.fetchone()["aggregate_version"] == 1

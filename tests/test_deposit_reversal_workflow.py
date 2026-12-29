@@ -46,6 +46,7 @@ class Repository:
     def replace_deposit_settlement(self, _candidate): self.actions.append("projection")
     def append_orders_lifecycle_intent(self, _candidate): self.actions.append("orders")
     def append_anomaly_intent(self, _candidate): self.actions.append("anomaly")
+    def append_projection_refresh(self, _candidate): self.actions.append("refresh")
     def save_receipt(self, key, receipt): self.receipts[key.value] = receipt; self.actions.append("receipt")
 
 
@@ -63,6 +64,8 @@ def _facts(**changes):
         "service_started": False,
         "service_completed": False,
         "confirmed_settlement_identity": None,
+        "net_received_ntd": 2000,
+        "amount_due_ntd": 0,
     }
     values.update(changes)
     return DepositReversalFacts(**values)
@@ -122,3 +125,37 @@ def test_replay_is_exact_and_conflicting_reuse_is_rejected():
             _request(preview, key="g14-reversal", reason="different reason")
         )
     assert error.value.error.code == DEPOSIT_REVERSAL_IDEMPOTENCY_CONFLICT
+
+
+def test_settled_multi_receipt_reversal_is_one_selected_original_not_whole_deposit():
+    facts = _facts(contracted_amount_ntd=2600, original_ledger_amount_ntd=600, net_received_ntd=2600)
+    repository = Repository(facts)
+    workflow = DepositReversalWorkflow(repository, UnitOfWork)
+    preview = workflow.preview(DepositReversalSelection("G14-CASE", 99, date(2026, 8, 4)))
+    receipt = workflow.apply(_request(preview))
+    assert receipt.reversal_amount_ntd == 600
+    assert preview.candidate.contracted_amount_ntd == 2600
+    assert preview.candidate.after_net_received_ntd == 2000
+    assert preview.candidate.after_amount_due_ntd == 600
+
+
+
+def test_already_unsettled_receipt_reversal_never_repeats_lifecycle_or_anomaly():
+    facts = _facts(
+        contracted_amount_ntd=2600, original_ledger_amount_ntd=2000,
+        net_received_ntd=2000, amount_due_ntd=600, settlement_identity=None,
+        actual_start_exists=True, service_started=True,
+    )
+    repository = Repository(facts)
+    workflow = DepositReversalWorkflow(repository, UnitOfWork)
+    preview = workflow.preview(DepositReversalSelection("G14-CASE", 99, date(2026, 8, 4)))
+    receipt = workflow.apply(_request(preview))
+    assert preview.candidate.lifecycle_impact is None
+    assert preview.candidate.reversed_settlement_identity is None
+    assert preview.candidate.after_amount_due_ntd == 2600
+    assert preview.candidate.after_net_received_ntd == 0
+    assert receipt.lifecycle_intent is None and receipt.anomaly_code is None
+    assert repository.actions == [
+        ("load", False), ("load", True), "ledger", "obligation", "projection", "refresh", "receipt",
+    ]
+    assert workflow.apply(_request(preview)) == receipt

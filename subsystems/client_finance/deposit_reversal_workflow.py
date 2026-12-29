@@ -43,13 +43,15 @@ class DepositReversalFacts:
     deposit_obligation_identity: str
     contracted_amount_ntd: int
     deposit_due_date: date | None
-    settlement_identity: PreviewFingerprint
+    settlement_identity: PreviewFingerprint | None
     original_ledger_entry_id: int
     original_ledger_amount_ntd: int
     actual_start_exists: bool
     service_started: bool
     service_completed: bool
     confirmed_settlement_identity: PreviewFingerprint | None
+    net_received_ntd: int
+    amount_due_ntd: int
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", 50)
@@ -61,10 +63,32 @@ class DepositReversalFacts:
         )
         if self.contracted_amount_ntd < 1 or self.original_ledger_amount_ntd < 1:
             raise ValueError("deposit amount is invalid")
-        if self.contracted_amount_ntd != self.original_ledger_amount_ntd:
-            raise ValueError("deposit reversal must reverse the exact receipt")
+        require_nonnegative_integer(self.net_received_ntd, "deposit net received")
+        require_nonnegative_integer(self.amount_due_ntd, "deposit amount due")
+        if (self.net_received_ntd + self.amount_due_ntd != self.contracted_amount_ntd
+                or self.original_ledger_amount_ntd > self.net_received_ntd
+                or ((self.amount_due_ntd == 0) != (self.settlement_identity is not None))):
+            raise ValueError("deposit_reversal_source_allocation_requires_review")
         if self.original_ledger_entry_id < 1:
             raise ValueError("original deposit ledger entry is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class DepositReversalReceiptCandidate:
+    original_ledger_entry_id: int
+    occurred_on: date
+    amount_ntd: int
+
+
+@dataclass(frozen=True, slots=True)
+class DepositReversalCandidates:
+    case_no: str
+    account_version: int | None
+    deposit_nominal_ntd: int | None
+    deposit_received_ntd: int | None
+    deposit_due_ntd: int | None
+    deposit_settled: bool | None
+    candidates: tuple[DepositReversalReceiptCandidate, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,11 +97,15 @@ class DepositReversalCandidate:
     deposit_obligation_identity: str
     original_ledger_entry_id: int
     reversal_amount_ntd: int
-    reversed_settlement_identity: PreviewFingerprint
+    reversed_settlement_identity: PreviewFingerprint | None
     reversal_occurred_on: date
     resulting_account_version: int
-    lifecycle_impact: DepositLifecycleImpact
+    lifecycle_impact: DepositLifecycleImpact | None
     fingerprint: PreviewFingerprint
+    contracted_amount_ntd: int
+    before_amount_due_ntd: int
+    after_amount_due_ntd: int
+    after_net_received_ntd: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +132,7 @@ class DepositReversalReceipt:
     account_version: int
     original_ledger_entry_id: int
     reversal_amount_ntd: int
-    lifecycle_intent: DepositLifecycleEvent
+    lifecycle_intent: DepositLifecycleEvent | None
     anomaly_code: str | None
 
 
@@ -128,6 +156,7 @@ class DepositReversalRepository(Protocol):
     def replace_deposit_settlement(self, candidate: DepositReversalCandidate) -> None: ...
     def append_orders_lifecycle_intent(self, candidate: DepositReversalCandidate) -> None: ...
     def append_anomaly_intent(self, candidate: DepositReversalCandidate) -> None: ...
+    def append_projection_refresh(self, candidate: DepositReversalCandidate) -> None: ...
     def save_receipt(self, key: IdempotencyKey, receipt: StoredDepositReversalReceipt) -> None: ...
 
 
@@ -159,9 +188,12 @@ class DepositReversalWorkflow:
         self._repository.append_reversal_ledger_entry(candidate)
         self._repository.reopen_deposit_obligation(candidate)
         self._repository.replace_deposit_settlement(candidate)
-        self._repository.append_orders_lifecycle_intent(candidate)
-        if candidate.lifecycle_impact.anomaly_code is not None:
-            self._repository.append_anomaly_intent(candidate)
+        if candidate.lifecycle_impact is not None:
+            self._repository.append_orders_lifecycle_intent(candidate)
+            if candidate.lifecycle_impact.anomaly_code is not None:
+                self._repository.append_anomaly_intent(candidate)
+        else:
+            self._repository.append_projection_refresh(candidate)
         self._repository.save_receipt(
             request.idempotency_key,
             StoredDepositReversalReceipt(command, _receipt(candidate)),
@@ -170,7 +202,7 @@ class DepositReversalWorkflow:
 
 def _preview(selection, facts):
     _validate_selection(selection, facts)
-    impact = decide_deposit_lifecycle_impact(
+    impact = None if facts.settlement_identity is None else decide_deposit_lifecycle_impact(
         DepositLifecycleFacts(
             selection.case_no,
             DepositLifecycleEvent.REVERSAL,
@@ -192,6 +224,10 @@ def _preview(selection, facts):
         facts.account_version + 1,
         impact,
         fingerprint_payload(_candidate_payload(selection, facts, impact)),
+        facts.contracted_amount_ntd,
+        facts.amount_due_ntd,
+        facts.amount_due_ntd + facts.original_ledger_amount_ntd,
+        facts.net_received_ntd - facts.original_ledger_amount_ntd,
     )
     return DepositReversalPreview(
         candidate,
@@ -204,7 +240,7 @@ def _validate_selection(selection, facts) -> None:
     if selection.case_no != facts.case_no:
         raise ValueError("deposit reversal obligation case differs")
     if selection.original_ledger_entry_id != facts.original_ledger_entry_id:
-        raise ValueError("deposit reversal target is not current settlement receipt")
+        raise ValueError("deposit_reversal_target_invalid")
 
 
 def _candidate_payload(selection, facts, impact):
@@ -212,9 +248,13 @@ def _candidate_payload(selection, facts, impact):
         "case_no": selection.case_no,
         "original_ledger_entry_id": facts.original_ledger_entry_id,
         "reversal_occurred_on": selection.reversal_occurred_on.isoformat(),
-        "settlement_identity": facts.settlement_identity.value,
+        "settlement_identity": None if facts.settlement_identity is None else facts.settlement_identity.value,
         "account_version": facts.account_version,
-        "lifecycle_impact": impact.fingerprint.value,
+        "nominal": facts.contracted_amount_ntd,
+        "net_received": facts.net_received_ntd,
+        "amount_due": facts.amount_due_ntd,
+        "original_receipt_amount": facts.original_ledger_amount_ntd,
+        "lifecycle_impact": None if impact is None else impact.fingerprint.value,
     }
 
 
@@ -224,8 +264,8 @@ def _receipt(candidate):
         candidate.resulting_account_version,
         candidate.original_ledger_entry_id,
         candidate.reversal_amount_ntd,
-        candidate.lifecycle_impact.lifecycle_intent,
-        candidate.lifecycle_impact.anomaly_code,
+        None if candidate.lifecycle_impact is None else candidate.lifecycle_impact.lifecycle_intent,
+        None if candidate.lifecycle_impact is None else candidate.lifecycle_impact.anomaly_code,
     )
 
 
