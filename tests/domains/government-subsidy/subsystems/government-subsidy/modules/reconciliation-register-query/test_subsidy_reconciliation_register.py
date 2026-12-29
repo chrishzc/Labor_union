@@ -1025,3 +1025,70 @@ def test_ordered_submitted_report_preserves_claim_amount_and_submission_date(rep
     with pytest.raises(ValueError, match="government_subsidy_ordered_claim_snapshot_mismatch"):
         register.build_claim_submission_period_subsidy_rows(date(2027,1,1),date(2027,1,31),report_source)
     assert conn.connection.execute("SELECT requested_amount FROM subsidy_claim_batch_items").fetchone()["requested_amount"] == 2100
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_subsidy_date_only_split_preserves_financial_period_and_amount(report_source, reverse):
+    import json
+    from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
+
+    conn = _ordered_report_fixture(report_source, reverse=reverse)
+    db = conn.connection
+    # Source receipt represents the exact date-only change, not extra service
+    # or a new pricing plan. The new split date crosses a reporting boundary.
+    db.row_factory = lambda cursor, row: {
+        column[0]: date.fromisoformat(value) if value and column[0] in {
+            "actual_end_date", "service_end_date", "work_date",
+        } else value for column, value in zip(cursor.description, row, strict=True)
+    }
+    db.create_function("JSON_CONTAINS_PATH", 3,
+                       lambda snapshot, mode, path: int(path.removeprefix("$.") in json.loads(snapshot)))
+    db.executescript("""
+        CREATE TABLE scheduling_command_receipts (id INT,case_no TEXT,command_family TEXT,
+            resulting_scheduling_version INT,rebuild_event_id INT);
+        CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,
+            result_snapshot TEXT);
+        CREATE TABLE scheduling_rebuild_lineage (new_assignment_id INT,old_assignment_identity TEXT,
+            rebuild_event_id INT,lineage_ordinal INT);
+        CREATE TABLE confirmed_service_date_versions (id INT,case_no TEXT,version INT,scheduling_version INT,
+            is_current INT);
+        CREATE TABLE service_date_adjustment_receipts (id INT,case_no TEXT,reverse_receipt_id INT,result_snapshot TEXT);
+    """)
+    order_row = db.execute("SELECT * FROM orders WHERE case_no='115000001'").fetchone()
+    before = load_ordered_subsidy_source(conn, order_row)
+    source_date = "2026-12-31" if reverse else "2027-01-03"
+    target_date = "2027-01-01" if reverse else "2027-04-02"
+    # Reverse restores the original row; do not erase the immutable history.
+    original = {"service_date": source_date, "staff_id": 1, "hours_override": None}
+    targets = [{"service_date": day, "staff_id": 1, "hours_override": 4}
+               for day in sorted((source_date, target_date))]
+    db.execute("UPDATE staff_schedule SET effective_marker=NULL WHERE work_date=?", (source_date,))
+    for index, day in enumerate((source_date, target_date), start=10):
+        db.execute("INSERT INTO staff_schedule(case_no,assignment_id,generation_id,effective_marker,is_work_day,"
+                   "work_date,service_hours_override,id) VALUES('115000001',2,1,1,1,?,4,?)", (day, index))
+    snapshot = {"removed": [original], "inserted": targets, "scheduling_version": 2, "confirmed_version": None}
+    db.execute("INSERT INTO service_date_adjustment_receipts VALUES(1,'115000001',NULL,?)", (json.dumps(snapshot),))
+    during = load_ordered_subsidy_source(conn, order_row)
+    assert during.projection == before.projection
+    assert during.assignment_projection(2) == before.assignment_projection(2)
+    assert during.subsidy_days == before.subsidy_days
+    row = register._select_established_cases(conn, None, None, case_no="115000001")[0]
+    assert register.project_receivable_estimate(row).amount_ntd == 2400
+
+    # A bogus receipt, despite the same number of result rows, cannot
+    # authenticate a changed subsidy source.
+    corrupt = {**snapshot, "removed": [{**original, "staff_id": 999}]}
+    db.execute("UPDATE service_date_adjustment_receipts SET result_snapshot=? WHERE id=1", (json.dumps(corrupt),))
+    with pytest.raises(ValueError, match="holiday_service_attribution_ambiguous"):
+        load_ordered_subsidy_source(conn, order_row)
+    db.execute("UPDATE service_date_adjustment_receipts SET result_snapshot=? WHERE id=1", (json.dumps(snapshot),))
+
+    db.execute("UPDATE staff_schedule SET effective_marker=NULL WHERE id>=10")
+    db.execute("UPDATE staff_schedule SET effective_marker=1 WHERE work_date=? AND service_hours_override IS NULL",
+               (source_date,))
+    db.execute("INSERT INTO service_date_adjustment_receipts VALUES(2,'115000001',1,?)",
+               (json.dumps({"removed": targets, "inserted": [original], "scheduling_version": 3,
+                            "confirmed_version": None}),))
+    restored = load_ordered_subsidy_source(conn, order_row)
+    assert restored.projection == before.projection
+    assert restored.assignment_projection(2) == before.assignment_projection(2)

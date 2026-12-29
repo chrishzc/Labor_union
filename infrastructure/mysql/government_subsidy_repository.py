@@ -628,7 +628,7 @@ def _load_existing_batch_id(cursor, intent, lock):
 
 
 def _load_claim_planning_sources(cursor, intent, lock):
-    start_date, end_date = _quarter_date_range(intent)
+    start_date, end_date = _quarter_date_range(intent.identity)
     if lock:
         _lock_claim_planning_rows(cursor, start_date, end_date)
     cursor.execute(
@@ -716,8 +716,7 @@ def _lock_claim_planning_rows(cursor, start_date, end_date):
     cursor.fetchall()
 
 
-def _quarter_date_range(intent):
-    identity = intent.identity
+def _quarter_date_range(identity):
     start_month = (identity.quarter - 1) * 3 + 1
     start_date = date(identity.application_year, start_month, 1)
     if identity.quarter < 4:
@@ -1147,7 +1146,34 @@ def _load_claim_items(cursor, batch_id, lock):
     rows = cursor.fetchall()
     if not rows:
         raise ValueError("government_subsidy_claim_facts_invalid")
-    return tuple(_claim_item(row, batch_id) for row in rows)
+    ordered_claims = {}
+    items = []
+    for row in rows:
+        case_no = str(row["case_no"])
+        if not bool(row["assignment_effective"]):
+            raise ValueError("government_subsidy_assignment_facts_stale")
+        if case_no not in ordered_claims:
+            source = (load_ordered_subsidy_source(cursor, row, lock=lock)
+                      if row.get("pricing_override_event_id") is not None else None)
+            ordered_claims[case_no] = None
+            if source is not None:
+                identity = ClaimBatchIdentity(
+                    int(row["application_year"]), int(row["quarter"]), int(row["revision"]),
+                )
+                # Same whole-case allocation and final subsidy-segment
+                # quarter as claim planning. The SQL scalar is legacy only.
+                ordered_claims[case_no] = {
+                    (item.assignment.assignment_id, item.assignment.staff_id): item
+                    for item in _ordered_claim_sources(row, source, *_quarter_date_range(identity))
+                }
+        claims = ordered_claims[case_no]
+        ordered_claim = None
+        if claims is not None:
+            ordered_claim = claims.get((int(row["assignment_id"]), int(row["staff_id"])))
+            if ordered_claim is None:
+                raise ValueError("government_subsidy_assignment_facts_stale")
+        items.append(_claim_item(row, batch_id, ordered_claim=ordered_claim))
+    return tuple(items)
 
 
 def _lock_claim_item_sources(cursor, batch_id):
@@ -1155,9 +1181,17 @@ def _lock_claim_item_sources(cursor, batch_id):
     cursor.fetchall()
 
 
-def _claim_item(row, batch_id):
-    claimed_hours = _integer_ntd(row["claimed_hours"])
-    official_hours = int(row["official_service_hours"])
+def _claim_item(row, batch_id, *, ordered_claim=None):
+    if ordered_claim is None:
+        claimed_hours = _integer_ntd(row["claimed_hours"])
+        official_hours = int(row["official_service_hours"])
+    else:
+        # A legitimate covered volume may end in a half-hour, unlike NTD.
+        claimed = Decimal(str(row["claimed_hours"]))
+        official_hours = Decimal(str(ordered_claim.allocated_covered_hours))
+        if claimed != official_hours or row["unit_price"] != ordered_claim.unit_price_ntd.amount:
+            raise ValueError("government_subsidy_assignment_facts_stale")
+        claimed_hours = float(claimed)
     effective = bool(row["assignment_effective"])
     if not effective or claimed_hours != official_hours:
         raise ValueError("government_subsidy_assignment_facts_stale")
@@ -1803,6 +1837,8 @@ _BATCH_SELECT_SQL = (
 _CLAIM_ITEMS_SELECT_SQL = (
     "SELECT i.id AS item_id,i.assignment_id,i.case_no,i.staff_id,"
     "i.claimed_hours,i.unit_price,i.requested_amount,i.approved_amount,"
+    "b.application_year,b.quarter,b.revision,o.service_hours_per_day,o.status AS order_status,"
+    "o.pricing_override_event_id,o.pricing_policy_id,"
     "CASE WHEN a.status NOT IN ('cancelled','replaced') "
     "AND g.effective_marker=1 THEN 1 ELSE 0 END AS assignment_effective,"
     "(SELECT COUNT(DISTINCT ss.work_date) FROM staff_schedule ss "

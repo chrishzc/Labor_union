@@ -387,6 +387,41 @@ def load_ordered_effective_service_hours(
     return {day: sum((token.hours for token in row.tokens), Decimal(0)) for day, row in ledger.items()}
 
 
+def load_adjusted_financial_service_days(
+    cursor, case_no: str, generation_id: int, effective: Sequence[Mapping[str, Any]],
+    service_day_quotas: tuple[ServiceDayQuota, ...], *, lock: bool,
+    confirmed_plan_shortening: bool = False,
+) -> tuple[dict, ...] | None:
+    """Keep the original financial dates for a proven date-only adjustment.
+
+    The same receipt/financial token owner used by occupancy and holiday
+    repricing must verify current execution before consumers retain the
+    original period, quantities and payment assignment. Ordinary explicit
+    overrides without an adjustment receipt retain their current date basis.
+    """
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT id,version,scheduling_version FROM confirmed_service_date_versions "
+                   "WHERE case_no=%s AND is_current=1" + suffix, (case_no,))
+    receipts = _load_formal_receipts(cursor, case_no, cursor.fetchone(), suffix)
+    if not receipts:
+        return None
+    cursor.execute("SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "
+                   "AND status IN ('planned','active','completed') ORDER BY id" + suffix,
+                   (case_no, generation_id))
+    assignments = tuple(cursor.fetchall())
+    staff = {int(row["id"]): int(row["staff_id"]) for row in assignments}
+    financial = load_payroll_service_dates(
+        cursor, generation_id, assignments, sum(quota.service_days for quota in service_day_quotas),
+        lock=lock, include_service_hours=True,
+    )
+    _attributed_service_days(
+        financial, effective, staff, receipts, service_day_quotas[0].daily_hours,
+        service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening,
+    )
+    return tuple({**row, "staff_id": staff[int(row["assignment_id"])],
+                  "service_hours_override": row.get("service_hours_override")} for row in financial)
+
+
 def _attribution_integer(value: object, field: str) -> int:
     if type(value) is not int:
         raise HolidayServiceAttributionError(field)

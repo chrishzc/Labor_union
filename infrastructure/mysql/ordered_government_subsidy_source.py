@@ -121,7 +121,7 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
         ):
             raise ValueError("scheduling_effective_generation_invalid")
     cursor.execute(
-        "SELECT s.work_date,s.service_hours_override,a.id AS assignment_id,a.staff_id "
+        "SELECT s.work_date,s.service_hours_override,a.id AS assignment_id,a.staff_id,g.id AS generation_id "
         "FROM scheduling_aggregates root "
         "JOIN scheduling_generations g ON g.id=root.effective_generation_id AND g.case_no=root.case_no "
         "JOIN case_staff_assignments a ON a.generation_id=g.id AND a.case_no=root.case_no "
@@ -133,7 +133,19 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
     )
     rows = tuple(cursor.fetchall())
     status = order_row.get("order_status", order_row.get("status"))
-    if not rows and status not in {"訂單取消", "成立後未服務"}:
+    shortened = status in {"訂單取消", "成立後未服務"}
+    if rows and (len(rows) != sum(plan.service_days for plan in plans)
+                 or any(row["service_hours_override"] is not None for row in rows)):
+        # Date-only merge/split retains the original subsidy financial basis.
+        # Never apply ordered quotas afresh to the edited number of dates.
+        from infrastructure.mysql.service_date_adjustment_repository import load_adjusted_financial_service_days
+        financial = load_adjusted_financial_service_days(
+            cursor, str(order_row["case_no"]), int(rows[0]["generation_id"]), rows,
+            tuple(plan.quota for plan in plans), lock=lock, confirmed_plan_shortening=shortened,
+        )
+        if financial is not None:
+            rows = financial
+    if not rows and not shortened:
         # Pre-contract commitment dates are the same fallback that Client
         # Finance uses. A projected pre-assignment day cannot become a claim.
         from infrastructure.mysql.order_terms_read_model import _committed_charge_days
@@ -143,7 +155,7 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
         if not rows:
             raise ValueError("ordered_subsidy_service_dates_pending")
     return project_ordered_subsidy_source(
-        plans, entitlement, rows, confirmed_shortening=status in {"訂單取消", "成立後未服務"},
+        plans, entitlement, rows, confirmed_shortening=shortened,
     )
 
 

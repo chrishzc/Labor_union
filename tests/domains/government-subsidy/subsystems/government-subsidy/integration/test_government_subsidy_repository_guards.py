@@ -214,3 +214,85 @@ def test_claim_planning_source_rejects_missing_assignment_frozen_rate():
                 "assignment_effective": 1,
             }
         )
+
+
+def _segmented_source(reverse=False, half=False):
+    from decimal import Decimal
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.ordered_government_subsidy_source import project_ordered_subsidy_source
+
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL,
+        Decimal("7.5") if half else Decimal(16),
+        HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 350), HourlyRates(0, 320))
+    plans = (ServicePricingPlan(2, Decimal(13), self_pay), ServicePricingPlan(2, Decimal(8), entitlement))
+    if reverse:
+        plans = tuple(reversed(plans))
+    rows = tuple({"work_date": date.fromisoformat(day), "assignment_id": assignment,
+                  "staff_id": staff, "service_hours_override": override}
+        for day, assignment, staff, override in [
+            ("2026-12-30", 91, 7, None), ("2026-12-31", 91, 7, None),
+            ("2027-01-02", 92, 8, None), ("2027-01-03", 92, 8, 4 if not reverse else None),
+        ])
+    return project_ordered_subsidy_source(plans, entitlement, rows)
+
+
+def _claim_row(reverse=False, *, half=False, **changes):
+    claimed = 7.5 if half else 16 if reverse else 12
+    row = {
+        "item_id": 1, "assignment_id": 91 if reverse else 92, "case_no": "CASE-450",
+        "staff_id": 7 if reverse else 8, "claimed_hours": claimed, "unit_price": 300,
+        "requested_amount": int(claimed * 300), "approved_amount": int(claimed * 300),
+        "net_allocated_amount": int(claimed * 300), "assignment_effective": 1,
+        "official_service_hours": 16 if reverse else 26, "service_hours_per_day": 8 if reverse else 13,
+        "pricing_override_event_id": 123, "pricing_policy_id": None, "order_status": "訂單完成",
+        "application_year": 2026 if reverse else 2027, "quarter": 4 if reverse else 1, "revision": 1,
+    }
+    return {**row, **changes}
+
+
+@pytest.mark.parametrize("reverse,half,lock", [(False, False, False), (True, False, True), (False, True, True)])
+def test_ordered_claim_readback_uses_covered_hours_and_subsidy_end_quarter(monkeypatch, reverse, half, lock):
+    from infrastructure.mysql import government_subsidy_repository as repository
+
+    source = _segmented_source(reverse, half)
+    calls = []
+    def load(cursor, row, *, lock):
+        calls.append((row["case_no"], lock))
+        return source
+    monkeypatch.setattr(repository, "load_ordered_subsidy_source", load)
+    row = _claim_row(reverse, half=half)
+    item, = repository._load_claim_items(_Cursor((row,)), 1, lock)
+    assert item.claimed_hours == row["claimed_hours"]
+    # Preserve the immutable paid amount and use the same source for lock/recheck.
+    assert item.net_allocated_ntd.amount == row["net_allocated_amount"]
+    assert calls == [("CASE-450", lock)]
+
+
+@pytest.mark.parametrize("changes", [
+    {"assignment_effective": 0},
+    {"assignment_id": 91, "staff_id": 7},  # self-pay assignment
+    {"application_year": 2026, "quarter": 4},  # wrong subsidy quarter
+    {"claimed_hours": 13, "requested_amount": 3900, "approved_amount": 3900, "net_allocated_amount": 3900},
+    {"unit_price": 350, "requested_amount": 4200, "approved_amount": 4200, "net_allocated_amount": 4200},
+    {"staff_id": 7},
+])
+def test_ordered_claim_readback_rejects_changed_or_wrong_claim_source(monkeypatch, changes):
+    from infrastructure.mysql import government_subsidy_repository as repository
+
+    monkeypatch.setattr(repository, "load_ordered_subsidy_source", lambda *args, **kwargs: _segmented_source())
+    with pytest.raises(ValueError, match="government_subsidy_assignment_facts_stale"):
+        repository._load_claim_items(_Cursor((_claim_row(**changes),)), 1, True)
+
+
+def test_claim_readback_legacy_scalar_guard_unchanged(monkeypatch):
+    from infrastructure.mysql import government_subsidy_repository as repository
+
+    monkeypatch.setattr(repository, "load_ordered_subsidy_source", lambda *args, **kwargs: None)
+    row = _claim_row(pricing_override_event_id=None, official_service_hours=12)
+    item, = repository._load_claim_items(_Cursor((row,)), 1, False)
+    assert item.claimed_hours == 12
+    with pytest.raises(ValueError, match="government_subsidy_assignment_facts_stale"):
+        repository._load_claim_items(_Cursor(({**row, "official_service_hours": 13},)), 1, False)
