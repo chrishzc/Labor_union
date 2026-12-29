@@ -56,8 +56,11 @@ class OrderTermsApplication:
                 self.connection, case_no, actor=actor, **expected,
             )
             value = asdict(result or MatchingPlanSyncResult("unchanged"))
-            receipts.save_receipt(family, key, signature, signature, actor, "媒合方案服務日期對齊", value)
-            uow.commit()
+            if result is not None and result.status == "synced":
+                receipts.save_receipt(family, key, signature, signature, actor, "媒合方案服務日期對齊", value)
+                uow.commit()
+            # Non-writing outcomes are observations, not immutable command
+            # receipts. Exiting without commit rolls the claim back as well.
             return value
 
 

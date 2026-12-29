@@ -1252,3 +1252,115 @@ def test_same_caregiver_atomic_date_alignment_preserves_paid_deposit(projected, 
     else:
         with pytest.raises(ValueError, match="unreceived deposit not confirmed"):
             release.preview_caregiver_availability_lock_release(case_no, result.plan_id, new_lock)
+
+
+@pytest.mark.parametrize(("blocked_status", "retry_actor"), [
+    ("manual_required", "first-admin"),
+    ("conflict", "other-admin"),
+])
+def test_matching_alignment_receipts_only_persist_after_synced(blocked_status, retry_actor):
+    """Real endpoint application, independent transactions, claim/receipt readback."""
+    import json
+    from api.dependencies.order_terms import OrderTermsApplication
+
+    database = f"{DATABASE}_align_{'manual' if blocked_status == 'manual_required' else 'conflict'}"
+    bootstrap(_arguments(database))
+    case = "SYN-ALIGN-RECEIPT"
+    key = f"{case}:key"
+    setup = _connect(database)
+    try:
+        _seed_order(setup, case, "洽談中")
+        # An accepted predecessor only covers 9/3, while the order expects
+        # both days. Manual scenario lacks confirmation; conflict scenario has
+        # confirmed dates alongside a new 9/4 hard occupancy conflict.
+        plan, _, staff = _seed_unsigned_matching_plan(
+            setup, case, accepted=True, work_dates=(date(2026, 9, 3),),
+        )
+        if blocked_status == "conflict":
+            _seed_confirmed_dates(setup, case)
+            with setup.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO scheduling_staff_unavailability_blocks(staff_id,block_kind,start_date,end_date,reason,created_by) "
+                    "VALUES (%s,'long_leave','2026-09-04','2026-09-04','synthetic conflict','fixture')", (staff,),
+                )
+                block = cursor.lastrowid
+            setup.commit()
+    finally:
+        setup.close()
+
+    expected = dict(expected_order_version=1, expected_plan_id=plan, expected_plan_version=1)
+
+    def align(actor, operation_key=key, versions=expected):
+        connection = _connect(database)
+        try:
+            return OrderTermsApplication(connection, repository=None, workflow=None).align_matching_plan(
+                case, actor=actor, key=operation_key, **versions,
+            )
+        finally:
+            connection.close()
+
+    def readback(operation_key=key):
+        connection = _connect(database)
+        try:
+            with connection.cursor() as cursor:
+                result = []
+                for table in ("application_command_claims", "admin_command_receipts"):
+                    cursor.execute(f"SELECT * FROM {table} WHERE idempotency_key=%s", (operation_key,))
+                    result.append(tuple(cursor.fetchall()))
+                cursor.execute(
+                    "SELECT id,version,status,is_active FROM caregiver_matching_plans WHERE case_no=%s ORDER BY id", (case,),
+                )
+                return (*result, tuple(cursor.fetchall()))
+        finally:
+            connection.close()
+
+    before = readback()
+    assert before[:2] == ((), ())
+    result = align("first-admin")
+    assert result["status"] == blocked_status
+    assert readback() == before  # Includes the underlying claim, not only receipts.
+
+    correction = _connect(database)
+    try:
+        if blocked_status == "manual_required":
+            _seed_confirmed_dates(correction, case)
+        else:
+            with correction.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE scheduling_staff_unavailability_blocks SET status='cancelled',cancelled_by='fixture',"
+                    "cancelled_at=UTC_TIMESTAMP(6) WHERE id=%s", (block,),
+                )
+            correction.commit()
+    finally:
+        correction.close()
+
+    result = align(retry_actor)
+    assert result["status"] == "synced" and result["plan_version"] == 2
+    after = readback()
+    assert len(after[0]) == len(after[1]) == 1 and len(after[2]) == 2
+    assert after[1][0]["actor"] == retry_actor
+    assert after[2][0] == {"id": plan, "version": 1, "status": "superseded", "is_active": None}
+    assert after[2][1] == {
+        "id": result["plan_id"], "version": 2, "status": "accepted", "is_active": 1,
+    }
+    assert align(retry_actor) == json.loads(json.dumps(result))
+    with pytest.raises(ValueError, match="matching_plan_sync_idempotency_conflict"):
+        align("third-admin")
+    assert readback() == after
+
+    # Even a known-aligned fresh request reports unchanged but owns no receipt.
+    no_change_key = f"{key}:unchanged"
+    current = _connect(database)
+    try:
+        with current.cursor() as cursor:
+            cursor.execute("SELECT lifecycle_version FROM orders WHERE case_no=%s", (case,))
+            order_version = cursor.fetchone()["lifecycle_version"]
+    finally:
+        current.close()
+    no_change = align(
+        "third-admin", no_change_key,
+        dict(expected_order_version=order_version, expected_plan_id=result["plan_id"], expected_plan_version=2),
+    )
+    assert no_change["status"] == "unchanged"
+    assert readback(no_change_key)[:2] == ((), ())
+    assert readback() == after
