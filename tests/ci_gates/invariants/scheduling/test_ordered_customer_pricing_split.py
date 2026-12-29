@@ -47,7 +47,7 @@ class _CustomerPricingCursor(_Cursor):
 
 @pytest.mark.parametrize("entry", ["contract", "calculable", "batch"])
 @pytest.mark.parametrize("reverse_plan", [False, True])
-@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary", "shortened", "unproven_shortened", "restored_leave", "restored_leave_holiday", "unverified_leave", "verified_leave"])
+@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary", "shortened", "unproven_shortened", "restored_leave", "restored_leave_holiday", "unverified_leave", "verified_leave", "malformed_verified_leave"])
 def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, entry, reverse_plan, mode):
     source = _CustomerPricingCursor(reverse=reverse_plan)
     source.connection = source
@@ -122,7 +122,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     facts = ClientFinanceTermsSourceFacts(case_no, 1,
         ClientPaymentTerms(5, MoneyNTD(350), source.dates[0], source.dates[0], source.dates[10]),
         (), (), identity_status="補助市民", pricing=entitlement, ordered_pricing_plans=plans)
-    if mode == "verified_leave":
+    if mode in ("verified_leave", "malformed_verified_leave"):
         # The canonical SQL reader is exercised separately against persisted
         # receipts; here each caller consumes the same typed verified ledger.
         from domains.orders.financial_service_slices import FinancialServiceSlice
@@ -131,7 +131,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         for row, hours in zip(source.rows[:len(source.dates)], source.nominal, strict=True):
             day = row["work_date"]
             owner = int(row["staff_id"])
-            if row is original:
+            if row is original and mode == "verified_leave":
                 for offset, target in zip((0, 4), targets, strict=True):
                     staff = owner if offset == 0 else 3
                     parts.append(FinancialServiceSlice(
@@ -145,6 +145,8 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
                     day, owner, f"assignment:{owner}", owner, False, owner))
         def verified(cursor, case, generation, *, lock):
             assert case == case_no and generation == 7 and not lock
+            if mode == "malformed_verified_leave":
+                raise ValueError("leave_financial_slice_lineage_invalid")
             return tuple(parts)
         monkeypatch.setattr(terms_financial_slices, "load_current_financial_slices", verified)
     monkeypatch.setattr(repository, "select_scheduling_aggregate", lambda *a, **kw: object())
@@ -166,8 +168,11 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         if entry == "calculable":
             return repository.load_calculable_client_finance_facts(source, order, lock=False)[0]
         batch = repository.load_case_list_service_facts(source, {case_no: order})
-        if mode == "verified_leave":
-            assert batch[case_no].financial_slices is not None
+        if mode in ("verified_leave", "malformed_verified_leave"):
+            if mode == "verified_leave":
+                assert batch[case_no].financial_slices is not None
+            else:
+                assert batch[case_no].financial_slice_error is not None
             assert not any("FROM service_date_adjustment_receipts" in sql and "UNION ALL" in sql
                            for sql, _ in source.reads)
         else:
@@ -176,6 +181,10 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         days = repository.client_pricing_charge_days_from_batch(order, batch[case_no], allow_planned=False)
         return repository._calculable_client_finance_facts(order, days, facts, False)[0]
 
+    if mode == "malformed_verified_leave":
+        with pytest.raises(ValueError, match="leave_financial_slice_lineage_invalid"):
+            project()
+        return
     if mode == "unproven_shortened":
         with pytest.raises(ValueError):
             project()

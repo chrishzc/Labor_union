@@ -460,6 +460,7 @@ class BatchClientPricingService:
     confirmed: tuple[date, ...]
     holidays: "BatchHolidayServiceDates | None"
     financial_slices: tuple[FinancialServiceSlice, ...] | None = None
+    financial_slice_error: ValueError | None = None
 
 
 def load_case_list_service_facts(
@@ -517,14 +518,21 @@ def load_case_list_service_facts(
     # Exact current generation receipts take precedence over legacy date-only
     # replay. Do not run the legacy owner barrier for verified handovers.
     slices_by_case = {}
+    slice_errors = {}
     if ordered_cases:
         from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
         with connection.cursor() as cursor:
             for case_no in ordered_cases:
-                slices = load_current_financial_slices(
-                    cursor, case_no, int(orders[case_no]["valid_generation_id"]), lock=False)
-                if slices is not None:
-                    slices_by_case[case_no] = slices
+                try:
+                    slices = load_current_financial_slices(
+                        cursor, case_no, int(orders[case_no]["valid_generation_id"]), lock=False)
+                except ValueError as error:
+                    # Preserve each case's typed validation failure without
+                    # breaking other rows or silently using physical pricing.
+                    slice_errors[case_no] = error
+                else:
+                    if slices is not None:
+                        slices_by_case[case_no] = slices
     holiday_slice_cases = tuple(case_no for case_no in slices_by_case if case_no in holiday_cases)
     if holiday_slice_cases:
         from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
@@ -534,8 +542,9 @@ def load_case_list_service_facts(
         for case_no in holiday_slice_cases:
             slices_by_case[case_no] = project_financial_slice_holidays(slices_by_case[case_no], enabled)
     attribution_cases = tuple(case_no for case_no in dict.fromkeys((*holiday_cases, *ordered_cases))
-                              if case_no not in slices_by_case)
-    ordered_cases = tuple(case_no for case_no in ordered_cases if case_no not in slices_by_case)
+                              if case_no not in slices_by_case and case_no not in slice_errors)
+    ordered_cases = tuple(case_no for case_no in ordered_cases
+                          if case_no not in slices_by_case and case_no not in slice_errors)
     holidays = load_batch_holiday_service_dates(
         connection, attribution_cases, schedules,
         **({"receipt_case_nos": ordered_cases, "include_holidays": bool(holiday_cases)} if ordered_cases else {}),
@@ -544,6 +553,7 @@ def load_case_list_service_facts(
         case_no: BatchClientPricingService(
             effective[case_no], tuple(committed.get(case_no, ())), tuple(confirmed.get(case_no, ())),
             holidays if case_no in attribution_cases else None, slices_by_case.get(case_no),
+            slice_errors.get(case_no),
         )
         for case_no in orders
     }
@@ -557,6 +567,8 @@ def client_pricing_charge_days_from_batch(
     generation_id = order["effective_generation_id"]
     if generation_id is not None and order["valid_generation_id"] is None:
         raise ValueError("scheduling_effective_generation_invalid")
+    if source.financial_slice_error is not None:
+        raise source.financial_slice_error
     if source.financial_slices is not None:
         return _slice_charge_days(source.financial_slices, include_holidays=not order.get("holiday_excluded", False))
     days = _effective_charge_days(source.effective)
