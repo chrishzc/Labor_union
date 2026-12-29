@@ -63,3 +63,30 @@ def test_predecessor_successor_and_drift_are_distinct():
     assert state(altered) == "drift"
     projected = migration._project_contract_signback_guard_predecessor(snap(after), ARTIFACT)
     assert {row["trigger_name"]: row for row in projected["triggers"]} == {row["trigger_name"]: row for row in snap(before)["triggers"]}
+
+
+def test_manifest_post_schema_verification_requires_actual_zero_violation_audit(monkeypatch):
+    import pytest
+    from scripts import matching_lifecycle_audit
+    from unittest.mock import Mock
+
+    fake = Mock(return_value=[])
+    monkeypatch.setattr(matching_lifecycle_audit, "read_matching_lifecycle_violations", fake)
+    contract_id = "matching-lifecycle-guards-exact"
+    states = {ARTIFACT: "exact"}
+    config = object()
+    validator = migration._post_schema_verification_validators(
+        states, config=config, candidate="lu_test_candidate",
+    )[contract_id]
+    evidence = validator()
+    assert evidence["matching_lifecycle"] == {"status": "passed", "violation_count": 0}
+    fake.assert_called_once_with(config, "lu_test_candidate")
+    fake.return_value = [{"violation": "orphan_availability_lock", "case_no": "synthetic", "lock_id": 4}]
+    with pytest.raises(migration.UpgradeBlocked, match="matching lifecycle violations"):
+        validator()
+    with pytest.raises(migration.LocalAdditiveBlocked) as error:
+        migration._verify_matching_lifecycle(config, "lu_test_candidate", local=True)
+    assert error.value.code == "matching_lifecycle_violations"
+    assert error.value.details["violations"] == fake.return_value
+    with pytest.raises(migration.UpgradeBlocked, match="requires candidate access"):
+        migration._post_schema_verification_validators(states)[contract_id]()

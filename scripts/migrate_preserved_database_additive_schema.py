@@ -142,6 +142,12 @@ def _post_schema_verification_validators(
                 evidence["approved_twins_policy"] = (
                     _verify_twins_payroll_policy_seed(config, candidate)
                 )
+            if contract_id == "matching-lifecycle-guards-exact":
+                if config is None or candidate is None:
+                    raise UpgradeBlocked(
+                        "matching lifecycle post-schema verification requires candidate access"
+                    )
+                evidence["matching_lifecycle"] = _verify_matching_lifecycle(config, candidate)
             return evidence
 
         validators[verification_id] = validate
@@ -5317,6 +5323,9 @@ def local_additive_apply(
                 raise LocalAdditiveBlocked("source changed after plan or lock", code="source_changed")
         with preparation.step("locked_row_verification"):
             _local_verify_backup_rows(preparation, source, local_backup)
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            with preparation.step("matching_lifecycle"):
+                _verify_matching_lifecycle(preparation, source, local=True)
         preparation.finish()
         previous = _local_append_event(receipt_root, source, qualification["release_id"], "preparation_verified", previous,
             source_database=source, source_schema_sha256=baseline, timing=preparation.summary())
@@ -5370,6 +5379,10 @@ def local_additive_apply(
                 raise LocalAdditiveBlocked("post-apply descriptor is not exact", code="descriptor_drift")
         with verification.step("preserved_rows"):
             _local_verify_backup_rows(verification, source, local_backup, altered_tables=_local_altered_tables(statements))
+        matching_lifecycle = {}
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            with verification.step("matching_lifecycle"):
+                matching_lifecycle = {"matching_lifecycle": _verify_matching_lifecycle(verification, source, local=True)}
         verification.finish()
     elapsed = int((time_module.monotonic() - started) * 1000)
     result = {
@@ -5382,8 +5395,9 @@ def local_additive_apply(
         "post_schema_sha256": after["sha256"],
         "backup_receipt": local_backup["receipt_path"],
         "backup_dump_sha256": local_backup["sha256"],
+        **matching_lifecycle,
     }
-    previous = _local_append_event(receipt_root, source, qualification["release_id"], "completed", previous, source_database=source, source_schema_sha256=baseline, post_schema_sha256=after["sha256"], elapsed_ms=elapsed, phase_timings=result["phase_timings"], backup_receipt=local_backup["receipt_path"], backup_dump_sha256=local_backup["sha256"])
+    previous = _local_append_event(receipt_root, source, qualification["release_id"], "completed", previous, source_database=source, source_schema_sha256=baseline, post_schema_sha256=after["sha256"], elapsed_ms=elapsed, phase_timings=result["phase_timings"], backup_receipt=local_backup["receipt_path"], backup_dump_sha256=local_backup["sha256"], **matching_lifecycle)
     _local_write_receipt(receipt_root, source, result)
     return result
 
@@ -5444,8 +5458,12 @@ def local_additive_recover_verified_ddl(
         )["schema_artifacts"][0]["descriptor"]
         if local_additive_descriptor_state(after, descriptor, artifact["name"]) != "exact":
             raise LocalAdditiveBlocked("post-apply descriptor is not exact", code="descriptor_drift")
+        matching_lifecycle = {}
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            matching_lifecycle = {"matching_lifecycle": _verify_matching_lifecycle(config, source, local=True)}
         result = {
             **preview, "status": "completed", "recovered": True,
+            **matching_lifecycle,
             "post_schema_sha256": after["sha256"],
             "backup_receipt": str(Path(backup_receipt_path).resolve()),
             "backup_dump_sha256": dump["sha256"],
@@ -5458,6 +5476,7 @@ def local_additive_recover_verified_ddl(
             backup_receipt=result["backup_receipt"],
             backup_dump_sha256=dump["sha256"],
             recovery_reference_database=reference_database,
+            **matching_lifecycle,
         )
         _local_write_receipt(receipt_root, source, result)
         return result
@@ -5679,6 +5698,20 @@ def qualify_registry_signing_source_recovery(
         "backup_sha256": backup["sha256"], "data_fingerprint_sha256": backup["data_fingerprint_sha256"],
         "allowed_partial_artifacts": sorted(allowed),
     }
+
+
+def _verify_matching_lifecycle(config, database, *, local=False):
+    """Use the same complete committed-state audit at every schema verification."""
+    from scripts.matching_lifecycle_audit import read_matching_lifecycle_violations
+
+    violations = read_matching_lifecycle_violations(config, database)
+    if violations:
+        message = "matching lifecycle violations must be resolved before schema upgrade verification"
+        if local:
+            raise LocalAdditiveBlocked(message, code="matching_lifecycle_violations",
+                                       details={"violations": violations})
+        raise UpgradeBlocked(message + ": " + json.dumps(violations, ensure_ascii=False))
+    return {"status": "passed", "violation_count": 0}
 
 
 def _matching_lifecycle_migration_violations(config, source, snapshot):
