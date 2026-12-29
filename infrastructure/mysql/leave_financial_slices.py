@@ -119,9 +119,13 @@ def load_leave_financial_slices(cursor, case_no, generation_id, *, lock):
     outcomes = tuple(cursor.fetchall())
     if not outcomes:
         raise ValueError(_ERROR)
-    first = _object(outcomes[0]["outcome_snapshot"])
-    if "financial_service_slices" not in first:
+    snapshots = tuple(_object(row["outcome_snapshot"]) for row in outcomes)
+    first = snapshots[0]
+    evidence_indices = tuple(index for index, row in enumerate(snapshots) if "financial_service_slices" in row)
+    if not evidence_indices:
         return None
+    if evidence_indices != (0,):
+        raise ValueError(_ERROR)
     command = receipt["command_fingerprint"]
     preview = receipt["preview_fingerprint"]
     ids = receipt["outcome_event_ids"]
@@ -139,7 +143,7 @@ def load_leave_financial_slices(cursor, case_no, generation_id, *, lock):
             or len(outcomes) != int(receipt["item_count"])):
         raise ValueError(_ERROR)
     for index, outcome in enumerate(outcomes):
-        snap = _object(outcome["outcome_snapshot"])
+        snap = snapshots[index]
         if (int(outcome["item_index"]) != index
                 or fingerprint_payload(snap).value != outcome["result_fingerprint"]
                 or (index > 0 and "financial_service_slices" in snap)):
