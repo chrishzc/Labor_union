@@ -19,7 +19,7 @@ from domains.client_finance.pricing_policy import CasePricingTerms, calculate_ho
 from domains.client_finance.ordered_service_pricing import (
     EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days, ordered_subsidy_return_amount,
 )
-from domains.orders.service_day_quota import assign_service_day_quotas
+from domains.orders.service_day_quota import resolve_service_day_quotas
 from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
@@ -156,6 +156,7 @@ class ClientFinanceTermsFacts:
     formal_correction_net: MoneyNTD | None = None
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
 
     @property
     def ordered_allocations(self):
@@ -163,10 +164,12 @@ class ClientFinanceTermsFacts:
             return ()
         if self.pricing is None:
             raise ValueError("pricing_service_plan_entitlement_mismatch")
-        membership = assign_service_day_quotas(
+        membership = resolve_service_day_quotas(
             tuple(plan.quota for plan in self.ordered_pricing_plans),
             tuple(day.service_date for day in self.charge_days),
             confirmed_shortening=self.confirmed_plan_shortening,
+            day_hours={day.service_date: day.service_hours for day in self.charge_days if day.service_hours is not None},
+            allocate_by_hours=self.allocate_by_hours,
         )
         effective = tuple(EffectivePricingDay(
             day.service_date, day.hours(row.nominal_hours), day.is_double_pay
@@ -174,6 +177,7 @@ class ClientFinanceTermsFacts:
         return allocate_ordered_pricing_days(
             self.ordered_pricing_plans, effective, self.pricing,
             confirmed_shortening=self.confirmed_plan_shortening,
+            allocate_by_hours=self.allocate_by_hours,
         )
 
     @property
@@ -234,6 +238,7 @@ class ClientFinanceTermsSourceFacts:
     unestablished_split_funding_deferred: bool = False
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -1106,6 +1111,7 @@ def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *,
         actual_end_date=source_facts.actual_end_date,
         ordered_pricing_plans=source_facts.ordered_pricing_plans,
         confirmed_plan_shortening=source_facts.confirmed_plan_shortening,
+        allocate_by_hours=source_facts.allocate_by_hours,
     )
 
 

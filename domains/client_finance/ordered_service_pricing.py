@@ -12,7 +12,7 @@ from itertools import groupby
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleVolume, ServiceVolumeBasis, allocate_subsidy_hours
-from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
+from domains.orders.service_day_quota import ServiceDayQuota, resolve_service_day_quotas, quota_daily_hours
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +141,7 @@ def allocate_ordered_pricing_days(
     *,
     confirmed_shortening: bool = False,
     consumed: Decimal = Decimal(0),
+    allocate_by_hours: bool | None = None,
 ) -> tuple[AllocatedPricingDay, ...]:
     """Use chronological effective dates/volumes supplied by Scheduling.
 
@@ -148,9 +149,11 @@ def allocate_ordered_pricing_days(
     the surviving prefix; callers must establish the existing shortening
     authorization and preserve protected facts before invoking that path.
     """
-    membership = assign_service_day_quotas(
+    membership = resolve_service_day_quotas(
         tuple(plan.quota for plan in plans), tuple(day.occurred_on for day in days),
         confirmed_shortening=confirmed_shortening,
+        day_hours={day.occurred_on: day.hours for day in days},
+        allocate_by_hours=allocate_by_hours,
     )
     by_date = {day.occurred_on: day for day in days}
 

@@ -16,7 +16,7 @@ from domains.client_finance.ordered_service_pricing import (
     EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days,
 )
 from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
-from domains.orders.service_day_quota import assign_service_day_quotas
+from domains.orders.service_day_quota import resolve_service_day_quotas
 from domains.orders.floor_fee import (
     allocate_largest_remainder,
     prorate_floor_fee,
@@ -114,6 +114,7 @@ class PayrollTerms:
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     pricing_entitlement: CasePricingTerms | None = None
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.service_hours_per_day, float):
@@ -198,18 +199,20 @@ def build_case_payroll_candidate(
 
 def _ordered_payroll_allocation(facts, terms):
     days = tuple(sorted(day for item in facts for day in item.service_dates))
-    membership = assign_service_day_quotas(
+    overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
+    membership = resolve_service_day_quotas(
         tuple(plan.quota for plan in terms.ordered_pricing_plans), days,
         confirmed_shortening=terms.confirmed_plan_shortening,
+        day_hours=overrides, allocate_by_hours=terms.allocate_by_hours,
     )
     nominal = {row.occurred_on: row.nominal_hours for row in membership}
-    overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
     actual = {day: overrides.get(day, nominal[day]) for day in days}
     allocation = allocate_ordered_pricing_days(
         terms.ordered_pricing_plans,
         tuple(EffectivePricingDay(day, actual[day]) for day in days),
         terms.pricing_entitlement,
         confirmed_shortening=terms.confirmed_plan_shortening,
+        allocate_by_hours=terms.allocate_by_hours,
     )
     return days, overrides, actual, allocation
 
@@ -517,6 +520,7 @@ def _candidate_payload(assignments, facts, rates, terms) -> dict[str, object]:
             "contracted_service_days": terms.contracted_service_days,
             "service_hours_per_day": terms.service_hours_per_day,
             "floor_fee_ntd": terms.floor_fee.amount,
+            **({"allocate_by_hours": terms.allocate_by_hours} if terms.allocate_by_hours is not None else {}),
             **({"ordered_pricing_plans": tuple(asdict(plan) for plan in terms.ordered_pricing_plans),
                 "pricing_entitlement": asdict(terms.pricing_entitlement),
                 "confirmed_plan_shortening": terms.confirmed_plan_shortening}
