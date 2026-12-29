@@ -328,6 +328,9 @@ def test_f6_cancellation_uses_actual_hours_not_first_plan_scalar():
         tuple(ConfirmedServiceDay(day, 7 if i < 2 else 8) for i, day in enumerate(dates[:-1])))
     assert candidate.official_service_hours == 38
     assert [item.actual_hours for item in candidate.scheduling.assignments] == [26, 12]
+    with pytest.raises(ValueError, match="cancellation_after_full_service"):
+        build_cancellation_candidate(order, scheduling, dates[-1], tuple(
+            ConfirmedServiceDay(day, 7 if i < 2 else 8) for i,day in enumerate(dates)))
 
 
 def test_f3_genuine_confirmed_shortening_after_merge_remains_hour_prefix():
