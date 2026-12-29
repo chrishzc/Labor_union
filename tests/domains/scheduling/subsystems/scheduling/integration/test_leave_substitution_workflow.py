@@ -523,7 +523,31 @@ def test_segmented_split_leave_explains_restore_instead_of_reallocating_financia
         AssignmentPlanFacts("CASE-1", 1, 1, 1, 1, 1, 4, 13, True, (assignment,),
             service_day_quotas=(ServiceDayQuota(2, Decimal(13)), ServiceDayQuota(2, Decimal(8)))),
         tuple(OfficialScheduleFact(i + 1, 1, 7, day, service_hours_override=4 if i in (3, 4) else None)
-              for i, day in enumerate(days)), False)
+              for i, day in enumerate(days)), False, ordered_adjustments_require_restore=True)
     command = LeaveSubstitutionBatchIntent(1, (LeaveSubstitutionItem(2, days[1], LeaveResolutionType.SUBSTITUTE, 8),))
     with pytest.raises(LeaveSubstitutionDomainError, match="leave_ordered_date_adjustment_requires_restore"):
         build_leave_substitution_candidate(facts, command)
+
+@pytest.mark.parametrize("handover", [False, True])
+def test_segmented_split_substitution_preserves_actual_4h_day_and_total(handover):
+    from datetime import timedelta
+    from decimal import Decimal
+    from domains.orders.service_day_quota import ServiceDayQuota
+
+    days = tuple(date(2027, 5, 1) + timedelta(days=i) for i in range(5))
+    assignment = EffectiveAssignmentFact(1, 7, 1, days[0], days[-1], days)
+    rows = tuple(OfficialScheduleFact(i + 1, 1, 7, day,
+                                     service_hours_override=4 if i in (3, 4) else None)
+                 for i, day in enumerate(days))
+    plan = AssignmentPlanFacts("CASE-1", 1, 1, 1, 1, 1, 4, 13, True, (assignment,),
+        service_day_quotas=(ServiceDayQuota(2, Decimal(13)), ServiceDayQuota(2, Decimal(8))))
+    facts = LeaveSubstitutionFacts(plan, rows, False, business_date=days[-1])
+    command = LeaveSubstitutionBatchIntent(1, (
+        LeaveSubstitutionItem(5, days[-1], LeaveResolutionType.SUBSTITUTE, 8),
+    ), handover_date=days[-1] if handover else None)
+    candidate = build_leave_substitution_candidate(facts, command)
+    assert sum(item.actual_hours for item in candidate.scheduling.assignments) == 42
+    substitute = next(item for item in candidate.scheduling.assignments if item.staff_id == 8)
+    assert substitute.actual_hours == 4
+    assert substitute.service_hours_overrides == ((days[-1], 4),)
+    assert substitute.nominal_service_hours_by_date == ((days[-1], Decimal(4)),)

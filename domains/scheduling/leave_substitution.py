@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
 
-from domains.orders.service_day_quota import assign_service_day_quotas, quota_daily_hours
+from domains.orders.service_day_quota import resolve_service_day_quotas, quota_daily_hours
 from domains.scheduling.assignment_plan import (
     AssignmentPlanFacts,
     first_shift_conflict,
@@ -282,13 +282,25 @@ def _validate_ordered_transition_source(facts: LeaveSubstitutionFacts) -> None:
     quotas = facts.assignment_plan.service_day_quotas
     if not quotas:
         return
-    days = tuple(item.work_date for item in facts.official_schedules)
-    if facts.ordered_adjustments_require_restore or len(days) != sum(quota.service_days for quota in quotas):
+    if facts.ordered_adjustments_require_restore:
         _raise_coverage("leave_ordered_date_adjustment_requires_restore")
-    nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(quotas, days)}
+    nominal = {row.occurred_on: row.nominal_hours for row in _source_quota_membership(facts)}
     if sum((item.service_hours_override or nominal[item.work_date] for item in facts.official_schedules),
            Decimal(0)) != sum(quota_daily_hours(quotas), Decimal(0)):
         _raise_coverage("official service days do not conserve the contract")
+
+
+def _source_quota_membership(facts: LeaveSubstitutionFacts):
+    quotas = facts.assignment_plan.service_day_quotas
+    days = tuple(sorted(item.work_date for item in facts.official_schedules))
+    overrides = {
+        item.work_date: Decimal(item.service_hours_override)
+        for item in facts.official_schedules if item.service_hours_override is not None
+    }
+    try:
+        return resolve_service_day_quotas(quotas, days, day_hours=overrides)
+    except ValueError as error:
+        _raise_coverage(str(error))
 
 
 def _validate_schedule_assignment_ownership(facts: LeaveSubstitutionFacts) -> None:
@@ -384,10 +396,26 @@ def _transform_service_ownership(
         dates = tuple(item.service_date for item in transformed)
         if dates != tuple(sorted(set(dates))):
             _raise_ownership("leave transition creates duplicate service ownership")
-        nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
-            quotas, dates,
-        )}
-        transformed = tuple(replace(item, nominal_hours=nominal[item.service_date]) for item in transformed)
+        source = {row.occurred_on: row for row in _source_quota_membership(facts)}
+        source_date_by_schedule = {row.schedule_id: row.work_date for row in facts.official_schedules}
+        source_by_target = {
+            row.service_date: source[source_date_by_schedule[row.source_schedule_id]]
+            for row in transformed
+        }
+        overrides = {row.service_date: Decimal(row.service_hours_override)
+                     for row in transformed if row.service_hours_override is not None}
+        try:
+            target = resolve_service_day_quotas(quotas, dates, day_hours=overrides)
+        except ValueError as error:
+            _raise_coverage(str(error))
+        # Do not let a leave move reclassify the financial plan of existing
+        # service, including an adjusted date whose real duration is 4 hours.
+        if any(source_by_target[row.occurred_on].quota_index != row.quota_index
+               or source_by_target[row.occurred_on].nominal_hours != row.nominal_hours
+               for row in target):
+            _raise_coverage("pricing_service_plan_boundary_split_not_allowed")
+        transformed = tuple(replace(item, nominal_hours=source_by_target[item.service_date].nominal_hours)
+                            for item in transformed)
     _validate_transformed_service_rows(facts, transformed, selected)
     return transformed
 

@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from domains.orders.terms import OrderTerms
-from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
+from domains.orders.service_day_quota import ServiceDayQuota, resolve_service_day_quotas
 from shared_kernel.validation import (
     require_canonical_text,
     require_nonnegative_integer,
@@ -149,9 +149,21 @@ def candidate_nominal_hours(
     if not quotas:
         return {day: hours for item in assignments for day, hours in item.nominal_service_hours_by_date}
     days = tuple(sorted(day for item in assignments for day in item.service_dates))
-    nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
-        quotas, days, confirmed_shortening=confirmed_shortening,
-    )}
+    overrides = {day: Decimal(hours) for item in assignments for day, hours in item.service_hours_overrides}
+    provided = {day: hours for item in assignments for day, hours in item.nominal_service_hours_by_date}
+    resolved = resolve_service_day_quotas(
+        quotas, days, day_hours=overrides, confirmed_shortening=confirmed_shortening,
+    )
+    nominal = {row.occurred_on: row.nominal_hours for row in resolved}
+    # Equal-count split/merge can still preserve hours with a different
+    # physical distribution. Explicit candidate provenance must validate
+    # against the same aggregate hours and ordered boundaries.
+    if provided and all(day in provided for day in days) and nominal != provided:
+        by_hours = resolve_service_day_quotas(
+            quotas, days, day_hours=overrides, confirmed_shortening=confirmed_shortening,
+            allocate_by_hours=True,
+        )
+        nominal = {row.occurred_on: row.nominal_hours for row in by_hours}
     for item in assignments:
         if item.nominal_service_hours_by_date and dict(item.nominal_service_hours_by_date) != {
             day: nominal[day] for day in item.service_dates
