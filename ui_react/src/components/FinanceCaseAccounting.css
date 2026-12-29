@@ -146,3 +146,5 @@
 .finance-due-date-dialog input, .finance-due-date-dialog textarea { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }
 .finance-due-date-dialog [role=alert] { color: var(--md-sys-color-error, #a32d19); }
 .finance-due-date-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+
+.finance-deposit-reversal-dialog select { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }

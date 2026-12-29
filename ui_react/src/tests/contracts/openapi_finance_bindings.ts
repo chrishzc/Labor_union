@@ -4,6 +4,7 @@ import { ClientFinanceHistorySchema } from '../../api/client_finance/client_fina
 import {
   ClientDueDateAdjustmentQuerySchema, ClientDueDateAdjustmentReceiptSchema,
 } from '../../api/client_finance/client_due_date_adjustment_client';
+import { DepositReversalCandidatesSchema, DepositReversalPreviewSchema, DepositReversalReceiptSchema } from '../../api/client_finance/client_deposit_reversal_client';
 import { AccountsPayablePreviewSchema } from '../../api/accounts_payable/accounts_payable_query_schemas';
 import { MonthlyAccountingReportSchema, OpenAccountingRefreshSchema } from '../../api/finance_import/monthly_accounting_client';
 import {
@@ -49,6 +50,9 @@ export const financeContractBindings = [
   response('get', '/api/v1/client-payments/{case_no}', 'ClientFinanceCaseView', ClientFinanceHistorySchema),
   response('get', '/api/v1/client-payments/{case_no}/due-date-adjustments', 'InstallmentDueDateQueryView', ClientDueDateAdjustmentQuerySchema),
   response('post', '/api/v1/client-payments/{case_no}/due-date-adjustments', 'InstallmentDueDateReceiptView', ClientDueDateAdjustmentReceiptSchema),
+  response('get', orders + '/client-finance/deposit-reversal/candidates', 'DepositReversalCandidatesView', DepositReversalCandidatesSchema),
+  response('post', orders + '/client-finance/deposit-reversal/preview', 'DepositReversalPreviewView', DepositReversalPreviewSchema),
+  response('post', orders + '/client-finance/deposit-reversal/apply', 'DepositReversalReceiptView', DepositReversalReceiptSchema),
   response('get', '/api/v1/finance-reports/accounts-payable', 'AccountsPayablePreviewView', AccountsPayablePreviewSchema),
   {
     method: 'get', path: '/api/v1/operations-reports/staff-performance', status: '200',
