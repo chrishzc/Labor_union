@@ -416,3 +416,79 @@ def test_f6_handover_before_after_uses_adjusted_actual_volume_for_owner_accounti
         assert person[7].paid_net_ntd == paid
         assert person[7].recovery_increase_ntd == 1200
         assert person[8].payable_after_ntd == 1200
+
+
+def test_financial_source_split_below_cap_does_not_double_funding_or_rewrite_paid_cash():
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
+    from subsystems.payroll.terms_impact import (
+        ExistingStaffObligationTermsFact, PayrollTermsImpactFacts, SourceAssignmentPayrollTerms,
+        StaffObligationKind, StaffObligationDirection, PayrollTermsActionKind,
+        build_payroll_terms_impact_candidate,
+    )
+
+    a, b = _days(2)
+    c = b + timedelta(days=1)
+    # Different covered/excess rates expose any accidental cap reset. The B
+    # source is 8h with a 4h daily cap; original payable is independent of
+    # the extra physical day and of which payee receives the second slice.
+    policy = CasePricingTerms("一般市民", IdentityRule.CITIZEN, D(40),
+        HourlyRates(300, 350), HourlyRates(275, 320), daily_subsidy_hours=D(4))
+    plans = _plans(1, 13, 1, 8, policy)
+    slices = (
+        FinancialServiceSlice("assignment:1", a, D(13), D(0), D(13), a, 7, "after:7", 7, False, 7),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 7, "after:7", 7, False, 7),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 8, "after:8", 8, True, 7),
+    )
+    owner_facts = (OfficialAssignmentServiceFacts("after:7", 7, (a,b)),
+                   OfficialAssignmentServiceFacts("after:8", 8, (c,)))
+    rates = tuple(rate_snapshot(f.assignment_identity,"synthetic-policy",PayrollPolicyKind.CITIZEN)
+                  for f in owner_facts)
+    terms = PayrollTerms(2, D(13), MoneyNTD(0), plans, policy, financial_service_slices=slices)
+    payroll = build_case_payroll_candidate(owner_facts, rates, terms)
+    staff7, staff8 = payroll.assignments
+    assert (staff7.actual_hours,staff8.actual_hours) == (17,4)
+    assert (staff7.covered_salary,staff7.excess_salary) == (1100,4160)
+    assert (staff8.covered_salary,staff8.excess_salary) == (0,2560)
+    assert (staff7.double_pay_hours,staff8.double_pay_hours) == (0,4)
+    assert payroll.total_payable == MoneyNTD(7820)
+    original_rows, claim = _coverage(plans, policy, (a,b), (13,8))
+    assert original_rows[1].covered_hours == 4
+    assert (claim.covered_hours,claim.amount_ntd) == (4,1100)
+    # Direct owner ledger impact, with the full cash amount already paid.
+    # A new legal payable/correction is permitted, rewriting paid history is not.
+    generation = SchedulingGenerationCandidate("synthetic-slice", 2, 1, 2, (), (
+        AssignmentCandidate("after:7",1,7,1,a,b,(a,b),17,(1,),
+            service_hours_overrides=((b,4),)),
+        AssignmentCandidate("after:8",2,8,2,c,c,(c,),4,(2,),
+            service_hours_overrides=((c,4),))), ())
+    root = ExistingStaffObligationTermsFact("frozen-root",1,7,
+        StaffObligationKind.SERVICE_PAY,StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(7820),MoneyNTD(0),MoneyNTD(7820),True,c)
+    source = (
+        SourceAssignmentPayrollTerms(1,7,"synthetic-policy",PayrollPolicyKind.CITIZEN),
+        SourceAssignmentPayrollTerms(2,8,"synthetic-policy",PayrollPolicyKind.CITIZEN),
+    )
+    impact_facts = PayrollTermsImpactFacts("synthetic-slice",1,generation,terms,source,(root,),c)
+    impact = build_payroll_terms_impact_candidate(impact_facts,"synthetic-slice-transfer")
+    assert not impact.blockers
+    assert impact.payroll.total_payable == MoneyNTD(7820)
+    (settlement,) = impact.frozen_settlements
+    assert settlement.obligation_identity == root.obligation_identity
+    assert settlement.previous_entitlement == settlement.paid_net_amount == MoneyNTD(7820)
+    assert settlement.revised_entitlement == MoneyNTD(5260)
+    assert settlement.recovery_increase == MoneyNTD(2560)
+    assert impact_facts.existing_obligations == (root,)
+    assert sum(a.amount.amount for a in impact.actions
+               if a.action is PayrollTermsActionKind.ESTABLISH and a.staff_id == 8) == 2560
+
+    # Reject unverifiable source quantity, coverage, or payee mappings instead
+    # of inferring a slice from the physical owner or calendar day count.
+    for altered, code in (
+        (slices[:-1], "financial_service_slice_source_coverage"),
+        ((*slices[:2],replace(slices[2],offset=D(0))), "financial_service_slice_source_coverage"),
+        ((*slices[:2],replace(slices[2],source_staff_id=8)), "financial_service_slice_source_conflict"),
+        ((*slices[:2],replace(slices[2],payee_assignment_identity="other-payee")), "official_service_ownership_conflict"),
+    ):
+        with pytest.raises(ValueError,match=code):
+            build_case_payroll_candidate(owner_facts,rates,replace(terms,financial_service_slices=altered))
