@@ -661,3 +661,144 @@ def test_leave_barrier_removes_only_exactly_restored_date_adjustments(mode):
     assert cursor.fetchall.call_count == 2
     # Historical records remain intact; only the active replay basis changes.
     assert len(receipts) == (2 if mode == "active" else 3)
+
+
+@pytest.mark.parametrize("operation", ("cross_merge", "cross_split"))
+def test_fresh_ordered_step5_rejects_plan_boundary_changes(operation):
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _adjustment_nominal_hours
+
+    dates = tuple(date(2027, 7, day) for day in (1, 3, 5, 7))
+    daily_hours = 4 if operation == "cross_merge" else 8
+    quotas = (ServiceDayQuota(2, daily_hours), ServiceDayQuota(2, daily_hours))
+    days = tuple(ServiceDay(day, 3, None) for day in dates)
+    facts = ServiceDateAdjustmentFacts("SYNTH-BOUNDARY", 1, 2, 3, None, Decimal(daily_hours),
+        days, ((3, "Synthetic"),), (), 4, (), service_day_quotas=quotas,
+        nominal_hours_by_date=_adjustment_nominal_hours(days, (), quotas))
+    repository = Mock()
+    repository.load.return_value = facts
+    workflow = ServiceDateAdjustmentWorkflow(repository, Mock())
+    if operation == "cross_merge":
+        intent = ServiceDateAdjustmentIntent((dates[1], dates[2]), (AdjustmentTarget(dates[1], 3),))
+        code = "service_date_adjustment_cross_plan_merge_not_allowed"
+    else:
+        intent = ServiceDateAdjustmentIntent((dates[1],),
+            (AdjustmentTarget(dates[1], 3), AdjustmentTarget(date(2027, 7, 8), 3)))
+        code = "service_date_adjustment_plan_boundary_shift_not_allowed"
+    with pytest.raises(ValueError, match=code):
+        workflow.preview(facts.case_no, intent)
+    repository.validate_availability.assert_not_called()
+    repository.save.assert_not_called()
+
+
+def test_ordered_step5_same_plan_cross_staff_merge_and_restore_preserves_original_owners():
+    from dataclasses import replace
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _adjustment_quota_maps
+
+    dates = tuple(date(2027, 7, day) for day in (1, 3, 5, 7))
+    quotas = (ServiceDayQuota(2, 4), ServiceDayQuota(2, 4))
+    days = tuple(ServiceDay(day, staff, None) for day, staff in zip(dates, (3, 7, 7, 7), strict=True))
+    nominal, indices = _adjustment_quota_maps(days, (), quotas)
+    facts = ServiceDateAdjustmentFacts("SYNTH-BOUNDARY", 1, 2, 3, None, Decimal(4),
+        days, ((3, "Synthetic A"), (7, "Synthetic B")), (), 4, (), service_day_quotas=quotas,
+        nominal_hours_by_date=nominal, plan_indices_by_date=indices)
+    repository = Mock()
+    repository.load.return_value = facts
+    workflow = ServiceDateAdjustmentWorkflow(repository, Mock())
+    merged = workflow.preview(facts.case_no,
+        ServiceDateAdjustmentIntent(dates[:2], (AdjustmentTarget(dates[0], 7),))).change
+    assert merged.total_hours == 16
+    assert merged.inserted == (ServiceDay(dates[0], 7, 8),)
+    receipt = _holiday_mapping_receipt(1, merged.removed, merged.inserted)
+    nominal, indices = _adjustment_quota_maps(merged.days, (receipt,), quotas)
+    assert dict(indices) == {dates[0]: (0,), dates[2]: (1,), dates[3]: (1,)}
+    repository.load.return_value = replace(facts, days=merged.days, nominal_hours_by_date=nominal,
+        plan_indices_by_date=indices, pairs=(ServiceDateAdjustmentPair(1, merged),))
+    restored = workflow.preview(facts.case_no,
+        ServiceDateAdjustmentIntent((dates[0],), (), reverse_receipt_id=1)).change
+    assert restored.total_hours == 16
+    assert restored.days == days
+    reverse_receipt = _holiday_mapping_receipt(2, restored.removed, restored.inserted, reverse_id=1)
+    assert dict(_adjustment_quota_maps(restored.days, (receipt, reverse_receipt), quotas)[1]) == {
+        dates[0]: (0,), dates[1]: (0,), dates[2]: (1,), dates[3]: (1,),
+    }
+
+
+def test_ordered_step5_historical_cross_plan_pair_remains_readable_and_reversible():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _adjustment_quota_maps
+    from api.routes.service_date_confirmation import _adjustment_query_payload
+
+    dates = tuple(date(2027, 7, day) for day in (1, 3, 5, 7))
+    quotas = (ServiceDayQuota(2, 4), ServiceDayQuota(2, 4))
+    original = tuple(ServiceDay(day, 3, None) for day in dates)
+    # Construct the same receipt an older version could already persist.
+    legacy = plan_service_date_adjustment(original, Decimal(4), dates[1:3],
+                                            (AdjustmentTarget(dates[1], 3),))
+    receipt = _holiday_mapping_receipt(1, legacy.removed, legacy.inserted)
+    nominal, indices = _adjustment_quota_maps(legacy.days, (receipt,), quotas)
+    assert dict(indices)[dates[1]] == (0, 1)
+    facts = ServiceDateAdjustmentFacts("SYNTH-BOUNDARY", 1, 2, 3, None, Decimal(4),
+        legacy.days, ((3, "Synthetic"),), (ServiceDateAdjustmentPair(1, legacy),), 4, (),
+        service_day_quotas=quotas, nominal_hours_by_date=nominal, plan_indices_by_date=indices)
+    assert _adjustment_query_payload(facts)["total_hours"] == 16
+    repository = Mock()
+    repository.load.return_value = facts
+    workflow = ServiceDateAdjustmentWorkflow(repository, Mock())
+    with pytest.raises(ValueError, match="service_date_adjustment_plan_boundary_shift_not_allowed"):
+        workflow.preview(facts.case_no, ServiceDateAdjustmentIntent((dates[1],),
+            (AdjustmentTarget(dates[1], 3), AdjustmentTarget(dates[2], 3))))
+    restored = workflow.preview(facts.case_no,
+        ServiceDateAdjustmentIntent((dates[1],), (), reverse_receipt_id=1)).change
+    assert restored.days == original
+
+
+def test_ordered_step5_provenance_does_not_reassign_split_half_by_current_day_position():
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _adjustment_quota_maps
+
+    dates = tuple(date(2027, 7, day) for day in (1, 3, 5, 7))
+    quotas = (ServiceDayQuota(2, 8), ServiceDayQuota(2, 8))
+    original = tuple(ServiceDay(day, 3, None) for day in dates)
+    # Earlier version allowed crossing insertion: preserved source identity
+    # is plan 0 even when chronological position is in plan 1.
+    legacy = plan_service_date_adjustment(original, Decimal(8), (dates[1],),
+        (AdjustmentTarget(dates[1], 3), AdjustmentTarget(date(2027, 7, 8), 3)))
+    receipt = _holiday_mapping_receipt(1, legacy.removed, legacy.inserted)
+    nominal, indices = _adjustment_quota_maps(legacy.days, (receipt,), quotas)
+    assert dict(indices)[date(2027, 7, 8)] == (0,)
+    assert dict(indices)[dates[2]] == (1,)
+    facts = ServiceDateAdjustmentFacts("SYNTH-BOUNDARY", 1, 2, 3, None, Decimal(8),
+        legacy.days, ((3, "Synthetic"),), (ServiceDateAdjustmentPair(1, legacy),), 4, (),
+        service_day_quotas=quotas, nominal_hours_by_date=nominal, plan_indices_by_date=indices)
+    repository = Mock()
+    repository.load.return_value = facts
+    workflow = ServiceDateAdjustmentWorkflow(repository, Mock())
+    restored = workflow.preview(facts.case_no,
+        ServiceDateAdjustmentIntent((date(2027, 7, 8),), (), reverse_receipt_id=1)).change
+    assert restored.days == original and restored.total_hours == 32
+
+
+def test_ordered_step5_shortening_requires_verified_financial_prefix_to_split():
+    from dataclasses import replace
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql.service_date_adjustment_repository import _adjustment_quota_maps
+
+    dates = tuple(date(2027, 7, day) for day in (1, 3, 5))
+    quotas = (ServiceDayQuota(2, 13), ServiceDayQuota(2, 8))
+    days = tuple(ServiceDay(day, 3, None) for day in dates)
+    nominal, indices = _adjustment_quota_maps(days, (), quotas, confirmed_shortening=True)
+    facts = ServiceDateAdjustmentFacts("SYNTH-SHORTENED", 1, 2, 3, 9, Decimal(13),
+        days, ((3, "Synthetic"),), (), 3, (), service_day_quotas=quotas,
+        nominal_hours_by_date=nominal, plan_indices_by_date=indices, confirmed_shortening=True)
+    repository = Mock()
+    repository.load.return_value = facts
+    workflow = ServiceDateAdjustmentWorkflow(repository, Mock())
+    intent = ServiceDateAdjustmentIntent((dates[-1],),
+        (AdjustmentTarget(dates[-1], 3), AdjustmentTarget(date(2027, 7, 6), 3)))
+    preview = workflow.preview(facts.case_no, intent)
+    assert preview.change.total_hours == 34 and len(preview.change.days) == 4
+    repository.load.return_value = replace(facts, confirmed_shortening=False)
+    with pytest.raises(ValueError, match="service_date_adjustment_plan_boundary_shift_not_allowed"):
+        workflow.preview(facts.case_no, intent)

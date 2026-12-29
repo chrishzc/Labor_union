@@ -70,7 +70,7 @@ class MySqlServiceDateAdjustmentRepository:
             quotas = tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order, lock=lock))
             shortened = bool(quotas and generation_id is not None and
                              find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None)
-            nominal_hours = _adjustment_nominal_hours(days, receipts, quotas, confirmed_shortening=shortened)
+            nominal_hours, plan_indices = _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=shortened)
             pairs = _active_pairs(receipts, days)
             first_schedule_days = (
                 _original_schedule(days, receipts, int(confirmed_version["version"]), int(confirmed_version["scheduling_version"]))
@@ -90,6 +90,8 @@ class MySqlServiceDateAdjustmentRepository:
             order_status=order["status"],
             service_day_quotas=quotas,
             nominal_hours_by_date=nominal_hours,
+            plan_indices_by_date=plan_indices,
+            confirmed_shortening=shortened,
         )
 
     def history(self, case_no: str) -> tuple[ServiceDateAdjustmentHistoryEntry, ...]:
@@ -210,6 +212,11 @@ class MySqlServiceDateAdjustmentRepository:
 
 def _adjustment_nominal_hours(days, receipts, quotas: tuple[ServiceDayQuota, ...],
                               *, confirmed_shortening: bool = False):
+    return _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=confirmed_shortening)[0]
+
+
+def _adjustment_quota_maps(days, receipts, quotas: tuple[ServiceDayQuota, ...],
+                           *, confirmed_shortening: bool = False):
     """Allocate quotas to the original dates, not their edited calendar positions.
 
     Adjustment receipts explicitly record overrides, so walking the retained
@@ -217,7 +224,7 @@ def _adjustment_nominal_hours(days, receipts, quotas: tuple[ServiceDayQuota, ...
     An override always supersedes the nominal duration on the displayed date.
     """
     if not quotas or not days:
-        return ()
+        return (), ()
     original = {day.service_date: day for day in days}
     for receipt in reversed(receipts):
         snapshot = _parse_snapshot(receipt["result_snapshot"])
@@ -234,6 +241,8 @@ def _adjustment_nominal_hours(days, receipts, quotas: tuple[ServiceDayQuota, ...
         confirmed_shortening=confirmed_shortening,
     )
     nominal = {row.occurred_on: row.nominal_hours for row in allocation}
+    plan_indices = {row.occurred_on: (row.quota_index,) for row in allocation}
+    operations: dict[int, dict[date, tuple[int, ...]]] = {}
     # A legacy one-to-one move with no override retains its original duration.
     # Merge/split targets have explicit 4/8 overrides; a reverse restores the
     # source nominal day instead of ranking the new day into another plan.
@@ -246,7 +255,26 @@ def _adjustment_nominal_hours(days, receipts, quotas: tuple[ServiceDayQuota, ...
             if source_hours is None or existing_hours not in (None, source_hours):
                 raise ValueError("service_date_adjustment_hours_conflict")
             nominal[inserted[0].service_date] = source_hours
-    return tuple(sorted(nominal.items()))
+
+        # Old cross-plan merges can have multiple source indices. Keep those
+        # for readback and exact restoration; do not invent new attribution.
+        try:
+            source = {day.service_date: plan_indices.pop(day.service_date) for day in removed}
+        except KeyError as error:
+            raise ValueError("service_date_adjustment_stale_pair") from error
+        reverse_id = receipt.get("reverse_receipt_id")
+        if reverse_id is not None:
+            targets = operations.get(int(reverse_id))
+            if targets is None or targets.keys() != {day.service_date for day in inserted}:
+                raise ValueError("service_date_adjustment_stale_pair")
+        else:
+            indices = tuple(sorted({index for values in source.values() for index in values}))
+            targets = {day.service_date: indices for day in inserted}
+        if plan_indices.keys() & targets.keys():
+            raise ValueError("service_date_adjustment_ownership_conflict")
+        plan_indices.update(targets)
+        operations[int(receipt["id"])] = source
+    return tuple(sorted(nominal.items())), tuple(sorted(plan_indices.items()))
 
 
 def _formal_days(cursor, generation_id, suffix):

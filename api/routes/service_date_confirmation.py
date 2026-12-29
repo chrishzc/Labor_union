@@ -611,6 +611,13 @@ def _raise_value_error(
         category = ErrorCategory.CONFLICT
         status_code = 409
         message = "月嫂檔期衝突，無法儲存班表。請核對月嫂的檔期並調整服務日期。"
+    elif code in {"service_date_adjustment_cross_plan_merge_not_allowed", "service_date_adjustment_plan_boundary_shift_not_allowed"}:
+        category = ErrorCategory.VALIDATION
+        status_code = 422
+        message = {
+            "service_date_adjustment_cross_plan_merge_not_allowed": "不同計價段的服務日不可合併，請重新選取同一計價段的日期。",
+            "service_date_adjustment_plan_boundary_shift_not_allowed": "調整後的日期會跨越原計價段的工時界線，請將日期保留在同一計價段。",
+        }[code]
     elif code == "historical_service_date_adjustment_blocked":
         category = ErrorCategory.DOMAIN_BLOCKED
         status_code = 409

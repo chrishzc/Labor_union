@@ -42,7 +42,7 @@ disposable_database = _DISPOSABLE["disposable_database"]
 def test_step5_segmented_query_split_apply_and_actual_start_reset(disposable_database, reverse):
     case = "SYNTH-STEP5-" + uuid4().hex[:12]
     start = date(2027, 5, 3)
-    dates = tuple(start + timedelta(days=i) for i in range(44))
+    dates = tuple(start + timedelta(days=2*i) for i in range(44))
     self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
                                HourlyRates(0, 350), HourlyRates(0, 320))
     subsidy = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
@@ -101,7 +101,7 @@ def test_step5_segmented_query_split_apply_and_actual_start_reset(disposable_dat
         assert before["nominal_daily_hours"] == expected
         eight = dates[expected.index(8)]
         thirteen = dates[expected.index(13)]
-        target = dates[-1] + timedelta(days=1)
+        target = eight + timedelta(days=1)
         intent = {"source_dates": [eight.isoformat()], "targets": [
             {"service_date": eight.isoformat(), "staff_id": staff},
             {"service_date": target.isoformat(), "staff_id": staff}]}
@@ -110,18 +110,50 @@ def test_step5_segmented_query_split_apply_and_actual_start_reset(disposable_dat
             {"service_date": target.isoformat(), "staff_id": staff}]})
         assert invalid.status_code == 422, invalid.text
         assert invalid.json()["detail"]["error"]["code"] == "service_date_adjustment_invalid_hours_or_day_count"
+        # Moving the second half across the financial plan boundary used to
+        # keep total hours apparently correct while reclassifying the plan.
+        crossing = dates[-1] + timedelta(days=1) if reverse else dates[0] + timedelta(days=1)
+        crossing_intent = {"source_dates": [eight.isoformat()], "targets": [
+            {"service_date": eight.isoformat(), "staff_id": staff},
+            {"service_date": crossing.isoformat(), "staff_id": staff}]}
+        rejected = http.post(path + "/adjustment/preview", json=crossing_intent)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["error"]["code"] == "service_date_adjustment_plan_boundary_shift_not_allowed"
+        assert read() == before
         preview = http.post(path + "/adjustment/preview", json=intent).json()["data"]
         assert [row["service_hours"] for row in preview["removed"]] == [8]
         assert [row["service_hours"] for row in preview["inserted"]] == [4, 4]
-        applied = http.post(path + "/adjustment/apply", headers={"Idempotency-Key": f"{case}-split",
-            "X-Correlation-ID": f"{case}-split"}, json={**intent,
-            "expected_order_version": preview["order_version"], "expected_scheduling_version": preview["scheduling_version"],
-            "expected_confirmed_version": preview["confirmed_version"], "preview_fingerprint": preview["preview_fingerprint"]})
+        def apply(body, quote, operation):
+            return http.post(path + "/adjustment/apply", headers={"Idempotency-Key": f"{case}-{operation}",
+                "X-Correlation-ID": f"{case}-{operation}"}, json={**body,
+                "expected_order_version": quote["order_version"], "expected_scheduling_version": quote["scheduling_version"],
+                "expected_confirmed_version": quote["confirmed_version"], "preview_fingerprint": quote["preview_fingerprint"]})
+
+        invalid_apply = apply(crossing_intent, preview, "invalid-crossing")
+        assert invalid_apply.status_code == 422, invalid_apply.text
+        assert invalid_apply.json()["detail"]["error"]["code"] == "service_date_adjustment_plan_boundary_shift_not_allowed"
+        assert read() == before
+        applied = apply(intent, preview, "split")
         assert applied.json()["success"], applied.text
         after = read()
         assert after["total_hours"] == 472 and len(after["days"]) == 45
         assert {row["service_date"]: row["service_hours"] for row in after["days"]}[target.isoformat()] == 4
         assert {row["service_date"]: row["service_hours"] for row in after["days"]}[thirteen.isoformat()] == 13
+
+        # Reverse the exact original receipt, then create another legal split
+        # so the separate actual-start reset owner remains covered as well.
+        reverse_intent = {"source_dates": [target.isoformat()],
+                          "reverse_receipt_id": applied.json()["data"]["receipt_id"]}
+        reverse_preview = http.post(path + "/adjustment/preview", json=reverse_intent).json()["data"]
+        assert [row["service_hours"] for row in reverse_preview["inserted"]] == [8]
+        reverse_applied = apply(reverse_intent, reverse_preview, "reverse")
+        assert reverse_applied.json()["success"], reverse_applied.text
+        reversed_readback = read()
+        assert [row["service_hours"] for row in reversed_readback["days"]] == expected
+        assert all(row["hours_override"] is None for row in reversed_readback["days"])
+        split_again = http.post(path + "/adjustment/preview", json=intent).json()["data"]
+        second_apply = apply(intent, split_again, "split-again")
+        assert second_apply.json()["success"], second_apply.text
 
         actual = MySqlOrderActualStartRepository(connection)
         actual_workflow = ActualStartWorkflow(actual, lambda: MySqlUnitOfWork(connection),
