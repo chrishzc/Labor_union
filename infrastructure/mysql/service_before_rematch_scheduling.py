@@ -39,7 +39,8 @@ class ServiceBeforeRematchSchedulingState:
 
     @property
     def fingerprint_scope(self) -> tuple[object, ...]:
-        return astuple(self)
+        scope = astuple(self)
+        return scope if self.waiting_lock_day_scope else scope[:-1]
 
 
 def lock_service_before_rematch_staff(cursor: Any, case_no: str) -> tuple[int, ...]:
@@ -143,7 +144,10 @@ def _waiting_lock_day_scope(cursor, case_no, waiting_locks, plans, *, lock):
             raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_plan_drift")
         try:
             lock_row, days = _load_lock_rows_for_update(cursor, lock_id, lock=lock)
-            if lock_row["plan_id"] != plan_id or lock_row["status"] != "active" or lock_row["is_active"] != 1:
+            if (
+                lock_row["plan_id"] != plan_id or lock_row["status"] != "active" or lock_row["is_active"] != 1
+                or lock_row["released_by"] is not None or lock_row["released_at"] is not None
+            ):
                 raise ValueError("active waiting lock identity mismatch")
             _assert_lock_days_active(days)
             plan, _, snapshot = _load_plan_snapshot(cursor, case_no, plan_id, lock=lock)

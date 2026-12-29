@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
+import json
 from pathlib import Path
 import runpy
 from uuid import uuid4
@@ -212,11 +213,25 @@ def _seed_matching_plan(cursor, case, staff_id, day, *, status="proposed", with_
             "INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
             "VALUES(%s,%s,%s,%s,1)", (lock_id, segment_id, staff_id, day),
         )
+        from subsystems.scheduling.availability_lock_helpers import (
+            build_acquired_event_payload, normalize_plan_snapshot,
+        )
+        event_key = f"seed-lock:{case}"
+        snapshot = normalize_plan_snapshot(case, plan_id, {
+            "id": plan_id, "case_no": case, "status": "proposed", "is_active": 1,
+            "start_date": day, "end_date": day,
+        }, [{
+            "id": segment_id, "plan_id": plan_id, "segment_order": 1, "staff_id": staff_id,
+            "assigned_start_date": day, "assigned_end_date": day,
+        }])
+        payload = build_acquired_event_payload({
+            "case_no": case, "plan_id": plan_id, "lock_id": lock_id, "event_key": event_key,
+            "actor": "synthetic",
+        }, snapshot)
         cursor.execute(
             "INSERT INTO caregiver_availability_lock_events(lock_id,event_type,event_key,actor,payload) "
-            "VALUES(%s,'lock_acquired',%s,'synthetic',JSON_OBJECT('lock_rows',JSON_ARRAY("
-            "JSON_OBJECT('segment_id',%s,'staff_id',%s,'lock_date',%s))))",
-            (lock_id, f"seed-lock:{case}", segment_id, staff_id, day.isoformat()),
+            "VALUES(%s,'lock_acquired',%s,'synthetic',%s)",
+            (lock_id, event_key, json.dumps(payload)),
         )
     return plan_id, lock_id
 
@@ -428,11 +443,11 @@ def test_native_rematch_waiting_deposit_without_m3_package(
     monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**disposable_database))
     with closing(routes._rematch_application()) as entry:
         workflow, _repository = next(entry)
-        preview = workflow.preview(case)
+        preview = workflow.preview(case, require_unsigned=True)
         assert (preview.scheduling_generation_id is not None) == generation
         assert preview.signed_document_count == 0
         key = f"rematch:{case.lower()}"
-        command = RematchApply(case, preview.order_version, preview.fingerprint(), IdempotencyKey(key), actor, CorrelationId(key))
+        command = RematchApply(case, preview.order_version, preview.fingerprint(), IdempotencyKey(key), actor, CorrelationId(key), require_unsigned=True)
         receipt, replayed = workflow.apply(command)
         assert not replayed and receipt.file_cleanup == "complete"
         assert workflow.apply(command) == (receipt, True)
@@ -447,6 +462,8 @@ def test_native_rematch_waiting_deposit_without_m3_package(
             (case,),
         )
         assert len(cursor.fetchall()) == 1
+        cursor.execute("SELECT rematch_event_id FROM contract_signback_purge_operations WHERE case_no=%s", (case,))
+        assert not cursor.fetchall()
         cursor.execute("SELECT effective_generation_id FROM scheduling_aggregates WHERE case_no=%s", (case,))
         current_generation = cursor.fetchone()["effective_generation_id"]
         assert (current_generation is not None) == generation
@@ -511,9 +528,9 @@ def test_native_waiting_rematch_refuses_protected_case(disposable_database, date
     monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**disposable_database))
     with closing(routes._rematch_application()) as entry:
         workflow, _ = next(entry)
-        preview = workflow.preview(case)
+        preview = workflow.preview(case, require_unsigned=True)
         command = RematchApply(case, preview.order_version, preview.fingerprint(), IdempotencyKey(f"protect:{case.lower()}"),
-                               actor, CorrelationId(case))
+                               actor, CorrelationId(case), require_unsigned=True)
 
     with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
         if guard == "in_service":
@@ -549,7 +566,7 @@ def test_native_waiting_rematch_refuses_protected_case(disposable_database, date
     with closing(routes._rematch_application()) as entry:
         workflow, _ = next(entry)
         with pytest.raises(ServiceBeforeRematchError, match=expected):
-            workflow.preview(case)
+            workflow.preview(case, require_unsigned=True)
         with pytest.raises(ServiceBeforeRematchError, match=expected):
             workflow.apply(command)
     with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
@@ -560,3 +577,68 @@ def test_native_waiting_rematch_refuses_protected_case(disposable_database, date
         assert cursor.fetchone() == ({"status": "released", "is_active": None} if lane == "released_then_paid"
                                      else {"status": "active", "is_active": 1})
         assert _interaction_statuses(cursor, plan) == {"active", "consumed"}
+
+
+@pytest.mark.parametrize("protection", ["commitment", "external_session", "assignment"])
+def test_native_unsigned_rematch_preview_cannot_purge_new_protection(disposable_database, date_seed, protection, monkeypatch):
+    """An approval for recommendation retirement cannot become a signing purge."""
+    from api.routes import service_before_replacement as routes
+    from shared_kernel.identities import ActorContext, IdempotencyKey
+    from subsystems.orders.service_before_rematch import RematchApply, ServiceBeforeRematchError
+
+    case = "UNSIGNED-RACE-" + uuid4().hex[:12]
+    day = date(2026, 9, 1)
+    actor = ActorContext("synthetic operator")
+    with closing(pymysql.connect(**disposable_database)) as connection:
+        date_seed["_seed_order"](connection, case, "洽談中")
+        plan, lock, next_staff = _seed_waiting_only(connection, case, day, date_seed, projected=True)
+        with connection.cursor() as cursor:
+            finance = _waiting_finance_snapshot(cursor, case)
+    monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**disposable_database))
+    with closing(routes._rematch_application()) as entry:
+        workflow, _ = next(entry)
+        preview = workflow.preview(case, require_unsigned=True)
+        command = RematchApply(
+            case, preview.order_version, preview.fingerprint(), IdempotencyKey(f"unsigned:{case.lower()}"),
+            actor, CorrelationId(case), require_unsigned=True,
+        )
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        if protection == "commitment":
+            cursor.execute(
+                "INSERT INTO precontract_service_commitments(case_no,matching_plan_id,commitment_key,"
+                "plan_snapshot_sha256,created_by) VALUES(%s,%s,%s,%s,'synthetic')",
+                (case, plan, f"commitment:{case}", sha256(case.encode()).hexdigest()),
+            )
+            expected = "service_before_rematch_signing_protected"
+        elif protection == "external_session":
+            cursor.execute(
+                "INSERT INTO contract_external_signing_sessions(external_signing_session_id,case_no,matching_plan_id,"
+                "current_document_set_sha256,activated_by_actor) VALUES(%s,%s,%s,%s,'synthetic')",
+                ("ces_" + uuid4().hex, case, plan, sha256(case.encode()).hexdigest()),
+            )
+            expected = "service_before_rematch_signing_protected"
+        else:
+            cursor.execute(
+                "INSERT INTO case_staff_assignments(case_no,staff_id,assignment_sequence,assigned_start_date,assigned_end_date,status) "
+                "VALUES(%s,%s,1,%s,%s,'planned')",
+                (case, next_staff, day, day),
+            )
+            expected = "service_before_rematch_assignment_present"
+        connection.commit()
+    with closing(routes._rematch_application()) as entry:
+        workflow, _ = next(entry)
+        with pytest.raises(ServiceBeforeRematchError, match=expected):
+            workflow.preview(case, require_unsigned=True)
+        with pytest.raises(ServiceBeforeRematchError, match=expected):
+            workflow.apply(command)
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        assert _waiting_finance_snapshot(cursor, case) == finance
+        cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+        assert cursor.fetchone() == {"status": "accepted", "is_active": 1}
+        cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+        assert cursor.fetchone() == {"status": "active", "is_active": 1}
+        assert _interaction_statuses(cursor, plan) == {"active", "consumed"}
+        cursor.execute("SELECT id FROM order_lifecycle_state_events WHERE case_no=%s AND trigger_event='service_before_rematch_started'", (case,))
+        assert not cursor.fetchall()
+        cursor.execute("SELECT rematch_event_id FROM contract_signback_purge_operations WHERE case_no=%s", (case,))
+        assert not cursor.fetchall()

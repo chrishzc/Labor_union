@@ -23,6 +23,9 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from shared_kernel.fingerprints import PreviewFingerprint
 from shared_kernel.identities import IdempotencyKey
 from subsystems.controlled_files.contracts import ControlledFileStorageError
+from subsystems.scheduling.matching_plan_protection import (
+    has_current_formal_assignment, has_precontract_signing_or_commitment,
+)
 from subsystems.orders.service_before_rematch import (
     RematchApply,
     RematchOrdersState,
@@ -42,7 +45,7 @@ class MySqlServiceBeforeRematchRepository:
             cursor.execute("SELECT case_no FROM orders WHERE case_no=%s FOR UPDATE", (case_no,))
             cursor.fetchone()
 
-    def load(self, case_no: str, *, lock: bool) -> RematchOrdersState | None:
+    def load(self, case_no: str, *, lock: bool, require_unsigned: bool = False) -> RematchOrdersState | None:
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "SELECT status,lifecycle_version FROM orders WHERE case_no=%s" + (" FOR UPDATE" if lock else ""),
@@ -76,12 +79,38 @@ class MySqlServiceBeforeRematchRepository:
             )
             if cursor.fetchone() is not None:
                 raise ServiceBeforeRematchError("service_before_rematch_case_closed")
+            if require_unsigned:
+                self._require_unsigned_recommendation(cursor, case_no, lock=lock)
         signing = self._signbacks.preview(case_no, for_update=lock)
+        if require_unsigned:
+            self._require_unsigned_signing_scope(signing)
         return RematchOrdersState(
             case_no, status, int(row["lifecycle_version"]),
             scheduling.generation_id, scheduling.scheduling_version, scheduling.fingerprint_scope,
-            signing.scope, signing.signed_count,
+            signing.scope, signing.signed_count, require_unsigned,
         )
+
+    @staticmethod
+    def _require_unsigned_recommendation(cursor, case_no, *, lock):
+        suffix = " FOR UPDATE" if lock else ""
+        cursor.execute(
+            "SELECT id FROM caregiver_matching_plans WHERE case_no=%s AND is_active=1 "
+            "AND status IN ('proposed','accepted') ORDER BY id" + suffix, (case_no,),
+        )
+        plans = tuple(cursor.fetchall())
+        if len(plans) != 1:
+            raise ServiceBeforeRematchError("service_before_rematch_recommendation_unavailable")
+        if has_current_formal_assignment(cursor, case_no, lock=lock):
+            raise ServiceBeforeRematchError("service_before_rematch_assignment_present")
+        if has_precontract_signing_or_commitment(
+            cursor, case_no, lock=lock, current_plan_id=int(plans[0]["id"]),
+        ):
+            raise ServiceBeforeRematchError("service_before_rematch_signing_protected")
+
+    @staticmethod
+    def _require_unsigned_signing_scope(signing):
+        if signing.signed_count or any(kind != "matching_plan" for kind, _ in signing.scope):
+            raise ServiceBeforeRematchError("service_before_rematch_signing_protected")
 
     def find_receipt(self, case_no: str, key: IdempotencyKey, *, lock: bool) -> RematchReceipt | None:
         with self._connection.cursor() as cursor:
@@ -119,9 +148,13 @@ class MySqlServiceBeforeRematchRepository:
         business_date: date,
     ) -> RematchReceipt:
         signing = self._signbacks.preview(command.case_no, for_update=True)
+        if command.require_unsigned:
+            self._require_unsigned_signing_scope(signing)
         if signing.scope != state.signing_scope or signing.signed_count != state.signed_document_count:
             raise ServiceBeforeRematchError("service_before_rematch_stale")
         with self._connection.cursor() as cursor:
+            if command.require_unsigned:
+                self._require_unsigned_recommendation(cursor, command.case_no, lock=True)
             scheduling = load_service_before_rematch_scheduling_state(cursor, command.case_no, lock=True)
             if scheduling.fingerprint_scope != state.scheduling_scope:
                 raise ServiceBeforeRematchError("service_before_rematch_stale")
@@ -146,6 +179,7 @@ class MySqlServiceBeforeRematchRepository:
                         "scheduling_version": result.scheduling_version,
                         "matching_plan_id_floor": scheduling.plan_id_floor,
                         "signed_document_count": state.signed_document_count,
+                        **({"require_unsigned": True} if command.require_unsigned else {}),
                     }),
                 ),
             )
@@ -155,8 +189,14 @@ class MySqlServiceBeforeRematchRepository:
                 actor=command.actor, idempotency_key=command.idempotency_key,
                 correlation_id=command.correlation_id, source_event_id=event_id,
             )
-        purged = self._signbacks.purge_for_rematch(command.case_no, event_id, expected=signing)
-        if purged.signed_count != state.signed_document_count:
+        if command.require_unsigned:
+            # This confirmation promises only recommendation retirement.
+            # No purge is permitted in this mode, even for an empty file set.
+            signed_count = 0
+        else:
+            purged = self._signbacks.purge_for_rematch(command.case_no, event_id, expected=signing)
+            signed_count = purged.signed_count
+        if signed_count != state.signed_document_count:
             raise ServiceBeforeRematchError("service_before_rematch_stale")
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -168,7 +208,7 @@ class MySqlServiceBeforeRematchRepository:
                 raise ServiceBeforeRematchError("service_before_rematch_stale")
         return RematchReceipt(
             command.case_no, command.idempotency_key, event_id, command_fingerprint,
-            "pending" if purged.signed_count else "complete",
+            "pending" if signed_count else "complete",
         )
 
     def pending_signback_cleanups(self) -> tuple[int, ...]:

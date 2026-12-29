@@ -92,6 +92,7 @@ class ServiceBeforeRematchApplyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_order_version: int = Field(ge=0)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    require_unsigned: bool = False
 
 
 def _rematch_application() -> Iterator[tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository]]:
@@ -109,9 +110,13 @@ def preview_service_before_rematch(
     response: Response,
     _: AdminPrincipal = Depends(require_historical_order_review_remediator),
     stack: tuple[ServiceBeforeRematch, MySqlServiceBeforeRematchRepository] = Depends(_rematch_application),
+    require_unsigned: bool = False,
 ):
     response.headers["Cache-Control"] = "no-store"
-    state = _rematch_call(lambda: stack[0].preview(case_no), CorrelationId("service-before-rematch-preview"))
+    state = _rematch_call(
+        lambda: stack[0].preview(case_no, require_unsigned=True) if require_unsigned else stack[0].preview(case_no),
+        CorrelationId("service-before-rematch-preview"),
+    )
     return {
         "case_no": state.case_no, "order_version": state.order_version,
         "fingerprint": state.fingerprint().value, "signed_document_count": state.signed_document_count,
@@ -132,6 +137,7 @@ def apply_service_before_rematch(
     command = RematchApply(
         case_no, body.expected_order_version, PreviewFingerprint(body.preview_fingerprint),
         IdempotencyKey(idempotency_key), admin_actor_context(principal), correlation,
+        require_unsigned=body.require_unsigned,
     )
     receipt, replayed = _rematch_call(lambda: application.apply(command), correlation)
     if receipt.file_cleanup != "complete":
@@ -174,6 +180,9 @@ def _rematch_call(operation, correlation: CorrelationId):
             "service_before_rematch_in_service": (409, ErrorCategory.DOMAIN_BLOCKED, "本案已進入服務中，請從多月嫂排班調整後續日期。"),
             "service_before_rematch_stale": (409, ErrorCategory.CONFLICT, "本案資料已更新，請重新讀取換人影響。"),
             "service_before_rematch_idempotency_conflict": (409, ErrorCategory.IDEMPOTENCY_MISMATCH, "此操作識別已用於其他換人內容。"),
+            "service_before_rematch_signing_protected": (409, ErrorCategory.DOMAIN_BLOCKED, "本案已進入簽約、收到簽回或確認服務承諾，不能撤銷目前推薦方案。"),
+            "service_before_rematch_assignment_present": (409, ErrorCategory.DOMAIN_BLOCKED, "本案已建立正式指派，請依正式服務前換人流程處理。"),
+            "service_before_rematch_recommendation_unavailable": (409, ErrorCategory.DOMAIN_BLOCKED, "目前推薦方案已變更，請重新整理確認。"),
         }[error.code]
         raise _http_error(status, TypedError(category, error.code, message, correlation)) from error
     except ContractSignbackPurgeConflict as error:
