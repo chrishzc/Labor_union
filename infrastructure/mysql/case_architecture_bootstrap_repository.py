@@ -617,7 +617,7 @@ _ORDER_SELECT_SQL = (
     "o.service_hours_per_day,o.floor_fee,o.service_start_time,o.service_end_time,"
     "o.service_end_day_offset,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,c.identity_status,record.survey_details,state.effective_values_json "
     "FROM orders o "
-    "JOIN clients c ON c.id=o.client_id AND c.case_no=o.case_no "
+    "JOIN clients c ON c.id=o.client_id "
     "LEFT JOIN beclass_records record ON record.id=("
     "SELECT source.id FROM beclass_records source "
     "WHERE source.bound_case_no=o.case_no OR "

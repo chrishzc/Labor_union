@@ -1136,15 +1136,17 @@ def _load_preassignment_finance_service_dates(cursor, case_no, proposed_terms, *
     # The caller already read confirmation; this branch has none.
     cursor.execute(
         "SELECT o.custom_rest_dates,c.service_type FROM orders o "
-        "JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s" + _lock_clause(lock),
+        "JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s" + _lock_clause(lock),
         (case_no,),
     )
     calendar = cursor.fetchone()
+    if not isinstance(calendar, Mapping):
+        raise ValueError("order_not_found")
     from infrastructure.mysql.contract_full_preview_repository import resolve_authoritative_precontract_service_dates
     return resolve_authoritative_precontract_service_dates(
         cursor,
         {"case_no": case_no, "start_date": proposed_terms.planned_start_date,
-         "service_days": proposed_terms.service_days, **(calendar or {})},
+         "service_days": proposed_terms.service_days, **calendar},
         lock=lock, prefer_confirmed_dates=False,
     )
 
@@ -2226,7 +2228,7 @@ _ORDER_SELECT = (
     "WHERE l.case_no=o.case_no) AS service_data_locked,"
     f"{effective_end_date_sql('o')} AS effective_end_date"
 )
-_ORDER_FROM = " FROM orders o JOIN clients ON clients.case_no=o.case_no"
+_ORDER_FROM = " FROM orders o JOIN clients ON clients.id=o.client_id"
 _ORDER_SQL = _ORDER_SELECT + _ORDER_FROM + " WHERE o.case_no=%s"
 
 _SCHEDULING_AGGREGATE_SELECT = (
@@ -2284,7 +2286,8 @@ _CLIENT_PAYMENT_TERMS_SQL = (
     " "
     "FROM client_finance_accounts a "
     "JOIN client_payment_terms t ON t.case_no=a.case_no "
-    "JOIN clients ON clients.case_no=a.case_no "
+    "JOIN orders o ON o.case_no=a.case_no "
+    "JOIN clients ON clients.id=o.client_id "
     "JOIN client_payment_terms_events e ON e.id=t.current_event_id "
     "WHERE a.case_no=%s"
 )
