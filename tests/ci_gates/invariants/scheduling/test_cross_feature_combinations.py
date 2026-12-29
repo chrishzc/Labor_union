@@ -482,6 +482,38 @@ def test_financial_source_split_below_cap_does_not_double_funding_or_rewrite_pai
     assert sum(a.amount.amount for a in impact.actions
                if a.action is PayrollTermsActionKind.ESTABLISH and a.staff_id == 8) == 2560
 
+    # Exercise the public client/Payroll source propagation, not only their
+    # direct calculation builders. Persisted source slice readers are upstream.
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from domains.client_finance.obligation_planning import (
+        ClientFinanceTermsSourceFacts, ExistingClientStageObligation,
+        build_client_finance_terms_impact,
+    )
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts, build_payroll_handover_impact
+    order_terms = OrderTerms(a, 2, 13, MoneyNTD(0),ServiceTimeTerms(None,None,None),
+                            service_day_quotas=tuple(plan.quota for plan in plans))
+    source_payroll = PayrollTermsSourceFacts("synthetic-slice",1,source,(root,),c,
+        ordered_pricing_plans=plans,pricing_entitlement=policy,financial_service_slices=slices)
+    owner_impact = build_payroll_handover_impact(source_payroll,generation,order_terms,"synthetic-slice-transfer")
+    assert owner_impact.frozen_settlements == impact.frozen_settlements
+    assert owner_impact.payroll.total_payable == MoneyNTD(7820)
+    source_client = ClientFinanceTermsSourceFacts("synthetic-slice",1,
+        ClientPaymentTerms(0,MoneyNTD(350),a,a,c),(),(),
+        pricing=policy,identity_status="一般市民",ordered_pricing_plans=plans,
+        financial_service_slices=slices)
+    client = build_client_finance_terms_impact(source_client,order_terms,generation,"synthetic-slice-client")
+    assert not client.blockers
+    assert sum(stage.amount.amount for stage in client.stage_plans) == 8550
+    paid_stages = tuple(ExistingClientStageObligation(f"paid-stage:{stage.payment_stage.value}",
+        stage.payment_stage,stage.amount,stage.amount,stage.due_date,True)
+        for stage in client.stage_plans)
+    paid_source = replace(source_client,existing_obligations=paid_stages)
+    paid_client = build_client_finance_terms_impact(paid_source,order_terms,generation,"synthetic-slice-client")
+    assert not paid_client.blockers
+    assert all(action.action.value == "unchanged" and action.direction_amount_ntd == 0
+               for action in paid_client.actions)
+    assert paid_source.existing_obligations == paid_stages
+
     # Reject unverifiable source quantity, coverage, or payee mappings instead
     # of inferring a slice from the physical owner or calendar day count.
     for altered, code in (
