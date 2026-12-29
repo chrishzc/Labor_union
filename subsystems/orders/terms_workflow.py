@@ -25,7 +25,8 @@ from domains.orders.lifecycle import (
     build_preassignment_terms_lifecycle_impact,
     build_terms_lifecycle_impact,
 )
-from domains.orders.service_date_confirmation import ConfirmedServiceDateCandidate
+from domains.orders.service_date_confirmation import ConfirmedServiceDateCandidate, AdjustedConfirmedServiceDateCandidate
+from domains.orders.terms_adjusted_shortening import AdjustedShortening, build_adjusted_shortening
 from domains.orders.terms import (
     OrderAggregateFacts,
     is_unique_cooking_requirement_correction,
@@ -196,6 +197,7 @@ class OrderTermsPreview:
     started_service_accounting_reconciled: bool = False
     ordered_pricing_change: OrderedPricingChange | None = None
     previous_planned_end_date: date | None = field(kw_only=True)
+    adjusted_shortening: AdjustedShortening | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +242,8 @@ class SchedulingReplacementCommand:
     business_today: date | None = None
     carry_existing_payroll_rates: bool = False
     service_day_quotas: tuple = ()
+    financial_service_slices: tuple = ()
+    financial_source_fingerprint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -595,15 +599,32 @@ class OrderTermsWorkflow:
             else proposed_terms
         )
         replacement_start = min(facts.planned_service_dates, default=facts.lifecycle.actual_start_date)
-        candidate_facts = _replacement_facts(
-            facts, effective_schedule_terms, replacement_service_dates, replacement_allocations,
-            actual_start_date=replacement_start if allow_started_service_change else None,
-            assignment_dates=replacement_assignment_dates,
-        )
-        scheduling = _scheduling_candidate(
-            candidate_facts, effective_schedule_terms,
-            preserve_assignment_dates=allow_started_service_change or reuse_schedule_on_amount_change,
-        )
+        adjusted_shortening = None
+        source_slices = getattr(facts.client_finance, "financial_service_slices", ())
+        if source_slices and allow_started_service_change and replacement_service_dates is not None:
+            if facts.early_end_reconciliation_allowed is not True:
+                raise ValueError("pricing_service_plan_accounting_frozen")
+            if getattr(facts.payroll, "financial_service_slices", ()) != source_slices:
+                raise ValueError("ordered_adjusted_shortening_requires_complete_source_days")
+            adjusted_shortening = build_adjusted_shortening(
+                facts, effective_schedule_terms, replacement_service_dates, replacement_allocations,
+                replacement_assignment_dates, source_slices,
+            )
+            scheduling = adjusted_shortening.scheduling
+            facts = replace(facts,
+                client_finance=replace(facts.client_finance, financial_service_slices=adjusted_shortening.slices),
+                payroll=replace(facts.payroll, financial_service_slices=adjusted_shortening.slices),
+            )
+        else:
+            candidate_facts = _replacement_facts(
+                facts, effective_schedule_terms, replacement_service_dates, replacement_allocations,
+                actual_start_date=replacement_start if allow_started_service_change else None,
+                assignment_dates=replacement_assignment_dates,
+            )
+            scheduling = _scheduling_candidate(
+                candidate_facts, effective_schedule_terms,
+                preserve_assignment_dates=allow_started_service_change or reuse_schedule_on_amount_change,
+            )
         change_identity = f"terms:{scheduling.case_no}:{scheduling.generation_number}"
         reuses_assignments = bool(scheduling.assignments) and (
             proposed_terms.service_time == facts.order.terms.service_time
@@ -713,7 +734,7 @@ class OrderTermsWorkflow:
                     accounting_freeze_reminder = ACCOUNTING_FREEZE_REMINDER
                     settlement = _frozen_client_settlement(finance_facts)
                 lifecycle = build_terms_lifecycle_impact(
-                    lifecycle_facts, effective_schedule_terms, scheduling,
+                    lifecycle_facts, _adjusted_completion_terms(effective_schedule_terms, adjusted_shortening), scheduling,
                     settlement, self._clock.now(),
                 )
             elif (facts.accounting_frozen or
@@ -750,7 +771,12 @@ class OrderTermsWorkflow:
                 facts.lifecycle, facts.actual_end_date, self._clock.now())
         result = _preview_result(facts, proposed_terms, scheduling, client_finance, payroll, lifecycle,
                                  replacement_service_dates,
-                                 accounting_freeze_reminder=accounting_freeze_reminder)
+                                 accounting_freeze_reminder=accounting_freeze_reminder,
+                                 adjusted_shortening=adjusted_shortening)
+        if adjusted_shortening is not None:
+            result = replace(result, adjusted_shortening=adjusted_shortening,
+                fingerprint=fingerprint_payload({"terms_preview": result.fingerprint.value,
+                    "retained_source_before": tuple(part.canonical_payload() for part in adjusted_shortening.before_slices)}))
         if facts.ordered_pricing_change is not None:
             if accounting_freeze_reminder is not None and not started_service_reconciled:
                 raise ValueError("pricing_service_plan_accounting_frozen")
@@ -829,6 +855,11 @@ class OrderTermsWorkflow:
                     correlation_id=request.correlation_id,
                     service_time=preview.after.service_time,
                     service_day_quotas=preview.after.service_day_quotas,
+                    financial_service_slices=preview.adjusted_shortening.slices if preview.adjusted_shortening else (),
+                    financial_source_fingerprint=(
+                        fingerprint_payload({"financial_service_slices": tuple(part.canonical_payload() for part in preview.adjusted_shortening.before_slices)}).value
+                        if preview.adjusted_shortening else None
+                    ),
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(
@@ -989,6 +1020,14 @@ def _started_service_refund_basis(preview):
             candidate.early_end_split_subsidy_ntd, end, candidate.started_service_scheme,
             candidate.started_service_scheme_version,
             sum(len(item.service_dates) for item in preview.scheduling.assignments))
+
+
+def _adjusted_completion_terms(terms, adjustment):
+    if adjustment is None:
+        return terms
+    last = max(part.effective_date for part in adjustment.slices)
+    hours = sum((part.hours for part in adjustment.slices if part.effective_date == last), Decimal(0))
+    return replace(terms, service_time=terms.service_time.for_daily_hours(hours))
 
 
 def _started_service_volume_changed(facts, after_terms, scheduling):
@@ -1216,6 +1255,7 @@ def _preview_result(
     *,
     preserve_confirmed_dates: bool = False,
     accounting_freeze_reminder: str | None = None,
+    adjusted_shortening: AdjustedShortening | None = None,
 ):
     planned_end_date = _planned_end_date(
         scheduling,
@@ -1242,6 +1282,7 @@ def _preview_result(
             scheduling,
             scheduling_replacement_required,
             replacement_service_dates,
+            adjusted_shortening=adjusted_shortening,
         )
     )
     if replacement_service_dates is not None:
@@ -1491,12 +1532,22 @@ def _confirmed_service_date_candidate(
     scheduling,
     scheduling_replacement_required,
     replacement_dates=None,
+    *,
+    adjusted_shortening: AdjustedShortening | None = None,
 ):
     scheduling_version = (
         scheduling.resulting_aggregate_version
         if scheduling_replacement_required
         else facts.scheduling.aggregate_version
     )
+    if adjusted_shortening is not None:
+        rows = tuple(sorted((day, item.staff_id, dict(item.service_hours_overrides).get(day))
+                           for item in scheduling.assignments for day in item.service_dates))
+        return AdjustedConfirmedServiceDateCandidate(
+            facts.order.case_no, facts.order.version + 1, scheduling_version,
+            tuple(day for day, _, _ in rows), proposed_terms.service_days, facts.confirmed_service_date_version,
+            adjusted_shortening.slices, rows,
+        )
     if replacement_dates is not None:
         return ConfirmedServiceDateCandidate(
             case_no=facts.order.case_no,

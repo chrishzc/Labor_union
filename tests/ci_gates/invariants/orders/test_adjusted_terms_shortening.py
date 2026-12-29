@@ -1,0 +1,198 @@
+"""Actual Terms preview/apply retains whole original pricing days across split/merge."""
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+
+from domains.client_finance.obligation_planning import ClientFinanceTermsSourceFacts, ClientPaymentTerms
+from domains.client_finance.ordered_service_pricing import ServicePricingPlan, ServicePricingPlanChoice
+from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule, HourlyRates
+from domains.orders.financial_service_slices import FinancialServiceSlice
+from domains.orders.lifecycle import OrderLifecycleRootFacts, OrderLifecycleStatus
+from domains.orders.terms import OrderAggregateFacts, OrderTerms, ServiceTimeTerms
+from domains.payroll.calculation import PayrollPolicyKind
+from domains.scheduling.generation import EffectiveAssignmentSegment, SchedulingGenerationFacts, AssignmentIdentityResolution
+from shared_kernel.clock import FixedBusinessClock, TAIPEI_TIME_ZONE
+from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
+from shared_kernel.money import MoneyNTD
+from subsystems.orders.terms_workflow import TermsWorkflowFacts, OrderTermsWorkflow, OrderedPricingChange, OrderTermsApplyRequest, CommandClaimState
+from subsystems.payroll.terms_impact import PayrollTermsSourceFacts, SourceAssignmentPayrollTerms
+from infrastructure.mysql.scheduling_replacement_writer import _scheduling_result_payload
+from infrastructure.mysql.terms_financial_slices import validate_terms_slice_command
+
+SELF = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, D(0), HourlyRates(0,350), HourlyRates(0,320))
+SUB = CasePricingTerms("一般市民", IdentityRule.CITIZEN, D(40), HourlyRates(300,350), HourlyRates(300,300), daily_subsidy_hours=D(4))
+CASE = "SYNTH-F6-TERMS"
+START = date(2027, 1, 1)
+
+
+def fixture(reverse, kind):
+    base = 8 if kind == "split" else 4
+    plans = (ServicePricingPlan(2,D(base),SELF), ServicePricingPlan(2,D(base),SUB))
+    if reverse:
+        plans = plans[::-1]
+    shorter = (plans[0], replace(plans[1], service_days=1))
+    source_days = tuple(START+timedelta(days=i*2) for i in range(4))
+    # First plan is adjusted; all of it is retained in the new prefix.
+    slices = []
+    for i, day in enumerate(source_days):
+        if kind=="split" and i==0:
+            parts=((day,D(0),D(4)),(day+timedelta(days=1),D(4),D(4)))
+        elif kind=="merge" and i==1:
+            parts=((source_days[0],D(0),D(4)),)
+        else:
+            parts=((day,D(0),D(base)),)
+        for target, offset, hours in parts:
+            assignment = 1 if i<2 else 2
+            staff = 6+assignment
+            identity = f"assignment:{assignment}"
+            slices.append(FinancialServiceSlice(identity,day,D(base),offset,hours,target,staff,identity,staff,False,staff))
+    slices = tuple(sorted(slices,key=lambda p:(p.effective_date,p.source_date,p.offset)))
+    hours = {}
+    owners = {}
+    for part in slices:
+        hours[part.effective_date] = hours.get(part.effective_date,D(0))+part.hours
+        owners[part.effective_date] = part.effective_staff_id
+    days = tuple(sorted(hours))
+    keep = days[:-1]
+    segments = []
+    for assignment in (1,2):
+        staff=6+assignment
+        group=tuple(day for day in days if owners[day]==staff)
+        overrides=tuple((day,int(hours[day])) for day in group if hours[day]!=base)
+        segments.append(EffectiveAssignmentSegment(assignment,staff,assignment,len(group),group[0],group[-1],group,overrides,date_adjusted=True))
+    terms = OrderTerms(START,4,base,MoneyNTD(0),ServiceTimeTerms(time(8),time(8+base),0),ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in plans))
+    proposed = replace(terms,service_days=3,service_day_quotas=tuple(p.quota for p in shorter),ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in shorter))
+    finance = ClientFinanceTermsSourceFacts(CASE,4,ClientPaymentTerms(0,MoneyNTD(300),START,START,days[-1]),(),(),identity_status=SUB.identity_name,pricing=SUB,ordered_pricing_plans=shorter,effective_start_date=START,financial_service_slices=slices)
+    payroll = PayrollTermsSourceFacts(CASE,5,tuple(SourceAssignmentPayrollTerms(i,6+i,"p1",PayrollPolicyKind.CITIZEN,hourly_rate=MoneyNTD(300)) for i in (1,2)),(),days[-1],ordered_pricing_plans=shorter,pricing_entitlement=SUB,financial_service_slices=slices)
+    facts=TermsWorkflowFacts(OrderAggregateFacts(CASE,2,terms,False,SUB.identity_name),SchedulingGenerationFacts(CASE,3,1,tuple(segments),True),days,days[-1],finance,payroll,OrderLifecycleRootFacts(CASE,OrderLifecycleStatus.IN_SERVICE,True,START,True,False,False),confirmed_service_date_version=1,confirmed_service_dates=days,accounting_frozen=True,early_end_reconciliation_allowed=True,prepared_order_terms=proposed,ordered_pricing_change=OrderedPricingChange(1,SUB,shorter))
+    groups=tuple((segment.assignment_id,tuple(d for d in keep if d in segment.official_service_dates)) for segment in segments)
+    options=dict(replacement_service_dates=keep,replacement_allocations=tuple((key,len(selected)) for key,selected in groups),replacement_assignment_dates=groups,allow_started_service_change=True)
+    return facts, proposed, options
+
+
+class Repo:
+    def __init__(self,facts):
+        self.facts=facts
+        self.saved=None
+        self.snapshot=None
+        self.commands=[]
+    def load_for_preview(self,*args,**kwargs): return self.facts
+    def load_for_apply(self,*args,**kwargs): return self.facts
+    def preflight_impacted_staff_ids(self,*args): return (7,8)
+    def claim_command(self,*args): return CommandClaimState.MATCHED if self.saved else CommandClaimState.CREATED
+    def find_receipt(self,*args,**kwargs): return self.saved
+    def append_terms_event(self,*args): return 10
+    def replace_scheduling_generation(self,command):
+        validate_terms_slice_command(command)
+        resolved = {item.candidate_key: i for i,item in enumerate(command.candidate.assignments,101)}
+        self.snapshot = _scheduling_result_payload(command,resolved)
+        self.commands.append("scheduling")
+        return SimpleNamespace(scheduling_receipt_id=20,assignment_resolution=AssignmentIdentityResolution(resolved))
+    def persist_lifecycle_impact(self,*args): self.commands.append("lifecycle"); return 30
+    def update_order_terms(self,command): self.commands.append("order"); assert command.terms.service_days==3
+    def persist_ordered_pricing_change(self,*args): self.commands.append("pricing")
+    def replace_confirmed_service_dates(self,candidate,*args,**kwargs):
+        self.commands.append("confirmed")
+        assert candidate.contracted_service_days==3
+        assert len(candidate.effective_staff_hours)==len(candidate.service_dates)
+        assert tuple(day for day,_,_ in candidate.effective_staff_hours)==candidate.service_dates
+        assert any(hours in (4,8) for _,_,hours in candidate.effective_staff_hours)
+    def persist_client_finance_impact(self,command): self.commands.append("client"); assert self.snapshot is not None
+    def persist_payroll_impact(self,command): self.commands.append("payroll"); assert command.early_end_unpaid_only
+    def save_receipt(self,command): self.saved=command.stored_receipt; self.commands.append("receipt")
+
+
+class Uow:
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+    def commit(self): pass
+
+
+def workflow(repo):
+    return OrderTermsWorkflow(repo,Uow,FixedBusinessClock(datetime(2027,1,6,12,tzinfo=TAIPEI_TIME_ZONE)))
+
+
+@pytest.mark.parametrize("reverse", [False,True])
+@pytest.mark.parametrize("kind", ["split","merge"])
+def test_adjusted_shortening_preview_apply_replay_keeps_original_cap_units(reverse,kind):
+    facts,proposed,options=fixture(reverse,kind)
+    repo=Repo(facts)
+    work=workflow(repo)
+    preview=work.preview(CASE,proposed,**options)
+    assert preview.early_end_accounting_reconciled and preview.adjusted_shortening
+    expected_hours=3*(8 if kind=="split" else 4)
+    assert sum(item.actual_hours for item in preview.scheduling.assignments)==expected_hours
+    assert sum(item.actual_hours for item in preview.payroll_impact.payroll.assignments)==expected_hours
+    # After merge subsidy first: two original 4h dates deserve two separate 4h caps;
+    # the physical 8h day must not erase the second cap.
+    covered = 4*(2 if reverse else 1)
+    gross = (expected_hours-covered)*350+covered*300
+    assert sum(stage.amount.amount for stage in preview.client_finance_impact.stage_plans)==gross
+    request=OrderTermsApplyRequest(CASE,proposed,ExpectedVersion(2),ExpectedVersion(3),ExpectedVersion(4),ExpectedVersion(5),
+        preview.fingerprint,IdempotencyKey("synthetic-adjusted"),ActorContext("test"),"提前結束",CorrelationId("synthetic-adjusted"),**options)
+    receipt=work.apply(request)
+    assert receipt.official_service_hours==expected_hours
+    assert receipt.official_service_day_count==len(options["replacement_service_dates"])
+    assert repo.commands==["scheduling","lifecycle","order","pricing","confirmed","client","payroll","receipt"]
+    snap=repo.snapshot["terms_financial_slices"]["retained"]["slices"]
+    assert sum(D(part["hours"]) for part in snap)==expected_hours
+    assert {part["payee_assignment_identity"] for part in snap}=={"assignment:101","assignment:102"}
+    assert work.apply(request)==receipt
+    assert repo.commands.count("client")==repo.commands.count("payroll")==1
+
+
+@pytest.mark.parametrize("kind", ["split","merge"])
+def test_adjusted_shortening_keeps_original_guards(kind):
+    facts,proposed,options=fixture(False,kind)
+    unfrozen=replace(facts,early_end_reconciliation_allowed=False)
+    with pytest.raises(ValueError,match="pricing_service_plan_accounting_frozen"):
+        workflow(Repo(unfrozen)).preview(CASE,proposed,**options)
+    # Missing verified source cannot waive original physical count check.
+    if kind=="split":
+        no_proof=replace(facts,client_finance=replace(facts.client_finance,financial_service_slices=()),
+                         payroll=replace(facts.payroll,financial_service_slices=()))
+        with pytest.raises(ValueError,match="service date count must equal contracted service days"):
+            workflow(Repo(no_proof)).preview(CASE,proposed,**options)
+    else:
+        # Partial original day and cross-plan proof cannot be fabricated.
+        broken=tuple(facts.client_finance.financial_service_slices[1:])
+        invalid=replace(facts,client_finance=replace(facts.client_finance,financial_service_slices=broken),
+                        payroll=replace(facts.payroll,financial_service_slices=broken))
+        with pytest.raises(ValueError):
+            workflow(Repo(invalid)).preview(CASE,proposed,**options)
+
+
+def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shift_mismatch():
+    from infrastructure.mysql.terms_financial_slices import load_terms_financial_slices
+    facts,proposed,options=fixture(True,"merge")
+    repo=Repo(facts)
+    work=workflow(repo)
+    preview=work.preview(CASE,proposed,**options)
+    work.apply(OrderTermsApplyRequest(CASE,proposed,ExpectedVersion(2),ExpectedVersion(3),ExpectedVersion(4),ExpectedVersion(5),
+        preview.fingerprint,IdempotencyKey("synthetic-readback"),ActorContext("test"),"提前結束",CorrelationId("synthetic-readback"),**options))
+    physical = [
+        {"assignment_id": i, "staff_id": item.staff_id, "work_date": day,
+         "service_hours_override": dict(item.service_hours_overrides).get(day)}
+        for i,item in enumerate(preview.scheduling.assignments,101) for day in item.service_dates
+    ]
+    identity_rows = [{"id":1,"staff_id":7},{"id":2,"staff_id":8},{"id":101,"staff_id":7},{"id":102,"staff_id":8}]
+    class Cursor:
+        def __init__(self, rows):
+            self.rows=list(rows)
+            self.calls=[]
+        def execute(self, sql, params):
+            self.calls.append((sql,params))
+        def fetchall(self):
+            return self.rows.pop(0)
+    receipt = [{"result_snapshot":repo.snapshot,"resulting_scheduling_version":4,"generation_number":2}]
+    cursor=Cursor([receipt,physical,identity_rows])
+    loaded=load_terms_financial_slices(cursor,CASE,777,lock=True)
+    assert sum(p.hours for p in loaded)==12
+    assert all(sql.endswith(" FOR UPDATE") for sql,_ in cursor.calls)
+    assert cursor.calls[0][1]==(CASE,777)
+    broken=[{**physical[0],"service_hours_override":4},*physical[1:]]
+    with pytest.raises(ValueError,match="leave_financial_slice_lineage_invalid"):
+        load_terms_financial_slices(Cursor([receipt,broken]),CASE,777,lock=False)
