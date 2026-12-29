@@ -14,10 +14,6 @@ from infrastructure.mysql.client_finance_due_date_writer import (
     DueDateWriteConflict, persist_client_due_date_changes,
 )
 from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
-from infrastructure.mysql.precontract_matching_plan_sync import (
-    prelock_matching_staff,
-    query_precontract_matching_plan,
-)
 from shared_kernel.identities import ActorContext, CorrelationId
 
 
@@ -36,7 +32,6 @@ class ContractSigningDatePersistenceFacts:
     deposit_line_reminder_sent: bool
     has_payment_terms: bool
     has_open_deposit_obligation: bool
-    matching_plan_sync_status: str | None = None
     first_payment_due_date: date | None = None
     has_deposit_payment_history: bool = False
     has_deposit_manual_override: bool = False
@@ -48,13 +43,8 @@ class MySqlContractSigningDateRepository:
         self._connection = connection
 
     def load_facts(
-        self, case_no: str, *, for_update: bool = False, check_matching_plan: bool = False
+        self, case_no: str, *, for_update: bool = False
     ) -> ContractSigningDatePersistenceFacts | None:
-        if check_matching_plan:
-            if not for_update:
-                raise ValueError("matching plan guard requires a locked transaction")
-            prelock_matching_staff(self._connection, case_no)
-        matching_plan_sync_status = None
         suffix = " FOR UPDATE" if for_update else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -65,11 +55,6 @@ class MySqlContractSigningDateRepository:
             order = cursor.fetchone()
             if order is None:
                 return None
-
-            if check_matching_plan and order["status"] == "洽談中":
-                matching_plan = query_precontract_matching_plan(cursor, case_no, lock=True)
-                if matching_plan is not None:
-                    matching_plan_sync_status = matching_plan.status
 
             # Lock the finance root before payment terms, obligations and
             # history evidence; reconciliation shares the same root lock.
@@ -196,7 +181,6 @@ class MySqlContractSigningDateRepository:
             deposit_line_reminder_sent=reminder_sent,
             has_payment_terms=terms is not None,
             has_open_deposit_obligation=any(str(row.get("status")) == "open" for row in obligations),
-            matching_plan_sync_status=matching_plan_sync_status,
             first_payment_due_date=_to_date(terms.get("first_payment_due_date")) if terms else None,
             has_deposit_payment_history=payment_history,
             has_deposit_manual_override=manual_override,

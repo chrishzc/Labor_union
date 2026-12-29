@@ -18,7 +18,7 @@ from subsystems.contract_signing.external_signing_contracts import ExternalSigni
 
 class ContractSigningDateRepository(Protocol):
     def load_facts(
-        self, case_no: str, *, for_update: bool = False, check_matching_plan: bool = False
+        self, case_no: str, *, for_update: bool = False
     ) -> Any: ...
 
     def save_signing_date(
@@ -119,23 +119,15 @@ class ContractSigningDateWorkflow:
     ) -> ContractSigningDateUpdateResult:
         require_canonical_text(case_no, "case number", 50)
         with self._unit_of_work_factory() as unit_of_work:
-            facts = self._repository.load_facts(
-                case_no, for_update=True, check_matching_plan=contract_signing_date is not None
-            )
+            facts = self._repository.load_facts(case_no, for_update=True)
             if facts is None:
                 raise ExternalSigningTypedError(
                     category="not_found",
                     code="contract_signing_case_not_found",
                     message="找不到指定案件的契約資料。",
                 )
-            if contract_signing_date is not None and facts.matching_plan_sync_status in {
-                "stale", "manual_required", "conflict"
-            }:
-                raise ExternalSigningTypedError(
-                    category="conflict",
-                    code="contract_signing_matching_plan_stale",
-                    message="媒合方案區段與訂單服務日期尚未對齊，請先對齊媒合方案後再登錄簽約日。",
-                )
+            # Recording the date is not a signed contract or a commitment.
+            # Formal signing checks dates in its own workflow.
             frozen, _ = _deposit_freeze(facts)
             target_due_date: date | None = None
             if (

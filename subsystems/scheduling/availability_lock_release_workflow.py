@@ -593,7 +593,7 @@ def _load_deposit_settlement_projection(
     cursor: Any,
     case_no: str,
     connection: Any,
-    *, confirmation_loader=None,
+    *, confirmation_loader=None, allow_unconfirmed_missing: bool = False,
 ) -> DepositReleaseFacts:
     confirmation = (confirmation_loader or get_unreceived_deposit_confirmation)(connection, case_no)
     if not isinstance(confirmation, UnreceivedDepositConfirmation) or confirmation.case_no != case_no:
@@ -607,7 +607,10 @@ def _load_deposit_settlement_projection(
     )
     row = cursor.fetchone()
     if row is None:
-        _assert_zero_deposit(confirmation)
+        # Atomic same-caregiver date alignment preserves receipt history.
+        # Standalone release still requires the original zero-deposit proof.
+        if not allow_unconfirmed_missing:
+            _assert_zero_deposit(confirmation)
         return confirmation
     deposit_projection = _normalize_deposit_settlement_projection(row)
     if deposit_projection["case_no"] != case_no:

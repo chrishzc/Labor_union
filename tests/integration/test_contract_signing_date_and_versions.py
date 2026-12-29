@@ -925,26 +925,24 @@ def test_signing_api_preserves_override_lineage_and_other_terms_event_expires_it
 
 
 @pytest.mark.parametrize("existing_signing_date", [None, "2026-12-12"])
-def test_signing_date_api_blocks_stale_or_manual_matching_plan_without_any_writes(
+def test_signing_date_api_records_date_independent_of_matching_plan_without_finance_writes(
     sqlite_db, existing_signing_date,
 ):
     case_no = _seed_precontract_signing_guard(sqlite_db, signing_date=existing_signing_date)
     before = _signing_effects(sqlite_db)
     with _build_signing_date_api(sqlite_db) as api:
         result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
-            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": False,
         })
-        assert result.status_code == 409, result.text
-        error = result.json()["detail"]["error"]
-        assert error["code"] == "contract_signing_matching_plan_stale"
-        assert "請先對齊媒合方案" in error["message"]
-    assert _signing_effects(sqlite_db) == before
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] == "2026-12-25"
+    assert _signing_effects(sqlite_db)[1:] == before[1:]
 
 
-def test_signing_date_api_rejects_audited_rest_mode_change_after_date_confirmation(sqlite_db):
+def test_signing_date_api_records_date_despite_audited_rest_mode_change(sqlite_db):
     case_no = _seed_precontract_signing_guard(sqlite_db, plan_kind="aligned")
     # Original daily confirmation aligns with the plan. The profile change
-    # is newer, so the retained dates must not silently permit signing.
+    # is newer, yet recording a signing date is not formal signing.
     sqlite_db.execute(
         "INSERT INTO confirmed_service_date_versions(case_no,version,is_current,confirmed_at_utc) "
         "VALUES(?,1,1,'2026-12-20 01:00:00.000000')", (case_no,),
@@ -965,11 +963,11 @@ def test_signing_date_api_rejects_audited_rest_mode_change_after_date_confirmati
     before = _signing_effects(sqlite_db)
     with _build_signing_date_api(sqlite_db) as api:
         result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
-            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": False,
         })
-        assert result.status_code == 409, result.text
-        assert result.json()["detail"]["error"]["code"] == "contract_signing_matching_plan_stale"
-    assert _signing_effects(sqlite_db) == before
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] == "2026-12-25"
+    assert _signing_effects(sqlite_db)[1:] == before[1:]
 
 
 def test_signing_date_api_can_clear_recorded_date_to_recover_stale_plan_without_deposit_sync(sqlite_db):

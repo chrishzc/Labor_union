@@ -821,7 +821,6 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
     from subsystems.client_profile.application import ClientProfileApplication
     from subsystems.client_profile.mysql_unit_of_work import ClientProfileUnitOfWork
     from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
-    from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
 
     database = f"{DATABASE}_mr_{int(accepted)}_{int(retain_old)}"
     bootstrap(_arguments(database))
@@ -867,7 +866,7 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
         connection.close()
 
     # Verify the pending state is derived from committed history, not a transient
-    # profile response, and that manual signing cannot bypass it.
+    # profile response. Recording a date alone neither resolves nor locks it.
     connection = _connect(database)
     try:
         assert _owner_snapshot(connection,case_no) == plan_before
@@ -881,11 +880,10 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
         assert error.value.code == "contract_preview_service_dates_stale"
         signing = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(connection),
                                                lambda:MySqlUnitOfWork(connection))
-        with pytest.raises(ExternalSigningTypedError) as error:
-            signing.update(case_no,contract_signing_date=date(2026,9,1),sync_deposit_due_date=False,
-                           actor=ActorContext("fixture"),correlation_id=CorrelationId(case_no))
-        assert error.value.code == "contract_signing_matching_plan_stale"
-        assert signing.query(case_no).contract_signing_date is None
+        recorded = signing.update(case_no,contract_signing_date=date(2026,9,1),sync_deposit_due_date=False,
+                                  actor=ActorContext("fixture"),correlation_id=CorrelationId(case_no))
+        assert recorded.state.contract_signing_date == date(2026,9,1)
+        assert signing.query(case_no).contract_signing_date == date(2026,9,1)
         pending = sync_precontract_matching_plan_on_order_dates_change(connection,case_no,actor="fixture")
         assert pending.status == "manual_required" and pending.requires_date_reconfirmation
         connection.commit()
@@ -1129,3 +1127,128 @@ def test_confirmed_service_dates_sync_only_open_unfrozen_due_dates_and_replay():
             assert finance_snapshot(case_no) == after
     finally:
         conn.close()
+
+
+def _seed_sync_deposit(cursor, case_no, deposit_due, *, projected):
+    identity = f"{case_no}-deposit"
+    cursor.execute(
+        "INSERT INTO client_obligation_events (obligation_identity,case_no,obligation_type,direction,event_type,"
+        "before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,source_event_identity,"
+        "expected_account_version,idempotency_key,actor,reason) VALUES (%s,%s,'deposit',"
+        "'receivable_from_client','established',0,2400,NULL,%s,%s,0,%s,'test','fixture')",
+        (identity, case_no, deposit_due, f"{identity}-source", f"{identity}-idem"),
+    )
+    event_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO client_obligations (obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+        "due_date,status,current_event_id,projection_version) VALUES (%s,%s,'deposit',"
+        "'receivable_from_client',0,%s,'settled',%s,1)",
+        (identity, case_no, deposit_due, event_id),
+    )
+    cursor.execute(
+        "INSERT INTO client_ledger_entries (case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+        "idempotency_key,actor,reason) VALUES (%s,'receipt',2400,%s,%s,%s,'test','fixture')",
+        (case_no, date(2026, 9, 1), f"{identity}-receipt", f"{identity}-ledger-idem"),
+    )
+    ledger_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO client_ledger_obligation_allocations (ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+        "VALUES (%s,%s,2400,1)",
+        (ledger_id, identity),
+    )
+    if not projected:
+        return
+    cursor.execute(
+        "INSERT INTO client_deposit_settlement_projection (case_no,deposit_obligation_identity,settlement_state,"
+        "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,"
+        "projection_version,latest_ledger_entry_id) VALUES (%s,%s,'settled',2400,2400,%s,%s,1,%s)",
+        (case_no, identity, "b" * 64, "c" * 64, ledger_id),
+    )
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_same_caregiver_atomic_date_alignment_preserves_paid_deposit(projected, monkeypatch):
+    """Actual MySQL ledger, immutable successor, same-staff reservation and standalone release."""
+    import json
+    from infrastructure.mysql.precontract_matching_plan_sync import (
+        query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change,
+    )
+    from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
+    from subsystems.scheduling import availability_lock_release_workflow as release
+
+    database = f"{DATABASE}_paid_sync_{int(projected)}"
+    bootstrap(_arguments(database))
+    case_no = "SYN-PAID-SYNC"
+    connection = _connect(database)
+
+    def finance_snapshot(conn):
+        with conn.cursor() as cursor:
+            rows = []
+            for table in ("client_finance_accounts", "client_obligation_events",
+                          "client_obligations", "client_ledger_entries",
+                          "client_ledger_obligation_allocations", "client_deposit_settlement_projection"):
+                # Isolated database contains only this synthetic case.
+                cursor.execute(f"SELECT * FROM {table}")
+                rows.append(tuple(cursor.fetchall()))
+            return tuple(rows)
+
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        _seed_confirmed_dates(connection, case_no)
+        old_plan, _, staff = _seed_unsigned_matching_plan(
+            connection, case_no, accepted=True, work_dates=(date(2026, 9, 3),),
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET contract_signing_date='2026-09-01' WHERE case_no=%s", (case_no,))
+            cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
+            _seed_sync_deposit(cursor, case_no, date(2026, 9, 2), projected=projected)
+            cursor.execute("SELECT id FROM caregiver_availability_locks WHERE plan_id=%s", (old_plan,))
+            old_lock = cursor.fetchone()["id"]
+        connection.commit()
+        before = finance_snapshot(connection)
+        with connection.cursor() as cursor:
+            stale = query_precontract_matching_plan(cursor, case_no)
+        assert stale.status == "stale" and stale.can_align and stale.reason_code == "dates_out_of_sync"
+        result = sync_precontract_matching_plan_on_order_dates_change(
+            connection, case_no, actor="fixture", expected_order_version=1,
+            expected_plan_id=old_plan, expected_plan_version=1,
+        )
+        assert result.status == "synced" and result.plan_version == 2
+        connection.commit()
+    finally:
+        connection.close()
+
+    reader = _connect(database)
+    try:
+        assert finance_snapshot(reader) == before
+        with reader.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (old_lock,))
+            assert cursor.fetchone() == {"status": "released", "is_active": None}
+            cursor.execute("SELECT payload FROM caregiver_availability_lock_events "
+                           "WHERE lock_id=%s AND event_type='lock_released'", (old_lock,))
+            payload = json.loads(cursor.fetchone()["payload"])
+            assert payload["deposit_preserved_on_date_sync"] is True
+            assert "finance_confirmation" not in payload
+            cursor.execute("SELECT l.id,d.staff_id,d.lock_date FROM caregiver_availability_locks l "
+                           "JOIN caregiver_availability_lock_days d ON d.lock_id=l.id "
+                           "WHERE l.plan_id=%s AND l.is_active=1 AND d.active_marker=1 ORDER BY d.lock_date",
+                           (result.plan_id,))
+            new_locks = cursor.fetchall()
+            assert [(row["staff_id"], row["lock_date"]) for row in new_locks] == [
+                (staff, date(2026, 9, 3)), (staff, date(2026, 9, 4))]
+            assert len({row["id"] for row in new_locks}) == 1
+            new_lock = new_locks[0]["id"]
+            assert query_precontract_matching_plan(cursor, case_no).status == "unchanged"
+        reader.commit()
+    finally:
+        reader.close()
+
+    monkeypatch.setattr(release, "get_connection", lambda: _connect(database))
+    monkeypatch.setattr(release, "get_unreceived_deposit_confirmation",
+        lambda conn, case: MySqlClientReceiptReconciliationRepository(conn).query_unreceived_deposit(case))
+    if projected:
+        blocked = release.preview_caregiver_availability_lock_release(case_no, result.plan_id, new_lock)
+        assert not blocked["apply_allowed"] and blocked["blockers"] == ["deposit_not_zero"]
+    else:
+        with pytest.raises(ValueError, match="unreceived deposit not confirmed"):
+            release.preview_caregiver_availability_lock_release(case_no, result.plan_id, new_lock)

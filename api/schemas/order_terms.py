@@ -97,6 +97,7 @@ class MatchingPlanSyncView(BaseModel):
     requires_date_reconfirmation: bool = False
     accounting_freeze_reminder: str | None = None
     accounting_due_date_account_version: int | None = None
+    reason_code: str | None = None
 
 
 class OrderTermsQueryView(BaseModel):
