@@ -51,6 +51,8 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
   const [dates, setDates] = useState<string[]>([]);
   const [busy, setBusy] = useState<'load' | 'calculate' | 'save' | null>('load');
   const [error, setError] = useState<string | null>(null);
+  const [holidayReadFailed, setHolidayReadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [, refreshRecovery] = useState(0);
   const sequence = useRef(0);
   const saving = useRef(false);
@@ -78,27 +80,56 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
     currentIdentity.current = identity;
     const controller = new AbortController();
     sequence.current += 1;
-    setFacts(null); setWeekdays(null); setRestingHolidays([]); setHolidays([]); setDates([]); setError(null); setBusy('load'); emitPreview(null);
+    setFacts(null); setWeekdays(null); setRestingHolidays([]); setHolidays([]); setDates([]); setError(null); setHolidayReadFailed(false); setBusy('load'); emitPreview(null);
     const unsubscribe = orderMutationFlowStore.subscribe(() => refreshRecovery(value => value + 1));
     void Promise.all([
       ordersQueryClient.getOrderTerms(caseNo, { signal: controller.signal }),
       ordersQueryClient.getOrderCalendarDetail(caseNo, { signal: controller.signal }),
       ordersMutationClient.getServiceDates(caseNo, { signal: controller.signal }),
       loadWeekly({ signal: controller.signal }),
-    ]).then(([terms, mode, saved, preview]) => {
+    ]).then(async ([terms, mode, saved, preview]) => {
       if (controller.signal.aborted) return;
       if ([terms.case_no, mode.case_no, saved.case_no].some(value => value !== caseNo)
         || terms.order_version !== saved.order_version || terms.scheduling_version !== saved.scheduling_version) {
         throw new Error('案件資料版本不同，請重新開啟每週服務時間說明。');
       }
-      setFacts({ terms, mode, dates: saved }); setDates(saved.current_dates); setWeekdays(inferRestWeekdays(saved.current_dates)); emitPreview(preview);
+      const inferred = inferRestWeekdays(saved.current_dates);
+      setFacts({ terms, mode, dates: saved }); setDates(saved.current_dates); setWeekdays(inferred); emitPreview(preview);
+      if (!saved.current_dates.length || terms.assignments?.length) return;
+      const ordered = [...saved.current_dates].sort();
+      const plannedStart = terms.terms.planned_start_date ?? startDate;
+      const first = plannedStart <= ordered[0] && saved.selectable_dates.includes(plannedStart) ? plannedStart : ordered[0];
+      const last = ordered[ordered.length - 1];
+      const calendarDays = (Date.parse(last) - Date.parse(first)) / 86_400_000 + 1;
+      // Query a continuous calendar span so every saved-period holiday is returned.
+      // A workday calculation could stop early if previously resting holidays are counted as work.
+      // Ignore its proposed dates; the confirmed dates remain authoritative.
+      try {
+        const result = await schedulePrecisionClient.calculate({
+          case_no: caseNo, actual_start_date: first, target_service_days: calendarDays,
+          service_mode: mode.original_service_type ?? mode.service_mode ?? '人工排休',
+          custom_rest_weekdays: [], custom_holiday_rest_dates: [],
+        }, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        const worked = new Set(saved.current_dates);
+        const discovered = result.national_holidays_found.filter(day => day.date >= first && day.date <= last)
+          .map(day => ({ ...day, is_worked: worked.has(day.date) }));
+        setHolidays(discovered);
+        setRestingHolidays(discovered.filter(day => !day.is_worked
+          && !inferred?.includes((new Date(`${day.date}T00:00:00Z`).getUTCDay() + 6) % 7)).map(day => day.date));
+      } catch (reason) {
+        if (!controller.signal.aborted) {
+          setHolidayReadFailed(true);
+          setError(`無法讀取已保存期間的國定假日：${message(reason)}。請重新讀取後再修改預計日期。`);
+        }
+      }
     }).catch(reason => { if (!controller.signal.aborted) setError(message(reason)); })
       .finally(() => { if (!controller.signal.aborted) setBusy(null); });
     return () => { controller.abort(); currentIdentity.current = ''; sequence.current += 1; unsubscribe(); };
-  }, [caseNo, candidateId, onPreview, onSharedPreview, identity]);
+  }, [caseNo, candidateId, onPreview, onSharedPreview, identity, startDate, loadAttempt]);
 
   const recalculate = async (next: number[], nextRestingHolidays = restingHolidays) => {
-    if (!facts || saving.current || unresolved || formal) return;
+    if (!facts || saving.current || unresolved || formal || busy === 'load' || holidayReadFailed) return;
     const request = ++sequence.current;
     const active = () => currentIdentity.current === identity && sequence.current === request;
     setWeekdays(next); setRestingHolidays(nextRestingHolidays); setDates([]); setError(null); emitPreview(null);
@@ -170,14 +201,15 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
   return <section aria-label="預計服務日期設定">
     {facts && !formal && <p>如果是連續服務，請直接點擊「無固定週休」。</p>}
     <p>原始匯入服務方式：<strong aria-label="原始匯入服務方式">{facts?.mode.original_service_type ?? facts?.mode.service_mode ?? '尚未提供'}</strong></p>
-    <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal} aria-label="人工選定休假星期">
+    <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal || holidayReadFailed} aria-label="人工選定休假星期">
       <legend>人工選定休假星期</legend>
       {WEEKDAYS.map((label, value) => <label key={value}><input type="checkbox" checked={weekdays?.includes(value) ?? false}
         onChange={event => void recalculate(event.target.checked ? [...(weekdays ?? []), value].sort() : (weekdays ?? []).filter(day => day !== value))} />{label}</label>)}
       <button type="button" onClick={() => void recalculate([])}>無固定週休</button>
     </fieldset>
-    {weekdays !== null && holidays.length > 0 && <fieldset disabled={!facts || busy === 'save' || busy === 'load' || unresolved || formal} aria-label="國定假日出勤設定" className="candidate-holiday-settings">
+    {holidays.length > 0 && <fieldset disabled={weekdays === null || !facts || busy === 'save' || busy === 'load' || unresolved || formal || holidayReadFailed} aria-label="國定假日出勤設定" className="candidate-holiday-settings">
       <legend>國定假日</legend>
+      {weekdays === null && <p>已依保存日期顯示國定假日出勤。固定週休未能推算，請先選定休假星期；原本未服務的國定假日會先保留休假。</p>}
       {holidays.map(day => {
         const rest = restingHolidays.includes(day.date);
         const name = day.name ?? '國定假日';
@@ -186,9 +218,9 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
           <div><strong>{day.date}（{weekday}） {name}</strong>{!rest && !day.is_worked && <span>（依固定週休仍放假）</span>}</div>
           <div className="candidate-holiday-choices" role="radiogroup" aria-label={`${day.date} ${name}出勤`}>
             <label><input type="radio" name={`holiday-${identity}-${day.date}`} checked={!rest}
-              onChange={() => void recalculate(weekdays, restingHolidays.filter(value => value !== day.date))} /><span>上班</span></label>
+              onChange={() => weekdays !== null && void recalculate(weekdays, restingHolidays.filter(value => value !== day.date))} /><span>上班</span></label>
             <label><input type="radio" name={`holiday-${identity}-${day.date}`} checked={rest}
-              onChange={() => void recalculate(weekdays, [...restingHolidays, day.date])} /><span>休假</span></label>
+              onChange={() => weekdays !== null && void recalculate(weekdays, [...restingHolidays, day.date])} /><span>休假</span></label>
           </div>
         </div>;
       })}
@@ -204,6 +236,7 @@ export function CandidatePlannedServiceDates({ caseNo, candidateId, startDate, o
       <p role="status">尚未讀到完整的正式班表日期，請到「服務安排」核對。</p>}
     {busy === 'calculate' && <p role="status">正在重算每週服務時間…</p>}
     {error && <p role="alert">{error}</p>}
+    {holidayReadFailed && <button type="button" onClick={() => setLoadAttempt(value => value + 1)}>重新讀取國定假日</button>}
     {unresolved && <p role="status">保存結果尚未完成回讀，請先接續原操作。</p>}
     {draft?.status === 'outcome_unknown' && <button type="button" disabled={busy !== null} onClick={() => void save('apply')}>接續保存預計日期</button>}
     {draft?.status === 'observation_failed' && <button type="button" disabled={busy !== null} onClick={() => void save('observe')}>重新取得保存結果</button>}
