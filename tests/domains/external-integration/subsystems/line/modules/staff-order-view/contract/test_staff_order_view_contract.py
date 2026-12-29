@@ -3,6 +3,8 @@
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
+from decimal import Decimal
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +13,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.routes import line_staff_self_service
-from api.schemas.line_staff_self_service import StaffOrderSearchRequest
+from api.schemas.line_staff_self_service import StaffOrderSearchRequest, StaffOrderView
+from pydantic import ValidationError
 from domains.line.identities import LineUserId
 from infrastructure.mysql.customer_service_repository import MySqlCustomerServiceRepository
 
@@ -73,8 +76,9 @@ def staff_order_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
             CREATE TABLE orders (
                 case_no TEXT PRIMARY KEY, client_id INT, staff_id INT, status TEXT,
                 start_date TEXT, end_date TEXT, service_days INT, service_hours_per_day REAL,
-                actual_start_date TEXT, actual_end_date TEXT
+                actual_start_date TEXT, actual_end_date TEXT, pricing_override_event_id INT
             );
+            CREATE TABLE case_pricing_events(id INT PRIMARY KEY, case_no TEXT, pricing_json TEXT);
             CREATE TABLE staff (id INT PRIMARY KEY, name TEXT);
             CREATE TABLE line_identity_role_bindings (
                 subject_type TEXT, subject_reference TEXT, binding_status TEXT, line_user_id TEXT
@@ -239,3 +243,50 @@ def test_staff_order_api_open_prioritizes_running_cases_then_dates_and_case_numb
     assert _visible_cases(client, "U-fixture-own", "SORT-", "open") == [
         "SORT-O1", "SORT-O2", "SORT-O3", "SORT-O4", "SORT-O5", "SORT-O7", "SORT-O6"
     ]
+
+def test_staff_order_api_returns_ordered_agreed_volume_without_exposing_pricing(
+    staff_order_fixture: tuple[TestClient, sqlite3.Connection],
+) -> None:
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
+
+    client, db = staff_order_fixture
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0), HourlyRates(0, 350), HourlyRates(0, 320))
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120), HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    plans = (ServicePricingPlan(24, Decimal(13), self_pay), ServicePricingPlan(20, Decimal(8), entitlement))
+    # Select only the case's bound event (not the newest unrelated event).
+    db.executemany("INSERT INTO case_pricing_events VALUES (?, ?, ?)", [
+        (1, "A115101", json.dumps(ordered_plans_payload(entitlement, plans))),
+        (2, "A115101", "{}"),
+        (3, "115000003", "{}"),  # legacy override event without ordered plans
+    ])
+    db.execute("UPDATE orders SET pricing_override_event_id=1,service_days=44,service_hours_per_day=13 WHERE case_no='A115101'")
+    db.execute("UPDATE orders SET pricing_override_event_id=3 WHERE case_no='115000003'")
+    response = client.post(_ORDERS_PATH, json={"line_id_token": "U-fixture-own"})
+    assert response.status_code == 200, response.text
+    rows = {row["case_no"]: row for row in response.json()["data"]["items"]}
+    segmented = rows["A115101"]
+    assert segmented["service_days"] == 44
+    assert segmented["service_hours_per_day"] == 13  # backwards-compatible scalar
+    assert segmented["service_plan_segments"] == [
+        {"service_days": 24, "daily_hours": 13}, {"service_days": 20, "daily_hours": 8},
+    ]
+    assert segmented["total_service_hours"] == 472
+    assert "pricing_override_event_id" not in segmented
+    assert "pricing_json" not in segmented
+    for case_no in ("115000003", "115000004"):
+        assert rows[case_no].get("service_plan_segments") is None
+        assert rows[case_no].get("total_service_hours") is None
+    assert _visible_cases(client, "U-fixture-other", "A115101") == []
+
+
+@pytest.mark.parametrize("incomplete_volume", [
+    {"service_plan_segments": [{"service_days": 24, "daily_hours": 13}, {"service_days": 20, "daily_hours": 8}]},
+    {"total_service_hours": 472},
+    {"service_plan_segments": [{"service_days": 24, "daily_hours": 13}, {"service_days": 20, "daily_hours": 8}],
+     "total_service_hours": 572},
+])
+def test_staff_order_schema_rejects_inconsistent_segment_volume(incomplete_volume):
+    with pytest.raises(ValidationError, match="staff_order_service_plan_volume_inconsistent"):
+        StaffOrderView.model_validate({"case_no": "SYNTH", "client_name": "Synthetic", **incomplete_volume})

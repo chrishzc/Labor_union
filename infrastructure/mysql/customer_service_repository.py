@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from infrastructure.mysql.effective_case_service_rate import BIRTH_COUNT_JOINS, BIRTH_COUNT_SQL
 from infrastructure.mysql.line_order_group_adapters import CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE
+from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
 
 from typing import Any
 from datetime import datetime, timezone
@@ -360,7 +361,23 @@ class MySqlCustomerServiceRepository:
         sql = _STAFF_ORDER_SQL.format(status_clause=status_clause, order_by_clause=order_by_clause)
         with self._connection.cursor() as cursor:
             cursor.execute(sql, (staff_id, staff_id, pattern, pattern))
-            return list(cursor.fetchall() or ())
+            rows = [dict(row) for row in cursor.fetchall() or ()]
+            # The list is bounded to 20 visible cases. Only fetch the bound
+            # pricing event for rows that actually have an override pointer.
+            # Reuse the canonical snapshot loader so we never guess from the
+            # scalar first-plan hours or expose private pricing terms.
+            for row in rows:
+                plans = load_case_ordered_service_plans(cursor, row)
+                row.pop("pricing_override_event_id", None)
+                if len(plans) > 1:
+                    row["service_plan_segments"] = [
+                        {"service_days": plan.service_days, "daily_hours": plan.daily_hours}
+                        for plan in plans
+                    ]
+                    row["total_service_hours"] = sum(
+                        plan.service_days * plan.daily_hours for plan in plans
+                    )
+            return rows
 
     def _ticket_for_event(self, event_key: str) -> CustomerServiceTicket | None:
         with self._connection.cursor() as cursor:
@@ -545,7 +562,7 @@ _STAFF_ORDER_SQL = (
     "AND " + CURRENT_ACCEPTED_MATCHING_PLAN_PREDICATE + ") "
     "SELECT o.case_no,c.name client_name,c.phone client_phone,c.city,c.address,"
     "o.status order_status,o.start_date,o.end_date,o.actual_start_date,o.actual_end_date,"
-    "o.service_days,o.service_hours_per_day,"
+    "o.service_days,o.service_hours_per_day,o.pricing_override_event_id,"
     "c.due_month,c.service_start_date,c.service_time,c.residence_type,c.delivery_type,c.service_type,"
     + BIRTH_COUNT_SQL + " AS multi_birth_count,c.notes "
     "FROM visible_cases v JOIN orders o ON o.case_no=v.case_no JOIN clients c ON c.id=o.client_id"

@@ -1099,20 +1099,14 @@ class MySqlLineNotificationRepository:
             case_no = facts.get("case_no")
             if isinstance(case_no, str) and case_no:
                 with self._connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT line_user_id FROM line_order_group_participants "
-                        "WHERE case_no=%s AND participant_type='customer' "
-                        "AND invitation_status='joined' AND line_user_id IS NOT NULL AND line_user_id != '' "
-                        "ORDER BY id DESC LIMIT 1",
-                        (case_no,),
-                    )
+                    # Prior joined participants can outlive a customer identity
+                    # change. Prefer the joined person only when still the case's
+                    # currently bound customer, never a historical participant.
+                    cursor.execute(_JOINED_BOUND_CASE_CUSTOMER_SQL, (case_no,))
                     row = cursor.fetchone()
                     if isinstance(row, dict) and isinstance(row.get("line_user_id"), str) and row["line_user_id"]:
                         return LineRecipient(LineRecipientType.USER, LineUserId(row["line_user_id"]))
-                    cursor.execute(
-                        "SELECT line_user_id FROM clients WHERE case_no=%s AND line_user_id IS NOT NULL AND line_user_id != '' LIMIT 1",
-                        (case_no,),
-                    )
+                    cursor.execute(_BOUND_CASE_CUSTOMER_SQL, (case_no,))
                     row = cursor.fetchone()
                     if isinstance(row, dict) and isinstance(row.get("line_user_id"), str) and row["line_user_id"]:
                         return LineRecipient(LineRecipientType.USER, LineUserId(row["line_user_id"]))
@@ -1243,6 +1237,28 @@ _SERVICE_TIME_SOURCE_CURRENT_SQL = (
     "WHERE csa.id=%s AND (csa.status IS NULL OR csa.status NOT IN ('cancelled','replaced')) "
     "LIMIT 1 FOR SHARE"
 )
+# A private notification to a case customer requires an effective bound
+# role agreeing with the canonical order owner and legacy LINE projection.
+# Compare opaque IDs exactly; casting subject_reference to an integer would
+# authorize malformed numeric prefixes, and MySQL's default collation is CI.
+_BOUND_CASE_CUSTOMER_SELECT_SQL = (
+    "SELECT c.line_user_id FROM orders o JOIN clients c ON c.id=o.client_id "
+    "WHERE o.case_no=%s AND c.line_user_id IS NOT NULL AND c.line_user_id != '' "
+    "AND EXISTS (SELECT 1 FROM line_identity_role_bindings b "
+    "WHERE b.subject_type='customer' AND b.binding_status='bound' "
+    "AND b.line_user_id=c.line_user_id "
+    "AND CAST(b.line_user_id AS BINARY)=CAST(c.line_user_id AS BINARY) "
+    "AND CAST(b.subject_reference AS BINARY)=CAST(CAST(c.id AS CHAR) AS BINARY)) "
+)
+_JOINED_BOUND_CASE_CUSTOMER_SQL = (
+    _BOUND_CASE_CUSTOMER_SELECT_SQL
+    + "AND EXISTS (SELECT 1 FROM line_order_group_participants p "
+    "WHERE p.case_no=o.case_no AND p.participant_type='customer' "
+    "AND p.invitation_status='joined' AND p.line_user_id=c.line_user_id "
+    "AND CAST(p.line_user_id AS BINARY)=CAST(c.line_user_id AS BINARY)) LIMIT 1"
+)
+_BOUND_CASE_CUSTOMER_SQL = _BOUND_CASE_CUSTOMER_SELECT_SQL + "LIMIT 1"
+
 _ACTIVE_CASE_GROUP_SQL = (
     "SELECT binding.group_id FROM line_order_group_bindings binding "
     "WHERE binding.case_no=%s AND binding.binding_status='active' AND binding.group_id IS NOT NULL "
