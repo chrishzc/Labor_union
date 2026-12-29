@@ -91,17 +91,18 @@ def _seed_receipt(cursor,mode):
                        "assignment_ids":{f"{case}:{generation}:1":retained,f"{case}:{generation}:2":substitute},
                    })))
     receipt = cursor.lastrowid
+    item_count = 2 if mode in {"duplicate_projection","misplaced_projection"} else 1
     cursor.execute("INSERT INTO scheduling_leave_substitution_batches(batch_key,case_no,original_assignment_id,"
                    "command_fingerprint,preview_fingerprint,request_fingerprint,item_count,actor,reason,request_snapshot,correlation_id) "
-                   "VALUES(%s,%s,%s,%s,%s,%s,1,'synthetic','fixture',%s,%s)",
-                   (batch,case,original,command,preview,"c"*64,json.dumps({}),batch))
+                   "VALUES(%s,%s,%s,%s,%s,%s,%s,'synthetic','fixture',%s,%s)",
+                   (batch,case,original,command,preview,"c"*64,item_count,json.dumps({}),batch))
     outcome = {
         "original_assignment_id":original,"original_schedule_id":original_schedule,
         "original_staff_id":original_staff,"original_work_date":c.isoformat(),
         "resulting_assignment_id":substitute,"resulting_staff_id":substitute_staff,
         "resulting_service_date":c.isoformat(),
     }
-    if mode!="legacy":
+    if mode not in {"legacy","misplaced_projection"}:
         outcome["financial_service_slices"] = slice_snapshot(slices)
     result_hash = fingerprint_payload(outcome).value
     if mode=="wrong_hash":
@@ -114,6 +115,15 @@ def _seed_receipt(cursor,mode):
                     result_hash,json.dumps(outcome)))
     outcome_id = cursor.lastrowid
     outcome_ids = [outcome_id+1] if mode=="wrong_outcome" else [outcome_id]
+    if item_count == 2:
+        second_outcome = {**outcome,"financial_service_slices":slice_snapshot(slices)}
+        cursor.execute("INSERT INTO scheduling_leave_substitution_outcomes(batch_key,item_index,event_key,"
+                       "original_assignment_id,original_schedule_id,original_staff_id,original_work_date,resolution_type,"
+                       "leave_occupancy_date,resulting_assignment_id,resulting_staff_id,resulting_service_date,"
+                       "result_fingerprint,outcome_snapshot) VALUES(%s,1,%s,%s,%s,%s,%s,'substitute',%s,%s,%s,%s,%s,%s)",
+                       (batch,batch+":1",original,original_schedule,original_staff,c,c,substitute,substitute_staff,c,
+                        fingerprint_payload(second_outcome).value,json.dumps(second_outcome)))
+        outcome_ids.append(cursor.lastrowid)
     cursor.execute("INSERT INTO scheduling_leave_substitution_receipts(batch_key,command_fingerprint,preview_fingerprint,"
                    "case_no,expected_order_version,resulting_order_version,expected_scheduling_version,resulting_scheduling_version,"
                    "resulting_generation_number,expected_client_finance_version,resulting_client_finance_version,"
@@ -125,7 +135,8 @@ def _seed_receipt(cursor,mode):
     return case,old_generation,generation,slices
 
 
-@pytest.mark.parametrize("mode",["valid","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee"])
+@pytest.mark.parametrize("mode",["valid","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee",
+    "duplicate_projection","misplaced_projection"])
 def test_native_leave_receipt_financial_slice_readback(disposable_database,mode):
     with closing(pymysql.connect(**disposable_database)) as connection:
         with connection.cursor() as cursor:
