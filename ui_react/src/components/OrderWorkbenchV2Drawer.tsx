@@ -502,11 +502,16 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
     : currentSummary ? currentSummary.actualStartDate ?? '尚未確認' : summaryReadError;
   const openingDate = detail.status === 'ready' ? detail.data.actual_start_date ?? detail.data.start_date : null;
   const serviceQuotas = detail.status === 'ready' ? detail.data.service_day_quotas ?? [] : [];
+  const quotaDays = serviceQuotas.reduce((sum, quota) => sum + quota.service_days, 0);
+  const quotaHours = serviceQuotas.reduce((sum, quota) => sum + quota.service_days * Number(quota.daily_hours), 0);
+  const quotaVolumeMismatch = detail.status === 'ready' && serviceQuotas.length > 0 && quotaDays !== detail.data.service_days;
   const mixedServiceHours = new Set(serviceQuotas.map(quota => Number(quota.daily_hours))).size > 1;
   const serviceVolume = detail.status === 'ready'
-    ? mixedServiceHours
-      ? `${detail.data.service_days} 日 · 分段合計 ${serviceQuotas.reduce((sum, quota) => sum + quota.service_days * Number(quota.daily_hours), 0)} 小時（${serviceQuotas.map(quota => `${quota.service_days}日×${Number(quota.daily_hours)}h`).join('＋')}）`
-      : `${detail.data.service_days} 日 · 每日 ${detail.data.service_hours_per_day} 小時`
+    ? quotaVolumeMismatch
+      ? `目前 ${detail.data.service_days} 日 · 原約定分段 ${quotaDays} 日／${quotaHours} 小時（現行分段待核對）`
+      : mixedServiceHours
+        ? `${detail.data.service_days} 日 · 分段合計 ${quotaHours} 小時（${serviceQuotas.map(quota => `${quota.service_days}日×${Number(quota.daily_hours)}h`).join('＋')}）`
+        : `${detail.data.service_days} 日 · 每日 ${detail.data.service_hours_per_day} 小時`
     : currentSummary ? currentSummary.serviceDays === null ? '待補服務天數' : `${currentSummary.serviceDays} 日` : summaryReadError;
   const assignedStaff = assignmentPlan.status === 'ready'
     ? assignmentPlan.data.assignments.length === 0
@@ -529,7 +534,7 @@ export const OrderWorkbenchV2Drawer: FC<OrderWorkbenchV2DrawerProps> = ({
   const attributionPanel = attributionOpen && currentServiceSegments.length > 0
     ? <OrderServiceAttributionPanel key={caseNo} caseNo={caseNo} segments={currentServiceSegments}
         schedulingVersion={assignmentPlan.status === 'ready' ? assignmentPlan.data.scheduling_version : undefined}
-        defaultDayHours={detail.status === 'ready' && !mixedServiceHours ? detail.data.service_hours_per_day ?? undefined : undefined}
+        defaultDayHours={detail.status === 'ready' && !mixedServiceHours && !quotaVolumeMismatch ? detail.data.service_hours_per_day ?? undefined : undefined}
         completed={completedService} upcomingOnly={!completedService && (intakeOrderStatus === '訂單成立' || openUpcomingStaffing)}
         onBusyChange={onOperationBusyChange} onSaved={() => {
           setAttributionOpenOverride(false);

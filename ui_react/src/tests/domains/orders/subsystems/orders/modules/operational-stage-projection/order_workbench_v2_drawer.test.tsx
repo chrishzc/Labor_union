@@ -305,14 +305,40 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     await waitFor(() => expect(region.querySelector('.order-case-context')).toHaveTextContent(expected));
   });
 
-  it.each([false, true])('多段案件逐日工時以正式回讀為準；缺逐日工時不套第一段 (readback=%s)', async (readback) => {
+  it.each([
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 6, daily_hours: '8' }],
+      expected: '30 日 · 分段合計 360 小時（24日×13h＋6日×8h）' },
+    { days: 30, quotas: [{ service_days: 20, daily_hours: '8' }, { service_days: 10, daily_hours: '13' }],
+      expected: '30 日 · 分段合計 290 小時（20日×8h＋10日×13h）' },
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '8' }],
+      expected: '目前 30 日 · 原約定分段 44 日／472 小時（現行分段待核對）' },
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '13' }],
+      expected: '目前 30 日 · 原約定分段 44 日／572 小時（現行分段待核對）' },
+  ])('提前結束只能以正式縮短回讀顯示現行量，否則標明原約定：$expected', async ({ days, quotas, expected }) => {
+    const caseNo = 'CASE-SHORTENED-SUMMARY';
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_service')]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶'), service_days: days, service_hours_per_day: Number(quotas[0].daily_hours),
+      service_day_quotas: quotas,
+    });
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} />);
+    const region = await screen.findByRole('region', { name: '案件 CASE-SHORTENED-SUMMARY' });
+    await waitFor(() => expect(region.querySelector('.order-case-context')).toHaveTextContent(expected));
+  });
+
+  it.each([
+    { readback: false, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }] },
+    { readback: true, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }] },
+    { readback: false, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 2, daily_hours: '13' }] },
+  ])('多段案件逐日工時以正式回讀為準；缺逐日工時及待核對不套第一段 (readback=$readback)', async ({ readback, quotas }) => {
     const caseNo = 'CASE-SEGMENTED-ATTRIBUTION';
     const dates = ['2099-11-25', '2099-11-26'];
     clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_service', { lifecycle: '訂單成立' })]));
     setOwnerFacts(caseNo, '測試客戶');
     clientMocks.getOrderDetail.mockResolvedValue({
       ...detail(caseNo, '測試客戶', dates[0]), order_status: '訂單成立', service_days: 2, service_hours_per_day: 13,
-      service_day_quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }],
+      service_day_quotas: quotas,
     });
     const assigned = assignment(caseNo);
     clientMocks.getAssignmentPlan.mockResolvedValue({

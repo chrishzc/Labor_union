@@ -35,6 +35,8 @@ class OrderDetailView(BaseModel):
     custom_rest_dates: str | None
     service_day_quotas: Annotated[list[ServicePricingQuotaView], Field(min_length=1)] | SkipJsonSchema[None] = Field(
         default=None, exclude_if=lambda value: value is None,
+        description="Bound ordered service volume, truncated only by a current confirmed shortening receipt. "
+                    "If quota days differ from service_days, the original volume is retained and current quotas require review.",
     )
 
 
