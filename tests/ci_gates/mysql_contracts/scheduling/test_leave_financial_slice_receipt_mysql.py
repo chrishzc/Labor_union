@@ -1,0 +1,148 @@
+"""Immutable leave financial source readback on the disposable native schema.
+
+The fixture persists the same case/generation/batch/scheduling receipt/outcome
+chain the application owns. Negative cases insert malformed initial evidence;
+they never bypass the production immutability triggers to alter history.
+"""
+from contextlib import closing
+from datetime import date,timedelta
+from decimal import Decimal
+import json
+from pathlib import Path
+import runpy
+from uuid import uuid4
+
+import pymysql
+import pytest
+
+from domains.orders.financial_service_slices import FinancialServiceSlice
+from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices,slice_snapshot
+from shared_kernel.fingerprints import fingerprint_payload
+
+D = Decimal
+disposable_database = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+    "accounting/test_historical_detail_payroll_mysql.py"))["disposable_database"]
+
+
+def _seed_receipt(cursor,mode):
+    case = "SYNTH-SLICE-" + uuid4().hex[:12]
+    batch = case+":leave"
+    a,b,c = (date(2027,4,1)+timedelta(days=i) for i in range(3))
+    command,preview = "a"*64,"b"*64
+    cursor.execute("INSERT INTO clients(case_no,name,identity_status,service_type) "
+                   "VALUES(%s,'Synthetic receipt','一般市民','連續服務')",(case,))
+    client = cursor.lastrowid
+    cursor.execute("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,end_date,"
+                   "service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) "
+                   "VALUES(%s,%s,'服務中',2,%s,%s,2,13,0,'08:00:00','21:00:00',0)",(case,client,a,c))
+    cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic original','active')")
+    original_staff = cursor.lastrowid
+    cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic substitute','active')")
+    substitute_staff = cursor.lastrowid
+    cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,"
+                   "status,effective_marker,created_by,change_reason,cancelled_at) "
+                   "VALUES(%s,1,1,'cancelled',NULL,'synthetic','fixture',CURRENT_TIMESTAMP)",(case,))
+    old_generation = cursor.lastrowid
+    cursor.execute("INSERT INTO scheduling_generations(case_no,generation_number,resulting_aggregate_version,"
+                   "status,effective_marker,created_by,change_reason) "
+                   "VALUES(%s,2,2,'effective',1,'synthetic','fixture')",(case,))
+    generation = cursor.lastrowid
+    cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter,"
+                   "effective_generation_id) VALUES(%s,2,2,%s)",(case,generation))
+    def assignment(gen,staff,seq,first,last,status):
+        cursor.execute("INSERT INTO case_staff_assignments(case_no,generation_id,candidate_key,staff_id,"
+                       "assignment_sequence,assigned_start_date,assigned_end_date,floor_fee_allocated,status) "
+                       "VALUES(%s,%s,%s,%s,%s,%s,%s,0,%s)",
+                       (case,gen,f"{case}:{gen}:{seq}",staff,seq,first,last,status))
+        return cursor.lastrowid
+    original = assignment(old_generation,original_staff,1,a,c,"replaced")
+    retained = assignment(generation,original_staff,1,a,b,"active")
+    substitute = assignment(generation,substitute_staff,2,c,c,"planned")
+    def schedule(gen,staff,assignment_id,day,marker,hours):
+        cursor.execute("INSERT INTO staff_schedule(case_no,staff_id,assignment_id,generation_id,work_date,"
+                       "is_work_day,is_double_pay,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,%s,1,0,%s,%s)",
+                       (case,staff,assignment_id,gen,day,marker,hours))
+        return cursor.lastrowid
+    original_schedule = schedule(old_generation,original_staff,original,c,None,4)
+    schedule(generation,original_staff,retained,a,1,None)
+    schedule(generation,original_staff,retained,b,1,4)
+    schedule(generation,substitute_staff,substitute,c,1,8 if mode=="wrong_quantity" else 4)
+    source_key = f"assignment:{original}"
+    old_payee = f"assignment:{retained}"
+    new_payee = f"assignment:{substitute}"
+    # Last slice's payee must point to the new assignment with matching staff.
+    forged_payee = source_key if mode=="wrong_payee" else new_payee
+    slices = (
+        FinancialServiceSlice(source_key,a,D(13),D(0),D(13),a,original_staff,old_payee,original_staff,False,original_staff),
+        FinancialServiceSlice(source_key,b,D(8),D(0),D(4),b,original_staff,old_payee,original_staff,False,original_staff),
+        FinancialServiceSlice(source_key,b,D(8),D(4),D(4),c,substitute_staff,forged_payee,substitute_staff,True,original_staff),
+    )
+    cursor.execute("INSERT INTO scheduling_rebuild_events(case_no,previous_generation_id,new_generation_id,"
+                   "expected_order_version,expected_scheduling_version,resulting_scheduling_version,preview_fingerprint,"
+                   "idempotency_key,actor,reason,correlation_id) VALUES(%s,%s,%s,1,1,2,%s,%s,'synthetic','fixture',%s)",
+                   (case,old_generation,generation,preview,batch,batch))
+    rebuild = cursor.lastrowid
+    cursor.execute("INSERT INTO scheduling_command_receipts(idempotency_key,command_family,command_fingerprint,"
+                   "preview_fingerprint,case_no,expected_scheduling_version,resulting_scheduling_version,"
+                   "resulting_generation_id,rebuild_event_id,correlation_id,result_snapshot) "
+                   "VALUES(%s,'scheduling_leave_substitution',%s,%s,%s,1,2,%s,%s,%s,%s)",
+                   (batch,command,preview,case,generation,rebuild,batch,json.dumps({
+                       "case_no":case,"generation_number":2,"scheduling_version":2,
+                       "assignment_ids":{f"{case}:{generation}:1":retained,f"{case}:{generation}:2":substitute},
+                   })))
+    receipt = cursor.lastrowid
+    cursor.execute("INSERT INTO scheduling_leave_substitution_batches(batch_key,case_no,original_assignment_id,"
+                   "command_fingerprint,preview_fingerprint,request_fingerprint,item_count,actor,reason,request_snapshot,correlation_id) "
+                   "VALUES(%s,%s,%s,%s,%s,%s,1,'synthetic','fixture',%s,%s)",
+                   (batch,case,original,command,preview,"c"*64,json.dumps({}),batch))
+    outcome = {
+        "original_assignment_id":original,"original_schedule_id":original_schedule,
+        "original_staff_id":original_staff,"original_work_date":c.isoformat(),
+        "resulting_assignment_id":substitute,"resulting_staff_id":substitute_staff,
+        "resulting_service_date":c.isoformat(),
+    }
+    if mode!="legacy":
+        outcome["financial_service_slices"] = slice_snapshot(slices)
+    result_hash = fingerprint_payload(outcome).value
+    if mode=="wrong_hash":
+        result_hash = "0"*64
+    cursor.execute("INSERT INTO scheduling_leave_substitution_outcomes(batch_key,item_index,event_key,"
+                   "original_assignment_id,original_schedule_id,original_staff_id,original_work_date,resolution_type,"
+                   "leave_occupancy_date,resulting_assignment_id,resulting_staff_id,resulting_service_date,"
+                   "result_fingerprint,outcome_snapshot) VALUES(%s,0,%s,%s,%s,%s,%s,'substitute',%s,%s,%s,%s,%s,%s)",
+                   (batch,batch+":0",original,original_schedule,original_staff,c,c,substitute,substitute_staff,c,
+                    result_hash,json.dumps(outcome)))
+    outcome_id = cursor.lastrowid
+    outcome_ids = [outcome_id+1] if mode=="wrong_outcome" else [outcome_id]
+    cursor.execute("INSERT INTO scheduling_leave_substitution_receipts(batch_key,command_fingerprint,preview_fingerprint,"
+                   "case_no,expected_order_version,resulting_order_version,expected_scheduling_version,resulting_scheduling_version,"
+                   "resulting_generation_number,expected_client_finance_version,resulting_client_finance_version,"
+                   "expected_payroll_version,resulting_payroll_version,scheduling_receipt_id,outcome_event_ids,result_snapshot,correlation_id) "
+                   "VALUES(%s,%s,%s,%s,1,2,1,2,2,1,2,1,2,%s,%s,%s,%s)",
+                   (batch,command,preview,case,receipt,json.dumps(outcome_ids),json.dumps({
+                       "case_no":case,"preview_fingerprint":preview,"outcome_event_ids":outcome_ids,
+                   }),batch))
+    return case,old_generation,generation,slices
+
+
+@pytest.mark.parametrize("mode",["valid","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee"])
+def test_native_leave_receipt_financial_slice_readback(disposable_database,mode):
+    with closing(pymysql.connect(**disposable_database)) as connection:
+        with connection.cursor() as cursor:
+            case,old_generation,generation,slices = _seed_receipt(cursor,mode)
+        connection.commit()
+    # Fresh connection proves immutable persisted receipt, not in-memory result.
+    with closing(pymysql.connect(**disposable_database)) as connection:
+        with connection.cursor() as cursor:
+            assert load_leave_financial_slices(cursor,case,old_generation,lock=False) is None
+            if mode=="valid":
+                assert load_leave_financial_slices(cursor,case,generation,lock=False) == slices
+                assert load_leave_financial_slices(cursor,case,generation,lock=True) == slices
+            elif mode=="legacy":
+                assert load_leave_financial_slices(cursor,case,generation,lock=False) is None
+            else:
+                with pytest.raises(ValueError,match="leave_financial_slice_lineage_invalid"):
+                    load_leave_financial_slices(cursor,case,generation,lock=False)
+            cursor.execute("SELECT COUNT(*) AS n FROM payroll_case_accounts WHERE case_no=%s",(case,))
+            assert cursor.fetchone()["n"] == 0
+        connection.rollback()
