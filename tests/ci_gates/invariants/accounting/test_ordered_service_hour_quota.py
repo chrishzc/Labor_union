@@ -266,7 +266,9 @@ def test_whole_day_merge_preserves_original_multi_staff_floor_fee_allocations():
 
 @pytest.mark.parametrize("override", (False, True))
 def test_original_floor_fee_replay_matches_existing_payroll_owner(override):
-    from domains.payroll.calculation import original_assignment_floor_fee_allocations
+    from domains.payroll.calculation import (
+        original_assignment_floor_fee_allocations, original_assignment_floor_fee_allocations_from_volume,
+    )
 
     a, b, c = (date(2027, 1, 4) + timedelta(days=i) for i in range(3))
     plans = (ServicePricingPlan(1, D(13), SELF), ServicePricingPlan(2, D(8), GENERAL))
@@ -281,6 +283,9 @@ def test_original_floor_fee_replay_matches_existing_payroll_owner(override):
     assert original == tuple((row.assignment_identity, row.floor_fee_allocated) for row in before.assignments)
     assert sum(amount.amount for _, amount in original) == before.earned_floor_fee.amount
     assert before.earned_floor_fee.amount == (87 if override else 101)
+    assert original_assignment_floor_fee_allocations_from_volume(facts,
+        contracted_service_days=3, contracted_service_hours=D(29), floor_fee=MoneyNTD(101),
+        actual_hours_by_date={a: D(13), b: D(4 if override else 8), c: D(8)}) == original
 
 
 def test_terms_changed_floor_fee_allocates_once_to_retained_source_day_counts():

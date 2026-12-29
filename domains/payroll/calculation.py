@@ -438,16 +438,20 @@ def _earned_floor_fee(terms, facts, *, actual_hours_by_date=None) -> MoneyNTD:
         else:
             actual_hours = sum(sum(_hours_by_date(item, terms.service_hours_per_day).values()) for item in facts)
             contracted_hours = Decimal(str(terms.service_hours_per_day)) * terms.contracted_service_days
-        if actual_hours > contracted_hours:
-            raise ValueError("actual service days exceed contracted service days")
-        fee = Decimal(terms.floor_fee.amount) * actual_hours / contracted_hours
-        return MoneyNTD(int(fee.to_integral_value(rounding=ROUND_HALF_UP)))
+        return _prorate_hour_floor_fee(terms.floor_fee, actual_hours, contracted_hours)
     actual_service_days = sum(len(item.service_dates) for item in facts)
     return prorate_floor_fee(
         terms.floor_fee,
         terms.contracted_service_days,
         actual_service_days,
     )
+
+
+def _prorate_hour_floor_fee(floor_fee, actual_hours, contracted_hours):
+    if actual_hours > contracted_hours:
+        raise ValueError("actual service days exceed contracted service days")
+    fee = Decimal(floor_fee.amount) * actual_hours / contracted_hours
+    return MoneyNTD(int(fee.to_integral_value(rounding=ROUND_HALF_UP)))
 
 
 def assignment_floor_fee_order(identity: str) -> tuple[int, int, str]:
@@ -476,6 +480,41 @@ def original_assignment_floor_fee_allocations(
         _, _, actual, _, _ = _ordered_payroll_allocation(facts, terms)
     earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
     allocations = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
+    return tuple(sorted(allocations.items()))
+
+
+def original_assignment_floor_fee_allocations_from_volume(
+    source_facts: tuple[OfficialAssignmentServiceFacts, ...],
+    *,
+    contracted_service_days: int,
+    contracted_service_hours: Decimal,
+    floor_fee: MoneyNTD,
+    actual_hours_by_date: Mapping[date, Decimal],
+) -> tuple[tuple[str, MoneyNTD], ...]:
+    """Owner-only original fee replay when verified volume is already available.
+
+    Reuses the same day/explicit-override rule and integer allocation as the
+    canonical payroll builder. No rate lookup is needed for floor fees.
+    """
+    _require_nonnegative_money(floor_fee, "original floor fee")
+    require_positive_integer(contracted_service_days, "contracted service days")
+    require_positive_half_hour(contracted_service_hours, "contracted service hours")
+    facts = tuple(item for item in source_facts if item.effective)
+    _validate_service_ownership(facts)
+    days = {day for item in facts for day in item.service_dates}
+    if set(actual_hours_by_date) != days:
+        raise ValueError("payroll_original_floor_fee_source_required")
+    for day, value in actual_hours_by_date.items():
+        if not isinstance(value, Decimal) or not value.is_finite() or not 0 < value <= 24:
+            raise ValueError("payroll_original_floor_fee_source_required")
+        require_positive_half_hour(value, "original service hours")
+    if any(actual_hours_by_date[day] != hours for item in facts for day, hours in item.service_hours_overrides):
+        raise ValueError("payroll_original_floor_fee_source_required")
+    if any(item.service_hours_overrides for item in facts):
+        earned = _prorate_hour_floor_fee(floor_fee, sum(actual_hours_by_date.values(), Decimal(0)), contracted_service_hours)
+    else:
+        earned = prorate_floor_fee(floor_fee, contracted_service_days, len(days))
+    allocations = _allocate_floor_fee(earned, facts, None, actual_hours_by_date=actual_hours_by_date)
     return tuple(sorted(allocations.items()))
 
 
