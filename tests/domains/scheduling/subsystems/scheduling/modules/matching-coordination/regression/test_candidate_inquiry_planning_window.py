@@ -12,22 +12,26 @@ from subsystems.scheduling import segmented_availability_query as query
 
 
 def _repository_facts(monkeypatch, *, start_date="2026-09-01", end_date="2026-09-03", service_days=3,
-                      service_type=None, rest_dates=None, candidate_inquiry=False):
+                      service_type=None, rest_dates=None, candidate_inquiry=False,
+                      confirmed_dates=("2026-08-01",), read_trace=None):
     repository = MySqlSegmentedAvailabilityFactsRepository(lambda: None, candidate_inquiry=candidate_inquiry)
     loaded_windows = []
     monkeypatch.setattr(
         repository,
         "_load_confirmed_service_dates",
-        lambda _cursor, _case_no: [{"service_date": "2026-08-01"}],
+        lambda _cursor, _case_no: [{"service_date": day} for day in confirmed_dates],
     )
     monkeypatch.setattr(
         repository,
         "_load_active_staff",
-        lambda _cursor: [{"id": 12, "name": "月嫂甲"}],
+        lambda _cursor: (read_trace.append("staff") if read_trace is not None else None)
+        or [{"id": 12, "name": "月嫂甲"}],
     )
 
     def load_window(_cursor, window_start, window_end):
         loaded_windows.append((window_start, window_end))
+        if read_trace is not None:
+            read_trace.append("occupancy")
         return []
 
     for name in (
@@ -371,8 +375,7 @@ def test_long_inquiry_search_and_refresh_use_orders_service_days(monkeypatch):
     # Run the production repository's initial period preflight, then supply
     # its owner facts to both actual HTTP routes.
     facts, _ = _repository_facts(monkeypatch, start_date=start.isoformat(), end_date=end.isoformat(),
-                                 service_days=41, candidate_inquiry=True)
-    facts["confirmed_service_dates"] = [{"service_date": day} for day in confirmed]
+                                 service_days=41, candidate_inquiry=True, confirmed_dates=confirmed)
 
     class Facts:
         def load_case_facts(self, case_no):
@@ -452,3 +455,36 @@ def test_inquiry_planning_window_cap_and_first_rejected_day(monkeypatch, service
             end_date=(start + timedelta(days=last_allowed)).isoformat(),
             service_days=service_days, candidate_inquiry=True,
         )
+
+
+@pytest.mark.parametrize(("dates", "error"), [
+    (("2027-01-01", "2027-02-09"), "candidate_inquiry_dates_too_long"),
+    ((date.min, date.min + timedelta(days=1)), "candidate_inquiry_dates_invalid"),
+    ((date.max - timedelta(days=1), date.max), "candidate_inquiry_dates_invalid"),
+])
+def test_confirmed_inquiry_preflight_rejects_before_roster_or_occupancy(monkeypatch, dates, error):
+    trace = []
+    with pytest.raises(CandidateMatchingError, match=error):
+        _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                          confirmed_dates=dates, read_trace=trace)
+    assert trace == []
+
+
+@pytest.mark.parametrize("dates", [
+    ("2037-01-01",),
+    ("2037-01-01", "2037-01-01"),
+    ("2037-01-01", "not-a-date"),
+    ("2037-01-01", None),
+])
+def test_partial_or_invalid_confirmed_inquiry_never_expands_occupancy_window(monkeypatch, dates):
+    facts, windows = _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                                       confirmed_dates=dates)
+    assert set(windows) == {("2026-09-01", "2026-09-03"), ("2026-08-31", "2026-09-04")}
+    assert facts["confirmed_service_dates"] == [{"service_date": day} for day in dates]
+
+
+def test_complete_shifted_confirmed_inquiry_loads_effective_dates_only(monkeypatch):
+    facts, windows = _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                                       confirmed_dates=("2027-01-01", "2027-02-07"))
+    assert set(windows) == {("2027-01-01", "2027-02-07"), ("2026-12-31", "2027-02-08")}
+    assert facts["order"]["start_date"] == "2026-09-01"

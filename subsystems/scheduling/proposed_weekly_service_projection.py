@@ -8,7 +8,7 @@ rest-day facts.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from collections.abc import Iterable
 
 from subsystems.reporting.weekly_report_metrics_service import monday_of, sunday_of
@@ -24,6 +24,30 @@ def matching_service_date_bounds(
     if not dates or len(dates) != required_days or len(set(dates)) != len(dates):
         raise ValueError("current confirmed service dates mismatch")
     return min(dates), max(dates)
+
+
+def inquiry_confirmed_service_date_bounds(
+    raw_dates: Iterable[dict[str, object]], service_days: object,
+) -> tuple[date, date] | None:
+    """Only a complete, unique saved set may replace planned inquiry dates."""
+    if isinstance(service_days, bool) or not isinstance(service_days, int) or service_days <= 0:
+        return None
+    parsed = []
+    try:
+        for row in raw_dates:
+            value = row["service_date"]
+            if isinstance(value, datetime):
+                value = value.date()
+            elif isinstance(value, str):
+                if len(value) != 10 or value[4] != "-" or value[7] != "-":
+                    return None
+                value = datetime.strptime(value, "%Y-%m-%d").date()
+            if type(value) is not date:
+                return None
+            parsed.append(value)
+        return matching_service_date_bounds(parsed, service_days)
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 @dataclass(frozen=True, slots=True)

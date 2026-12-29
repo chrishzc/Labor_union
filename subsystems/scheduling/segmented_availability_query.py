@@ -31,7 +31,9 @@ from domains.scheduling.waiting_deposit_lock import (
 from subsystems.scheduling.segmented_availability import (
     derive_segment_availability,
 )
-from subsystems.scheduling.proposed_weekly_service_projection import matching_service_date_bounds
+from subsystems.scheduling.proposed_weekly_service_projection import (
+    inquiry_confirmed_service_date_bounds, matching_service_date_bounds,
+)
 from subsystems.scheduling.ports import (
     SegmentedAvailabilityFactsPort,
     unconfigured_connection_factory,
@@ -117,25 +119,6 @@ def search_segmented_caregiver_availability(
     )
 
 
-def _inquiry_confirmed_service_date_bounds(
-    loaded_facts: dict[str, Any],
-    order_row: dict[str, Any],
-) -> tuple[date, date] | None:
-    """Return min/max confirmed service dates only when they match order service_days."""
-    raw_dates = loaded_facts.get("confirmed_service_dates") or ()
-    service_days = order_row.get("service_days")
-    if not raw_dates or isinstance(service_days, bool) or not isinstance(service_days, int) or service_days <= 0:
-        return None
-    try:
-        parsed_dates = tuple(
-            _as_optional_date(row["service_date"], "confirmed_service_date")
-            for row in raw_dates
-        )
-        return matching_service_date_bounds(parsed_dates, service_days)
-    except ValueError:
-        return None
-
-
 def search_candidate_inquiry_availability(
     case_no: str,
     segment_drafts: List[dict],
@@ -216,7 +199,9 @@ def _search_availability(
         raise ValueError("planned_start_date cannot be after planned_end_date")
     official_dates: tuple[date, ...] = ()
     if inquiry:
-        confirmed_bounds = _inquiry_confirmed_service_date_bounds(loaded_facts, order_row)
+        confirmed_bounds = inquiry_confirmed_service_date_bounds(
+            loaded_facts.get("confirmed_service_dates") or (), order_row.get("service_days"),
+        )
         if confirmed_bounds is not None:
             planned_start, planned_end = candidate_inquiry_period(*confirmed_bounds, max_span_days=max_span_days)
     elif loaded_facts.get("confirmed_service_dates"):

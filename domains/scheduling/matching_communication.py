@@ -65,7 +65,7 @@ def candidate_inquiry_period(
     start: date, end: date, *, max_span_days: int = _DEFAULT_INQUIRY_SPAN_DAYS,
 ) -> tuple[date, date]:
     require_positive_integer(max_span_days, "inquiry span days")
-    if start > end:
+    if start > end or start == date.min or end == date.max:
         raise CandidateMatchingError("candidate_inquiry_dates_invalid")
     if (end - start).days + 1 > max_span_days:
         raise CandidateMatchingError("candidate_inquiry_dates_too_long")
