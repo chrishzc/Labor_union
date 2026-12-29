@@ -186,8 +186,8 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
         shortened = True
         authorized_days = current_days
     if rows:
-        from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices
-        slices = load_leave_financial_slices(
+        from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+        slices = load_current_financial_slices(
             cursor, str(order_row["case_no"]), int(rows[0]["generation_id"]), lock=lock)
         if slices is not None:
             return project_ordered_subsidy_slices(

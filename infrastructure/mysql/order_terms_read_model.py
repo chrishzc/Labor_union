@@ -27,6 +27,7 @@ from domains.client_finance.ordered_service_pricing import (
     ServicePricingPlanChoice, resolve_ordered_pricing_plan_choices,
 )
 from domains.client_finance.subsidy_coverage import derive_subsidy_coverage
+from domains.orders.financial_service_slices import FinancialServiceSlice
 from domains.orders.terms import (
     OrderAggregateFacts,
     OrderTerms,
@@ -197,7 +198,7 @@ def load_contract_client_finance_facts(
     generation_row = _select_generation(cursor, aggregate_row, lock)
     schedule_rows = _select_schedules(cursor, generation_row, lock)
     charge_days = _contract_charge_days(cursor, case_no, schedule_rows, lock)
-    slices = _ordered_leave_financial_slices(cursor, order_row, generation_row, lock)
+    slices = _ordered_current_financial_slices(cursor, order_row, generation_row, lock)
     adjusted, shortened = (None, False) if slices is not None else _ordered_adjusted_financial_days(
         cursor, order_row, generation_row, schedule_rows, lock)
     if slices is not None:
@@ -281,11 +282,11 @@ def _charge_days_with_holiday_provenance(
     return _financial_charge_days(financial, chronological=False)
 
 
-def _ordered_leave_financial_slices(cursor, order, generation, lock):
+def _ordered_current_financial_slices(cursor, order, generation, lock):
     if generation is None or not _order_plans_from_row(order):
         return None
-    from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices
-    return load_leave_financial_slices(cursor, str(order["case_no"]), int(generation["id"]), lock=lock)
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+    return load_current_financial_slices(cursor, str(order["case_no"]), int(generation["id"]), lock=lock)
 
 
 def project_financial_slice_holidays(slices, enabled_dates):
@@ -413,7 +414,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     if not days:
         _, dates = _select_confirmed_service_dates(cursor, case_no, lock)
         days = _planned_pricing_charge_days(order_row, dates)
-    slices = _ordered_leave_financial_slices(cursor, order_row, generation, lock)
+    slices = _ordered_current_financial_slices(cursor, order_row, generation, lock)
     if slices is not None:
         excluded = is_holiday_pricing_excluded(cursor, order_row, lock=lock)
         return _slice_charge_days(
@@ -458,7 +459,7 @@ class BatchClientPricingService:
     committed: tuple[date, ...]
     confirmed: tuple[date, ...]
     holidays: "BatchHolidayServiceDates | None"
-    financial_slices: tuple | None = None
+    financial_slices: tuple[FinancialServiceSlice, ...] | None = None
 
 
 def load_case_list_service_facts(
@@ -517,10 +518,10 @@ def load_case_list_service_facts(
     # replay. Do not run the legacy owner barrier for verified handovers.
     slices_by_case = {}
     if ordered_cases:
-        from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices
+        from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
         with connection.cursor() as cursor:
             for case_no in ordered_cases:
-                slices = load_leave_financial_slices(
+                slices = load_current_financial_slices(
                     cursor, case_no, int(orders[case_no]["valid_generation_id"]), lock=False)
                 if slices is not None:
                     slices_by_case[case_no] = slices
@@ -982,7 +983,23 @@ def _assemble_facts(
             and proposed_terms.service_days < int(order_row["service_days"])):
         client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
     if generation_row is not None and (client_finance is not None or isinstance(payroll, PayrollTermsSourceFacts)):
-        slices = _ordered_leave_financial_slices(cursor, order_row, generation_row, lock)
+        slices = _ordered_current_financial_slices(cursor, order_row, generation_row, lock)
+        # A started-service shortening can be the first owner-changing
+        # operation after Step 5 split/merge. Resolve its original-day ledger
+        # from active adjustment receipts before the candidate is built.
+        if (slices is None and started_volume_candidate and proposed_terms is not None
+                and proposed_terms.service_days < int(order_row["service_days"])
+                and _order_plans_from_row(order_row)):
+            from domains.scheduling.leave_substitution import OfficialScheduleFact
+            from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
+            staff_by_assignment = {int(row["id"]): int(row["staff_id"]) for row in assignment_rows}
+            effective = tuple(OfficialScheduleFact(
+                int(row["id"]), int(row["assignment_id"]), staff_by_assignment[int(row["assignment_id"])],
+                row["work_date"], service_hours_override=row.get("service_hours_override"),
+            ) for row in schedule_rows if row["is_work_day"])
+            if effective:
+                slices = load_initial_ordered_leave_slices(
+                    cursor, current_order or _order_facts(order_row), int(generation_row["id"]), effective, lock=lock)
         if slices is not None:
             if client_finance is not None:
                 slices = project_financial_slice_holidays(slices, client_finance.double_pay_dates)

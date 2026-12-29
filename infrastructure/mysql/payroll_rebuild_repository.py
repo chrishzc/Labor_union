@@ -120,8 +120,8 @@ class MySqlPayrollRebuildRepository:
                 root = dict(root, ordered_pricing_plans=plans, confirmed_plan_shortening=confirmed_shortening)
             slices = None
             if plans and root["effective_generation_id"] is not None:
-                from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices
-                slices = load_leave_financial_slices(
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+                slices = load_current_financial_slices(
                     cursor, case_no, int(root["effective_generation_id"]), lock=for_update)
             if slices is None:
                 schedules = _load_schedules(

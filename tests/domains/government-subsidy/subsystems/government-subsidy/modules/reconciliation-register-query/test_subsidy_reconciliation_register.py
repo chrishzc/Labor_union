@@ -880,6 +880,7 @@ def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False
     conn = report_source()
     conn.connection.executescript("""
         CREATE TABLE case_pricing_events (id INT, case_no TEXT, pricing_json TEXT);
+        ALTER TABLE scheduling_generations ADD COLUMN generation_number INT;
         CREATE TABLE assignment_payroll_rate_snapshots (assignment_id INT,hourly_rate_ntd INT);
         CREATE TABLE scheduling_leave_substitution_receipts (batch_key TEXT,case_no TEXT,
             command_fingerprint TEXT,preview_fingerprint TEXT,outcome_event_ids TEXT,
@@ -896,7 +897,7 @@ def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False
         UPDATE clients SET identity_status='補助市民' WHERE case_no='115000001';
         UPDATE case_staff_assignments SET generation_id=1 WHERE id=2;
         INSERT INTO scheduling_aggregates VALUES ('115000001',1);
-        INSERT INTO scheduling_generations VALUES (1,'115000001','effective',1);
+        INSERT INTO scheduling_generations VALUES (1,'115000001','effective',1,1);
         INSERT INTO assignment_payroll_rate_snapshots VALUES (2,300);
         INSERT INTO staff_schedule (case_no,assignment_id,generation_id,effective_marker,is_work_day,work_date,service_hours_override,id)
             VALUES ('115000001',2,1,1,1,'2026-12-30',NULL,1),('115000001',2,1,1,1,'2026-12-31',NULL,2),
@@ -1134,7 +1135,7 @@ def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves
         CREATE TABLE service_date_adjustment_receipts (id INT,case_no TEXT,reverse_receipt_id INT,result_snapshot TEXT);
         UPDATE orders SET status='服務中',service_days=3,actual_end_date='2027-01-02' WHERE case_no='115000001';
         UPDATE scheduling_generations SET status='cancelled',effective_marker=NULL WHERE id=1;
-        INSERT INTO scheduling_generations VALUES (2,'115000001','effective',1);
+        INSERT INTO scheduling_generations VALUES (2,'115000001','effective',1,2);
         UPDATE scheduling_aggregates SET effective_generation_id=2 WHERE case_no='115000001';
         UPDATE case_staff_assignments SET generation_id=2 WHERE id=2;
         UPDATE staff_schedule SET effective_marker=NULL WHERE work_date='2027-01-03';
@@ -1196,10 +1197,8 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     from infrastructure.mysql.leave_financial_slices import slice_snapshot
     from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
     from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
-    from infrastructure.mysql.payroll_rebuild_repository import _financial_slice_schedules, _service_facts, _schedule_index, _payroll_terms
     from domains.payroll.calculation import build_case_payroll_candidate, rate_snapshot, PayrollPolicyKind
     from domains.client_finance.obligation_planning import financial_slice_charge_days, ClientFinanceTermsFacts, ClientPaymentTerms
-    from infrastructure.mysql.order_terms_read_model import project_financial_slice_holidays
     from shared_kernel.money import MoneyNTD
     from shared_kernel.fingerprints import fingerprint_payload
 
@@ -1229,26 +1228,35 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     for index, day in enumerate(dates):
         hours = Decimal(8 if ((index < 2) == reverse) else 24)
         if day != source:
-            slices.append(FinancialServiceSlice("assignment:2", day, hours, Decimal(0), hours,
+            slices.append(FinancialServiceSlice("assignment:6", day, hours, Decimal(0), hours,
                 day, 1, "assignment:2", 1, False, 1))
             continue
         for offset in (0, 4):
             transferred = offset == transfer_offset
             effective_date = physical if transferred else source
-            slices.append(FinancialServiceSlice("assignment:2", day, hours, Decimal(offset), Decimal(4),
+            slices.append(FinancialServiceSlice("assignment:6", day, hours, Decimal(offset), Decimal(4),
                 effective_date, 2 if transferred else 1, "assignment:5" if transferred else "assignment:2",
                 2 if transferred else 1, False, 1))
     slices = tuple(sorted(slices, key=lambda part: (part.effective_date, part.source_date, part.offset)))
+    db.create_function("JSON_CONTAINS_PATH", 3,
+                       lambda snapshot, mode, path: int(path.removeprefix("$.") in json.loads(snapshot)))
     db.executescript("""
+        CREATE TABLE confirmed_service_date_versions (id INT,case_no TEXT,version INT,scheduling_version INT,is_current INT);
+        CREATE TABLE service_date_adjustment_receipts (id INT,case_no TEXT,reverse_receipt_id INT,result_snapshot TEXT);
+        CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,result_snapshot TEXT);
         ALTER TABLE staff_schedule ADD COLUMN staff_id INT;
         UPDATE staff_schedule SET staff_id=1;
         INSERT INTO case_staff_assignments VALUES (5,'115000001',2,'completed',3,1);
+        INSERT INTO case_staff_assignments VALUES (6,'115000001',1,'replaced',2,0);
+        INSERT INTO staff_schedule
+          (case_no,assignment_id,generation_id,effective_marker,is_work_day,work_date,service_hours_override,id,staff_id)
+          SELECT case_no,6,0,NULL,1,work_date,NULL,id+20,staff_id FROM staff_schedule WHERE generation_id=1;
         CREATE TABLE scheduling_leave_substitution_outcomes (id INT,batch_key TEXT,item_index INT,
             outcome_snapshot TEXT,result_fingerprint TEXT,original_assignment_id INT,
             original_schedule_id INT,original_staff_id INT,original_work_date TEXT,
             resulting_assignment_id INT,resulting_staff_id INT,resulting_service_date TEXT);
     """)
-    db.execute("UPDATE staff_schedule SET service_hours_override=4 WHERE work_date=?", (source.isoformat(),))
+    db.execute("UPDATE staff_schedule SET service_hours_override=4 WHERE generation_id=1 AND work_date=?", (source.isoformat(),))
     db.execute("""INSERT INTO staff_schedule
         (case_no,assignment_id,generation_id,effective_marker,is_work_day,work_date,service_hours_override,id,staff_id)
         VALUES ('115000001',5,1,1,1,?,4,5,2)""", (physical.isoformat(),))
@@ -1280,6 +1288,7 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     assert sum(day.service_hours for day in financial_slice_charge_days(slices)) == 64
     # A later holiday policy toggle affects only actual physical work, while
     # original source day and offsets continue to own the subsidy cap.
+    from infrastructure.mysql.order_terms_read_model import project_financial_slice_holidays
     projected = project_financial_slice_holidays(slices, (physical,))
     charge_days = financial_slice_charge_days(projected)
     source_charge = next(day for day in charge_days if day.service_date == source)
@@ -1293,6 +1302,7 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     assert sum(row.covered_hours for row in client.ordered_allocations) == 8
     # Same ledger is accepted by rebuilt payroll; no physical-day cap reset.
     assignments = ({"id": 2, "staff_id": 1}, {"id": 5, "staff_id": 2})
+    from infrastructure.mysql.payroll_rebuild_repository import _financial_slice_schedules, _service_facts, _schedule_index, _payroll_terms
     schedules = _financial_slice_schedules(slices, assignments)
     facts = _service_facts(assignments, _schedule_index(assignments, schedules))
     payroll_terms = _payroll_terms({"service_days": 4, "service_hours_per_day": 24, "floor_fee": 0,

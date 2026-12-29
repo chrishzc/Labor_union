@@ -16,7 +16,8 @@ from tests.ci_gates.invariants.scheduling.test_ordered_performance_hours import 
 
 class _CustomerPricingCursor(_Cursor):
     def execute(self, sql, params):
-        if "FROM scheduling_leave_substitution_receipts r" in sql:
+        if ("FROM scheduling_leave_substitution_receipts r" in sql
+                or "AND s.command_family='orders_terms_rebuild'" in sql):
             # Historical fixture has no canonical financial-slice outcome.
             # The legacy adjustment reader still validates its own receipts.
             self.result = ()
@@ -46,7 +47,7 @@ class _CustomerPricingCursor(_Cursor):
 
 @pytest.mark.parametrize("entry", ["contract", "calculable", "batch"])
 @pytest.mark.parametrize("reverse_plan", [False, True])
-@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary", "shortened", "unproven_shortened", "restored_leave", "restored_leave_holiday", "unverified_leave"])
+@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary", "shortened", "unproven_shortened", "restored_leave", "restored_leave_holiday", "unverified_leave", "verified_leave"])
 def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, entry, reverse_plan, mode):
     source = _CustomerPricingCursor(reverse=reverse_plan)
     source.connection = source
@@ -59,7 +60,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     original = source.rows[source.nominal.index(8)]
     targets = (source.dates[-1] + timedelta(days=1), source.dates[-1] + timedelta(days=2))
     if mode in ("split", "reverse_split", "holiday", "excluded_holiday", "invalid", "shortened", "unproven_shortened",
-                "restored_leave", "restored_leave_holiday", "unverified_leave"):
+                "restored_leave", "restored_leave_holiday", "unverified_leave", "verified_leave"):
         original["effective_marker"] = None
         source.rows.extend(dict(original, work_date=day, effective_marker=1,
                                 service_hours_override=4, effective_hours=4) for day in targets)
@@ -121,6 +122,31 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     facts = ClientFinanceTermsSourceFacts(case_no, 1,
         ClientPaymentTerms(5, MoneyNTD(350), source.dates[0], source.dates[0], source.dates[10]),
         (), (), identity_status="補助市民", pricing=entitlement, ordered_pricing_plans=plans)
+    if mode == "verified_leave":
+        # The canonical SQL reader is exercised separately against persisted
+        # receipts; here each caller consumes the same typed verified ledger.
+        from domains.orders.financial_service_slices import FinancialServiceSlice
+        from infrastructure.mysql import terms_financial_slices
+        parts = []
+        for row, hours in zip(source.rows[:len(source.dates)], source.nominal, strict=True):
+            day = row["work_date"]
+            owner = int(row["staff_id"])
+            if row is original:
+                for offset, target in zip((0, 4), targets, strict=True):
+                    staff = owner if offset == 0 else 3
+                    parts.append(FinancialServiceSlice(
+                        f"assignment:{owner}", day, hours, Decimal(offset), Decimal(4),
+                        target, staff, f"assignment:{staff}", staff, offset == 0, owner))
+                source.rows[-1]["staff_id"] = 3
+                source.rows[-1]["assignment_id"] = 3
+            else:
+                parts.append(FinancialServiceSlice(
+                    f"assignment:{owner}", day, hours, Decimal(0), hours,
+                    day, owner, f"assignment:{owner}", owner, False, owner))
+        def verified(cursor, case, generation, *, lock):
+            assert case == case_no and generation == 7 and not lock
+            return tuple(parts)
+        monkeypatch.setattr(terms_financial_slices, "load_current_financial_slices", verified)
     monkeypatch.setattr(repository, "select_scheduling_aggregate", lambda *a, **kw: object())
     monkeypatch.setattr(repository, "_select_generation", lambda *a, **kw: {"id": 7})
     monkeypatch.setattr(repository, "_select_schedules", lambda *a, **kw: tuple(
@@ -130,7 +156,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     monkeypatch.setattr(repository, "_load_client_finance", lambda *a, **kw: facts)
     monkeypatch.setattr(repository, "is_holiday_pricing_excluded", lambda *a, **kw: mode == "excluded_holiday")
     from subsystems.scheduling.holiday_calendar_query import HolidayCalendarFacts, HolidayFact
-    holidays = (HolidayFact(targets[0], "SYNTH-HOLIDAY", True),) if mode in ("holiday", "excluded_holiday", "restored_leave_holiday") else ()
+    holidays = (HolidayFact(targets[0], "SYNTH-HOLIDAY", True),) if mode in ("holiday", "excluded_holiday", "restored_leave_holiday", "verified_leave") else ()
     monkeypatch.setattr("infrastructure.mysql.scheduling_holiday_query.MySqlSchedulingHolidayQuery.query",
                         lambda *a, **kw: HolidayCalendarFacts("synthetic", "v1", holidays))
 
@@ -140,8 +166,13 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         if entry == "calculable":
             return repository.load_calculable_client_finance_facts(source, order, lock=False)[0]
         batch = repository.load_case_list_service_facts(source, {case_no: order})
-        assert any("FROM service_date_adjustment_receipts" in sql and "UNION ALL" in sql
-                   for sql, _ in source.reads)
+        if mode == "verified_leave":
+            assert batch[case_no].financial_slices is not None
+            assert not any("FROM service_date_adjustment_receipts" in sql and "UNION ALL" in sql
+                           for sql, _ in source.reads)
+        else:
+            assert any("FROM service_date_adjustment_receipts" in sql and "UNION ALL" in sql
+                       for sql, _ in source.reads)
         days = repository.client_pricing_charge_days_from_batch(order, batch[case_no], allow_planned=False)
         return repository._calculable_client_finance_facts(order, days, facts, False)[0]
 
@@ -165,7 +196,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     assert projection.confirmed_plan_shortening == (mode == "shortened")
     assert tuple(row.service_date for row in projection.charge_days) == source.dates
     assert sum(stage.amount.amount for stage in candidate.stage_plans) > 0
-    if mode == "holiday" and entry != "contract":
+    if mode in ("holiday", "verified_leave") and entry != "contract":
         day = next(row for row in projection.charge_days if row.service_date == original["work_date"])
         assert day.holiday_hours == 4 and day.holiday_hour_segments == ((Decimal(0), Decimal(4)),)
     elif mode == "restored_leave_holiday" and entry != "contract":
@@ -173,7 +204,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         assert day.holiday_hours == source.nominal[-1]
     else:
         assert not any(row.holiday_hours for row in projection.charge_days)
-    if mode != "ordinary_override" and (mode not in ("holiday", "restored_leave_holiday") or entry == "contract"):
+    if mode != "ordinary_override" and (mode not in ("holiday", "restored_leave_holiday", "verified_leave") or entry == "contract"):
         baseline = repository._calculable_client_finance_facts(order,
             tuple(ClientChargeDay(day, False) for day in source.dates), facts, False)[0]
         assert candidate.stage_plans == build_client_finance_terms_candidate(baseline, "SYNTH-SPLIT").stage_plans
