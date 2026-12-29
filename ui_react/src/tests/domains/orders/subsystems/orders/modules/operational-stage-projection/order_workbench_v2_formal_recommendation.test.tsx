@@ -14,7 +14,7 @@ import { CORE_STAGE_CODES, SUBSTATUS_BY_STAGE_STATUS } from '../../../../../../.
 import { staffWebProfileClient } from '../../../../../../../api/staff/staff_web_profile_client';
 
 const mocks = vi.hoisted(() => ({
-  query: vi.fn(), searchInquiryCandidates: vi.fn(), createSingleCaregiverPlan: vi.fn(), queryMatchingPlanReceipt: vi.fn(), queryContactState: vi.fn(),
+  searchSegmentedCaregivers: vi.fn(), cancelRecommendation: vi.fn(), query: vi.fn(), searchInquiryCandidates: vi.fn(), createSingleCaregiverPlan: vi.fn(), queryMatchingPlanReceipt: vi.fn(), queryContactState: vi.fn(),
   recordCustomerDecision: vi.fn(), queryPlan: vi.fn(), getDetail: vi.fn(), getAssignmentPlan: vi.fn(),
   sendCustomerConfirmation: vi.fn(), previewCustomerConfirmation: vi.fn(), recordFormalPlanWillingness: vi.fn(),
   registryQuery: vi.fn(), registryPreview: vi.fn(), registryApply: vi.fn(),
@@ -36,10 +36,10 @@ vi.mock('../../../../../../../api/scheduling/candidate_contact_pool_client', () 
 vi.mock('../../../../../../../api/scheduling/matching_candidate_workflow_client', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../../../api/scheduling/matching_candidate_workflow_client')>(), matchingCandidateWorkflowClient: {
   createSingleCaregiverPlan: mocks.createSingleCaregiverPlan, queryMatchingPlanReceipt: mocks.queryMatchingPlanReceipt,
-  searchInquiryCandidates: mocks.searchInquiryCandidates,
+  searchInquiryCandidates: mocks.searchInquiryCandidates, searchSegmentedCaregivers: mocks.searchSegmentedCaregivers,
 } }));
 vi.mock('../../../../../../../api/scheduling/matching_plan_communication_client', () => ({ matchingPlanCommunicationClient: {
-  queryContactState: mocks.queryContactState, recordCustomerDecision: mocks.recordCustomerDecision,
+  cancelRecommendation: mocks.cancelRecommendation, queryContactState: mocks.queryContactState, recordCustomerDecision: mocks.recordCustomerDecision,
   sendCustomerConfirmation: mocks.sendCustomerConfirmation, previewCustomerConfirmation: mocks.previewCustomerConfirmation,
   recordFormalPlanWillingness: mocks.recordFormalPlanWillingness,
 } }));
@@ -178,6 +178,7 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     });
     mocks.query.mockResolvedValue(pool());
     mocks.searchInquiryCandidates.mockImplementation(async (caseNo: string) => inquiryPeriod(caseNo));
+    mocks.searchSegmentedCaregivers.mockImplementation(async (caseNo: string) => inquiryPeriod(caseNo));
     mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立' });
     mocks.getAssignmentPlan.mockResolvedValue({ service_started: false, assignments: [] });
     mocks.queryPlan.mockImplementation(async () => {
@@ -963,6 +964,24 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     await screen.findByText('本案已有正式指派，請由換人或請假代班記錄人員異動。');
     expect(mocks.recordFormalPlanWillingness).not.toHaveBeenCalled();
     expect(mocks.sendCustomerConfirmation).not.toHaveBeenCalled();
+  });
+
+
+  it('撤銷既有單月嫂推薦後即回到單人與多月嫂配置入口', async () => {
+    exists = true;
+    mocks.getAssignmentPlan.mockResolvedValue({ case_no: CASE, service_started: false, assignments: [] });
+    mocks.getTerms.mockResolvedValue({ case_no: CASE, scheduling_generation: 1, matching_plan_sync: { expected_service_dates: ['2026-09-01', '2026-09-05'] } });
+    mocks.cancelRecommendation.mockImplementation(async () => { exists = false; return { event_id: 19, status: 'cancelled' }; });
+    const observed = vi.fn();
+    render(<OrderFormalRecommendationPanel caseNo={CASE} includeMultiCaregiver onObserved={observed} />);
+    await screen.findByRole('heading', { name: '推薦方案' });
+    fireEvent.click(screen.getByRole('button', { name: '更換月嫂' }));
+    fireEvent.click(await screen.findByRole('button', { name: '撤銷目前方案（退回重選／改多月嫂）' }));
+    fireEvent.click(screen.getByRole('button', { name: '確認撤銷目前方案' }));
+    expect(await screen.findByText('多月嫂接續方案')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '選定推薦月嫂' })).toBeInTheDocument();
+    expect(mocks.cancelRecommendation).toHaveBeenCalledTimes(1);
+    expect(observed).toHaveBeenCalledTimes(1);
   });
 
   it.each(['none', 'network', 'old-active'] as const)('LINE 拒接回讀使看板退回，R-04 後選新人並重新取得客戶接受（交接回讀：%s）', async (readbackCase) => {

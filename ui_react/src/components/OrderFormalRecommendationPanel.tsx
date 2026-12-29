@@ -12,7 +12,7 @@ import { matchingPlanCommunicationClient, type CustomerConfirmationPreview, type
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
-import { sessionClient } from '../api/auth/session_client';
+import { sessionClient, subscribeAdminSessionScope } from '../api/auth/session_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CANDIDATE_INFORMATION_LABELS, OrderPreviewPages, OrderPreviewSections } from './OrderCandidateInformationPanel';
@@ -60,7 +60,11 @@ const staleInquiryPeriodMessage = '原期間（與案件最新期間不符，請
 
 const subscribeFormalManualResponse = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 const subscribeFormalPlanCreation = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
-const subscribeReplacement = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
+const subscribeReplacement = (listener: () => void) => {
+  const unsubscribeFlow = orderMutationFlowStore.subscribe(listener);
+  const unsubscribeSession = subscribeAdminSessionScope(listener);
+  return () => { unsubscribeFlow(); unsubscribeSession(); };
+};
 
 function hasExactPlanSegments(
   actual: CurrentPlan['plan']['segments'],
@@ -893,7 +897,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
             <button type="button" disabled={protectedOperation} onClick={() => { setChangingSegmentId(null); setWillingnessChoice(''); setWillingnessReason(''); }}>取消</button>
           </div>
         </section>}
-        {replacementVisible ? <OrderRecommendationReplacementPanel caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => setReplacementOpen(false)} onReplacementStarted={async () => {
+        {replacementVisible ? <OrderRecommendationReplacementPanel allowCancellation={!actualServiceRecorded && !assignmentExists} caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => setReplacementOpen(false)} onReplacementStarted={async () => {
           const fresh = await readCurrentPlan(caseNo);
           if (fresh !== null) throw new Error('換人已登記，但原推薦仍為有效方案；請重新讀取，不重送換人。');
           setActive({ status: 'ready', data: null }); setCandidates({ status: 'idle' }); setReplacementOpen(false);

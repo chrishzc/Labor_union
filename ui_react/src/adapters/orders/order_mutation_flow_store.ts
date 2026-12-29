@@ -2,6 +2,7 @@
  * File: order_mutation_flow_store.ts
  * Description: Orders 安全變更記憶體 Store，鎖定未決 payload，並區分 Apply 未明與 receipt 後觀察失敗。
  */
+import { getAdminSessionScopeRevision } from '../../api/auth/session_client';
 import type {
   ServiceDateConfirmationQueryView,
   ServiceDateConfirmationPreviewView,
@@ -254,6 +255,7 @@ export interface RecommendationReplacementFlowState {
     caseNo: string; planId: number; expectedVersion: number; actor: string; reason: string;
     lockId: number | null; releaseFingerprint: string | null;
     releaseKey: string; cancelKey: string; createKey: string; asOf: string;
+    cancelOnly?: boolean; sessionScope?: number;
     segments: MatchingPlanSegmentInput[];
     originalPlan: ActiveWaitingDepositPlan;
     originalContact: FormalPlanContactState;
@@ -632,7 +634,11 @@ export class OrderMutationFlowStore {
     this.notify();
   }
 
-  public getRecommendationReplacement(caseNo: string) { return this.recommendationReplacements.get(caseNo); }
+  public getRecommendationReplacement(caseNo: string) {
+    const value = this.recommendationReplacements.get(caseNo);
+    return value?.command.sessionScope === undefined || value.command.sessionScope === getAdminSessionScopeRevision()
+      ? value : undefined;
+  }
   public setRecommendationReplacement(caseNo: string, state: RecommendationReplacementFlowState) {
     this.recommendationReplacements.set(caseNo, state); this.notify();
   }
