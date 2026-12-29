@@ -4,9 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from domains.orders.terms import ServiceTimeTerms
 from subsystems.orders.lifecycle_authoritative_facts import (
     CANONICAL_LIFECYCLE_TRIGGERS,
     CANONICAL_ORDER_STATUSES,
@@ -22,6 +23,16 @@ class ClientDepositLifecycleFacts:
     settlement_identity: str | None
     settlement_date: date | None
     blockers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OrderedCompletionVolume:
+    expected_hours: Decimal
+    effective_hours: Mapping[date, Decimal]
+    mixed_daily_hours: bool
+
+
+OrderedCompletionReader = Callable[..., OrderedCompletionVolume | None]
 
 
 def _mapping(value: object, field: str) -> Mapping[str, Any]:
@@ -72,7 +83,7 @@ def _taipei_instant(value: object) -> datetime:
 
 
 def _reload_locked_order(cursor: Any, envelope: object, case_no: str) -> Mapping[str, Any]:
-    cursor.execute("SELECT case_no, status, lifecycle_version, service_days, service_hours_per_day, cancel_reason, actual_start_date, actual_end_date, service_start_time, service_end_time, service_end_day_offset FROM orders WHERE case_no = %s FOR UPDATE", (case_no,))
+    cursor.execute("SELECT case_no, status, lifecycle_version, service_days, service_hours_per_day, cancel_reason, actual_start_date, actual_end_date, service_start_time, service_end_time, service_end_day_offset, pricing_override_event_id FROM orders WHERE case_no = %s FOR UPDATE", (case_no,))
     row = cursor.fetchone()
     if row is None:
         raise ValueError("locked order no longer exists")
@@ -137,18 +148,28 @@ def _control_facts(rows: list[Mapping[str, Any]], *, current_status: str, actual
     return cancellation, reason, reconfirmed, blockers
 
 
-def _load_effective_completion_facts(
+def load_effective_completion_facts(
     cursor: Any,
-    case_no: str,
-    service_day_count: int,
-    daily_hours: Decimal | None,
-    actual_end_date: date | None,
-) -> tuple[int | None, tuple[date, ...], bool, list[str]]:
-    generation_id = _lock_effective_generation_id(cursor, case_no)
+    order: Mapping[str, Any],
+    *,
+    lock: bool,
+    ordered_volume_reader: OrderedCompletionReader | None = None,
+) -> tuple[int | None, tuple[date, ...], datetime | None, list[str], list[str]]:
+    """Shared exact completion root for locked canonical reads and discovery."""
+    case_no = str(order["case_no"])
+    service_day_count = _nonnegative_int(order.get("service_days"), "service_days")
+    if service_day_count < 1:
+        raise ValueError("service_days must be positive")
+    daily_hours = order.get("service_hours_per_day")
+    daily_hours = Decimal(str(daily_hours)) if daily_hours is not None else None
+    actual_end_date = _optional_date(order.get("actual_end_date"), "actual_end_date")
+    generation_id = _read_effective_generation_id(cursor, case_no, lock=lock)
     if generation_id is None:
-        return None, (), False, ["auto_complete.effective_generation_missing"]
-    assignments = _lock_effective_assignments(cursor, generation_id)
-    schedules = _lock_effective_service_schedules(cursor, case_no, generation_id)
+        blockers = ["auto_complete.effective_generation_missing"]
+        completion, time_blockers = _completion_instant(actual_end_date, order, final_day_is_coordinated=False)
+        return None, (), completion, blockers, time_blockers
+    assignments = _read_effective_assignments(cursor, generation_id, lock=lock)
+    schedules = _read_effective_service_schedules(cursor, case_no, generation_id, lock=lock)
     dates = _official_dates(schedules)
     final_day = max(dates, default=None)
     final_day_is_coordinated = final_day is not None and any(
@@ -156,20 +177,27 @@ def _load_effective_completion_facts(
         and _optional_date(row.get("work_date"), "official service date") == final_day
         for row in schedules
     )
-    blockers = _completion_root_blockers(
-        assignments,
-        schedules,
-        service_day_count,
-        daily_hours,
-        actual_end_date,
+    volume = (
+        ordered_volume_reader(cursor, order, generation_id, lock=lock)
+        if ordered_volume_reader is not None and order.get("pricing_override_event_id") is not None
+        else None
     )
-    return generation_id, dates, final_day_is_coordinated, blockers
+    blockers = _completion_root_blockers(
+        assignments, schedules, service_day_count, daily_hours, actual_end_date, volume=volume,
+    )
+    completion, time_blockers = _completion_instant(
+        actual_end_date, order, final_day_is_coordinated=final_day_is_coordinated,
+        final_day_nominal_hours=(volume.effective_hours.get(final_day)
+                                 if volume and volume.mixed_daily_hours and final_day else None),
+    )
+    return generation_id, dates, completion, blockers, time_blockers
 
 
-def _lock_effective_generation_id(cursor: Any, case_no: str) -> int | None:
+def _read_effective_generation_id(cursor: Any, case_no: str, *, lock: bool) -> int | None:
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT effective_generation_id FROM scheduling_aggregates "
-        "WHERE case_no=%s FOR UPDATE",
+        "WHERE case_no=%s" + suffix,
         (case_no,),
     )
     aggregate = cursor.fetchone()
@@ -185,7 +213,7 @@ def _lock_effective_generation_id(cursor: Any, case_no: str) -> int | None:
     cursor.execute(
         "SELECT id FROM scheduling_generations "
         "WHERE id=%s AND case_no=%s AND status='effective' "
-        "AND effective_marker=1 FOR UPDATE",
+        "AND effective_marker=1" + suffix,
         (generation_value, case_no),
     )
     generation = cursor.fetchone()
@@ -194,10 +222,10 @@ def _lock_effective_generation_id(cursor: Any, case_no: str) -> int | None:
     return int(_mapping(generation, "effective scheduling generation")["id"])
 
 
-def _lock_effective_assignments(cursor: Any, generation_id: int) -> tuple[Mapping[str, Any], ...]:
+def _read_effective_assignments(cursor: Any, generation_id: int, *, lock: bool) -> tuple[Mapping[str, Any], ...]:
     cursor.execute(
         "SELECT id,status FROM case_staff_assignments "
-        "WHERE generation_id=%s ORDER BY id FOR UPDATE",
+        "WHERE generation_id=%s ORDER BY id" + (" FOR UPDATE" if lock else ""),
         (generation_id,),
     )
     rows = cursor.fetchall()
@@ -206,15 +234,17 @@ def _lock_effective_assignments(cursor: Any, generation_id: int) -> tuple[Mappin
     return tuple(_mapping(row, f"effective_assignment[{index}]") for index, row in enumerate(rows))
 
 
-def _lock_effective_service_schedules(
+def _read_effective_service_schedules(
     cursor: Any,
     case_no: str,
     generation_id: int,
+    *,
+    lock: bool,
 ) -> tuple[Mapping[str, Any], ...]:
     cursor.execute(
         "SELECT id,assignment_id,work_date,service_hours_override FROM staff_schedule "
         "WHERE case_no=%s AND generation_id=%s AND effective_marker=1 "
-        "AND is_work_day=1 ORDER BY work_date,id FOR UPDATE",
+        "AND is_work_day=1 ORDER BY work_date,id" + (" FOR UPDATE" if lock else ""),
         (case_no, generation_id),
     )
     rows = cursor.fetchall()
@@ -233,6 +263,8 @@ def _completion_root_blockers(
     service_day_count: int,
     daily_hours: Decimal | None,
     actual_end_date: date | None,
+    *,
+    volume: OrderedCompletionVolume | None = None,
 ) -> list[str]:
     assignment_ids = {row.get("id") for row in assignments}
     dates = _official_dates(schedules)
@@ -246,7 +278,16 @@ def _completion_root_blockers(
     if len(dates) != len(set(dates)):
         blockers.append("auto_complete.official_service_days_duplicated")
     overrides = tuple(row.get("service_hours_override") for row in schedules)
-    if any(hours is not None for hours in overrides):
+    if volume is not None:
+        if (
+            set(volume.effective_hours) != set(dates)
+            or volume.expected_hours <= 0
+            or any(hours is not None and hours not in (4, 8) for hours in overrides)
+            or any(not hours.is_finite() or hours <= 0 for hours in volume.effective_hours.values())
+            or sum(volume.effective_hours.values(), Decimal(0)) != volume.expected_hours
+        ):
+            blockers.append("auto_complete.official_service_hours_mismatch")
+    elif any(hours is not None for hours in overrides):
         if (
             daily_hours is None or daily_hours <= 0
             or any(hours is not None and hours not in (4, 8) for hours in overrides)
@@ -266,6 +307,7 @@ def _completion_instant(
     order: Mapping[str, Any],
     *,
     final_day_is_coordinated: bool,
+    final_day_nominal_hours: Decimal | None = None,
 ) -> tuple[datetime | None, list[str]]:
     if actual_end_date is None:
         return None, ["auto_complete.actual_end_date_missing"]
@@ -278,10 +320,12 @@ def _completion_instant(
         return datetime.combine(actual_end_date, time.max, _TAIPEI), []
     if start is None or end is None or offset not in {0, 1}:
         return None, ["auto_complete.service_time_terms_incomplete"]
+    if final_day_nominal_hours is not None:
+        return ServiceTimeTerms(start, end, offset).for_daily_hours(final_day_nominal_hours).completion_instant(actual_end_date), []
     return datetime.combine(actual_end_date + timedelta(days=offset), end, _TAIPEI), []
 
 
-def load_order_lifecycle_authoritative_facts(cursor: Any, command_envelope: object, trigger_event: str, evaluation_at: datetime, manual_correction_target: str | None = None, deposit_facts: ClientDepositLifecycleFacts | None = None) -> dict[str, Any]:
+def load_order_lifecycle_authoritative_facts(cursor: Any, command_envelope: object, trigger_event: str, evaluation_at: datetime, manual_correction_target: str | None = None, deposit_facts: ClientDepositLifecycleFacts | None = None, *, ordered_volume_reader: OrderedCompletionReader | None = None) -> dict[str, Any]:
     """Read the lock-held root facts; this function never commits or mutates."""
     if not callable(getattr(cursor, "execute", None)):
         raise TypeError("cursor must provide execute()")
@@ -299,19 +343,8 @@ def load_order_lifecycle_authoritative_facts(cursor: Any, command_envelope: obje
     evaluation = _taipei_instant(evaluation_at); actual_start = _optional_date(order.get("actual_start_date"), "actual_start_date"); actual_end = _optional_date(order.get("actual_end_date"), "actual_end_date")
     controls = _canonical_control_rows(cursor, case_no)
     deposit = deposit_facts or ClientDepositLifecycleFacts(*_load_deposit_ledger(cursor, case_no))
-    service_days = _nonnegative_int(order.get("service_days"), "service_days")
-    if service_days < 1:
-        raise ValueError("service_days must be positive")
-    daily_hours = order.get("service_hours_per_day")
-    generation_id, official_dates, final_day_is_coordinated, completion_blockers = _load_effective_completion_facts(
-        cursor,
-        case_no,
-        service_days,
-        Decimal(str(daily_hours)) if daily_hours is not None else None,
-        actual_end,
-    )
-    completion, time_blockers = _completion_instant(
-        actual_end, order, final_day_is_coordinated=final_day_is_coordinated
+    generation_id, official_dates, completion, completion_blockers, time_blockers = load_effective_completion_facts(
+        cursor, order, lock=True, ordered_volume_reader=ordered_volume_reader,
     )
     cancellation, reason, reconfirmed, blockers = _control_facts(controls, current_status=status, actual_start_date=actual_start, deposit_reconciled=deposit.reconciled, settlement_identity=deposit.settlement_identity, settlement_date=deposit.settlement_date, fallback_cancel_reason=order.get("cancel_reason"))
     blockers["enter_service"].extend(deposit.blockers); blockers["auto_complete"].extend(completion_blockers + time_blockers)

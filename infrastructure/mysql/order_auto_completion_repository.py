@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from decimal import Decimal
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,7 +29,7 @@ from subsystems.orders.auto_completion_workflow import (
     StoredAutoCompletionReceipt,
 )
 from subsystems.orders.lifecycle_authoritative_facts_loader import (
-    load_order_lifecycle_authoritative_facts,
+    OrderedCompletionVolume, load_order_lifecycle_authoritative_facts,
 )
 from subsystems.orders.order_lifecycle_command_envelope import (
     lock_order_lifecycle_command_envelope,
@@ -47,6 +48,36 @@ _PAYROLL_COMPLETION_BLOCKERS = {
 
 
 _logger = logging.getLogger(__name__)
+
+
+def load_ordered_completion_volume(cursor, order, generation_id, *, lock):
+    """Read the bound pricing quota and exact Scheduling receipt-owned daily hours."""
+    from domains.orders.service_day_quota import quota_daily_hours
+    from infrastructure.mysql.pricing_configuration_repository import (
+        find_service_shortening_pricing_basis, load_case_ordered_service_plans,
+    )
+    from infrastructure.mysql.service_date_adjustment_repository import load_ordered_effective_service_hours
+
+    plans = load_case_ordered_service_plans(cursor, order, lock=lock)
+    if not plans:
+        return None
+    quotas = tuple(plan.quota for plan in plans)
+    planned_hours = quota_daily_hours(quotas)
+    service_days = int(order["service_days"])
+    shortened = (
+        service_days < len(planned_hours)
+        and find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None
+    )
+    if service_days != len(planned_hours) and not shortened:
+        raise ValueError("pricing_service_plan_days_mismatch")
+    effective = load_ordered_effective_service_hours(
+        cursor, order["case_no"], generation_id, service_days,
+        Decimal(str(order["service_hours_per_day"])), quotas,
+        lock=lock, confirmed_plan_shortening=shortened,
+    )
+    return OrderedCompletionVolume(
+        sum(planned_hours[:service_days], Decimal(0)), effective, len(set(planned_hours)) > 1,
+    )
 
 
 class MySqlOrderAutoCompletionRepository:
@@ -75,7 +106,8 @@ class MySqlOrderAutoCompletionRepository:
         try:
             with self._connection.cursor() as cursor:
                 envelope = lock_order_lifecycle_command_envelope(cursor, request.case_no, request.expected_order_version.value, request.idempotency_key.value)
-                return load_order_lifecycle_authoritative_facts(cursor, envelope, "evaluation_time_reached", request.evaluation_at)
+                return load_order_lifecycle_authoritative_facts(cursor, envelope, "evaluation_time_reached", request.evaluation_at,
+                    ordered_volume_reader=load_ordered_completion_volume)
         except (TypeError, ValueError) as error:
             _raise_typed_root_read_error(error)
 
@@ -100,6 +132,7 @@ class MySqlOrderAutoCompletionRepository:
                     envelope,
                     "evaluation_time_reached",
                     request.evaluation_at,
+                    ordered_volume_reader=load_ordered_completion_volume,
                 )
         except (TypeError, ValueError) as error:
             _raise_typed_root_read_error(error)
