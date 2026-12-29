@@ -98,7 +98,8 @@ function registryDetail() {
   };
 }
 function activePlan() {
-  return { planId: 51, status: contact.plan.status, activeLockId, planVersion: 1,
+  return { planId: contact.plan.id, status: contact.plan.status, activeLockId,
+    planVersion: contact.prior_matching_confirmation ? 2 : 1,
     segments: contact.segments.map((segment, index) => ({ segmentId: segment.segment_id, sequence: index + 1,
       staffId: 8892 + index, assignedStartDate: '2026-09-01', assignedEndDate: '2026-09-05' })) };
 }
@@ -186,8 +187,8 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
       return activePlan();
     });
     mocks.queryContactState.mockImplementation(async () => structuredClone(contact));
-    mocks.previewCustomerConfirmation.mockImplementation(async (_caseNo, _planId, expectedVersion) => ({
-      case_no: CASE, plan_id: 51, expected_version: expectedVersion,
+    mocks.previewCustomerConfirmation.mockImplementation(async (_caseNo, planId, expectedVersion) => ({
+      case_no: CASE, plan_id: planId, expected_version: expectedVersion,
       order_information_1_ready: true, order_information_2_ready: true,
       weekly_service_ready: true, weekly_service_row_count: 1,
       estimated_installments: {
@@ -862,17 +863,56 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     expect(mocks.sendCustomerConfirmation.mock.calls[1][4]).not.toBe(mocks.sendCustomerConfirmation.mock.calls[0][4]);
   });
 
-  it('多段已同意人選不要求再次正式同意，未同意者則導回詢問而不冒充同意', async () => {
+  it('多段已同意人選不要求再次正式同意，未同意者須記錄本次方案的意願而不冒充同意', async () => {
     contact = { ...contact, all_willing: false, segments: [{ segment_id: 71, willingness: 'willing' }, { segment_id: 72, willingness: 'pending' }] };
     await openExisting();
     expect(screen.getByText('仍有月嫂尚未同意本次服務')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /確認月嫂.*願意承接/ })).not.toBeInTheDocument();
     expect(mocks.recordFormalPlanWillingness).not.toHaveBeenCalled();
   });
+  it.each([false, true])('正式推薦尚待意願時留在本頁記錄當前方案（已對齊日期：%s）', async aligned => {
+    const planId = aligned ? 52 : 51;
+    const segmentId = aligned ? 73 : 71;
+    const version = aligned ? 1 : 4;
+    contact = {
+      ...contact, plan: { ...contact.plan, id: planId, communication_version: version },
+      all_willing: false, customer_profiles_status: null,
+      segments: [{ segment_id: segmentId, willingness: 'pending' }],
+      prior_matching_confirmation: aligned ? {
+        prior_plan_id: 51, prior_segment_id: 71,
+        prior_caregiver_willingness: 'willing', prior_customer_decision: 'accepted',
+      } : null,
+    };
+    exists = true;
+    const openCandidates = vi.fn();
+    render(<OrderFormalRecommendationPanel caseNo={CASE} onOpenCandidates={openCandidates} />);
+    await screen.findByText('仍有月嫂尚未同意本次服務');
+    if (aligned) expect(screen.getByText('原方案已同意，待確認新日期')).toBeInTheDocument();
+    expect(screen.getByText('請點擊上方該月嫂右側的「手動修改月嫂意願」記錄本次方案的接案同意，或更換推薦人選。')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '前往詢問人選' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '寄送確認資訊給客戶' })).not.toBeInTheDocument();
+    expect(mocks.recordFormalPlanWillingness).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '手動修改月嫂意願' }));
+    fireEvent.click(screen.getByRole('radio', { name: '願意承接' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存意願變更' }));
+
+    await screen.findByText('月嫂意願變更已儲存並完成回讀。');
+    expect(mocks.recordFormalPlanWillingness).toHaveBeenCalledExactlyOnceWith(
+      CASE, planId, segmentId, version, '',
+      expect.stringMatching(new RegExp(`^orders-formal-manual-willingness-${planId}-${segmentId}-`)), 'operator-1', 'willing',
+    );
+    expect(screen.queryByText('仍有月嫂尚未同意本次服務')).not.toBeInTheDocument();
+    expect(screen.getByText('已同意承接')).toBeInTheDocument();
+    expect(openCandidates).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.previewCustomerConfirmation).toHaveBeenCalledWith(CASE, planId, version + 1, expect.anything()));
+  });
+
   it('通知不承接後要求換人，不用舊客戶接受繼續保留檔期', async () => {
     contact = { ...contact, all_willing: false, customer_decision: 'accepted', segments: [{ segment_id: 71, willingness: 'unwilling' }] };
     await openExisting();
     expect(screen.getByText('推薦月嫂已通知不承接')).toBeInTheDocument();
+    expect(screen.queryByText('仍有月嫂尚未同意本次服務')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /預覽方案.*等待訂金鎖/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '更換月嫂' })).toBeEnabled();
   });
