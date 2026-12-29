@@ -53,10 +53,12 @@ from subsystems.staff_payables.accounts_payable_export import (
 def _create_sqlite_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(
         """
         CREATE TABLE orders(
             case_no TEXT PRIMARY KEY,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
             status TEXT NOT NULL,
             actual_start_date TEXT,
             actual_end_date TEXT,
@@ -76,7 +78,8 @@ def _create_sqlite_db() -> sqlite3.Connection:
             pricing_revision INT DEFAULT 0
         );
         CREATE TABLE clients(
-            case_no TEXT PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            case_no TEXT UNIQUE,
             identity_status TEXT DEFAULT '一般市民'
         );
         CREATE TABLE order_service_data_locks(
@@ -407,11 +410,11 @@ def test_case_115000128_shortened_service_recalculates_unpaid_staff_and_creates_
     db = _create_sqlite_db()
     try:
         case_no = "115000128"
+        db.execute("INSERT INTO clients(id,case_no) VALUES (1,?)", (case_no,))
         db.execute(
-            "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES (?,1,?,?,?,?,?,?,?)",
             (case_no, "訂單完成", "2026-11-01", "2026-11-26", "2026-11-26", 1, "2026-11-01", 26),
         )
-        db.execute("INSERT INTO clients(case_no) VALUES (?)", (case_no,))
         db.execute("INSERT INTO payroll_case_accounts VALUES (?,?)", (case_no, 1))
         db.execute("INSERT INTO client_finance_accounts VALUES (?,?)", (case_no, 1))
         _seed_staff_obligation(db, case_no, "staff:115000128:old", 7, 52000, payout_history_exists=0)
@@ -670,8 +673,8 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
     db = _create_sqlite_db()
     try:
         # 1. Paid staff (payout_history_exists=1) & funding_review_staff are NOT overwritten
-        db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-PAID','訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01')")
-        db.execute("INSERT INTO clients(case_no) VALUES ('CASE-PAID')")
+        db.execute("INSERT INTO clients(id,case_no) VALUES (1,'CASE-PAID')")
+        db.execute("INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-PAID',1,'訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01')")
         db.execute("INSERT INTO payroll_case_accounts VALUES ('CASE-PAID', 1)")
         _seed_staff_obligation(db, "CASE-PAID", "staff:paid:old", 7, 52000, payout_history_exists=1)
         _seed_staff_obligation(db, "CASE-PAID", "staff:rev:old", 8, 20000, payout_history_exists=0)
@@ -700,8 +703,8 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         assert len(terms_calls) == 0
 
         # 2. Root-closed case is NOT mutated
-        db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES ('CASE-ROOT','訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01',26)")
-        db.execute("INSERT INTO clients(case_no) VALUES ('CASE-ROOT')")
+        db.execute("INSERT INTO clients(id,case_no) VALUES (2,'CASE-ROOT')")
+        db.execute("INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date,service_days) VALUES ('CASE-ROOT',2,'訂單完成','2026-11-01','2026-11-26','2026-11-26',1,'2026-11-01',26)")
         db.execute("INSERT INTO finance_case_accounting_markers VALUES ('CASE-ROOT')")
         db.execute("INSERT INTO payroll_case_accounts VALUES ('CASE-ROOT', 1)")
         db.execute("INSERT INTO client_finance_accounts VALUES ('CASE-ROOT', 1)")
@@ -753,8 +756,8 @@ def test_part1_safety_guards_paid_staff_funding_review_root_closed_and_manual_ov
         assert government_called == []
 
         # 3. Manual override in client_finance_amount_controls preserves effective_ntd
-        db.execute("INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-MAN','訂單完成','2026-11-01','2026-11-13','2026-11-13',1,'2026-11-01')")
-        db.execute("INSERT INTO clients(case_no) VALUES ('CASE-MAN')")
+        db.execute("INSERT INTO clients(id,case_no) VALUES (3,'CASE-MAN')")
+        db.execute("INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,lifecycle_version,start_date) VALUES ('CASE-MAN',3,'訂單完成','2026-11-01','2026-11-13','2026-11-13',1,'2026-11-01')")
         db.execute("INSERT INTO client_finance_accounts VALUES ('CASE-MAN', 1)")
         man_id = _seed_stage(db, "CASE-MAN", "deposit", 16000, 0, amount_mode="manual")
         db.commit()
