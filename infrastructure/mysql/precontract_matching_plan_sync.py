@@ -323,10 +323,9 @@ def sync_precontract_matching_plan_on_order_dates_change(
         # retaining an accepted reservation; missing/old confirmation cannot
         # be silently replaced by a newly asserted human decision.
         if lock_id is not None:
-            cursor.execute("SELECT d.service_date FROM confirmed_service_date_versions v "
-                           "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id "
-                           "WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal FOR UPDATE", (case_no,))
-            if tuple(row["service_date"] for row in cursor.fetchall()) != expected:
+            from infrastructure.mysql.order_terms_read_model import _select_confirmed_service_dates
+            _, confirmed_dates = _select_confirmed_service_dates(cursor, case_no, True)
+            if confirmed_dates != expected:
                 return replace(view, status="manual_required", can_align=False,
                                reason="已確認的服務日期與新日期不同，請先重新確認服務日期。",
                                reason_code="confirmed_dates_mismatch", requires_date_reconfirmation=True)

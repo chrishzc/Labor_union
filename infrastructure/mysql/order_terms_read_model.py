@@ -968,7 +968,7 @@ def _select_confirmed_service_dates(cursor: Any, case_no: str, lock: bool):
     lock_clause = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id,version FROM confirmed_service_date_versions "
-        "WHERE case_no=%s AND is_current=1" + lock_clause,
+        "WHERE case_no=%s AND is_current=1 AND invalidated_at_utc IS NULL" + lock_clause,
         (case_no,),
     )
     current = cursor.fetchone()

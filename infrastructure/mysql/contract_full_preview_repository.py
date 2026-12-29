@@ -634,7 +634,9 @@ def resolve_authoritative_precontract_service_dates(
     if prefer_confirmed_dates and type(order.get("start_date")) is date and service_days > 0:
         _, confirmed_dates = _select_confirmed_service_dates(cursor, order["case_no"], lock)
         if (confirmed_dates and len(confirmed_dates) == service_days
-                and confirmed_dates[0] == order["start_date"]):
+                and confirmed_dates[0] == order["start_date"]
+                and all(type(day) is date for day in confirmed_dates)
+                and all(a < b for a, b in zip(confirmed_dates, confirmed_dates[1:]))):
             return confirmed_dates
     return _expected_service_dates(order)
 

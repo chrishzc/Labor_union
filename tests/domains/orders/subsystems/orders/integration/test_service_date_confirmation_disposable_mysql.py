@@ -649,12 +649,13 @@ def test_accepted_matching_date_confirmation_preserves_or_rebuilds_real_locks(co
         connection.close()
 
 
-@pytest.mark.parametrize("month_day,rest_day,explicit_alignment", [
-    ("2027-05-29", "2027-06-09", True),
-    ("2027-01-28", "2027-02-01", False),
+@pytest.mark.parametrize("month_day,rest_day,explicit_alignment,already_aligned", [
+    ("2027-05-29", "2027-06-09", True, False),
+    ("2027-01-28", "2027-02-01", False, False),
+    ("2027-05-03", "2027-06-09", True, True),
 ])
 def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
-    month_day, rest_day, explicit_alignment,
+    month_day, rest_day, explicit_alignment, already_aligned,
 ):
     from datetime import timedelta
     from domains.orders.actual_start import calculate_service_dates
@@ -668,7 +669,7 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
         sync_precontract_matching_plan_on_order_dates_change,
     )
 
-    database = f"{DATABASE}_mc_{int(explicit_alignment)}"
+    database = f"{DATABASE}_mc_44" if already_aligned else f"{DATABASE}_mc_{int(explicit_alignment)}"
     bootstrap(_arguments(database))
     connection = _connect(database)
     case_no = "SYN-CALENDAR-ALIGN"
@@ -676,14 +677,18 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
     holiday = date.fromisoformat(rest_day)
     # Fixture dates are explicit Orders confirmation; do not reuse the new
     # resolver to derive expected values for its own acceptance test.
+    service_days = 44 if already_aligned else 20
     confirmed_dates = tuple(
-        day for i in range(40)
+        day for i in range(70)
         if (day := start + timedelta(days=i)).weekday() != 6 and day != holiday
-    )[:20]
-    formula_dates = calculate_service_dates(start, 20, "休周日", ())
+    )[:service_days]
+    formula_dates = calculate_service_dates(start, service_days, "休周日", ())
+    plan_dates = confirmed_dates if already_aligned else formula_dates
     assert confirmed_dates != formula_dates
     assert holiday in formula_dates and holiday not in confirmed_dates
-    if explicit_alignment:
+    if already_aligned:
+        assert confirmed_dates[-1] == date(2027,6,23)
+    elif explicit_alignment:
         assert (formula_dates[-1], confirmed_dates[-1]) == (
             date(2027,6,21), date(2027,6,22),
         )
@@ -694,14 +699,14 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
                 "UPDATE clients SET service_type='休周日' WHERE case_no=%s", (case_no,),
             )
             cursor.execute(
-                "UPDATE orders SET start_date=%s,end_date=%s,service_days=20,custom_rest_dates=NULL "
-                "WHERE case_no=%s", (start,formula_dates[-1],case_no),
+                "UPDATE orders SET start_date=%s,end_date=%s,service_days=%s,custom_rest_dates=NULL "
+                "WHERE case_no=%s", (start,plan_dates[-1],service_days,case_no),
             )
             cursor.execute(
                 "INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
                 "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id,reason) "
-                "VALUES (%s,3,1,0,20,%s,1,'fixture','holiday confirmation')",
-                (case_no, "2"*64),
+                "VALUES (%s,3,1,0,%s,%s,1,'fixture','holiday confirmation')",
+                (case_no, service_days, "2"*64),
             )
             confirmation_id = cursor.lastrowid
             cursor.executemany(
@@ -714,12 +719,12 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
             cursor.execute(
                 "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
                 "VALUES (%s,1,'accepted',1,%s,%s,'fixture')",
-                (case_no,start,formula_dates[-1]),
+                (case_no,start,plan_dates[-1]),
             )
             predecessor_id = cursor.lastrowid
             cursor.execute(
                 "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
-                "VALUES (%s,1,%s,%s,%s)", (predecessor_id,staff_id,start,formula_dates[-1]),
+                "VALUES (%s,1,%s,%s,%s)", (predecessor_id,staff_id,start,plan_dates[-1]),
             )
             segment_id = cursor.lastrowid
             cursor.execute(
@@ -736,7 +741,7 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
             cursor.executemany(
                 "INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
                 "VALUES (%s,%s,%s,%s,1)",
-                [(old_lock,segment_id,staff_id,day) for day in formula_dates],
+                [(old_lock,segment_id,staff_id,day) for day in plan_dates],
             )
             cursor.execute(
                 "INSERT INTO matching_line_interactions(token_hash,plan_id,segment_id,action_scope,"
@@ -748,6 +753,26 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
 
         with connection.cursor() as cursor:
             stale = query_precontract_matching_plan(cursor,case_no)
+        if already_aligned:
+            assert stale.status == "unchanged" and not stale.can_align
+            assert stale.expected_service_dates == tuple(map(str,confirmed_dates))
+            result = sync_precontract_matching_plan_on_order_dates_change(
+                connection,case_no,actor="fixture",
+                expected_order_version=1,expected_plan_id=predecessor_id,expected_plan_version=1,
+            )
+            assert result.status == "unchanged" and result.plan_id == predecessor_id
+            connection.commit()
+            projected = _load_precontract_plan(
+                connection,case_no,MySqlContractContextRepository(connection).load_case_facts(case_no),
+            )
+            assert tuple(day for _,day in projected["allocations"]) == confirmed_dates
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT COUNT(*) AS n FROM caregiver_matching_plans WHERE case_no=%s",(case_no,))
+                assert cursor.fetchone()["n"] == 1
+                cursor.execute("SELECT lock_date FROM caregiver_availability_lock_days "
+                               "WHERE lock_id=%s AND active_marker=1 ORDER BY lock_date",(old_lock,))
+                assert tuple(row["lock_date"] for row in cursor.fetchall()) == confirmed_dates
+            return
         assert stale.status == "stale" and stale.can_align
         assert stale.expected_service_dates == tuple(map(str,confirmed_dates))
         with pytest.raises(FullContractPreviewError) as error:

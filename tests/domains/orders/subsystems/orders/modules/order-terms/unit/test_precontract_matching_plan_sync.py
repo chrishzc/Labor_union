@@ -31,6 +31,7 @@ class Database:
         self.release_events = []
         self.confirmed = tuple(date(2027, 1, d) for d in range(4,8)) if accepted else None
         self.confirmed_at = datetime(2026, 12, 1)
+        self.confirmation_invalidated = False
         self.profile_events = []
         self.lock_days = (date(2027, 1, 4),) if accepted else ()
         self.line_interactions = [{"plan_id":7, "interaction_status":"active"}]
@@ -61,7 +62,7 @@ class Database:
         elif sql.startswith("SELECT id FROM caregiver_availability_locks"):
             self.current = [row for row in self.locks if row["plan_id"]==params[0] and row["is_active"]==1]
         elif sql.startswith("SELECT id,confirmed_at_utc FROM confirmed_service_date_versions"):
-            self.current = [{"id":17, "confirmed_at_utc":self.confirmed_at}] if self.confirmed is not None else []
+            self.current = [{"id":17, "confirmed_at_utc":self.confirmed_at}] if self.confirmed is not None and not (self.confirmation_invalidated and "invalidated_at_utc IS NULL" in sql) else []
         elif sql.startswith("SELECT NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.before_values_json"):
             assert params[0] == self.order["case_no"]
             self.current = [
@@ -73,7 +74,7 @@ class Database:
                 and "service_type" in event["after_values_json"]
             ]
         elif sql.startswith("SELECT id,version FROM confirmed_service_date_versions"):
-            self.current = [{"id":17, "version":3}] if self.confirmed is not None else []
+            self.current = [{"id":17, "version":3}] if self.confirmed is not None and not (self.confirmation_invalidated and "invalidated_at_utc IS NULL" in sql) else []
         elif sql.startswith(("SELECT service_date FROM confirmed_service_date_days", "SELECT d.service_date")):
             self.current = [{"service_date":day} for day in self.confirmed or ()]
         elif sql.startswith("SELECT d.lock_date FROM caregiver_availability_lock_days"):
@@ -405,3 +406,59 @@ def test_paid_alignment_never_bypasses_non_deposit_guards(monkeypatch, guard, re
     assert result.reason_code == reason_code
     assert (db.plans, db.segments, db.locks) == before
     assert not db.events and not db.release_events
+
+
+def _long_holiday_calendar(accepted=True):
+    db = Database(accepted=accepted)
+    start, end, holiday = date(2027,5,3), date(2027,6,23), date(2027,6,9)
+    confirmed = tuple(day for i in range((end-start).days+1)
+                      if (day := start+timedelta(days=i)).weekday() != 6 and day != holiday)
+    assert len(confirmed) == 44
+    db.order.update(start_date=start,end_date=end,service_days=44,
+                    service_type="休周日",custom_rest_dates=None)
+    db.plans[0].update(start_date=start,end_date=end)
+    db.segments[0].update(assigned_start_date=start,assigned_end_date=end)
+    db.confirmed = confirmed
+    db.lock_days = confirmed if accepted else ()
+    return db, confirmed
+
+
+def test_already_aligned_44_day_holiday_calendar_is_unchanged_in_query_sync_and_preview():
+    db, expected = _long_holiday_calendar()
+    before = deepcopy((db.order,db.plans,db.segments,db.locks,db.lock_days))
+    query = query_precontract_matching_plan(db,db.order["case_no"])
+    assert query.status == "unchanged" and not query.can_align
+    assert query.expected_service_dates == tuple(map(str,expected))
+    result = sync(db,db.order["case_no"],actor="fixture")
+    assert result.status == "unchanged" and not result.can_align
+    projected = _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert tuple(day for _,day in projected["allocations"]) == expected
+    assert (db.order,db.plans,db.segments,db.locks,db.lock_days) == before
+    assert not db.events and not db.order_bounds_writes
+
+
+@pytest.mark.parametrize("invalid", ["invalidated", "duplicate", "out_of_order", "wrong_type", "wrong_count", "changed_start"])
+def test_invalid_confirmed_days_cannot_override_formula_or_authorize_accepted_plan(invalid):
+    from infrastructure.mysql.contract_full_preview_repository import (
+        _expected_service_dates, resolve_authoritative_precontract_service_dates,
+    )
+    db, confirmed = _long_holiday_calendar()
+    if invalid == "invalidated":
+        db.confirmation_invalidated = True
+    elif invalid == "duplicate":
+        db.confirmed = (*confirmed[:-1], confirmed[-2])
+    elif invalid == "out_of_order":
+        db.confirmed = (*confirmed[:-2], confirmed[-1], confirmed[-2])
+    elif invalid == "wrong_type":
+        db.confirmed = (*confirmed[:-1], str(confirmed[-1]))
+    elif invalid == "wrong_count":
+        db.confirmed = confirmed[:-1]
+    else:
+        db.order["start_date"] += timedelta(days=1)
+    assert resolve_authoritative_precontract_service_dates(db,db.order) == _expected_service_dates(db.order)
+    assert query_precontract_matching_plan(db,db.order["case_no"]).status == "manual_required"
+    assert sync(db,db.order["case_no"],actor="fixture").status == "manual_required"
+    with pytest.raises(FullContractPreviewError) as error:
+        _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert error.value.code == "contract_preview_service_dates_stale"
+    assert not db.events and not db.order_bounds_writes
