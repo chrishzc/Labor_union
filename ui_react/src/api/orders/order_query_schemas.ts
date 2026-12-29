@@ -63,6 +63,7 @@ export const OrderDetailSchema = z.strictObject({
   deposit_service_days: z.number().int().nonnegative().nullable(),
   floor_fee: z.number().int().nonnegative(),
   custom_rest_dates: z.string().nullable(),
+  service_day_quotas: z.array(ServiceDayQuotaSchema).min(1).optional(),
 });
 export type OrderDetail = z.infer<typeof OrderDetailSchema>;
 

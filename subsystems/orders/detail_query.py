@@ -8,6 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
 
+from domains.orders.service_day_quota import ServiceDayQuota
 from shared_kernel.validation import require_canonical_text
 
 
@@ -55,6 +56,7 @@ class OrderDetail:
     floor_fee: int
     custom_rest_dates: str | None
     staff_display_label: str | None = None
+    service_day_quotas: tuple[ServiceDayQuota, ...] | None = None
 
 
 class OrderDetailQueryService:
@@ -70,7 +72,7 @@ class OrderDetailQueryService:
 
 
 def _detail(row: object) -> OrderDetail:
-    if not isinstance(row, Mapping) or set(row) - {"staff_display_label"} != _DETAIL_FIELDS:
+    if not isinstance(row, Mapping) or set(row) - {"staff_display_label", "service_day_quotas"} != _DETAIL_FIELDS:
         raise OrderDetailContractError("repository row fields are not canonical")
     return OrderDetail(
         case_no=_text(row, "case_no", 50), client_id=_positive_id(row, "client_id"),
@@ -85,7 +87,17 @@ def _detail(row: object) -> OrderDetail:
         deposit_service_days=_optional_nonnegative_integer(row, "deposit_service_days"),
         staff_display_label=_optional_text({**row, "staff_display_label": row.get("staff_display_label")}, "staff_display_label", 2000),
         floor_fee=_nonnegative_integer(row, "floor_fee"), custom_rest_dates=_optional_text(row, "custom_rest_dates", 10000),
+        service_day_quotas=_optional_quotas(row),
     )
+
+
+def _optional_quotas(row: Mapping[str, object]) -> tuple[ServiceDayQuota, ...] | None:
+    if "service_day_quotas" not in row:
+        return None
+    quotas = row["service_day_quotas"]
+    if not isinstance(quotas, tuple) or not quotas or not all(isinstance(quota, ServiceDayQuota) for quota in quotas):
+        raise OrderDetailContractError("service_day_quotas must contain canonical service day quotas")
+    return quotas
 
 
 def _text(row: Mapping[str, object], field: str, maximum_length: int) -> str:

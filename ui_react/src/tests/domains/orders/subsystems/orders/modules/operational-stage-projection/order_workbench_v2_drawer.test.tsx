@@ -1,3 +1,4 @@
+import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
 import { orderTermsMutationClient } from '../../../../../../../api/orders/order_terms_mutation_client';
 import { OrderWorkbenchV2Drawer } from '../../../../../../../components/OrderWorkbenchV2Drawer';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -278,6 +279,67 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       case_no: caseNo, service_time: '舊來源時間', service_type: '連續服務', city: '測試縣市',
       delivery_type: null, residence_type: null, identity_status: '一般市民',
     }));
+  });
+
+  it.each([
+    { quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '8' }],
+      expected: '44 日 · 分段合計 472 小時（24日×13h＋20日×8h）' },
+    { quotas: [{ service_days: 20, daily_hours: '8' }, { service_days: 24, daily_hours: '13' }],
+      expected: '44 日 · 分段合計 472 小時（20日×8h＋24日×13h）' },
+    { quotas: [{ service_days: 44, daily_hours: '13' }], expected: '44 日 · 每日 13 小時' },
+    { quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '13' }],
+      expected: '44 日 · 每日 13 小時' },
+    { quotas: undefined, expected: '44 日 · 每日 13 小時' },
+  ])('顯示案件分段服務量，並保留單一時數摘要：$expected', async ({ quotas, expected }) => {
+    const caseNo = 'CASE-SEGMENTED-SUMMARY';
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'intake_validation', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶'), service_days: 44, service_hours_per_day: Number(quotas?.[0]?.daily_hours ?? 13),
+      ...(quotas ? { service_day_quotas: quotas } : {}),
+    });
+    // The selected order detail is independently readable even if terms need repair.
+    clientMocks.getOrderTerms.mockRejectedValue(new Error('測試條件待補件'));
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} />);
+    const region = await screen.findByRole('region', { name: '案件 CASE-SEGMENTED-SUMMARY' });
+    await waitFor(() => expect(region.querySelector('.order-case-context')).toHaveTextContent(expected));
+  });
+
+  it.each([false, true])('多段案件逐日工時以正式回讀為準；缺逐日工時不套第一段 (readback=%s)', async (readback) => {
+    const caseNo = 'CASE-SEGMENTED-ATTRIBUTION';
+    const dates = ['2099-11-25', '2099-11-26'];
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_service', { lifecycle: '訂單成立' })]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶', dates[0]), order_status: '訂單成立', service_days: 2, service_hours_per_day: 13,
+      service_day_quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }],
+    });
+    const assigned = assignment(caseNo);
+    clientMocks.getAssignmentPlan.mockResolvedValue({
+      ...assigned, service_started: false, contracted_service_days: 2,
+      assignments: [{ ...assigned.assignments[0], official_service_dates: dates, assigned_start_date: dates[0], assigned_end_date: dates[1] }],
+    });
+    const query = vi.spyOn(ordersMutationClient, 'getServiceDates').mockResolvedValue({
+      case_no: caseNo, order_version: 12, scheduling_version: 13, contracted_service_days: 2,
+      suggested_dates: [], selectable_dates: dates, current_version: null, current_dates: [],
+      effective_service_dates: dates, bound_staff: [], arrangement_pending: false,
+      ...(readback ? { date_adjustment: {
+        days: dates.map((service_date, index) => ({ service_date, staff_id: 42, hours_override: null, service_hours: [13, 8][index] })),
+        staff: [{ staff_id: 42, staff_name: '測試月嫂' }], pairs: [], total_hours: 21, contracted_daily_hours: 13, first_schedule_days: [],
+      } } : {}),
+    });
+    try {
+      render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" openUpcomingStaffing onClose={vi.fn()} />);
+      const panel = await screen.findByRole('region', { name: '多月嫂排班' });
+      expect(await within(panel).findByText(/已分配 2／2 日/)).toBeVisible();
+      await waitFor(() => expect(query).toHaveBeenCalled());
+      if (readback) {
+        expect(await within(panel).findByText(/已分配 2／2 日 · 總計 21 小時/)).toBeVisible();
+      } else {
+        await act(async () => { await Promise.resolve(); });
+        expect(within(panel).queryByText(/總計 26 小時/)).not.toBeInTheDocument();
+      }
+    } finally { query.mockRestore(); }
   });
 
   it('shows one case-level sync warning and refreshes facts after one-click safe alignment', async () => {

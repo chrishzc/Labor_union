@@ -1,8 +1,12 @@
 """HTTP projection for a selected Order detail."""
 
 from datetime import date
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
+
+from api.schemas.order_terms import ServicePricingQuotaView
 
 
 class OrderDetailView(BaseModel):
@@ -29,6 +33,9 @@ class OrderDetailView(BaseModel):
     deposit_service_days: int | None = Field(default=None, ge=0)
     floor_fee: int = Field(ge=0)
     custom_rest_dates: str | None
+    service_day_quotas: Annotated[list[ServicePricingQuotaView], Field(min_length=1)] | SkipJsonSchema[None] = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 __all__ = ["OrderDetailView"]

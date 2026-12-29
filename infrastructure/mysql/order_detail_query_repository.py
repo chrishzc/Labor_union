@@ -14,7 +14,7 @@ SELECT o.case_no, o.client_id, o.staff_id, c.name AS client_name,
        o.actual_start_date,
        o.actual_end_date, o.deposit_date, o.start_date, o.end_date,
        o.service_days, o.service_hours_per_day, o.deposit_service_days,
-       o.floor_fee, o.custom_rest_dates
+       o.floor_fee, o.custom_rest_dates, o.pricing_override_event_id
   FROM orders o
   JOIN clients c ON c.id = o.client_id
   LEFT JOIN staff s ON s.id = o.staff_id
@@ -30,7 +30,18 @@ class MySqlOrderDetailQueryRepository:
     def fetch_by_case_no(self, case_no: str):
         with self._connection.cursor() as cursor:
             cursor.execute(_ORDER_DETAIL_SQL, (case_no,))
-            return cursor.fetchone()
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            # Retain the bound pricing event as the only quota authority. The
+            # detail projection exposes volume, never event IDs or rate data.
+            from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+            plans = load_case_ordered_service_plans(cursor, row)
+            detail = dict(row)
+            detail.pop("pricing_override_event_id", None)
+            if plans:
+                detail["service_day_quotas"] = tuple(plan.quota for plan in plans)
+            return detail
 
 
 __all__ = ["MySqlOrderDetailQueryRepository"]
