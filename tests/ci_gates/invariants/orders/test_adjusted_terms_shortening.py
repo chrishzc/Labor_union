@@ -188,7 +188,15 @@ def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shif
         def fetchall(self):
             return self.rows.pop(0)
     receipt = [{"result_snapshot":repo.snapshot,"resulting_scheduling_version":4,"generation_number":2}]
-    cursor=Cursor([receipt,physical,identity_rows])
+    historical = [
+        {"assignment_id": int(identity.split(":")[1]), "staff_id": staff, "work_date": day,
+         "service_hours_override": None}
+        for identity, staff, day in sorted({
+            (part.source_assignment_identity, part.source_staff_id, part.source_date)
+            for part in preview.adjusted_shortening.slices
+        })
+    ]
+    cursor=Cursor([receipt,physical,identity_rows,historical])
     loaded=load_terms_financial_slices(cursor,CASE,777,lock=True)
     assert sum(p.hours for p in loaded)==12
     assert all(sql.endswith(" FOR UPDATE") for sql,_ in cursor.calls)
@@ -196,3 +204,5 @@ def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shif
     broken=[{**physical[0],"service_hours_override":4},*physical[1:]]
     with pytest.raises(ValueError,match="leave_financial_slice_lineage_invalid"):
         load_terms_financial_slices(Cursor([receipt,broken]),CASE,777,lock=False)
+    with pytest.raises(ValueError,match="leave_financial_slice_lineage_invalid"):
+        load_terms_financial_slices(Cursor([receipt,physical,identity_rows,historical[1:]]),CASE,777,lock=False)
