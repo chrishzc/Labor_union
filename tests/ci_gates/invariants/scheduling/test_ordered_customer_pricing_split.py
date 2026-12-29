@@ -217,3 +217,35 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         baseline = repository._calculable_client_finance_facts(order,
             tuple(ClientChargeDay(day, False) for day in source.dates), facts, False)[0]
         assert candidate.stage_plans == build_client_finance_terms_candidate(baseline, "SYNTH-SPLIT").stage_plans
+
+
+def test_adjusted_terms_query_map_uses_physical_owner_not_retained_payee(monkeypatch):
+    from datetime import date
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    day = date(2027, 6, 30)
+    next_day = day + timedelta(days=1)
+    slices = tuple(FinancialServiceSlice("assignment:1", day, Decimal(8), Decimal(offset),
+        Decimal(4), physical, staff, "assignment:1", 1, False, 1)
+        for offset, physical, staff in ((0, day, 1), (4, next_day, 2)))
+    order = {"case_no": "SYNTH", "service_days": 1, "ordered_service_plans": ("bound-plan",)}
+    generation = {"id": 7}
+    assignments = ({"id": 10, "staff_id": 1}, {"id": 20, "staff_id": 2})
+    schedules = tuple({"id": index, "assignment_id": assignment_id, "work_date": physical,
+        "is_work_day": 1, "service_hours_override": 4}
+        for index, assignment_id, physical in ((1, 10, day), (2, 20, next_day)))
+    monkeypatch.setattr(repository, "_ordered_current_financial_slices", lambda *a: slices)
+    result, required = repository._adjusted_source_day_query(None, order, generation, assignments, schedules)
+    assert required
+    assert result == ({"source_date": day, "source_day_hours": Decimal(8), "physical_days": (
+        {"service_date": day, "assignment_id": 10, "staff_id": 1, "hours": Decimal(4)},
+        {"service_date": next_day, "assignment_id": 20, "staff_id": 2, "hours": Decimal(4)},
+    )},)
+    # Legacy/unknown projection cannot be guessed from physical workdays.
+    monkeypatch.setattr(repository, "_ordered_current_financial_slices", lambda *a: None)
+    monkeypatch.setattr(repository, "_order_facts", lambda *a: object())
+    monkeypatch.setattr(repository, "_initial_ordered_adjustment_slices", lambda *a, **k: None)
+    assert repository._adjusted_source_day_query(None, order, generation, assignments, schedules) == (None, True)
+    def invalid(*_a):
+        raise ValueError("leave_financial_slice_lineage_invalid")
+    monkeypatch.setattr(repository, "_ordered_current_financial_slices", invalid)
+    assert repository._adjusted_source_day_query(None, order, generation, assignments, schedules) == (None, True)

@@ -124,7 +124,11 @@ def _ordered_staff_funding(cursor: Any, order: Mapping[str, Any], plans, *, lock
     from domains.client_finance.ordered_service_pricing import ordered_agreed_fully_subsidized
     from domains.payroll.calculation import ordered_payroll_fully_subsidized
     from infrastructure.mysql.formal_payroll_schedule import formal_payroll_evidence_sql
-    from infrastructure.mysql.payroll_rebuild_repository import _load_assignments, _payroll_terms, _schedule_index, _service_facts
+    from infrastructure.mysql.payroll_rebuild_repository import (
+        _financial_slice_schedules, _load_assignments, _parse_assignment_identity,
+        _payroll_terms, _schedule_index, _service_facts,
+    )
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
     from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis, load_case_pricing
     from infrastructure.mysql.service_date_adjustment_repository import load_ordered_effective_service_hours, load_payroll_service_dates
 
@@ -170,6 +174,20 @@ def _ordered_staff_funding(cursor: Any, order: Mapping[str, Any], plans, *, lock
     assignments = _load_assignments(cursor, {**order, "effective_generation_id": generation_id}, lock)
     if not assignments:
         raise ValueError("payroll_effective_generation_missing")
+    slices = load_current_financial_slices(cursor, order["case_no"], generation_id, lock=lock)
+    if slices is not None:
+        # Funding date is case-level math, never a write to historical payees.
+        # The verified receipt, not current physical owner, identifies them.
+        payees = tuple({"id": identifier, "staff_id": staff_id} for identifier, staff_id in sorted({
+            _parse_assignment_identity(part.payee_assignment_identity): part.payee_staff_id for part in slices
+        }.items()))
+        schedules = _financial_slice_schedules(slices, payees)
+        terms = _payroll_terms({
+            **order, "ordered_pricing_plans": plans, "confirmed_plan_shortening": shortening,
+            "financial_service_slices": slices,
+        }, entitlement)
+        return ordered_payroll_fully_subsidized(
+            terms, _service_facts(payees, _schedule_index(payees, schedules)))
     # Check the actual effective-date receipt chain, then price the financial
     # original days so a neutral 8h -> 4h+4h split cannot consume extra quota.
     effective = load_ordered_effective_service_hours(

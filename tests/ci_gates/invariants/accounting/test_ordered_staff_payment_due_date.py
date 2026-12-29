@@ -54,11 +54,13 @@ class Cursor:
 
 @pytest.fixture
 def install_source(monkeypatch):
-    def setup(plans, rows=(), *, corrupt=False):
+    def setup(plans, rows=(), *, corrupt=False, slices=None):
         monkeypatch.setattr(pricing, "load_case_ordered_service_plans", lambda *_a, **_k: plans)
         monkeypatch.setattr(pricing, "load_case_pricing", lambda *_a, **_k: _SUBSIDY)
         monkeypatch.setattr(pricing, "find_service_shortening_pricing_basis", lambda *_a, **_k: None)
         monkeypatch.setattr(schedule, "load_payroll_service_dates", lambda *_a, **_k: rows)
+        from infrastructure.mysql import terms_financial_slices
+        monkeypatch.setattr(terms_financial_slices, "load_current_financial_slices", lambda *_a, **_k: slices)
 
         def verify_ledger(*_a, **_k):
             if corrupt:
@@ -235,3 +237,24 @@ def test_pre_service_empty_generation_receipt_is_not_formal_financial_service(in
     assert accounting_due_date._formal_staff_date(EmptyGeneration(), planned, _END) == _CLIENT_DUE
     with pytest.raises(SettlementReviewRequired):
         accounting_due_date._formal_staff_date(EmptyGeneration(True), planned, _END)
+
+
+@pytest.mark.parametrize("daily_cap,expected", [(8, _SUBSIDY_DUE), (4, _CLIENT_DUE)])
+def test_verified_split_funding_date_uses_original_cap(install_source, monkeypatch, daily_cap, expected):
+    from dataclasses import replace
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    entitlement = replace(_SUBSIDY, daily_subsidy_hours=Decimal(daily_cap))
+    plans = (ServicePricingPlan(1, Decimal(8), entitlement),)
+    slices = tuple(FinancialServiceSlice("assignment:1", _END, Decimal(8), Decimal(offset),
+        Decimal(4), _END + timedelta(days=index), 1 + index,
+        f"assignment:{1 + index}", 1 + index, False, 1)
+        for index, offset in enumerate((0, 4)))
+    install_source(plans, slices=slices)
+    monkeypatch.setattr(pricing, "load_case_pricing", lambda *_a, **_k: entitlement)
+    def invalid_legacy(*_a, **_k):
+        raise AssertionError("verified ledger must not use legacy physical dates")
+    monkeypatch.setattr(schedule, "load_ordered_effective_service_hours", invalid_legacy)
+    monkeypatch.setattr(schedule, "load_payroll_service_dates", invalid_legacy)
+    # Actual completion date unchanged for this test; original 8h cap determines
+    # whether funding uses customer or government month after split+handover.
+    assert accounting_due_date._formal_staff_date(Cursor(True), source(plans), _END) == expected

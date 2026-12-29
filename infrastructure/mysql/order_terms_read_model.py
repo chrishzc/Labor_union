@@ -124,6 +124,8 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
     confirmed_version, confirmed_dates = _select_confirmed_service_dates(
         cursor, case_no, False,
     )
+    adjusted_source_days, adjusted_source_required = _adjusted_source_day_query(
+        cursor, order_row, generation, assignments, schedules)
     return OrderTermsQueryFacts(
         registry=_registry_terms_facts(cursor, order_row, aggregate, generation),
         assignments=segments,
@@ -135,6 +137,8 @@ def load_terms_query_facts(cursor: Any, case_no: str) -> OrderTermsQueryFacts:
         actual_start_date=order_row["actual_start_date"],
         service_mode=normalize_service_mode(order_row.get("service_mode")),
         ordered_pricing_options=_ordered_plan_options(cursor, order_row),
+        adjusted_service_source_days=adjusted_source_days,
+        adjusted_service_source_days_required=adjusted_source_required,
     )
 
 
@@ -280,6 +284,65 @@ def _charge_days_with_holiday_provenance(
     if effective and not any(row["holiday_hours"] for row in financial):
         return effective
     return _financial_charge_days(financial, chronological=False)
+
+
+def _initial_ordered_adjustment_slices(cursor, order, generation, assignments, schedules, *, lock):
+    from domains.scheduling.leave_substitution import OfficialScheduleFact
+    from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
+
+    staff_by_assignment = {int(row["id"]): int(row["staff_id"]) for row in assignments}
+    effective = tuple(OfficialScheduleFact(
+        int(row["id"]), int(row["assignment_id"]), staff_by_assignment[int(row["assignment_id"])],
+        row["work_date"], service_hours_override=row.get("service_hours_override"),
+    ) for row in schedules if row["is_work_day"])
+    if not effective:
+        return None
+    return load_initial_ordered_leave_slices(cursor, order, int(generation["id"]), effective, lock=lock)
+
+
+def _adjusted_source_day_query(cursor, order, generation, assignments, schedules):
+    if generation is None or not _order_plans_from_row(order):
+        return None, False
+    effective = tuple(row for row in schedules if row["is_work_day"])
+    if not effective:
+        return None, False
+    required = len(effective) != int(order["service_days"]) or any(
+        row.get("service_hours_override") is not None for row in effective)
+    try:
+        slices = _ordered_current_financial_slices(cursor, order, generation, False)
+        if slices is None and required:
+            slices = _initial_ordered_adjustment_slices(
+                cursor, _order_facts(order), generation, assignments, schedules, lock=False)
+        if slices is None:
+            return None, required
+        return _physical_source_days(slices, assignments, effective), True
+    except (ValueError, KeyError):
+        # Keep the ordinary read panel usable, while ensuring an incomplete
+        # provenance cannot enable an unrelated physical-date shortening.
+        return None, True
+
+
+def _physical_source_days(slices, assignments, schedules):
+    from domains.orders.financial_service_slices import validate_financial_service_slices
+
+    by_date = {row["work_date"]: int(row["assignment_id"]) for row in schedules}
+    staff = {int(row["id"]): int(row["staff_id"]) for row in assignments}
+    projected = []
+    for source_date, parts in validate_financial_service_slices(slices).items():
+        physical = {}
+        for part in parts:
+            assignment_id = by_date[part.effective_date]
+            if staff[assignment_id] != part.effective_staff_id:
+                raise ValueError("official_service_ownership_conflict")
+            key = (part.effective_date, assignment_id, part.effective_staff_id)
+            physical[key] = physical.get(key, Decimal(0)) + part.hours
+        projected.append({
+            "source_date": source_date, "source_day_hours": parts[0].source_day_hours,
+            "physical_days": tuple({
+                "service_date": day, "assignment_id": assignment_id, "staff_id": staff_id, "hours": hours,
+            } for (day, assignment_id, staff_id), hours in sorted(physical.items())),
+        })
+    return tuple(projected)
 
 
 def _ordered_current_financial_slices(cursor, order, generation, lock):
@@ -1002,16 +1065,9 @@ def _assemble_facts(
         if (slices is None and started_volume_candidate and proposed_terms is not None
                 and proposed_terms.service_days < int(order_row["service_days"])
                 and _order_plans_from_row(order_row)):
-            from domains.scheduling.leave_substitution import OfficialScheduleFact
-            from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
-            staff_by_assignment = {int(row["id"]): int(row["staff_id"]) for row in assignment_rows}
-            effective = tuple(OfficialScheduleFact(
-                int(row["id"]), int(row["assignment_id"]), staff_by_assignment[int(row["assignment_id"])],
-                row["work_date"], service_hours_override=row.get("service_hours_override"),
-            ) for row in schedule_rows if row["is_work_day"])
-            if effective:
-                slices = load_initial_ordered_leave_slices(
-                    cursor, current_order or _order_facts(order_row), int(generation_row["id"]), effective, lock=lock)
+            slices = _initial_ordered_adjustment_slices(
+                cursor, current_order or _order_facts(order_row), generation_row,
+                assignment_rows, schedule_rows, lock=lock)
         if slices is not None:
             if client_finance is not None:
                 slices = project_financial_slice_holidays(slices, client_finance.double_pay_dates)
