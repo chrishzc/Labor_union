@@ -7,12 +7,18 @@ from pathlib import Path
 import json
 import runpy
 from uuid import uuid4
+from types import SimpleNamespace
 
 import pymysql
 import pytest
 
 from domains.orders.service_day_quota import ServiceDayQuota
-from domains.scheduling.leave_substitution import OfficialScheduleFact
+from domains.scheduling.assignment_plan import AssignmentPlanFacts, EffectiveAssignmentFact
+from domains.scheduling.leave_substitution import (
+    LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionFacts,
+    LeaveSubstitutionItem, OfficialScheduleFact, build_leave_substitution_candidate,
+)
+from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
 from domains.scheduling.service_date_adjustment import ServiceDateAdjustment, ServiceDay
 from infrastructure.mysql.service_date_adjustment_repository import (
     _load_formal_receipts, _write_formal, ordered_leave_transition_requires_restore,
@@ -89,7 +95,40 @@ def test_ordered_leave_source_guard_reads_real_dates_restore_and_receipts(dispos
                           restore=False)
             split_id = receipt(2, original, inserted)
             assert len(schedule_facts()) == 45
-            assert blocked()
+            assert blocked()  # old restore-only path still refuses unknown financial ownership
+            order = SimpleNamespace(case_no=case, terms=SimpleNamespace(
+                service_day_quotas=quotas, service_days=44, service_hours_per_day=first_hours,
+            ))
+            current = schedule_facts()
+            slices = load_initial_ordered_leave_slices(cursor, order, generation, current, lock=False)
+            original_slices = tuple(row for row in slices if row.source_date == split_day)
+            assert [(row.offset, row.hours, row.payee_staff_id) for row in original_slices] == [
+                (Decimal(0), Decimal(4), staff), (Decimal(4), Decimal(4), staff),
+            ]
+            assert sum(row.hours for row in slices) == Decimal(472)
+            # The preexisting reversed fixture deliberately moves an 8-hour
+            # first-plan slice after the 13-hour segment. That source proof
+            # is valid history, but an owner-changing candidate must not
+            # reinterpret it as a new chronological billing plan.
+            if not reverse:
+                all_dates = tuple(row.work_date for row in current)
+                cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic substitute','active')")
+                substitute = cursor.lastrowid
+                facts = LeaveSubstitutionFacts(
+                    AssignmentPlanFacts(case, 1, 2, 1, 1, 1, 44, first_hours, True,
+                        (EffectiveAssignmentFact(assignment, staff, 1, all_dates[0], all_dates[-1], all_dates),),
+                        service_day_quotas=quotas),
+                    current, False, financial_service_slices=slices,
+                )
+                last = current[-1]
+                candidate = build_leave_substitution_candidate(facts, LeaveSubstitutionBatchIntent(
+                    assignment, (LeaveSubstitutionItem(last.schedule_id, last.work_date,
+                        LeaveResolutionType.SUBSTITUTE, substitute),),
+                ))
+                payee = next(row for row in candidate.financial_service_slices if row.effective_date == last.work_date)
+                assert payee.source_date == split_day and payee.offset == Decimal(4)
+                assert payee.payee_staff_id == substitute and payee.hours == Decimal(4)
+                assert sum(row.actual_hours for row in candidate.scheduling.assignments) == Decimal(472)
             _write_formal(cursor, case, generation, ServiceDateAdjustment(split_days, baseline_days, (), Decimal(8)),
                           restore=True)
             receipt(3, inserted, original, split_id)

@@ -54,9 +54,14 @@ def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact,
                  if row.service_hours_override is not None}
     if facts.assignment_plan.service_day_quotas:
         dates = tuple(sorted(day for item in assignments for day in item.official_service_dates))
+        day_hours = {day: Decimal(hours) for day, hours in overrides.items()}
+        if financial_service_slices:
+            day_hours = {}
+            for row in financial_service_slices:
+                day_hours[row.effective_date] = day_hours.get(row.effective_date, Decimal(0)) + row.hours
         nominal = {row.occurred_on: row.nominal_hours for row in resolve_service_day_quotas(
-            facts.assignment_plan.service_day_quotas, dates,
-            day_hours={day: Decimal(hours) for day, hours in overrides.items()},
+            facts.assignment_plan.service_day_quotas, dates, day_hours=day_hours,
+            allocate_by_hours=True if financial_service_slices else None,
         )}
     before_generation = SchedulingGenerationCandidate(
         scheduling.case_no, scheduling.generation_number, scheduling.expected_aggregate_version,
