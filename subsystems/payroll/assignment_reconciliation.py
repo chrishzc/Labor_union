@@ -205,7 +205,7 @@ def reconcile_assignment_payroll_with_cursor(
             raise ValueError("pending_substitution_event lineage assignments must be distinct")
 
     cursor.execute(
-        """SELECT case_no, service_days, service_hours_per_day, floor_fee
+        """SELECT case_no, service_days, service_hours_per_day, floor_fee, pricing_override_event_id
              FROM orders WHERE case_no = %s FOR UPDATE""",
         (case_no,),
     )
@@ -221,6 +221,18 @@ def reconcile_assignment_payroll_with_cursor(
     service_hours_per_day = _decimal(order.get("service_hours_per_day"), "orders.service_hours_per_day")
     floor_fee = _money(order.get("floor_fee"), "orders.floor_fee")
 
+    # The case's bound event (not the latest policy or observed payroll totals)
+    # owns segmented agreed volume. No event/ordered plans preserves legacy cases.
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+    from domains.orders.service_day_quota import assign_service_day_quotas
+
+    plans = load_case_ordered_service_plans(cursor, order, lock=True)
+    quotas = tuple(plan.quota for plan in plans)
+    target_hours = (
+        sum((quota.service_days * quota.daily_hours for quota in quotas), Decimal("0"))
+        if quotas else service_days * service_hours_per_day
+    )
+
     assignments = _q(
         cursor,
         """SELECT id, case_no, staff_id, status, actual_hours, hourly_rate, floor_fee_allocated
@@ -229,7 +241,7 @@ def reconcile_assignment_payroll_with_cursor(
     )
     schedules = _q(
         cursor,
-        """SELECT id, case_no, staff_id, assignment_id, work_date, is_work_day
+        """SELECT id, case_no, staff_id, assignment_id, work_date, is_work_day, service_hours_override
              FROM staff_schedule WHERE case_no = %s FOR UPDATE""",
         (case_no,), "schedules",
     )
@@ -295,6 +307,7 @@ def reconcile_assignment_payroll_with_cursor(
     schedules_by_id: dict[int, tuple[int | None, date, str | None]] = {}
     schedule_owner_by_day: dict[tuple[int, date], int] = {}
     days_by_assignment: defaultdict[int, set[date]] = defaultdict(set)
+    hours_override_by_assignment: defaultdict[int, dict[date, Decimal]] = defaultdict(dict)
     for schedule in schedules:
         assignment_id = schedule.get("assignment_id")
         try:
@@ -317,10 +330,14 @@ def reconcile_assignment_payroll_with_cursor(
             and assignment_id in cancelled
             and schedule_id == pending_event["original_schedule_id"]
         )
+        # MySQL DictCursor returns TINYINT(1) flags as integers. Accept only
+        # canonical 0/1 in addition to bool, never string or general truthiness.
+        work_flag = schedule.get("is_work_day")
+        valid_work_flag = type(work_flag) is bool or (type(work_flag) is int and work_flag in (0, 1))
         if pending_cancelled_root:
             if (
                 schedule.get("case_no") != case_no
-                or schedule.get("is_work_day") is not False
+                or not valid_work_flag or bool(work_flag)
             ):
                 errors.append(_error("cancelled_original_schedule_invalid", assignment_id, day))
             continue
@@ -331,10 +348,10 @@ def reconcile_assignment_payroll_with_cursor(
         if schedule.get("case_no") != case_no or schedule.get("staff_id") != detail["staff_id"]:
             errors.append(_error("schedule_ownership_mismatch", assignment_id, day))
             continue
-        if not isinstance(schedule.get("is_work_day"), bool):
+        if not valid_work_flag:
             errors.append(_error("schedule_flag_invalid", assignment_id, day))
             continue
-        if schedule["is_work_day"]:
+        if work_flag:
             owner_key = (detail["staff_id"], day)
             existing_owner = schedule_owner_by_day.get(owner_key)
             if existing_owner is not None and existing_owner != assignment_id:
@@ -342,7 +359,17 @@ def reconcile_assignment_payroll_with_cursor(
             schedule_owner_by_day[owner_key] = assignment_id
             if day in days_by_assignment[assignment_id]:
                 errors.append(_error("duplicate_assignment_date", assignment_id, day))
+                continue
             days_by_assignment[assignment_id].add(day)
+            if (override := schedule.get("service_hours_override")) is not None:
+                try:
+                    hours = _decimal(override, "schedule.service_hours_override")
+                    if hours <= 0:
+                        raise ValueError("schedule.service_hours_override must be positive")
+                except ValueError:
+                    errors.append(_error("schedule_hours_override_invalid", assignment_id, day))
+                else:
+                    hours_override_by_assignment[assignment_id][day] = hours
 
     for review in reviews:
         if review.get("review_status") == "review_required" and review.get("schedule_id") in schedule_ids:
@@ -446,12 +473,36 @@ def reconcile_assignment_payroll_with_cursor(
         if not cancelled_original and details[substitute_id]["hourly_rate"] != details[original_id]["hourly_rate"]:
             errors.append(_error("substitute_hourly_rate_mismatch", substitute_id, event_day))
 
+    nominal_by_date: dict[date, Decimal] | None = None
+    if quotas:
+        # Quota order belongs to the case calendar, not the assignment order.
+        # A missing or duplicate physical date can shift every later plan;
+        # fail closed instead of choosing a scalar or guessing the lost day.
+        work_dates = tuple(sorted({day for days in days_by_assignment.values() for day in days}))
+        if (
+            sum(quota.service_days for quota in quotas) != service_days
+            or sum(map(len, days_by_assignment.values())) != len(work_dates)
+            or len(work_dates) != service_days
+        ):
+            errors.append(_error("case_service_plan_days_mismatch"))
+        else:
+            nominal_by_date = {
+                item.occurred_on: item.nominal_hours
+                for item in assign_service_day_quotas(quotas, work_dates)
+            }
+
     for assignment_id, detail in details.items():
-        service_days_count = len(days_by_assignment[assignment_id])
-        detail["actual_service_days"] = service_days_count
-        expected_hours = service_hours_per_day * service_days_count
-        if detail["actual_hours"] != expected_hours:
-            errors.append(_error("actual_hours_mismatch", assignment_id))
+        owned_dates = days_by_assignment[assignment_id]
+        detail["actual_service_days"] = len(owned_dates)
+        overrides = hours_override_by_assignment[assignment_id]
+        if not quotas or nominal_by_date is not None:
+            expected_hours = sum((
+                overrides[day] if day in overrides else
+                nominal_by_date[day] if nominal_by_date is not None else service_hours_per_day
+                for day in owned_dates
+            ), Decimal("0"))
+            if detail["actual_hours"] != expected_hours:
+                errors.append(_error("actual_hours_mismatch", assignment_id))
         detail["service_salary"] = (
             detail["actual_hours"] * detail["hourly_rate"]
         ).quantize(_CENT, rounding=ROUND_HALF_UP)
@@ -506,7 +557,6 @@ def reconcile_assignment_payroll_with_cursor(
 
     actual_hours_total = sum((item["actual_hours"] for item in details.values()), Decimal("0"))
     actual_days_total = sum((item["actual_service_days"] for item in details.values()), 0)
-    target_hours = service_days * service_hours_per_day
     floor_fee_total = sum((item["floor_fee_allocated"] for item in details.values()), Decimal("0"))
     if actual_hours_total != target_hours:
         errors.append(_error("case_actual_hours_mismatch"))

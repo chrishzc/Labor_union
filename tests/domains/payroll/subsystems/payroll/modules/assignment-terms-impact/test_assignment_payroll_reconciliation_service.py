@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -12,7 +12,13 @@ class Cursor:
 
     def execute(self, sql, params=()):
         self.statements.append((sql, params))
-        self.current = self.order if "FROM orders" in sql else self.rows.pop(0)
+        if "FROM orders" in sql:
+            self.current = self.order
+        elif "FROM case_pricing_events" in sql:
+            assert params == (self.order["pricing_override_event_id"], self.order["case_no"])
+            self.current = {"pricing_json": self.order["pricing_payload"]}
+        else:
+            self.current = self.rows.pop(0)
 
     def fetchone(self):
         return self.current
@@ -549,3 +555,203 @@ def test_pending_substitution_event_fails_closed_on_db_event_conflicts(existing_
             "duplicate_substitution_event",
             "original_schedule_ownership_mismatch",
         } & {error["code"] for error in result["errors"]}
+
+
+def _segmented_order(specs=((24, 13), (20, 8)), *, floor="100"):
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
+
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                                HourlyRates(0, 350), HourlyRates(0, 320))
+    subsidy = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+                               HourlyRates(300, 350), HourlyRates(300, 320),
+                               daily_subsidy_hours=Decimal(8))
+    plans = tuple(ServicePricingPlan(days, Decimal(hours), self_pay if index == 0 else subsidy)
+                  for index, (days, hours) in enumerate(specs))
+    return _order(sum(days for days, _ in specs), specs[0][1], floor) | {
+        "pricing_override_event_id": 91,
+        "pricing_payload": ordered_plans_payload(subsidy, plans),
+    }
+
+
+def test_ordered_payroll_uses_bound_plan_hours_for_single_assignment():
+    dates = [date(2026, 7, 1) + timedelta(days=i) for i in range(44)]
+    # Deliberately reverse SQL rows: pricing order follows the actual chronological days.
+    schedules = [_schedule(day, id=i + 1) for i, day in enumerate(dates)][::-1]
+    cursor, result = _run(
+        _segmented_order(), [_assignment(actual_hours=Decimal(472))], schedules,
+    )
+    assert result["can_create_staff_payments"] is True
+    assert result["target_hours"] == result["actual_hours_total"] == Decimal(472)
+    assert result["actual_service_days_total"] == 44
+    sql = "\n".join(statement for statement, _ in cursor.statements)
+    assert "pricing_override_event_id" in sql
+    assert "service_hours_override" in sql
+    assert "FROM case_pricing_events" in sql
+    assert all("FOR UPDATE" in statement for statement, _ in cursor.statements)
+
+
+def test_ordered_payroll_uses_cross_assignment_days_and_substitute_override():
+    # First plan 2×6h; explicit 4h+8h does not alter the agreed total. Second plan 2×8h.
+    dates = [date(2026, 7, day) for day in range(1, 5)]
+    assignments = [
+        _assignment(1, actual_hours=Decimal(4), floor_fee_allocated=Decimal(25)),
+        _assignment(2, staff_id=8, actual_hours=Decimal(8), floor_fee_allocated=Decimal(25)),
+        _assignment(3, staff_id=9, actual_hours=Decimal(16), floor_fee_allocated=Decimal(50)),
+    ]
+    schedules = [
+        _schedule(dates[0], 1, id=1, service_hours_override=4),
+        _schedule(dates[1], 1, id=2, is_work_day=False, service_hours_override=4),
+        _schedule(dates[1], 2, id=3, staff_id=8, service_hours_override=8),
+        _schedule(dates[2], 3, id=4, staff_id=9),
+        _schedule(dates[3], 3, id=5, staff_id=9),
+    ][::-1]
+    _, result = _run(_segmented_order(((2, 6), (2, 8))), assignments, schedules,
+                     events=[_event(2, dates[1], event_key="substitute")])
+    assert result["can_create_staff_payments"] is True
+    assert result["target_hours"] == Decimal(28)
+    assert result["actual_service_days_total"] == 4
+    assert [item["actual_hours"] for item in result["assignments"]] == [Decimal(4), Decimal(8), Decimal(16)]
+
+
+@pytest.mark.parametrize("bad", [0, -1, "NaN", "Infinity", True, 4.0])
+def test_invalid_work_day_override_is_not_ignored(bad):
+    _, result = _run(_order(), [_assignment()], [
+        _schedule(date(2026, 7, 1), service_hours_override=bad),
+        _schedule(date(2026, 7, 2)),
+    ])
+    assert not result["can_create_staff_payments"]
+    assert "schedule_hours_override_invalid" in {error["code"] for error in result["errors"]}
+
+
+def test_legacy_override_conservation_and_loss_guard():
+    schedules = [
+        _schedule(date(2026, 7, 1), service_hours_override=4),
+        _schedule(date(2026, 7, 2), service_hours_override=8),
+    ]
+    _, valid = _run(_order(hours=6), [_assignment(actual_hours=Decimal(12))], schedules)
+    assert valid["can_create_staff_payments"]
+    _, invalid = _run(_order(hours=8), [_assignment(actual_hours=Decimal(12))], schedules)
+    assert invalid["target_hours"] == Decimal(16)
+    assert not invalid["can_create_staff_payments"]
+    assert "case_actual_hours_mismatch" in {error["code"] for error in invalid["errors"]}
+    assert "actual_hours_mismatch" not in {error["code"] for error in invalid["errors"]}
+
+
+def test_ordered_missing_day_cannot_be_hidden_by_actual_hours_or_override():
+    dates = [date(2026, 7, day) for day in range(1, 4)]
+    schedules = [_schedule(day, service_hours_override=8) for day in dates]
+    _, result = _run(_segmented_order(((2, 4), (2, 8))), [_assignment(actual_hours=Decimal(24))], schedules)
+    assert result["target_hours"] == Decimal(24)
+    assert not result["can_create_staff_payments"]
+    assert "case_actual_service_days_mismatch" in {error["code"] for error in result["errors"]}
+
+
+def test_ordered_wrong_assignment_hours_cannot_cancel_each_other_out():
+    schedules = [
+        _schedule(date(2026, 7, 1), 1),
+        _schedule(date(2026, 7, 2), 2, staff_id=8),
+    ]
+    assignments = [
+        _assignment(1, actual_hours=Decimal(8), floor_fee_allocated=Decimal(50)),
+        _assignment(2, staff_id=8, actual_hours=Decimal(13), floor_fee_allocated=Decimal(50)),
+    ]
+    _, result = _run(_segmented_order(((1, 13), (1, 8))), assignments, schedules)
+    assert result["target_hours"] == result["actual_hours_total"] == Decimal(21)
+    assert not result["can_create_staff_payments"]
+    assert {e["assignment_id"] for e in result["errors"] if e["code"] == "actual_hours_mismatch"} == {1, 2}
+
+
+def test_mysql_integer_work_day_flag_is_accepted_but_other_values_rejected():
+    _, clean = _run(_order(1), [_assignment(actual_hours=Decimal(8))],
+                    [_schedule(date(2026, 7, 1), is_work_day=1)])
+    assert clean["can_create_staff_payments"]
+    _, dirty = _run(_order(1), [_assignment(actual_hours=Decimal(8))],
+                    [_schedule(date(2026, 7, 1), is_work_day=2)])
+    assert not dirty["can_create_staff_payments"]
+    assert "schedule_flag_invalid" in {error["code"] for error in dirty["errors"]}
+
+
+def test_duplicate_physical_day_across_caregivers_cannot_replace_a_missing_segment_day():
+    day = date(2026, 7, 1)
+    _, result = _run(_segmented_order(((1, 13), (1, 8))), [
+        _assignment(1, actual_hours=Decimal(13), floor_fee_allocated=Decimal(50)),
+        _assignment(2, actual_hours=Decimal(8), staff_id=8, floor_fee_allocated=Decimal(50)),
+    ], [_schedule(day, 1), _schedule(day, 2, staff_id=8)])
+    assert result["target_hours"] == result["actual_hours_total"] == Decimal(21)
+    assert result["actual_service_days_total"] == 2
+    assert not result["can_create_staff_payments"]
+    assert "case_service_plan_days_mismatch" in {error["code"] for error in result["errors"]}
+
+
+def test_inconsistent_bound_plan_count_does_not_fall_back_to_scalar():
+    _, result = _run(_segmented_order(((1, 13), (1, 8))) | {"service_days": Decimal(1)}, [
+        _assignment(actual_hours=Decimal(13)),
+    ], [_schedule(date(2026, 7, 1))])
+    assert result["target_hours"] == Decimal(21)
+    assert not result["can_create_staff_payments"]
+    assert {"case_service_plan_days_mismatch", "case_actual_hours_mismatch"} <= {
+        error["code"] for error in result["errors"]}
+
+
+def test_bound_ordered_payroll_reads_actual_sql_columns_and_remains_read_only():
+    """SQLite SQL adapter changes only MySQL placeholder/lock syntax; native test runs in CI."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = lambda cur, row: dict(zip((col[0] for col in cur.description), row))
+        connection.executescript("""
+            CREATE TABLE orders(case_no TEXT, service_days INTEGER, service_hours_per_day TEXT,
+                                floor_fee TEXT, pricing_override_event_id INTEGER);
+            CREATE TABLE case_pricing_events(id INTEGER, case_no TEXT, pricing_json TEXT);
+            CREATE TABLE case_staff_assignments(id INTEGER, case_no TEXT, staff_id INTEGER,
+                    status TEXT, actual_hours TEXT, hourly_rate TEXT, floor_fee_allocated TEXT);
+            CREATE TABLE staff_schedule(id INTEGER, case_no TEXT, staff_id INTEGER, assignment_id INTEGER,
+                    work_date TEXT, is_work_day INTEGER, service_hours_override TEXT);
+            CREATE TABLE staff_schedule_assignment_reviews(schedule_id INTEGER, review_status TEXT,
+                    resolved_assignment_id INTEGER);
+            CREATE TABLE assignment_schedule_leave_substitution_events(event_key TEXT, case_no TEXT,
+                    original_assignment_id INTEGER, original_schedule_id INTEGER, work_date TEXT,
+                    resolution_type TEXT, substitute_assignment_id INTEGER);
+            CREATE TABLE staff_payments(assignment_id INTEGER, case_no TEXT, staff_id INTEGER,
+                    service_hours TEXT, hourly_rate TEXT, service_salary TEXT, floor_fee_amount TEXT,
+                    payment_status TEXT);
+            INSERT INTO orders VALUES('CASE-1',3,'6','0',91);
+            INSERT INTO case_staff_assignments VALUES(1,'CASE-1',7,'active','4','320','0');
+            INSERT INTO case_staff_assignments VALUES(2,'CASE-1',8,'active','16','320','0');
+            INSERT INTO staff_schedule VALUES(1,'CASE-1',7,1,'2026-07-01',1,'4');
+            INSERT INTO staff_schedule VALUES(2,'CASE-1',8,2,'2026-07-02',1,'8');
+            INSERT INTO staff_schedule VALUES(3,'CASE-1',8,2,'2026-07-03',1,NULL);
+            INSERT INTO staff_schedule VALUES(4,'CASE-1',7,1,'2026-07-02',0,'4');
+        """)
+        event = _segmented_order(((2, 6), (1, 8)))["pricing_payload"]
+        connection.execute("INSERT INTO case_pricing_events VALUES(91,'CASE-1',?)", (json.dumps(event),))
+        before = connection.total_changes
+
+        class SqlCursor:
+            def __init__(self):
+                self.cursor = connection.cursor()
+
+            def execute(self, sql, params=()):
+                assert sql.lstrip().upper().startswith("SELECT ")
+                assert sql.rstrip().endswith("FOR UPDATE")
+                self.cursor.execute(sql.replace("%s", "?").removesuffix("FOR UPDATE"), params)
+
+            def fetchone(self):
+                return self.cursor.fetchone()
+
+            def fetchall(self):
+                return self.cursor.fetchall()
+
+        result = reconcile_assignment_payroll_with_cursor(SqlCursor(), "CASE-1")
+        assert result["can_create_staff_payments"]
+        assert result["target_hours"] == result["actual_hours_total"] == Decimal(20)
+        assert result["actual_service_days_total"] == 3
+        assert connection.total_changes == before
+        # Missing bound pricing evidence cannot silently select another case's event.
+        connection.execute("UPDATE case_pricing_events SET case_no='WRONG-CASE' WHERE id=91")
+        with pytest.raises(ValueError, match="case_pricing_override_missing"):
+            reconcile_assignment_payroll_with_cursor(SqlCursor(), "CASE-1")
