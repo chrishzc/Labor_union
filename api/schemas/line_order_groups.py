@@ -93,7 +93,7 @@ class LineOrderGroupParticipantResponse(BaseModel):
     name: str | None
     membership_status: Literal["joined", "left", "pending", "unknown"]
     staff_union_no: str | None = None
-    line_bound: bool = False
+    line_bound: bool
 
 
 class LineOrderGroupWorkspaceEventResponse(BaseModel):
@@ -117,8 +117,8 @@ class LineOrderGroupWorkspaceRecordResponse(BaseModel):
     members: list[LineOrderGroupParticipantResponse]
     latest_event: LineOrderGroupWorkspaceEventResponse | None
     binding_version: int
-    can_unbind: bool = False
-    can_delete_history: bool = False
+    can_unbind: bool
+    can_delete_history: bool
 
 
 class LineOrderGroupMembershipSyncResponse(LineOrderGroupWorkspaceRecordResponse):
@@ -137,10 +137,10 @@ class LineOrderGroupHistoryDeleteResponse(BaseModel):
 class LineOrderGroupWorkspacePageResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
     items: list[LineOrderGroupWorkspaceRecordResponse]
-    page: int
-    page_size: int
-    total: int
-    total_pages: int
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=200)
+    total: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
 
 
 class LineOrderGroupWorkspaceEventPageResponse(BaseModel):

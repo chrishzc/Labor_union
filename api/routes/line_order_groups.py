@@ -246,7 +246,15 @@ def delete_order_group_workspace_history(
 
 def _workspace_record(result: LineOrderGroupWorkspaceRecord, actor: ActorContext) -> LineOrderGroupWorkspaceRecordResponse:
     can_manage = LineCapability.ORDER_GROUP_BIND.value in actor.permission_scope
-    return LineOrderGroupWorkspaceRecordResponse.model_validate(result).model_copy(update={
+    return LineOrderGroupWorkspaceRecordResponse.model_validate({
+        "case_no": result.case_no,
+        "status": result.status,
+        "customer_name": result.customer_name,
+        "bound_at": result.bound_at,
+        "last_invitation_at": result.last_invitation_at,
+        "members": result.members,
+        "latest_event": result.latest_event,
+        "binding_version": result.binding_version,
         "can_unbind": can_manage and result.group_bound,
         "can_delete_history": can_manage and not result.group_bound and result.latest_event is not None,
     })
