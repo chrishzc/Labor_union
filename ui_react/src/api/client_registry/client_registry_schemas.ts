@@ -156,6 +156,7 @@ export const RegistryMutationPreviewSchema = z.strictObject({
   preview_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   historical_impact: HistoricalRepricingPlanSchema.nullable().optional(),
   identity_pricing_impact: z.strictObject({ before: IdentityPricingAmountsSchema, after: IdentityPricingAmountsSchema }).nullable().optional(),
+  candidate_recontact_required: z.boolean().optional(),
 });
 export const RegistryMutationReceiptSchema = z.strictObject({
   owner: z.enum(['client_profile', 'client_beclass']), aggregate_identity: z.string(),

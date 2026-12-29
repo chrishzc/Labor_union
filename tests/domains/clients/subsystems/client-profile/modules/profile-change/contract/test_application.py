@@ -135,6 +135,9 @@ class _Repository:
         self.admin_receipts = {}
         self.admin_claims = {}
 
+    def has_active_candidate_contacts(self, case_no):
+        return False
+
     def load_profile(self, client_id, *, for_update=False):
         return dict(self.profile) if client_id == 7 else None
 
@@ -495,3 +498,70 @@ def test_subsidy_upgrade_rejects_stale_pricing_preview(monkeypatch):
             preview.preview_fingerprint, IdempotencyKey("stale-pricing"), CorrelationId("stale-pricing"))
     assert repository.profile["identity_status"] == "一般市民"
     assert not repository.admin_receipts
+
+
+@pytest.mark.parametrize("target", ["一般市民", "補助市民"])
+@pytest.mark.parametrize("lock", [False, True])
+def test_identity_prepare_rejects_ordered_plan_snapshot_before_scalar_pricing(target, lock, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from infrastructure.mysql.client_profile_repository import MySqlClientProfileRepository
+    from infrastructure.mysql import order_terms_read_model
+
+    cursor = SimpleNamespace(execute=lambda *_: None, fetchall=lambda: [{"case_no": "CASE-001"}])
+    repository = MySqlClientProfileRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)))
+    calls = []
+
+    def select_order(_, case_no, *, lock):
+        calls.append((case_no, lock))
+        return {"case_no": case_no, "pricing_override_event_id": 1, "ordered_service_plans": (object(), object())}
+
+    monkeypatch.setattr(order_terms_read_model, "select_order", select_order)
+    with pytest.raises(ClientProfileRequestConflictError, match="profile_identity_segmented_plans_require_update"):
+        repository.prepare_identity_change("CASE-001", 7, target=target, lock=lock)
+    assert calls == [("CASE-001", lock)]
+
+
+@pytest.mark.parametrize("source,target", [("一般市民", "補助市民"), ("補助市民", "一般市民")])
+def test_identity_preview_active_candidate_warning_and_late_candidate_recheck(source, target, monkeypatch):
+    repository = _Repository()
+    repository.profile.update(identity_status=source, order_status="訂單成立", actual_start_date=None)
+    active = False
+    calls = []
+    monkeypatch.setattr(repository, "prepare_identity_change",
+        lambda case, client_id, *, target, lock: _upgrade_case_pricing(), raising=False)
+    monkeypatch.setattr(repository, "apply_identity_pricing",
+        lambda *args, **kwargs: calls.append("write"), raising=False)
+    monkeypatch.setattr(repository, "has_active_candidate_contacts", lambda case: active, raising=False)
+    application = _application(repository)
+    changes = {"identity_status": target}
+    preview = application.preview_admin("CASE-001", changes, ExpectedVersion(0))
+    assert preview.candidate_recontact_required is False
+    active = True
+    with pytest.raises(ClientProfileRequestConflictError, match="profile_preview_fingerprint_mismatch"):
+        application.apply_admin("CASE-001", changes, ExpectedVersion(0), ActorContext("admin"), "",
+            preview.preview_fingerprint, IdempotencyKey("late-contact"), CorrelationId("late-contact"))
+    assert repository.profile["identity_status"] == source
+    assert not calls and not repository.admin_receipts
+    preview = application.preview_admin("CASE-001", changes, ExpectedVersion(0))
+    assert preview.candidate_recontact_required is True
+    args = ("CASE-001", changes, ExpectedVersion(0), ActorContext("admin"), "",
+            preview.preview_fingerprint, IdempotencyKey("confirmed"), CorrelationId("confirmed"))
+    assert application.apply_admin(*args).readback.values["identity_status"] == target
+    assert application.apply_admin(*args).replayed
+    assert calls == ["write"]
+
+
+def test_candidate_contact_warning_reads_active_or_selected_not_withdrawn():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from infrastructure.mysql.client_profile_repository import MySqlClientProfileRepository
+
+    statements = []
+    rows = [None, {"id": 1}]
+    cursor = SimpleNamespace(execute=lambda *args: statements.append(args), fetchone=lambda: rows.pop(0))
+    repository = MySqlClientProfileRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)))
+    assert not repository.has_active_candidate_contacts("CASE-001")
+    assert repository.has_active_candidate_contacts("CASE-001")
+    assert all("e.active_marker=1" in sql and "e.status IN ('active','selected')" in sql
+               and args == ("CASE-001",) for sql, args in statements)

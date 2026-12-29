@@ -5277,3 +5277,82 @@ def test_ordered_plans_real_terms_preview_apply_readback_and_replay(client, reve
         assert [p.terms.identity_name for p in plans] == [c["identity_name"] for c in choices]
         cursor.execute("SELECT COUNT(*) AS total FROM case_pricing_events WHERE case_no=%s", (case_no,))
         assert int(cursor.fetchone()["total"]) == before_event_count + 1
+
+
+@pytest.mark.parametrize("source,target", [("一般市民", "補助市民"), ("補助市民", "一般市民")])
+def test_identity_conversion_real_registry_checks_ordered_plan_and_candidate_history(client, source, target):
+    from api.dependencies.admin_auth import require_registry_writer
+    from api.routes.client_registry import router as registry_router
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from infrastructure.mysql.order_terms_read_model import select_order
+    from infrastructure.mysql.pricing_configuration_repository import (
+        _append_case_pricing_event, load_ordered_plan_options, ordered_plans_payload,
+    )
+
+    case_no = "SYNTH-IDENTITY-PLAN-" + uuid4().hex[:12]
+    configured = policy()
+    configured["effective_on"] = date.today().isoformat()
+    current = client.get("/api/v1/accounting-pricing").json()["data"]
+    post(client, "/api/v1/accounting-pricing/policies",
+         {"policy": configured, "expected_revision": current["revision"]}, case_no + ":policy")
+    seed_case(case_no, identity=source)
+    bootstrap_case(client, case_no)
+    app = FastAPI()
+    app.include_router(registry_router)
+    app.dependency_overrides[require_registry_writer] = lambda: AdminPrincipal(
+        id=None, username="synthetic-identity-guard", display_name="Synthetic admin", role="system_admin")
+
+    def snapshot():
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT c.identity_status,c.client_profile_version,o.pricing_override_event_id,o.pricing_revision "
+                           "FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s", (case_no,))
+            root = cursor.fetchone()
+            cursor.execute("SELECT COUNT(*) AS n FROM case_pricing_events WHERE case_no=%s", (case_no,))
+            events = cursor.fetchone()
+            cursor.execute("SELECT e.id,e.status,e.active_marker,e.service_start_date,e.service_end_date "
+                           "FROM caregiver_candidate_contact_pools p JOIN caregiver_candidate_contact_entries e ON e.pool_id=p.id "
+                           "WHERE p.case_no=%s", (case_no,))
+            contacts = cursor.fetchall()
+            return root, events, contacts
+
+    with TestClient(app) as registry:
+        path = f"/api/v1/admin/registries/clients/{case_no}/profile"
+        body = {"changes": {"identity_status": target}, "expected_version": snapshot()[0]["client_profile_version"]}
+        preview = post(registry, path + "/preview", body, case_no + ":before")
+        assert not preview["candidate_recontact_required"]
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic candidate')")
+            staff_id = cursor.lastrowid
+            cursor.execute("INSERT INTO caregiver_candidate_contact_pools(case_no,created_by) VALUES(%s,'synthetic')", (case_no,))
+            pool_id = cursor.lastrowid
+            cursor.execute("INSERT INTO caregiver_candidate_contact_entries(pool_id,staff_id,service_start_date,service_end_date,coverage_fingerprint,status,active_marker) "
+                           "VALUES(%s,%s,'2026-10-01','2026-10-20',%s,'active',1)", (pool_id, staff_id, "a" * 64))
+            connection.commit()
+        before = snapshot()
+        response = registry.post(path + "/apply", json={**body, "preview_fingerprint": preview["preview_fingerprint"]},
+            headers={"Idempotency-Key": case_no + ":late-contact", "X-Correlation-ID": case_no + ":late-contact"})
+        assert response.status_code == 409 and "profile_preview_fingerprint_mismatch" in response.text
+        assert snapshot() == before
+        preview = post(registry, path + "/preview", body, case_no + ":warn")
+        assert preview["candidate_recontact_required"]
+        assert snapshot() == before
+
+        # Plant a competing, committed explicit plan snapshot after preview,
+        # using the production event writer and the case's bound policy options.
+        with mysql_adapter.get_connection() as connection, connection.cursor() as cursor:
+            row = select_order(cursor, case_no, lock=True)
+            options = load_ordered_plan_options(cursor, row, lock=True)
+            self_pay = next(option for option in options if option.identity_name == "非市民")
+            entitlement = next(option for option in options if option.identity_name == source)
+            plans = (ServicePricingPlan(3, Decimal(24), self_pay),
+                     ServicePricingPlan(17, Decimal(8), entitlement))
+            _append_case_pricing_event(cursor, case_no, row["pricing_revision"], ordered_plans_payload(entitlement, plans),
+                                       "synthetic", "concurrent ordered plan fixture")
+            connection.commit()
+        before = snapshot()
+        response = registry.post(path + "/preview", json=body)
+        assert response.status_code == 409 and "profile_identity_segmented_plans_require_update" in response.text
+        response = registry.post(path + "/apply", json={**body, "preview_fingerprint": preview["preview_fingerprint"]},
+            headers={"Idempotency-Key": case_no + ":late-plans", "X-Correlation-ID": case_no + ":late-plans"})
+        assert response.status_code == 409 and "profile_identity_segmented_plans_require_update" in response.text
+        assert snapshot() == before

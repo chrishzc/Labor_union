@@ -1520,6 +1520,34 @@ describe('Client registry owner editing', () => {
       'a'.repeat(64), '管理員已確認補助市民資格', expect.any(String));
   });
 
+  it('pauses identity conversion with active candidate contacts until the recontact warning is reviewed', async () => {
+    const base = ClientRegistryDetailSchema.parse(detail);
+    const social = {
+      ...base,
+      client: { ...base.client, values: { ...base.client.values, identity_status: '補助市民' },
+        field_capabilities: { ...base.client.field_capabilities, identity_status: {
+          owner: 'client_profile', editable: true, reason: null, options: ['一般市民'],
+        } } },
+    } satisfies typeof base;
+    mocks.preview.mockResolvedValue({
+      owner: 'client_profile', aggregate_identity: 'CASE-001', current_version: 2,
+      before: { identity_status: '補助市民' }, after: { identity_status: '一般市民' },
+      preview_fingerprint: 'a'.repeat(64), candidate_recontact_required: true,
+    });
+    mocks.apply.mockResolvedValue({ readback: { identity_status: '一般市民' } });
+    const onRefresh = vi.fn().mockResolvedValue({
+      ...social, client: { ...social.client, version: 3, values: { ...social.client.values, identity_status: '一般市民' } },
+    });
+    render(<ClientRegistryDetailEditor detail={social} onRefresh={onRefresh} onStateChange={() => undefined} />);
+    fireEvent.change(screen.getByLabelText(/補助身分/), { target: { value: '一般市民' } });
+    fireEvent.click(within(screen.getByRole('region', { name: '客戶主檔' })).getByRole('button', { name: '儲存' }));
+    expect(await screen.findByText(/身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間/)).toBeInTheDocument();
+    expect(mocks.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '確認身分轉換並儲存' }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+  });
+
   it('shows disabled district field for read-only citizen detail and hides it for non-citizen', () => {
     const base = ClientRegistryDetailSchema.parse(detail);
     const readOnlyCitizen = {

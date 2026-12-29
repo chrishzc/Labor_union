@@ -331,6 +331,7 @@ class RegistryMutationPreviewView(_StrictViewModel):
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     historical_impact: HistoricalRepricingPlanView | None = None
     identity_pricing_impact: IdentityPricingImpactView | None = None
+    candidate_recontact_required: bool = False
 
 
 class ClientMatchingPlanSyncView(MatchingPlanSyncView):
