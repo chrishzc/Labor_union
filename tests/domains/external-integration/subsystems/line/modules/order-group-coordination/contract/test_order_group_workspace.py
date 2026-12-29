@@ -801,3 +801,30 @@ def test_sync_members_rejects_group_replacement_during_provider_check(writable_g
     assert repository.get(case).group_id.value == "C-new"
     assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
     assert commits == []
+
+
+@pytest.mark.parametrize("second_staff_id,expected_staff", [(1, ("U-s1",)), (2, ("U-s1", "U-s2"))])
+def test_accepted_matching_segments_count_people_not_segments(store, second_staff_id, expected_staff):
+    connection, repository = store
+    case = seed(connection)
+    db = connection.db
+    db.execute("INSERT INTO client_deposit_settlement_projection (case_no,settlement_state,contracted_amount_ntd) VALUES (?,'settled',12000)", (case,))
+    db.execute("INSERT INTO staff (id,name,line_user_id) VALUES (2,'月嫂2','U-s2')")
+    db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','2','bound','U-s2')")
+    db.execute("INSERT INTO caregiver_matching_plans VALUES (1,?,1,'accepted')", (case,))
+    db.execute("INSERT INTO caregiver_matching_plan_segments VALUES (10,1,1)")
+    db.execute("INSERT INTO caregiver_matching_plan_segments VALUES (20,1,?)", (second_staff_id,))
+    db.execute("INSERT INTO matching_response_events VALUES (1,1,NULL,'customer_decision','accepted','2026-10-14 10:00:00')")
+    db.executemany(
+        "INSERT INTO matching_response_events VALUES (?,1,?,'caregiver_willingness','willing','2026-10-14 11:00:00')",
+        [(2, 10), (3, 20)],
+    )
+    record = repository.workspace_get(case)
+    members = [member for member in record.members if member.role == "staff"]
+    targets = [target.line_user_id.value for target in repository.membership_targets(case) if target.role == "staff"]
+    audience = MySqlOrdersLineAudienceAdapter(connection).get(case)
+    assert len(members) == len(expected_staff)
+    assert {member.name for member in members} == {f"月嫂{user[-1]}" for user in expected_staff}
+    assert all(member.line_bound for member in members)
+    assert tuple(targets) == expected_staff
+    assert tuple(user.value for user in audience.staff_line_user_ids) == expected_staff
