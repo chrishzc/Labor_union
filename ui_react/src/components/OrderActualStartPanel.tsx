@@ -16,7 +16,7 @@ import {
 import { OrderMutationError, formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { ApiDecodeError, ApiHttpError } from '../api/shared/typed_errors';
 import { orderMutationFlowStore, type ActualStartCommand } from '../adapters/orders/order_mutation_flow_store';
-import { actualStartPreviewInputDate, saveServiceDateReset } from '../adapters/orders/service_date_start_flow';
+import { actualStartPreviewInputDate, resetServiceDateHours, resetServiceDateSummary, saveServiceDateReset } from '../adapters/orders/service_date_start_flow';
 
 interface Props {
   caseNo: string;
@@ -527,8 +527,8 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
         <>
           <p>實際開始：{preview.before_actual_start_date ?? '未確認'} → {preview.after_actual_start_date}</p>
           {preview.accounting_freeze_reminder && <p role="status">{preview.accounting_freeze_reminder}</p>}
-          {reset && <p>重排後為 {reset.service_dates.length} 天，每天 {reset.contracted_daily_hours} 小時。</p>}
-          {reset && preview.operation === 'date_only' && <OrderReadOnlyServiceDateCalendar dates={reset.service_dates} />}
+          {reset && <p>{resetServiceDateSummary(reset)}</p>}
+          {reset && preview.operation === 'date_only' && <OrderReadOnlyServiceDateCalendar dates={reset.service_dates} dayHours={resetServiceDateHours(reset)} />}
           {preview.operation === 'date_only'
             ? !reset && <p>目前尚無排班；本次只保存日期，不建立排班、帳務、薪資或服務完成資料。</p>
             : <>
@@ -537,7 +537,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
                 {preview.scheduling.assignments.map((assignment) => (
                   <section className="caregiver-schedule-block" key={assignment.candidate_key}>
                     <header><h4>{staffNames[assignment.staff_id] ?? staffIdentity.label(assignment.staff_id)}</h4></header>
-                    {reset ? <OrderReadOnlyServiceDateCalendar dates={assignment.service_dates} /> :
+                    {reset ? <OrderReadOnlyServiceDateCalendar dates={assignment.service_dates} dayHours={resetServiceDateHours(reset)} /> :
                       <ActualStartScheduleCalendar
                         minimumDate={date} dates={datesFor(assignment)}
                         maximumDate={lastSelectableDate}

@@ -32,7 +32,7 @@ import { orderOperationFeedback } from './order_operation_feedback';
 import { isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 import { orderActualStartClient, type ActualStartPreview } from '../api/orders/order_actual_start_client';
 import type { ActualStart } from '../api/orders/order_query_schemas';
-import { actualStartPreviewInputDate, assertStartDates, isServiceDateConflict, refreshServiceDatesAfterStart, sameServiceDates, saveServiceDateReset, saveServiceDatesStart, serviceDateRange } from '../adapters/orders/service_date_start_flow';
+import { actualStartPreviewInputDate, assertStartDates, isServiceDateConflict, refreshServiceDatesAfterStart, sameServiceDates, nominalServiceHoursByDate, resetServiceDateHours, resetServiceDateSummary, saveServiceDateReset, saveServiceDatesStart, serviceDateRange } from '../adapters/orders/service_date_start_flow';
 import { historicalScheduleSegments, HistoricalRestartArrangementPanel } from './HistoricalRestartArrangementPanel';
 import { coordinatedServiceTime, OrderReadOnlyServiceDateCalendar, OrderServiceDateCalendar } from './OrderServiceDateCalendar';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
@@ -223,21 +223,34 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const schedulePending = arrangementPending || (officeSchedule && !plannedDateReconfirmation);
   const displayedDates = effectiveServiceDates ?? selectedDates;
   const adjustment = queryView?.case_no === caseNo ? queryView.date_adjustment : null;
-  const scheduledDayHours = adjustment ? Object.fromEntries(adjustment.days.map(day => [day.service_date, day.service_hours])) : undefined;
-  const adjustmentEditing = adjustmentCase === caseNo;
+  const nominalDailyHours = adjustment?.nominal_daily_hours;
   const hasAdjustedDays = adjustment?.days.some(day => day.hours_override !== null) ?? false;
+  const savedDayHours = adjustment ? Object.fromEntries(adjustment.days.map(day => [day.service_date, day.service_hours])) : undefined;
+  const savedDayDates = adjustment?.days.map(day => day.service_date) ?? [];
+  // The owner supplies the nominal sequence in service-day order. Only previews of
+  // unsaved dates need ordinal mapping; confirmed rows keep their actual overrides.
+  const displayedNominalHours = nominalDailyHours && !effectiveServiceDates && !hasAdjustedDays && !sameServiceDates(displayedDates, savedDayDates)
+    ? nominalServiceHoursByDate(displayedDates, nominalDailyHours)
+    : undefined;
+  const scheduledDayHours = displayedNominalHours ?? savedDayHours;
+  const defaultDayHours = nominalDailyHours ? undefined : adjustment?.contracted_daily_hours;
+  const adjustmentEditing = adjustmentCase === caseNo;
   const reset = startPreview?.service_date_adjustment_reset
     ?? (startUnresolved ? startFlow.command.resetPreview?.service_date_adjustment_reset : null);
+  const resetDayHours = reset ? resetServiceDateHours(reset) : undefined;
   const resetPending = !!reset || (inputInvalid && hasAdjustedDays && actualStart !== null
     && startDate !== (actualStart.current_actual_start_date ?? actualStart.planned_start_date));
   const initialAdjustmentDates = adjustment && queryView?.current_version === null && !adjustment.days.length
     && selectedDates.length === queryView.contracted_service_days
+    && (!nominalDailyHours || nominalDailyHours.length === selectedDates.length)
     && selectedDates.every(day => queryView.selectable_dates.includes(day)) ? selectedDates : undefined;
+  const initialAdjustmentHours = initialAdjustmentDates && nominalDailyHours
+    ? nominalServiceHoursByDate(initialAdjustmentDates, nominalDailyHours) : undefined;
   const adjustmentDraft = adjustment && initialAdjustmentDates ? {
     ...adjustment,
     days: initialAdjustmentDates.map(service_date => ({
       service_date, staff_id: adjustment.staff.length === 1 ? adjustment.staff[0].staff_id : allocation[service_date] ?? null,
-      hours_override: null, service_hours: adjustment.contracted_daily_hours,
+      hours_override: null, service_hours: initialAdjustmentHours?.[service_date] ?? adjustment.contracted_daily_hours,
     })),
   } : adjustment;
   const routineCalculationNotice = basisNotice === '已依此次輸入開始日試算服務日期，請核對後再確認。'
@@ -403,7 +416,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
             || (nextStartPreview.scheduling_version ?? 0) !== serviceDates.scheduling_version
             || (nextReset && (nextReset.confirmed_version !== serviceDates.current_version
               || nextReset.service_dates.length !== serviceDates.contracted_service_days
-              || nextReset.contracted_daily_hours !== serviceDates.date_adjustment?.contracted_daily_hours))) {
+              || nextReset.contracted_daily_hours !== serviceDates.date_adjustment?.contracted_daily_hours
+              || (nextReset.nominal_daily_hours?.length ?? 0) !== (serviceDates.date_adjustment?.nominal_daily_hours?.length ?? 0)
+              || nextReset.nominal_daily_hours?.some((hours, index) => hours !== serviceDates.date_adjustment?.nominal_daily_hours?.[index])))) {
             throw new Error('開始日核對結果已變更，請重新精算。');
           }
           if (!nextReset && nextStartPreview.operation === 'reschedule') {
@@ -989,7 +1004,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     && !schedulePending && !adjustment?.staff.length && historicalArrangementCase.current !== caseNo) return (
     <section className="order-service-dates-panel" aria-label="服務日期協調結果">
       <p>客戶與月嫂在原服務群組協調，由月嫂提交約定開始日；通過檢查即自動更新日期、排班及第一期款期限。</p>
-      {effectiveServiceDates ? <OrderReadOnlyServiceDateCalendar dates={effectiveServiceDates} />
+      {effectiveServiceDates ? <OrderReadOnlyServiceDateCalendar dates={effectiveServiceDates} dayHours={savedDayHours} />
         : queryView.current_dates.length === 0 ? <p>等待月嫂回報協調結果。</p> : null}
       {effectiveServiceDates === null && assignmentPlan && assignmentPlan.scheduling_version === queryView.scheduling_version
         && assignmentPlan.assignments.some(segment => segment.official_service_dates.length === 0)
@@ -1058,8 +1073,8 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       )}
       {basisNotice !== null && !routineCalculationNotice && effectiveServiceDates === null && <p className="service-date-inline-status" role="status">{basisNotice}</p>}
       {reset && <>
-        <p role="status">重排後為 {reset.service_dates.length} 天，每天 {reset.contracted_daily_hours} 小時。</p>
-        <OrderReadOnlyServiceDateCalendar dates={reset.service_dates} />
+        <p role="status">{resetServiceDateSummary(reset)}</p>
+        <OrderReadOnlyServiceDateCalendar dates={reset.service_dates} dayHours={resetDayHours} />
         {startUnresolved ? !saving && startFlow.status !== 'applying' && startFlow.status !== 'observing'
           && <button type="button" onClick={() => void applyReset()}>讀取重排結果</button>
           : startPreview && <button type="button" disabled={working !== null || needsBasisUpdate || inputInvalid || actualStart?.service_data_locked}
@@ -1142,7 +1157,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
           {!multiCaregiverEditing && !adjustmentEditing && <div ref={dateSelectionRef} tabIndex={-1} aria-label="服務日期選擇">
           <OrderServiceDateCalendar
             month={calendarMonth || startDate.slice(0, 7)} onMonthChange={setCalendarMonth} selectedDates={displayedDates}
-            dayHours={scheduledDayHours} defaultDayHours={adjustment?.contracted_daily_hours}
+            dayHours={scheduledDayHours} defaultDayHours={defaultDayHours}
             staffSchedule={calendarStaffId ? { staffId: calendarStaffId, caseNo, actualStartDate: actualStart?.current_actual_start_date } : undefined}
             isDateDisabled={date => effectiveServiceDates !== null || !!scheduleRecovery || !queryView.selectable_dates.includes(date) || working !== null || isRecoveryActive || needsBasisUpdate || inputInvalid || startUnresolved || Boolean(actualStart?.service_data_locked)}
             onToggle={date => {
@@ -1174,7 +1189,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
               blocks={selectedOfficeStaff.map(person => ({ key: person.staff_id, staffId: person.staff_id, name: person.staff_name }))}
               dates={scheduleDates}
               dayHours={scheduledDayHours}
-              defaultDayHours={adjustment?.contracted_daily_hours}
+              defaultDayHours={defaultDayHours}
               allocation={selectedOfficeStaff.length === 1
                 ? Object.fromEntries(scheduleDates.map(date => [date, selectedOfficeStaff[0].staff_id])) : scheduleAllocation}
               onSelect={(date, id) => setAllocation(current => {

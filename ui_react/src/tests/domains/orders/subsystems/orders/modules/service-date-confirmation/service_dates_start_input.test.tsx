@@ -5,7 +5,7 @@ import { orderMutationFlowStore } from '../../../../../../../adapters/orders/ord
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { serviceDatesNeedCompletion } from '../../../../../../../adapters/orders/service_date_start_flow';
 import type { ActualStartPreview } from '../../../../../../../api/orders/order_actual_start_client';
-import type { ServiceDateAdjustmentQuery } from '../../../../../../../api/orders/order_mutation_schemas';
+import { ServiceDateConfirmationQueryViewSchema, type ServiceDateAdjustmentQuery } from '../../../../../../../api/orders/order_mutation_schemas';
 
 const mocks = vi.hoisted(() => ({ getStart: vi.fn(), getCalendar: vi.fn(), getDates: vi.fn(), calculate: vi.fn(),
   previewStart: vi.fn(), applyStart: vi.fn(), previewDates: vi.fn(), applyDates: vi.fn(), holidayQuery: vi.fn(),
@@ -330,6 +330,84 @@ it.each(['merge', 'split'] as const)('已有 %s 調整時只確認後端重排�
   fireEvent.click(screen.getByRole('button', { name: '合併或分裂日期' }));
   const editor = within(screen.getByRole('group', { name: '合併或分裂日期' }));
   expect(editor.getByRole('button', { name: `服務日期 ${next[0]}` })).toBeEnabled();
+});
+
+it('分段服務日曆依正式回傳逐日工時顯示，不把後段 8 小時套成前段 13 小時', async () => {
+  actual = '2027-05-03';
+  confirmedVersion = 3;
+  confirmedDates = days(actual, 60).filter(day => day !== '2027-06-09' && new Date(day + 'T00:00:00Z').getUTCDay() !== 0).slice(0, 44);
+  mocks.getDates.mockImplementation(async () => ({
+    ...datesQuery(), contracted_service_days: 44, selectable_dates: days(actual!, 75),
+    date_adjustment: {
+      staff: [], contracted_daily_hours: 13, total_hours: 472, nominal_daily_hours: [...Array(24).fill(13), ...Array(20).fill(8)],
+      days: confirmedDates.map((service_date, index) => ({ service_date, staff_id: null, hours_override: null, service_hours: index < 24 ? 13 : 8 })),
+      pairs: [], first_schedule_days: [],
+    } satisfies ServiceDateAdjustmentQuery,
+  }));
+  render(<OrderServiceDatesPanel caseNo={CASE} />);
+  expect(await screen.findByText('44 日・472 小時')).toBeInTheDocument();
+  const calendar = within(screen.getByLabelText('服務日期選擇'));
+  expect(calendar.getByRole('button', { name: '服務日期 ' + confirmedDates[23] })).toHaveTextContent('13h');
+  if (confirmedDates[24].slice(0, 7) !== confirmedDates[23].slice(0, 7)) fireEvent.click(calendar.getByRole('button', { name: '下一個月' }));
+  expect(calendar.getByRole('button', { name: '服務日期 ' + confirmedDates[24] })).toHaveTextContent('8h');
+});
+
+it('分段服務日曆選日時以服務日順序套用 owner 提供的時數，休假不消耗段天數', async () => {
+  actual = '2026-10-01';
+  mocks.getDates.mockImplementation(async () => ServiceDateConfirmationQueryViewSchema.parse({
+    ...datesQuery(), date_adjustment: {
+      staff: [], days: [], pairs: [], first_schedule_days: [], total_hours: 0,
+      contracted_daily_hours: 13, nominal_daily_hours: [13, 13, 8],
+    },
+  }));
+  render(<OrderServiceDatesPanel caseNo={CASE} />);
+  await waitForSelectedDates(['2026-10-01', '2026-10-02', '2026-10-03']);
+  expect(screen.getByRole('button', { name: '服務日期 2026-10-03' })).toHaveTextContent('8h');
+  fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-10-02' }));
+  fireEvent.click(screen.getByRole('button', { name: '服務日期 2026-10-04' }));
+  expect(screen.getByRole('button', { name: '服務日期 2026-10-03' })).toHaveTextContent('13h');
+  expect(screen.getByRole('button', { name: '服務日期 2026-10-04' })).toHaveTextContent('8h');
+});
+
+it('分段服務重排保留總時數並驗證正式回讀時數，錯誤回讀只重試讀取不重寫', async () => {
+  const { next, hours } = setupAdjustedDates('merge');
+  const nominal_daily_hours = [4, 4, 8];
+  let incorrectReadback = true;
+  const originalDatesQuery = mocks.getDates.getMockImplementation()!;
+  mocks.getDates.mockImplementation(async (...args) => {
+    const query = await originalDatesQuery(...args);
+    const adjustment = query.date_adjustment;
+    return { ...query, date_adjustment: { ...adjustment, total_hours: 16, nominal_daily_hours,
+      days: adjustment.days.map((day: ServiceDateAdjustmentQuery['days'][number], index: number) =>
+        index === adjustment.days.length - 1 && (confirmedVersion === 3 || !incorrectReadback) ? { ...day, service_hours: 8 } : day) } };
+  });
+  const preview = mocks.previewStart.getMockImplementation()!;
+  mocks.previewStart.mockImplementation(async (...args) => {
+    const value = await preview(...args);
+    return { ...value, service_date_adjustment_reset: { ...value.service_date_adjustment_reset, nominal_daily_hours } };
+  });
+  const apply = mocks.applyStart.getMockImplementation()!;
+  mocks.applyStart.mockImplementation(async (...args) => {
+    const value = await apply(...args);
+    return { ...value, service_date_adjustment_reset: { ...value.service_date_adjustment_reset, nominal_daily_hours } };
+  });
+  render(<OrderServiceDatesPanel caseNo={CASE} officeScheduleStaff={[{ staff_id: 3, staff_name: '陳月嫂' }]} />);
+  expect(await screen.findByText('2 日・16 小時')).toBeInTheDocument();
+  const confirmReset = await openResetPreview();
+  expect(screen.getByText('重排後為 3 天，共 16 小時。')).toBeInTheDocument();
+  expect(screen.queryByText(`重排後為 3 天，每天 ${hours} 小時。`)).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '服務日期 ' + next[0] })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '服務日期 ' + next[0] })).toHaveTextContent('4h');
+  expect(screen.getByRole('button', { name: '服務日期 ' + next[2] })).toHaveTextContent('8h');
+  fireEvent.click(confirmReset);
+  const retry = await screen.findByRole('button', { name: '讀取重排結果' });
+  expect(screen.queryByText('實際開始日及重排服務日期已儲存。')).not.toBeInTheDocument();
+  incorrectReadback = false;
+  fireEvent.click(retry);
+  await screen.findByText('實際開始日及重排服務日期已儲存。');
+  expect(mocks.applyStart).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('3 日・16 小時')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '服務日期 ' + next[2] })).toHaveTextContent('8h');
 });
 
 it('重排預覽過期時保留原日期且要求重新核對', async () => {

@@ -92,6 +92,7 @@ const ServiceDateAdjustmentQuerySchema = z.object({
   }).strict()),
   total_hours: z.number(),
   contracted_daily_hours: z.number(),
+  nominal_daily_hours: z.array(z.number().positive()).optional(),
   first_schedule_days: z.array(AdjustableServiceDaySchema),
 }).strict();
 
