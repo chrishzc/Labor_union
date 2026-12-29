@@ -13,6 +13,7 @@ from itertools import groupby
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleVolume, ServiceVolumeBasis, allocate_subsidy_hours
 from domains.orders.service_day_quota import ServiceDayQuota, resolve_service_day_quotas, quota_daily_hours
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +188,32 @@ def allocate_ordered_pricing_days(
             ))
             remaining += segment.covered_hours
     return tuple(result)
+
+
+def allocate_financial_service_slices(
+    plans: tuple[ServicePricingPlan, ...],
+    slices: tuple[FinancialServiceSlice, ...],
+    entitlement: CasePricingTerms,
+    *,
+    confirmed_shortening: bool = False,
+    allocate_by_hours: bool | None = None,
+) -> tuple[tuple[AllocatedPricingDay, ...], tuple[tuple[FinancialServiceSlice, AllocatedPricingDay], ...]]:
+    """Price each verified source day once; clip its same cap/plan by financial offset."""
+    source_days = validate_financial_service_slices(slices)
+    allocated = allocate_ordered_pricing_days(
+        plans, tuple(EffectivePricingDay(day, parts[0].source_day_hours) for day, parts in source_days.items()),
+        entitlement, confirmed_shortening=confirmed_shortening, allocate_by_hours=allocate_by_hours,
+    )
+    by_day = {row.occurred_on: row for row in allocated}
+    pieces = []
+    for part in slices:
+        source = by_day[part.source_date]
+        covered = max(Decimal(0), min(part.hours, source.covered_hours - part.offset))
+        pieces.append((part, replace(
+            source, hours=part.hours, covered_hours=covered, excess_hours=part.hours - covered,
+            double_pay=part.double_pay,
+        )))
+    return allocated, tuple(pieces)
 
 
 def ordered_subsidy_return_amount(days: tuple[AllocatedPricingDay, ...]) -> int:

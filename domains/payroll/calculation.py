@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
@@ -17,7 +17,7 @@ from domains.client_finance.subsidy_coverage import (
     allocate_subsidy_hours,
 )
 from domains.client_finance.ordered_service_pricing import (
-    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days,
+    EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days, allocate_financial_service_slices,
 )
 from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
 from domains.orders.service_day_quota import resolve_service_day_quotas
@@ -206,9 +206,6 @@ def build_case_payroll_candidate(
 
 def _ordered_payroll_allocation(facts, terms):
     if terms.financial_service_slices:
-        from domains.orders.financial_service_slices import validate_financial_service_slices
-
-        validate_financial_service_slices(terms.financial_service_slices)
         by_payee = {item.assignment_identity: item for item in facts}
         actual = {}
         represented: dict[str, set[date]] = {}
@@ -227,14 +224,12 @@ def _ordered_payroll_allocation(facts, terms):
         ):
             raise ValueError("official_service_ownership_conflict")
         days = tuple(sorted(actual))
-        allocation = allocate_ordered_pricing_days(
-            terms.ordered_pricing_plans,
-            tuple(EffectivePricingDay(day, actual[day]) for day in days),
-            terms.pricing_entitlement,
-            confirmed_shortening=terms.confirmed_plan_shortening,
+        allocation, pieces = allocate_financial_service_slices(
+            terms.ordered_pricing_plans, terms.financial_service_slices,
+            terms.pricing_entitlement, confirmed_shortening=terms.confirmed_plan_shortening,
             allocate_by_hours=terms.allocate_by_hours,
         )
-        return days, {}, actual, allocation
+        return days, {}, actual, allocation, pieces
     days = tuple(sorted(day for item in facts for day in item.service_dates))
     overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
     membership = resolve_service_day_quotas(
@@ -251,12 +246,12 @@ def _ordered_payroll_allocation(facts, terms):
         confirmed_shortening=terms.confirmed_plan_shortening,
         allocate_by_hours=terms.allocate_by_hours,
     )
-    return days, overrides, actual, allocation
+    return days, overrides, actual, allocation, ()
 
 
 def ordered_payroll_fully_subsidized(terms: PayrollTerms, facts: tuple[OfficialAssignmentServiceFacts, ...]) -> bool:
     """Use the same actual allocation for the existing funding date rule."""
-    _, _, _, allocation = _ordered_payroll_allocation(
+    _, _, _, allocation, _ = _ordered_payroll_allocation(
         tuple(item for item in facts if item.effective), terms,
     )
     covered = sum((row.covered_hours for row in allocation), Decimal(0))
@@ -272,7 +267,7 @@ def _build_ordered_case_payroll(facts, rates, terms):
     Assignment rates remain provenance for the existing writer; the plan's
     immutable covered/excess rates own the amounts, never an average rate.
     """
-    _, _, actual, allocation = _ordered_payroll_allocation(facts, terms)
+    _, _, actual, allocation, pieces = _ordered_payroll_allocation(facts, terms)
     by_date = {row.occurred_on: row for row in allocation}
     slices = terms.financial_service_slices
     if slices:
@@ -288,14 +283,9 @@ def _build_ordered_case_payroll(facts, rates, terms):
     projections = {}
     for item in facts:
         if slices:
-            owned_parts = tuple(part for part in slices if part.payee_assignment_identity == item.assignment_identity)
-            rows = tuple(
-                replace(by_date[part.source_date],
-                        hours=part.hours,
-                        covered_hours=max(Decimal(0), min(part.hours, by_date[part.source_date].covered_hours - part.offset)),
-                        excess_hours=part.hours - max(Decimal(0), min(part.hours, by_date[part.source_date].covered_hours - part.offset)))
-                for part in owned_parts
-            )
+            owned = tuple((part, row) for part, row in pieces if part.payee_assignment_identity == item.assignment_identity)
+            owned_parts = tuple(part for part, _ in owned)
+            rows = tuple(row for _, row in owned)
             segments = tuple((part.source_date, part.offset, part.hours) for part in owned_parts if part.double_pay)
         else:
             rows = tuple(by_date[day] for day in item.service_dates)
