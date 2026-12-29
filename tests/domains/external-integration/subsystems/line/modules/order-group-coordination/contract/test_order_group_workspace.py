@@ -870,3 +870,50 @@ def test_same_joined_evidence_fences_older_absence_without_extra_history(writabl
     assert fresh.members[0].membership_status == "left"
     assert fresh.status.value == "attention"
     assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2
+
+
+def test_message_from_current_replacement_staff_repairs_missing_participant_not_old_staff(writable_group_workspace):
+    from subsystems.line.order_group_application import LineOrderGroupApplication
+    from domains.line.identities import LineSourceType
+    conn, repository, original, case, _ = writable_group_workspace
+    db = conn.db
+    # Previous target has historic membership; terminal old assignment and
+    # effective new assignment now point at a different bound caregiver.
+    repository.sync_membership_targets(case, repository.membership_targets(case))
+    db.execute("UPDATE line_order_group_participants SET invitation_status='joined',joined_at_utc='2026-10-15 02:00:00' WHERE line_user_id='U-s1'")
+    db.execute("INSERT INTO staff (id,name,line_user_id) VALUES (2,'新月嫂','U-new')")
+    db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','2','bound','U-new')")
+    db.execute("INSERT INTO scheduling_aggregates VALUES (?,7)", (case,))
+    db.executemany("INSERT INTO case_staff_assignments(case_no,staff_id,status,generation_id) VALUES (?,?,?,?)",
+                   [(case,1,'ended',6), (case,2,'planned',7)])
+    db.commit()
+    assert [target.line_user_id.value for target in repository.membership_targets(case)] == ["U-c1","U-new"]
+    assert [member.membership_status for member in repository.workspace_get(case).members] == ["joined","pending"]
+    factory = original._unit_of_work_factory
+
+    def message(user):
+        inbox = SimpleNamespace(event=SimpleNamespace(
+            source=SimpleNamespace(source_type=LineSourceType.GROUP, source_id="C-group-1", user_id=LineUserId(user)),
+            event_id=SimpleNamespace(value=f"message-{user}"),
+            occurred_at=datetime(2026, 10, 15, 5, tzinfo=timezone.utc),
+        ))
+        with factory() as unit:
+            LineOrderGroupApplication.recognize_group_message(inbox, unit)
+            unit.commit()
+
+    for user in ("U-s1", "U-unrelated"):
+        message(user)
+    assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM line_order_group_participants WHERE line_user_id='U-unrelated'").fetchone()[0] == 0
+    assert [member.membership_status for member in repository.workspace_get(case).members] == ["joined","pending"]
+
+    message("U-new")
+    record = repository.workspace_get(case)
+    assert [(m.role,m.name,m.membership_status) for m in record.members] == [
+        ("customer","客戶1","joined"),("staff","新月嫂","joined")
+    ]
+    assert record.status.value == "active"
+    assert db.execute("SELECT invitation_status FROM line_order_group_participants WHERE line_user_id='U-new'").fetchone()[0] == "joined"
+    assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2
+    message("U-new")
+    assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2

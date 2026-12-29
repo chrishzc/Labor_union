@@ -776,13 +776,19 @@ class MySqlLineOrderGroupBindingRepository:
             case_no = str(binding["case_no"])
             rows = self._membership_rows(cursor, case_no, lock=True)
             participant_rows = [row for (_, user), row in rows.items() if user == line_user_id.value]
-            if known_only and not participant_rows:
-                return False
             targets = self.membership_targets(case_no)
-            current_roles = {target.role for target in targets if target.line_user_id == line_user_id}
-            matched = [row for row in participant_rows if row["participant_type"] in current_roles]
-            if known_only and not matched:
+            current_targets = tuple(target for target in targets if target.line_user_id == line_user_id)
+            current_roles = {target.role for target in current_targets}
+            if known_only and not current_roles:
                 return False
+            matched = [row for row in participant_rows if row["participant_type"] in current_roles]
+            # Current canonical assignees can change after a group is bound.
+            # Absence of a participant projection is not absence of a valid
+            # current participant; never use a historical row as authority.
+            missing_targets = tuple(
+                target for target in current_targets
+                if (target.role, target.line_user_id.value) not in rows
+            )
             cursor.execute(
                 "SELECT event_type,occurred_at_utc FROM line_order_group_runtime_events "
                 "WHERE case_no=%s AND line_user_id=%s AND occurred_at_utc>=%s "
@@ -811,7 +817,11 @@ class MySqlLineOrderGroupBindingRepository:
             observed_at = aware_utc(occurred_at)
             if dates and observed_at < max(dates):
                 return False
-            same_state = only_if_changed and statuses and all(status == participant_status for status in statuses)
+            if missing_targets:
+                # Only a current, known LINE identity that passed the time
+                # and binding guards may initialize a missing projection.
+                self.sync_membership_targets(case_no, missing_targets)
+            same_state = only_if_changed and not missing_targets and statuses and all(status == participant_status for status in statuses)
             if same_state:
                 # The append-only runtime events retain transition times. The
                 # projection's joined/left timestamp is the latest trustworthy
@@ -853,7 +863,7 @@ class MySqlLineOrderGroupBindingRepository:
                         role,
                     ),
                 )
-            if matched:
+            if current_roles:
                 self._refresh_locked_membership_status(cursor, binding)
         return True
 
