@@ -81,6 +81,32 @@ def test_latest_customer_decision_protects_current_proposed_plan(latest_decision
     assert any("matching_response_events" in call.args[0] for call in cursor.execute.call_args_list)
 
 
+def test_new_recommendation_revokes_only_current_superseded_plan_cards():
+    cursor = Mock(lastrowid=73)
+    cursor.fetchall.side_effect = [
+        [
+            {"id": 72, "version": 3, "status": "proposed", "is_active": 1},
+            {"id": 71, "version": 2, "status": "accepted", "is_active": None},
+            {"id": 70, "version": 1, "status": "superseded", "is_active": None},
+        ],
+        [],
+        [],
+        [],
+    ]
+    cursor.fetchone.side_effect = [None, {"max_version": 3}]
+    segments = workflow._normalize_segments(SEGMENTS)
+    result = workflow._create_matching_plan_version_in_transaction(
+        object(), cursor, CASE_NO, segments, "operator", workflow._segments_signature(segments)
+    )
+    assert result["result"] == "created"
+    writes = [(call.args[0], call.args[1]) for call in cursor.execute.call_args_list
+              if call.args[0].startswith("UPDATE")]
+    assert writes[0][0].startswith("UPDATE matching_line_interactions SET interaction_status='revoked'")
+    assert "interaction_status='active'" in writes[0][0]
+    assert writes[0][1] == (72,)
+    assert writes[1][0].startswith("UPDATE caregiver_matching_plans")
+
+
 def _receipt(*, fingerprint: str, case_no: str = CASE_NO) -> dict[str, object]:
     return {
         "plan_id": 71,

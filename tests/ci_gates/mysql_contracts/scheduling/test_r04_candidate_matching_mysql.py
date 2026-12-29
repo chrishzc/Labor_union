@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime
+from hashlib import sha256
 from pathlib import Path
 import runpy
 from uuid import uuid4
@@ -72,6 +73,11 @@ def test_native_r04_clears_dates_and_opens_candidate_matching_in_mysql(disposabl
                 (case, former_staff, assignment_id, generation_id, service_day),
             )
             schedule_id = cursor.lastrowid
+            # Keep the active recommendation, lock and LINE interaction
+            # alongside the zero-actual-service official assignment.
+            plan_id, lock_id = _seed_matching_plan(
+                cursor, case, former_staff, service_day, status="accepted", with_lock=True,
+            )
             cursor.execute("INSERT INTO staff(name) VALUES('Synthetic new R04 candidate')")
             new_staff = cursor.lastrowid
             assert candidate_matching_blocker(cursor, case, as_of_date=day) == "candidate_matching_assignment_present"
@@ -121,6 +127,17 @@ def test_native_r04_clears_dates_and_opens_candidate_matching_in_mysql(disposabl
             "actual_start_date": None, "actual_end_date": None,
             "start_date": service_day, "end_date": service_day,
         }
+        cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan_id,))
+        assert cursor.fetchone() == {"status": "superseded", "is_active": None}
+        cursor.execute("SELECT status,is_active,released_by FROM caregiver_availability_locks WHERE id=%s", (lock_id,))
+        retired_lock = cursor.fetchone()
+        assert retired_lock["status"] == "released" and retired_lock["is_active"] is None
+        assert retired_lock["released_by"] == command.actor.actor_id
+        cursor.execute("SELECT active_marker,released_by FROM caregiver_availability_lock_days WHERE lock_id=%s", (lock_id,))
+        assert tuple(cursor.fetchall()) == ({"active_marker": None, "released_by": command.actor.actor_id},)
+        cursor.execute("SELECT event_type FROM caregiver_availability_lock_events WHERE lock_id=%s ORDER BY id", (lock_id,))
+        assert tuple(row["event_type"] for row in cursor.fetchall()) == ("lock_acquired", "lock_released")
+        assert _interaction_statuses(cursor, plan_id) == {"revoked", "consumed"}
         assert candidate_matching_blocker(cursor, case, as_of_date=day) is None
         cursor.execute("SELECT status,effective_marker FROM scheduling_generations WHERE id=%s", (generation_id,))
         assert cursor.fetchone() == {"status": "cancelled", "effective_marker": None}
@@ -170,3 +187,100 @@ def test_native_r04_clears_dates_and_opens_candidate_matching_in_mysql(disposabl
             (case,),
         )
         assert tuple(cursor.fetchall()) == ({"staff_id": new_staff},)
+
+
+def _seed_matching_plan(cursor, case, staff_id, day, *, status="proposed", with_lock=False):
+    cursor.execute(
+        "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
+        "VALUES(%s,1,%s,1,%s,%s,'synthetic')", (case, status, day, day),
+    )
+    plan_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
+        "VALUES(%s,1,%s,%s,%s)", (plan_id, staff_id, day, day),
+    )
+    segment_id = cursor.lastrowid
+    _seed_interactions(cursor, plan_id)
+    lock_id = None
+    if with_lock:
+        cursor.execute(
+            "INSERT INTO caregiver_availability_locks(plan_id,status,is_active,created_by) "
+            "VALUES(%s,'active',1,'synthetic')", (plan_id,),
+        )
+        lock_id = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
+            "VALUES(%s,%s,%s,%s,1)", (lock_id, segment_id, staff_id, day),
+        )
+        cursor.execute(
+            "INSERT INTO caregiver_availability_lock_events(lock_id,event_type,event_key,actor,payload) "
+            "VALUES(%s,'lock_acquired',%s,'synthetic',JSON_OBJECT())", (lock_id, f"seed-lock:{case}"),
+        )
+    return plan_id, lock_id
+
+
+def _seed_interactions(cursor, plan_id):
+    for status in ("active", "consumed"):
+        cursor.execute(
+            "INSERT INTO matching_line_interactions(token_hash,plan_id,action_scope,recipient_line_user_id,"
+            "interaction_status,expires_at_utc,consumed_by_line_user_id,consumed_at_utc) "
+            "VALUES(%s,%s,'customer_decision','synthetic',%s,'2030-01-01',%s,%s)",
+            (sha256(f"{plan_id}:{status}".encode()).hexdigest(), plan_id, status,
+             "synthetic" if status == "consumed" else None,
+             "2026-08-01" if status == "consumed" else None),
+        )
+
+
+def _interaction_statuses(cursor, plan_id):
+    cursor.execute("SELECT interaction_status FROM matching_line_interactions WHERE plan_id=%s", (plan_id,))
+    return {row["interaction_status"] for row in cursor.fetchall()}
+
+
+def test_native_new_recommendation_revokes_only_replaced_cards(disposable_database, replacement_seed, monkeypatch):
+    from subsystems.scheduling import matching_plan_workflow
+    from infrastructure.mysql.matching_notification_repository import MySqlMatchingNotificationRepository
+    case = "REC-" + uuid4().hex[:20]
+    day = date(2026, 9, 1)
+    with closing(pymysql.connect(**disposable_database)) as connection:
+        replacement_seed["_seed_prerequisites"](connection, case)
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET status='洽談中',start_date=%s,end_date=%s WHERE case_no=%s", (day, day, case))
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic old proposed caregiver')")
+            original_staff = cursor.lastrowid
+            old_plan, _ = _seed_matching_plan(cursor, case, original_staff, day)
+            cursor.execute("INSERT INTO staff(name) VALUES('Synthetic new proposed caregiver')")
+            new_staff = cursor.lastrowid
+        connection.commit()
+    segments = [{"staff_id": new_staff, "assigned_start_date": day.isoformat(), "assigned_end_date": day.isoformat()}]
+    monkeypatch.setattr(matching_plan_workflow, "get_connection", lambda: pymysql.connect(**disposable_database))
+    # The recommendation transaction and SQL are real; isolate the unrelated
+    # availability search so this case only varies the replaced recommendation.
+    monkeypatch.setattr(matching_plan_workflow, "search_segmented_caregiver_availability", lambda **kwargs: {
+        "feasibility": "complete", "conflicts": [],
+        "complete_combinations": [[{"segment_index": 1, "staff_id": new_staff,
+                                    "start_date": day.isoformat(), "end_date": day.isoformat()}]],
+    })
+    args = (case, segments, "synthetic", "2026-08-31")
+    result = matching_plan_workflow.create_matching_plan_version(*args, facts_port=None, event_key=f"rec:{case}:1")
+    assert result["result"] == "created"
+    new_plan = result["plan_id"]
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (old_plan,))
+        assert cursor.fetchone() == {"status": "superseded", "is_active": None}
+        assert _interaction_statuses(cursor, old_plan) == {"revoked", "consumed"}
+        _seed_interactions(cursor, new_plan)
+        connection.commit()
+    replay = matching_plan_workflow.create_matching_plan_version(*args, facts_port=None, event_key=f"rec:{case}:1")
+    assert replay["replayed"] and replay["plan_id"] == new_plan
+    same = matching_plan_workflow.create_matching_plan_version(*args, facts_port=None, event_key=f"rec:{case}:2")
+    assert same["result"] == "existing" and same["plan_id"] == new_plan
+    # Controlled reopening is another supersede writer and must revoke the
+    # now-obsolete card as well, without modifying the consumed evidence.
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        assert _interaction_statuses(cursor, new_plan) == {"active", "consumed"}
+        MySqlMatchingNotificationRepository(connection).retire_for_controlled_reopen(
+            case, actor_id="synthetic", cancellation_event_id=1, reopen_event_id=new_plan,
+        )
+        connection.commit()
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        assert _interaction_statuses(cursor, new_plan) == {"revoked", "consumed"}

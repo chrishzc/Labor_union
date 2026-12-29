@@ -835,15 +835,25 @@ def test_root_set_digest_uses_sorted_newline_and_empty_sha256():
 def test_r04_retires_accepted_recommendation_and_incumbent_candidate_without_committing():
     from infrastructure.mysql.service_before_replacement_repository import MySqlServiceBeforeReplacementRepository
 
-    connection = _Connection(rows=[[{'id': 51, 'communication_version': 4}]])
+    connection = _Connection(rows=[[{'id': 51, 'communication_version': 4}], [{'id': 61}], [{'id': 62}]])
     command = SimpleNamespace(case_no='CASE-1', actor=ActorContext('operator:1'), reason='月嫂不接案')
     MySqlServiceBeforeReplacementRepository(connection)._retire_r04_recommendations(command, 91)
     updates = [(sql, args) for sql, args in connection.statements if sql.startswith('UPDATE')]
-    assert len(updates) == 2
+    assert len(updates) == 5
     assert "entry.status='withdrawn',entry.active_marker=NULL" in updates[0][0]
     assert updates[0][1] == ('CASE-1', 51)
-    assert "status='superseded',is_active=NULL" in updates[1][0]
-    assert updates[1][1] == (51, 'CASE-1', 4)
+    assert "UPDATE caregiver_availability_lock_days" in updates[1][0]
+    assert updates[1][1] == ("operator:1", 61)
+    assert "UPDATE caregiver_availability_locks" in updates[2][0]
+    assert "status = 'released'" in updates[2][0]
+    assert updates[2][1] == ("operator:1", 61, 51)
+    assert "UPDATE matching_line_interactions SET interaction_status='revoked'" in updates[3][0]
+    assert updates[3][1] == (51,)
+    assert "status='superseded',is_active=NULL" in updates[4][0]
+    assert updates[4][1] == (51, 'CASE-1', 4)
+    release = next(args for sql, args in connection.statements if sql.startswith('INSERT INTO caregiver_availability_lock_events'))
+    assert release[:4] == (61, 'r04-lock:91:61', 'operator:1', '月嫂不接案')
+    assert json.loads(release[4]) == {'source': 'R-04', 'plan_id': 51, 'lock_id': 61, 'replacement_event_id': 91}
     event = next(args for sql, args in connection.statements if sql.startswith('INSERT INTO caregiver_matching_plan_events'))
     assert event[:3] == (51, 'r04-recommendation:91:51', 'operator:1')
     assert json.loads(event[3]) == {'reason': '月嫂不接案', 'source': 'R-04', 'replacement_event_id': 91, 'prior_communication_version': 4}

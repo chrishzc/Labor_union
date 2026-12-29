@@ -72,6 +72,11 @@ class MySqlMatchingNotificationRepository:
                 plan_id = int(plan["id"])
                 prior_version = int(plan["communication_version"])
                 cursor.execute(
+                    "UPDATE matching_line_interactions SET interaction_status='revoked' "
+                    "WHERE plan_id=%s AND interaction_status='active'",
+                    (plan_id,),
+                )
+                cursor.execute(
                     "UPDATE caregiver_matching_plans "
                     "SET status='superseded', is_active=NULL, communication_version=communication_version+1 "
                     "WHERE id=%s AND case_no=%s AND is_active=1 AND communication_version=%s",

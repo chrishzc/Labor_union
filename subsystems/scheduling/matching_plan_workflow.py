@@ -581,6 +581,16 @@ def _create_matching_plan_version_in_transaction(
         max_version = int(max_version_row.get("max_version") or 0)
         new_version = max_version + 1
 
+        # Revoke only the current recommendations which this version replaces.
+        # Idempotent reuse and the accepted-plan guard above leave cards intact.
+        for plan in plans:
+            if plan["is_active"] == 1 and plan["status"] in ("draft", "proposed"):
+                cursor.execute(
+                    "UPDATE matching_line_interactions SET interaction_status='revoked' "
+                    "WHERE plan_id=%s AND interaction_status='active'",
+                    (plan["id"],),
+                )
+
         cursor.execute(
             "UPDATE caregiver_matching_plans\n"
             "SET status = 'superseded', is_active = NULL\n"
