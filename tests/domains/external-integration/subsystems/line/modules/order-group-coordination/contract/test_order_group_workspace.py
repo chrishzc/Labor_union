@@ -828,3 +828,45 @@ def test_accepted_matching_segments_count_people_not_segments(store, second_staf
     assert all(member.line_bound for member in members)
     assert tuple(targets) == expected_staff
     assert tuple(user.value for user in audience.staff_line_user_ids) == expected_staff
+
+
+@pytest.mark.parametrize("source", ["message", "manual_present"])
+def test_same_joined_evidence_fences_older_absence_without_extra_history(writable_group_workspace, source):
+    from subsystems.line.order_group_application import LineOrderGroupApplication
+    from subsystems.line.order_group_contracts import SyncLineOrderGroupMembersCommand
+    from domains.line.identities import LineSourceType
+
+    conn, repository, original, case, commits = writable_group_workspace
+    assert repository.workspace_get(case).members[0].membership_status == "joined"
+    now = datetime(2026, 10, 15, 5, tzinfo=timezone.utc)
+    factory = original._unit_of_work_factory
+    factory.audit = SimpleNamespace(append=lambda *_: None)
+    actor = ActorContext("admin:7", ("line.order_group.bind",))
+    if source == "message":
+        inbox = SimpleNamespace(event=SimpleNamespace(
+            source=SimpleNamespace(source_type=LineSourceType.GROUP, source_id="C-group-1", user_id=LineUserId("U-c1")),
+            event_id=SimpleNamespace(value="normal-newer"), occurred_at=now,
+        ))
+        with factory() as unit:
+            LineOrderGroupApplication.recognize_group_message(inbox, unit)
+            unit.commit()
+    else:
+        app = LineOrderGroupAdminApplication(factory, lambda: now, lambda *_: {"U-c1": "present"})
+        app.sync_members(SyncLineOrderGroupMembersCommand(case, ExpectedVersion(1), actor, CorrelationId("present-newer")))
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+
+    def manual_absent(at, key):
+        app = LineOrderGroupAdminApplication(factory, lambda: at, lambda *_: {"U-c1": "absent"})
+        return app.sync_members(SyncLineOrderGroupMembersCommand(case, ExpectedVersion(1), actor, CorrelationId(key)))[0]
+
+    # An older present observation must not move the evidence watermark back.
+    older = now.replace(hour=3)
+    app = LineOrderGroupAdminApplication(factory, lambda: older, lambda *_: {"U-c1": "present"})
+    app.sync_members(SyncLineOrderGroupMembersCommand(case, ExpectedVersion(1), actor, CorrelationId("older-present")))
+    stale = manual_absent(now.replace(hour=4), "older-absence")
+    assert stale.members[0].membership_status == "joined"
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+    fresh = manual_absent(now.replace(hour=6), "newer-absence")
+    assert fresh.members[0].membership_status == "left"
+    assert fresh.status.value == "attention"
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2

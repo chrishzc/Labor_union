@@ -801,8 +801,6 @@ class MySqlLineOrderGroupBindingRepository:
             if require_joined and "joined" not in statuses:
                 return False
             participant_status = "joined" if event_type == "member_joined" else "left"
-            if only_if_changed and statuses and all(status == participant_status for status in statuses):
-                return False
             # Don't let an older observation undo the latest accepted transition.
             dates = [
                 aware_utc(row[key]) for row in matched for key in ("joined_at_utc", "left_at_utc")
@@ -810,7 +808,23 @@ class MySqlLineOrderGroupBindingRepository:
             ]
             if latest is not None:
                 dates.append(aware_utc(latest["occurred_at_utc"]))
-            if dates and aware_utc(occurred_at) < max(dates):
+            observed_at = aware_utc(occurred_at)
+            if dates and observed_at < max(dates):
+                return False
+            same_state = only_if_changed and statuses and all(status == participant_status for status in statuses)
+            if same_state:
+                # The append-only runtime events retain transition times. The
+                # projection's joined/left timestamp is the latest trustworthy
+                # evidence for that state, including a later ordinary message.
+                # Otherwise an older, delayed absence could undo that evidence
+                # merely because no additional joined transition was recorded.
+                if not dates or observed_at > max(dates):
+                    for role in sorted(current_roles):
+                        cursor.execute(
+                            _GROUP_PARTICIPANT_MEMBERSHIP_SQL,
+                            (participant_status, participant_status, database_utc(occurred_at),
+                             participant_status, database_utc(occurred_at), case_no, line_user_id.value, role),
+                        )
                 return False
             cursor.execute(
                 _GROUP_MEMBERSHIP_EVENT_INSERT_SQL,
