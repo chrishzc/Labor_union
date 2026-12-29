@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from domains.orders.financial_service_slices import FinancialServiceSlice
 
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
@@ -115,6 +119,7 @@ class PayrollTerms:
     pricing_entitlement: CasePricingTerms | None = None
     confirmed_plan_shortening: bool = False
     allocate_by_hours: bool | None = None
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.service_hours_per_day, float):
@@ -128,6 +133,8 @@ class PayrollTerms:
             "service hours per day",
         )
         _require_nonnegative_money(self.floor_fee, "floor fee")
+        if self.financial_service_slices and not self.ordered_pricing_plans:
+            raise ValueError("payroll_financial_slice_ordered_plans_required")
         if self.ordered_pricing_plans:
             if self.pricing_entitlement is None:
                 raise ValueError("payroll_ordered_plan_entitlement_missing")
@@ -180,7 +187,7 @@ def build_case_payroll_candidate(
     adjustments: tuple[PayrollAdjustment, ...] = (),
 ) -> CasePayrollCandidate:
     effective_facts = tuple(item for item in service_facts if item.effective)
-    _validate_service_ownership(effective_facts)
+    _validate_service_ownership(effective_facts, allow_shared_dates=bool(terms.financial_service_slices))
     rates = _index_rates(rate_snapshots, effective_facts)
     adjustment_totals = _index_adjustments(adjustments, effective_facts)
     if terms.ordered_pricing_plans:
@@ -198,6 +205,36 @@ def build_case_payroll_candidate(
 
 
 def _ordered_payroll_allocation(facts, terms):
+    if terms.financial_service_slices:
+        from domains.orders.financial_service_slices import validate_financial_service_slices
+
+        validate_financial_service_slices(terms.financial_service_slices)
+        by_payee = {item.assignment_identity: item for item in facts}
+        actual = {}
+        represented: dict[str, set[date]] = {}
+        for part in terms.financial_service_slices:
+            owner = by_payee.get(part.payee_assignment_identity)
+            if owner is None or owner.staff_id != part.payee_staff_id:
+                raise ValueError("official_service_ownership_conflict")
+            # The service facts remain a record of the payee's dated financial
+            # volume. Receipt slices can point to the distinct effective date.
+            if part.source_date not in owner.service_dates and part.effective_date not in owner.service_dates:
+                raise ValueError("official_service_ownership_conflict")
+            represented.setdefault(part.payee_assignment_identity, set()).update((part.source_date, part.effective_date))
+            actual[part.source_date] = part.source_day_hours
+        if set(represented) != set(by_payee) or any(
+            not set(item.service_dates).issubset(represented[identity]) for identity, item in by_payee.items()
+        ):
+            raise ValueError("official_service_ownership_conflict")
+        days = tuple(sorted(actual))
+        allocation = allocate_ordered_pricing_days(
+            terms.ordered_pricing_plans,
+            tuple(EffectivePricingDay(day, actual[day]) for day in days),
+            terms.pricing_entitlement,
+            confirmed_shortening=terms.confirmed_plan_shortening,
+            allocate_by_hours=terms.allocate_by_hours,
+        )
+        return days, {}, actual, allocation
     days = tuple(sorted(day for item in facts for day in item.service_dates))
     overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
     membership = resolve_service_day_quotas(
@@ -237,14 +274,34 @@ def _build_ordered_case_payroll(facts, rates, terms):
     """
     _, _, actual, allocation = _ordered_payroll_allocation(facts, terms)
     by_date = {row.occurred_on: row for row in allocation}
-    earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
-    floor_by_assignment = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
+    slices = terms.financial_service_slices
+    if slices:
+        # Nonzero floor fee apportionment must be determined by the verified
+        # financial owner policy, not inferred from this physical split.
+        if not terms.floor_fee.is_zero:
+            raise ValueError("payroll_financial_slice_floor_fee_basis_required")
+        earned = MoneyNTD(0)
+        floor_by_assignment = {item.assignment_identity: MoneyNTD(0) for item in facts}
+    else:
+        earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
+        floor_by_assignment = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
     projections = {}
     for item in facts:
-        rows = tuple(by_date[day] for day in item.service_dates)
-        segments = item.holiday_hour_segments or tuple(
-            (day, Decimal(0), actual[day]) for day in item.service_dates if day in item.double_pay_dates
-        )
+        if slices:
+            owned_parts = tuple(part for part in slices if part.payee_assignment_identity == item.assignment_identity)
+            rows = tuple(
+                replace(by_date[part.source_date],
+                        hours=part.hours,
+                        covered_hours=max(Decimal(0), min(part.hours, by_date[part.source_date].covered_hours - part.offset)),
+                        excess_hours=part.hours - max(Decimal(0), min(part.hours, by_date[part.source_date].covered_hours - part.offset)))
+                for part in owned_parts
+            )
+            segments = tuple((part.source_date, part.offset, part.hours) for part in owned_parts if part.double_pay)
+        else:
+            rows = tuple(by_date[day] for day in item.service_dates)
+            segments = item.holiday_hour_segments or tuple(
+                (day, Decimal(0), actual[day]) for day in item.service_dates if day in item.double_pay_dates
+            )
         if any(offset + hours > actual[day] for day, offset, hours in segments):
             raise ValueError("payroll_holiday_hours_exceed_service_hours")
         regular_covered = sum((row.covered_hours * row.terms.payroll.covered for row in rows), Decimal(0))
@@ -289,7 +346,7 @@ def _build_ordered_case_payroll(facts, rates, terms):
         fee = floor_by_assignment[identity]
         assignments.append(AssignmentPayrollCandidate(
             assignment_identity=identity, staff_id=item.staff_id,
-            official_service_day_count=len(rows),
+            official_service_day_count=len({r.occurred_on for r in rows}),
             actual_hours=sum((r.hours for r in rows), Decimal(0)),
             double_pay_hours=holiday_hours,
             hourly_rate=rates[identity].hourly_rate,
@@ -330,12 +387,13 @@ def rate_snapshot(
 
 def _validate_service_ownership(
     facts: tuple[OfficialAssignmentServiceFacts, ...],
+    *, allow_shared_dates: bool = False,
 ) -> None:
     identities = tuple(item.assignment_identity for item in facts)
     if identities != tuple(sorted(set(identities))):
         raise ValueError("assignment_identities_must_be_sorted_and_unique")
     all_dates = tuple(value for item in facts for value in item.service_dates)
-    if len(all_dates) != len(set(all_dates)):
+    if not allow_shared_dates and len(all_dates) != len(set(all_dates)):
         raise ValueError("official_service_ownership_conflict")
 
 
@@ -521,6 +579,8 @@ def _candidate_payload(assignments, facts, rates, terms) -> dict[str, object]:
             "service_hours_per_day": terms.service_hours_per_day,
             "floor_fee_ntd": terms.floor_fee.amount,
             **({"allocate_by_hours": terms.allocate_by_hours} if terms.allocate_by_hours is not None else {}),
+            **({"financial_service_slices": tuple(part.canonical_payload() for part in terms.financial_service_slices)}
+               if terms.financial_service_slices else {}),
             **({"ordered_pricing_plans": tuple(asdict(plan) for plan in terms.ordered_pricing_plans),
                 "pricing_entitlement": asdict(terms.pricing_entitlement),
                 "confirmed_plan_shortening": terms.confirmed_plan_shortening}

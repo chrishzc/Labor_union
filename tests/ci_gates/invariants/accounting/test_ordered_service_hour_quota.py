@@ -109,3 +109,33 @@ def test_same_count_explicit_adjustment_does_not_reassign_legacy_ordinary_overri
     assert tuple(row.plan_index for row in new) == (0, 1, 1, 1)
     assert project_ordered_subsidy(old).covered_hours == 4
     assert project_ordered_subsidy(new).covered_hours == 8
+
+
+def test_financial_split_pays_each_slice_once_without_resetting_daily_cap():
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+
+    a, b, c = (date(2027, 1, 4) + timedelta(days=i) for i in range(3))
+    plans = (ServicePricingPlan(1, D(13), SELF), ServicePricingPlan(1, D(8), GENERAL))
+    slices = (
+        FinancialServiceSlice("assignment:1", a, D(13), D(0), D(13), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 1, "assignment:1", 1, True, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
+    )
+    facts = (OfficialAssignmentServiceFacts("assignment:1", 1, (a, b)),
+             OfficialAssignmentServiceFacts("assignment:2", 2, (c,)))
+    rates = tuple(rate_snapshot(f.assignment_identity, "synthetic", PayrollPolicyKind.CITIZEN) for f in facts)
+    terms = PayrollTerms(2, D(13), MoneyNTD(0), plans, GENERAL, financial_service_slices=slices)
+    candidate = build_case_payroll_candidate(facts, rates, terms)
+    original, substitute = candidate.assignments
+    assert original.actual_hours == 17
+    assert original.covered_salary == 2400
+    assert original.excess_salary == 4160
+    assert substitute.actual_hours == 4
+    assert substitute.covered_salary == 0
+    assert substitute.excess_salary == 1280
+    assert candidate.total_payable == MoneyNTD(7840)
+    with pytest.raises(ValueError, match="official_service_ownership_conflict"):
+        build_case_payroll_candidate(facts[:1], rates[:1], terms)
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="financial_service_slice_source_coverage"):
+        build_case_payroll_candidate(facts, rates, replace(terms, financial_service_slices=slices[:-1]))
