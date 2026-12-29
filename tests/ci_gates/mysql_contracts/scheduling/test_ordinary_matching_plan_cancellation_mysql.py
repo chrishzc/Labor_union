@@ -391,17 +391,17 @@ def test_paid_waiting_rematch_validates_original_acquired_workdays(configured_da
     with closing(routes._rematch_application()) as entry:
         workflow, _ = next(entry)
         if mode in {"original_sparse", "legacy_full"}:
-            preview = workflow.preview(case)
+            preview = workflow.preview(case, require_unsigned=True)
             key = "rematch:" + case.lower()
             command = RematchApply(
                 case, preview.order_version, preview.fingerprint(), IdempotencyKey(key),
-                ActorContext(_ACTOR, ("scheduling.replace",)), CorrelationId(key),
+                ActorContext(_ACTOR, ("scheduling.replace",)), CorrelationId(key), require_unsigned=True,
             )
             receipt, replayed = workflow.apply(command)
             assert not replayed and workflow.apply(command) == (receipt, True)
         else:
             with pytest.raises(ServiceBeforeRematchSchedulingConflict, match="service_before_rematch_waiting_lock_day_drift"):
-                workflow.preview(case)
+                workflow.preview(case, require_unsigned=True)
 
     with closing(pymysql.connect(**configured_database)) as readback, readback.cursor() as cursor:
         success = mode in {"original_sparse", "legacy_full"}
