@@ -448,7 +448,7 @@ jobs:
         run: >-
           python -m pytest -vv
           tests/domains/client-finance/subsystems/client-finance/integration/test_accounting_pricing_mysql.py
-          -k "holiday or test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer or test_ordered_plans_real_terms_preview_apply_readback_and_replay"
+          -k "holiday or test_ordered_plan_snapshot_persists_through_existing_pricing_event_pointer or test_ordered_plans_real_terms_preview_apply_readback_and_replay or test_identity_conversion_real_registry_checks_ordered_plan_and_candidate_history"
       - name: Verify staff payout due evidence in a consistent disposable MySQL snapshot
         if: ${{ !cancelled() && steps.database.outcome == 'success' }}
         env:
