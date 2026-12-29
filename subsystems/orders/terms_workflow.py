@@ -47,6 +47,7 @@ from shared_kernel.errors import TypedError
 from shared_kernel.errors import ErrorCategory
 from shared_kernel.fingerprints import fingerprint_payload
 from shared_kernel.identities import CorrelationId, ExpectedVersion
+from shared_kernel.money import MoneyNTD
 from shared_kernel.ports import UnitOfWork
 from shared_kernel.validation import require_canonical_text
 from subsystems.client_finance.pricing_configuration import HistoricalRepricingPlan, pricing_payload
@@ -246,6 +247,8 @@ class SchedulingReplacementCommand:
     service_day_quotas: tuple = ()
     financial_service_slices: tuple = ()
     financial_source_fingerprint: str | None = None
+    financial_floor_fee: MoneyNTD | None = None
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,10 +615,16 @@ class OrderTermsWorkflow:
                 facts, effective_schedule_terms, replacement_service_dates, replacement_allocations,
                 replacement_assignment_dates, source_slices,
             )
+            from domains.payroll.calculation import allocate_original_floor_fee
+            # The revised contract keeps its original total floor fee. Allocate
+            # that total on retained financial days, never physical row count.
+            floor_fees = allocate_original_floor_fee(effective_schedule_terms.floor_fee, adjusted_shortening.slices)
+            adjusted_shortening = replace(adjusted_shortening, original_assignment_floor_fees=floor_fees)
             scheduling = adjusted_shortening.scheduling
             facts = replace(facts,
                 client_finance=replace(facts.client_finance, financial_service_slices=adjusted_shortening.slices),
-                payroll=replace(facts.payroll, financial_service_slices=adjusted_shortening.slices),
+                payroll=replace(facts.payroll, financial_service_slices=adjusted_shortening.slices,
+                                original_assignment_floor_fees=floor_fees),
             )
         else:
             candidate_facts = _replacement_facts(
@@ -863,6 +872,9 @@ class OrderTermsWorkflow:
                         fingerprint_payload({"financial_service_slices": tuple(part.canonical_payload() for part in preview.adjusted_shortening.before_slices)}).value
                         if preview.adjusted_shortening else None
                     ),
+                    financial_floor_fee=preview.after.floor_fee if preview.adjusted_shortening else None,
+                    original_assignment_floor_fees=(preview.adjusted_shortening.original_assignment_floor_fees
+                                                     if preview.adjusted_shortening else ()),
                     preserve_leave_occupancy=request.allow_started_service_change,
                     actual_start_date=preview.actual_start_date,
                     carry_existing_payroll_rates=(

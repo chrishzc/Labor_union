@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 from domains.orders.service_day_quota import quota_daily_hours
+from shared_kernel.money import MoneyNTD
 from domains.scheduling.generation import (
     SchedulingGenerationCandidate, _build_assignment, _build_buffer, _validate_candidate_occupancy,
 )
@@ -17,6 +18,7 @@ class AdjustedShortening:
     scheduling: SchedulingGenerationCandidate
     slices: tuple[FinancialServiceSlice, ...]
     before_slices: tuple[FinancialServiceSlice, ...]
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
 
 def build_adjusted_shortening(facts, proposed, dates, allocations, assignment_dates, slices):

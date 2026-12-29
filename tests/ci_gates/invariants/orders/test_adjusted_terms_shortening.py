@@ -28,7 +28,7 @@ CASE = "SYNTH-F6-TERMS"
 START = date(2027, 1, 1)
 
 
-def fixture(reverse, kind, *, adjusted_last=False):
+def fixture(reverse, kind, *, adjusted_last=False, floor_fee=0):
     base = 8 if kind == "split" else 4
     first_count = 1 if adjusted_last else 2
     first, second = (SUB, SELF) if reverse else (SELF, SUB)
@@ -65,7 +65,7 @@ def fixture(reverse, kind, *, adjusted_last=False):
         group=tuple(day for day in days if owners[day]==staff)
         overrides=tuple((day,int(hours[day])) for day in group if hours[day]!=base)
         segments.append(EffectiveAssignmentSegment(assignment,staff,assignment,len(group),group[0],group[-1],group,overrides,date_adjusted=True))
-    terms = OrderTerms(START,4,base,MoneyNTD(0),ServiceTimeTerms(time(8),time(8+base),0),ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in plans))
+    terms = OrderTerms(START,4,base,MoneyNTD(floor_fee),ServiceTimeTerms(time(8),time(8+base),0),ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in plans))
     proposed = replace(terms,service_days=3,service_day_quotas=tuple(p.quota for p in shorter),ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in shorter))
     finance = ClientFinanceTermsSourceFacts(CASE,4,ClientPaymentTerms(0,MoneyNTD(300),START,START,days[-1]),(),(),identity_status=SUB.identity_name,pricing=SUB,ordered_pricing_plans=shorter,effective_start_date=START,financial_service_slices=slices)
     payroll = PayrollTermsSourceFacts(CASE,5,tuple(SourceAssignmentPayrollTerms(i,6+i,"p1",PayrollPolicyKind.CITIZEN,hourly_rate=MoneyNTD(300)) for i in (1,2)),(),days[-1],ordered_pricing_plans=shorter,pricing_entitlement=SUB,financial_service_slices=slices)
@@ -171,8 +171,9 @@ def test_adjusted_shortening_keeps_original_guards(kind):
 
 
 def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shift_mismatch():
-    from infrastructure.mysql.terms_financial_slices import load_terms_financial_slices
-    facts,proposed,options=fixture(True,"merge")
+    from copy import deepcopy
+    from infrastructure.mysql.terms_financial_slices import load_terms_financial_slices, load_terms_financial_floor_fees
+    facts,proposed,options=fixture(True,"merge",floor_fee=101)
     repo=Repo(facts)
     work=workflow(repo)
     preview=work.preview(CASE,proposed,**options)
@@ -207,6 +208,12 @@ def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shif
     cursor=Cursor([receipt,bound,[],physical,identity_rows,historical])
     loaded=load_terms_financial_slices(cursor,CASE,777,lock=True)
     assert sum(p.hours for p in loaded)==12
+    fees = load_terms_financial_floor_fees(Cursor([receipt,bound,[],physical,identity_rows,historical]),CASE,777,lock=True)
+    assert fees == (("assignment:1",MoneyNTD(67)),("assignment:2",MoneyNTD(34)))
+    forged = deepcopy(receipt)
+    forged[0]["result_snapshot"]["terms_financial_slices"]["retained"]["original_assignment_floor_fees"] = [["assignment:1",50],["assignment:2",51]]
+    with pytest.raises(ValueError,match="terms_financial_slice_lineage_invalid"):
+        load_terms_financial_floor_fees(Cursor([forged]),CASE,777,lock=False)
     assert all(sql.endswith(" FOR UPDATE") for sql,_ in cursor.calls)
     assert cursor.calls[0][1]==(CASE,777)
     broken=[{**physical[0],"service_hours_override":4},*physical[1:]]
@@ -233,3 +240,34 @@ def test_retained_coordinated_final_day_does_not_refund_at_inferred_shift_time(k
     work.apply(request)
     assert repo.client_command.defer_refund_until_completion is (not at_day_end)
     assert repo.client_command.completion_correction_end_date==(final if at_day_end else None)
+
+
+def test_adjusted_terms_floor_fee_retained_original_day_distribution_not_physical_or_old_shares():
+    from types import SimpleNamespace
+    from subsystems.payroll.terms_impact import ExistingStaffObligationTermsFact, StaffObligationDirection, StaffObligationKind
+
+    facts,proposed,options=fixture(False,"merge",floor_fee=101)
+    # First assignment's two source days occupy a single merged physical day;
+    # second assignment retains a single source day. A 1:1 physical ratio is wrong.
+    # Existing paid second assignment must stay immutable despite the new share.
+    paid = ExistingStaffObligationTermsFact("paid-staff",2,8,StaffObligationKind.SERVICE_PAY,
+        StaffObligationDirection.PAYABLE_TO_STAFF,MoneyNTD(2000),MoneyNTD(0),MoneyNTD(2000),True,START)
+    facts=replace(facts,payroll=replace(facts.payroll,
+        existing_obligations=(paid,),
+        original_assignment_floor_fees=(("assignment:1",MoneyNTD(51)),("assignment:2",MoneyNTD(50)))),
+        protected_payroll_obligation_ids=frozenset({"paid-staff"}))
+    repo=Repo(facts)
+    work=workflow(repo)
+    preview=work.preview(CASE,proposed,**options)
+    assert preview.payroll_impact.payroll.earned_floor_fee==MoneyNTD(101)
+    assert [row.floor_fee_allocated.amount for row in preview.payroll_impact.payroll.assignments]==[67,34]
+    assert preview.adjusted_shortening.original_assignment_floor_fees == (
+        ("assignment:1",MoneyNTD(67)),("assignment:2",MoneyNTD(34)))
+    assert preview.payroll_impact.early_end_protected_assignment_keys
+    request=OrderTermsApplyRequest(CASE,proposed,ExpectedVersion(2),ExpectedVersion(3),ExpectedVersion(4),ExpectedVersion(5),
+        preview.fingerprint,IdempotencyKey("synthetic-floor"),ActorContext("test"),"提前結束",CorrelationId("synthetic-floor"),**options)
+    work.apply(request)
+    retained=repo.snapshot["terms_financial_slices"]["retained"]
+    assert retained["version"]==2
+    assert retained["original_assignment_floor_fees"]==[["assignment:1",67],["assignment:2",34]]
+    assert repo.snapshot["terms_financial_slices"]["retained_floor_fee_ntd"]==101

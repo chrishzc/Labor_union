@@ -21,6 +21,7 @@ from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
 from domains.orders.service_date_confirmation import AdjustedConfirmedServiceDateCandidate
 from domains.orders.terms import OrderAggregateFacts, OrderTerms, ServiceTimeTerms
 from domains.orders.terms_adjusted_shortening import build_adjusted_shortening
+from domains.payroll.calculation import allocate_original_floor_fee
 from domains.scheduling.generation import EffectiveAssignmentSegment, SchedulingGenerationFacts
 from domains.scheduling.leave_substitution import OfficialScheduleFact
 from domains.scheduling.service_date_adjustment import AdjustmentTarget
@@ -122,7 +123,8 @@ def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(dispos
                 fingerprint,fingerprint,IdempotencyKey(case+":shorten"),ActorContext("synthetic"),"retain full source days",
                 CorrelationId(case+":shorten"),service_time=proposed.service_time,actual_start_date=start,
                 preserve_leave_occupancy=True,service_day_quotas=proposed.service_day_quotas,
-                financial_service_slices=retained_plan.slices,financial_source_fingerprint=fingerprint.value)
+                financial_service_slices=retained_plan.slices,financial_source_fingerprint=fingerprint.value,
+                financial_floor_fee=MoneyNTD(0),original_assignment_floor_fees=allocate_original_floor_fee(MoneyNTD(0),retained_plan.slices))
             result=persist_scheduling_replacement(cursor,command)
             assert result.scheduling_version == current.scheduling_version+1
             cursor.execute("UPDATE orders SET service_days=3,end_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 WHERE case_no=%s",
