@@ -152,6 +152,38 @@ def test_worker_only_reports_verified_target_or_healthy_rollback(
         native.worker()
 
 
+@pytest.mark.parametrize(("opt_in", "expected_timeout"), [
+    ({}, 1200),
+    ({"schema_migrate": ["/trusted/migrate"]}, 1385),
+    ({"schema_migrate": None}, 1200),
+    ({"schema_migrate": []}, 1200),
+    ({"schema_migrate": ["relative"]}, 1200),
+])
+def test_worker_timeout_budget_only_extends_for_valid_schema_migrate(
+    native, monkeypatch, opt_in, expected_timeout
+):
+    import runpy
+    module = runpy.run_path(str(LINUX / "bin/union-update"))
+    config = native.etc / "updater.conf"
+    config.write_text(json.dumps(opt_in))
+    config.chmod(0o600)
+    monkeypatch.setattr(native, "entry", lambda _: module)
+    monkeypatch.setitem(module["hook"].__globals__, "secure_file", lambda *args, **kwargs: None)
+    ready(native, monkeypatch)
+    native.save_state(".operation.json", REQUEST | {
+        "status": "running", "operation_id": "a" * 32, "boot_id": ops.boot_id(),
+    })
+    monkeypatch.setattr(native, "active", lambda *_: "v1.1.0")
+    called = []
+    def run(*args, timeout):
+        called.append((args[1], timeout))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(ops, "run", run)
+    native.worker()
+    assert called == [("update", expected_timeout)]
+    assert native.private_state(".operation.json")["status"] == "succeeded"
+
+
 @pytest.mark.parametrize(("opt_in", "expected"), [
     ({}, []),
     ({"schema_migrate": ["/trusted/migrate"]}, []),
