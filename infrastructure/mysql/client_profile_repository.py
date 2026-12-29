@@ -181,7 +181,11 @@ class MySqlClientProfileRepository:
             cases = tuple(row["case_no"] for row in cursor.fetchall())
         results = []
         for case_no in cases:
-            result = sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
+            result = sync_precontract_matching_plan_on_order_dates_change(
+                self._connection, case_no, actor=actor,
+                prelocked_staff_ids=self._prelocked_matching_staff,
+                prefer_confirmed_dates=False,
+            )
             if result is not None:
                 results.append({"case_no":case_no, **asdict(result)})
         return results

@@ -5,7 +5,7 @@ Description: 實作 confirmed service dates persistence 與 typed borrowed owner
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import json
 from subsystems.scheduling.precontract_matching_plan_sync_contracts import MatchingPlanSyncResult
 
@@ -279,17 +279,27 @@ class MySqlServiceDateConfirmationRepository:
             dates = self._dates(cursor, row["id"], lock=for_update)
         receipt = _receipt(row, dates)
         from infrastructure.mysql.admin_command_repository import AdminCommandRepository
-        stored = AdminCommandRepository(self._connection).load_receipt("service_date_matching_sync", idempotency_key)
+        admin_receipts = AdminCommandRepository(self._connection)
+        stored = admin_receipts.load_receipt("service_date_matching_sync", idempotency_key)
         if stored:
             if stored["request_fingerprint"] != command_fingerprint:
                 raise ValueError("service_date_confirmation_idempotency_conflict")
             value = stored["result_snapshot"]
             receipt = replace(receipt, matching_plan_sync=MatchingPlanSyncResult.from_snapshot(json.loads(value) if isinstance(value, str) else value))
+        stored_accounting = admin_receipts.load_receipt("service_date_accounting_sync", idempotency_key)
+        if stored_accounting:
+            if stored_accounting["request_fingerprint"] != command_fingerprint:
+                raise ValueError("service_date_confirmation_idempotency_conflict")
+            value = stored_accounting["result_snapshot"]
+            snapshot = json.loads(value) if isinstance(value, str) else value
+            receipt = replace(receipt, accounting_freeze_reminder=snapshot["accounting_freeze_reminder"],
+                              accounting_due_date_account_version=snapshot.get("accounting_due_date_account_version"))
         return receipt
 
     def save(
         self, candidate, *, actor, reason, idempotency_key, command_fingerprint,
         staff_ids: tuple[int | None, ...] = (), sync_matching_plan: bool = True,
+        sync_client_due_dates: bool | None = None,
     ):
         if staff_ids and len(staff_ids) != len(candidate.service_dates):
             raise ValueError("service_date_confirmation_staff_count_mismatch")
@@ -330,8 +340,19 @@ class MySqlServiceDateConfirmationRepository:
                 "(idempotency_key,command_fingerprint,confirmed_version_id,actor_id) VALUES (%s,%s,%s,%s)",
                 (idempotency_key, command_fingerprint, version_id, actor),
             )
-            sync_negotiation_order_service_date_bounds(
+            accounting = sync_negotiation_order_service_date_bounds(
                 cursor, candidate.case_no, candidate.service_dates,
+                actor=actor, mutation_identity=f"service-date-due-sync:{command_fingerprint}",
+                # Terms already owns its full financial mutation in this outer
+                # transaction. Never race it with a second due-date writer.
+                sync_client_due_dates=(sync_matching_plan if sync_client_due_dates is None else sync_client_due_dates),
+            )
+        if accounting.accounting_freeze_reminder or accounting.accounting_due_date_account_version is not None:
+            from infrastructure.mysql.admin_command_repository import AdminCommandRepository
+            AdminCommandRepository(self._connection).save_receipt(
+                "service_date_accounting_sync", idempotency_key, command_fingerprint,
+                candidate.fingerprint.value, actor, reason or "",
+                asdict(accounting),
             )
         plan_sync = None
         if sync_matching_plan:
@@ -348,6 +369,8 @@ class MySqlServiceDateConfirmationRepository:
             candidate.service_dates,
             candidate.fingerprint,
             matching_plan_sync=plan_sync,
+            accounting_freeze_reminder=accounting.accounting_freeze_reminder,
+            accounting_due_date_account_version=accounting.accounting_due_date_account_version,
         )
 
     @staticmethod
@@ -459,21 +482,103 @@ class MySqlServiceDateConfirmationRepository:
         return int(generation["generation_number"]), assignments
 
 
+@dataclass(frozen=True, slots=True)
+class ServiceDateBoundsSyncResult:
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None
+
+
 def sync_negotiation_order_service_date_bounds(
-    cursor, case_no: str, service_dates: tuple,
-) -> None:
-    """Keep negotiation orders' planned bounds aligned with saved service dates."""
+    cursor, case_no: str, service_dates: tuple, *, actor: str,
+    mutation_identity: str, sync_client_due_dates: bool = True,
+) -> ServiceDateBoundsSyncResult:
+    """Synchronize only changed negotiation bounds inside the caller's transaction."""
     if not service_dates:
-        return
+        return ServiceDateBoundsSyncResult()
+    start, end = min(service_dates), max(service_dates)
     cursor.execute(
         "UPDATE orders SET start_date=%s, end_date=%s "
         "WHERE case_no=%s AND status='洽談中' AND actual_start_date IS NULL "
+        "AND NOT (start_date <=> %s AND end_date <=> %s) "
         "AND NOT EXISTS ("
         "SELECT 1 FROM scheduling_aggregates g "
         "JOIN staff_schedule s ON s.generation_id=g.effective_generation_id "
         "WHERE g.case_no=orders.case_no AND s.effective_marker=1 AND s.is_work_day=1"
         ")",
-        (min(service_dates), max(service_dates), case_no),
+        (start, end, case_no, start, end),
+    )
+    if cursor.rowcount != 1 or not sync_client_due_dates:
+        return ServiceDateBoundsSyncResult()
+    return _sync_unfrozen_finance_due_dates(cursor, case_no, start, actor, mutation_identity)
+
+
+def _sync_unfrozen_finance_due_dates(cursor, case_no, start, actor, mutation_identity):
+    from infrastructure.mysql.accounting_freeze import (
+        has_root_accounting_marker, has_staff_payout_history, is_case_accounting_intervened,
+    )
+    from infrastructure.mysql.client_finance_due_date_writer import persist_client_due_date_changes
+    from infrastructure.mysql.order_terms_read_model import _historical_precision_restarted
+    from shared_kernel.accounting_freeze import ACCOUNTING_FREEZE_REMINDER
+
+    # A historical precision restart retains its historical accounting
+    # provenance. Do not introduce a date mutation to that excluded flow.
+    if _historical_precision_restarted(cursor, case_no, True):
+        return ServiceDateBoundsSyncResult()
+
+    # Orders is locked by the bounds write. Finance owner locks precede any
+    # obligations or history; the writer uses the same lock order.
+    cursor.execute(
+        "SELECT aggregate_version FROM client_finance_accounts WHERE case_no=%s FOR UPDATE", (case_no,),
+    )
+    account = cursor.fetchone()
+    cursor.execute(
+        "SELECT deposit_due_date,first_payment_due_date,second_payment_due_date "
+        "FROM client_payment_terms WHERE case_no=%s FOR UPDATE", (case_no,),
+    )
+    terms = cursor.fetchone()
+    if terms is None:
+        return ServiceDateBoundsSyncResult()
+    if account is None:
+        return ServiceDateBoundsSyncResult(ACCOUNTING_FREEZE_REMINDER)
+    if (is_case_accounting_intervened(cursor, case_no, lock=True)
+            or has_root_accounting_marker(cursor, case_no, lock=True)
+            or has_staff_payout_history(cursor, case_no, lock=True)):
+        return ServiceDateBoundsSyncResult(ACCOUNTING_FREEZE_REMINDER)
+    # Existing case freeze checks active controls. A cancelled obligation's
+    # prior manual control still proves intervention for automatic due dates.
+    for table in ("client_finance_amount_controls", "payroll_amount_controls"):
+        cursor.execute(
+            f"SELECT obligation_identity FROM {table} WHERE case_no=%s "
+            "AND amount_mode='manual' LIMIT 1 FOR UPDATE", (case_no,),
+        )
+        if cursor.fetchone() is not None:
+            return ServiceDateBoundsSyncResult(ACCOUNTING_FREEZE_REMINDER)
+    # Include any noncash intervention, including a non-stage target, even
+    # where the net amount is zero or the former obligation is cancelled.
+    cursor.execute(
+        "SELECT id FROM client_finance_noncash_events WHERE case_no=%s LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    if cursor.fetchone() is not None:
+        return ServiceDateBoundsSyncResult(ACCOUNTING_FREEZE_REMINDER)
+    cursor.execute(
+        "SELECT obligation_identity FROM client_obligations WHERE case_no=%s "
+        "AND obligation_type='second' AND direction='receivable_from_client' "
+        "AND status='open' AND amount_due_ntd>0 LIMIT 1 FOR UPDATE", (case_no,),
+    )
+    has_second = cursor.fetchone() is not None
+    due_dates = {
+        "deposit": min(terms["deposit_due_date"], start),
+        "first": start,
+    }
+    if has_second:
+        due_dates["second"] = start + timedelta(days=15)
+    result = persist_client_due_date_changes(
+        cursor, case_no, due_dates=due_dates, actor=actor,
+        reason="服務日期確認連動未收期款到期日", mutation_identity=mutation_identity,
+        expected_account_version=int(account["aggregate_version"]),
+    )
+    return ServiceDateBoundsSyncResult(
+        accounting_due_date_account_version=result.resulting_account_version if result.changed else None,
     )
 
 

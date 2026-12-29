@@ -63,11 +63,40 @@ describe('正式 Knowledge QA 管理 panel', () => {
 
     await waitFor(() => expect(screen.getByText(/共 3 筆 · 1 筆已發布/)).toBeInTheDocument());
     expect(screen.getByText(/問答搜尋資料：/).parentElement).toHaveTextContent('需要更新');
+    fireEvent.click(screen.getByText('更多操作'));
+    expect(screen.getByRole('button', { name: '更新問答搜尋資料' })).toBeEnabled();
+    expect(screen.queryByText('需 ≥1 題已發布')).not.toBeInTheDocument();
     expect(globalThis.fetch).toHaveBeenCalledWith('/api/v1/knowledge/items?limit=500', expect.objectContaining({ credentials: 'include' }));
 
     fireEvent.change(screen.getByLabelText('問答狀態'), { target: { value: 'published' } });
     expect(screen.getByText(/QA-003 的標準問題/)).toBeInTheDocument();
     expect(screen.queryByText(/QA-001 的標準問題/)).not.toBeInTheDocument();
+  });
+
+  it('未發布題庫與缺回答題目在原入口顯示同行原因，補回答後立即消失', async () => {
+    const requests = mockKnowledgeApi();
+    const fallback = requests.getMockImplementation()!;
+    requests.mockImplementation((url, init) => String(url).includes('/knowledge/items?')
+      ? Promise.resolve(Response.json([{ ...items[0], content: qaContent('QA-001', '   ') }]))
+      : fallback(url, init));
+    render(<CommonQaCatalogPanel />);
+    const item = await screen.findByText('QA-001 的標準問題');
+    fireEvent.click(screen.getByText('更多操作'));
+    const update = screen.getByRole('button', { name: /更新問答搜尋資料/ });
+    expect(update).toBeDisabled();
+    expect(update).toHaveTextContent('需 ≥1 題已發布');
+    fireEvent.click(update);
+    fireEvent.click(item);
+    const row = within(item.closest('article')!);
+    expect(row.getByText('發布必填')).toBeInTheDocument();
+    expect(row.getByText('發布必填').parentElement).toHaveTextContent('標準回答：未填寫');
+    expect(row.getByRole('button', { name: '發布' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '編輯問答：QA-001 的標準問題' }));
+    const answer = screen.getByRole('textbox', { name: '標準回答' });
+    expect(answer.closest('label')).toHaveTextContent('標準回答必填');
+    fireEvent.change(answer, { target: { value: '補好的標準回答' } });
+    expect(answer.closest('label')).not.toHaveTextContent('必填');
+    expect(requests.mock.calls.every(([, init]) => init?.method !== 'POST')).toBe(true);
   });
 
   it('既有草稿可確認發布，並可停用與重建索引', async () => {

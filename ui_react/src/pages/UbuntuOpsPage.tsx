@@ -3,6 +3,7 @@ import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft } from '../components/UnsavedChanges';
 import { ubuntuOpsClient as api, type Backup, type Drive, type Operation, type Schedule, type Updater } from '../api/ubuntu_ops_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import './UbuntuOpsPage.css';
 
 
 function useStatus<T>(read: () => Promise<T>) {
@@ -18,8 +19,8 @@ function useStatus<T>(read: () => Promise<T>) {
 }
 
 function Card({ title, error, children }: { title: string; error?: string; children: ReactNode }) {
-  return <section className="backup-card"><h2>{title}</h2>
-    {error && <p role="alert" className="backup-message backup-error">{error}</p>}
+  return <section className="ubuntu-ops-card"><h2>{title}</h2>
+    {error && <p role="alert" className="ubuntu-ops-error">{error}</p>}
     {children}
   </section>;
 }
@@ -69,11 +70,11 @@ function ScheduleForm({ area, status, reload, disabled }: {
       }
     }, '已儲存排程。');
   }}>
-    <div className="backup-time-row">
-      <label><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} disabled={m.busy || disabled} /> 啟用{label}</label>
-      <label>{label}時間（台北） <input type="time" required value={time} onChange={e => setTime(e.target.value)} disabled={m.busy || disabled} /></label>
-      <button disabled={m.busy || stale || disabled || !time}>儲存{label}排程</button>
-      {stale && <button type="button" disabled={m.busy} onClick={() => void m.perform(async () => { await reload(); setStale(false); }, '已讀取最新排程。原輸入已保留。')}>重新載入{label}排程</button>}
+    <div className="ubuntu-ops-form-row">
+      <label className="ubuntu-ops-toggle"><input className="ubuntu-ops-checkbox" type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} disabled={m.busy || disabled} /> 啟用{label}</label>
+      <label className="ubuntu-ops-field">{label}時間（台北） <input className="ubuntu-ops-input" type="time" required value={time} onChange={e => setTime(e.target.value)} disabled={m.busy || disabled} /></label>
+      <button className="ubuntu-ops-primary" disabled={m.busy || stale || disabled || !time}>儲存{label}排程</button>
+      {stale && <button className="ubuntu-ops-secondary" type="button" disabled={m.busy} onClick={() => void m.perform(async () => { await reload(); setStale(false); }, '已讀取最新排程。原輸入已保留。')}>重新載入{label}排程</button>}
     </div>
     {m.error && <p role="alert">{m.error}</p>}{m.notice && <p role="status">{m.notice}</p>}
   </form>;
@@ -158,12 +159,12 @@ function BackupCard() {
     {status && <>
       <p>{status.enabled ? `每日 ${status.time}（台北）` : '每日排程未啟用'}，本機保留 {status.retention} 份</p>
       <p>最近一次備份</p><StatusResult value={status.last_run && { status: status.last_run.status, time: status.last_run.finished_at }} />
-      <ul>{status.recent_backups.map(file => <li key={file.archive}>{file.archive}，{file.bytes.toLocaleString()} bytes，{localTime(file.created_at)}，{file.uploaded ? '已上傳' : '尚未上傳'}</li>)}</ul>
+      <ul className="ubuntu-ops-archives">{status.recent_backups.map(file => <li key={file.archive}>{file.archive}，{file.bytes.toLocaleString()} bytes，{localTime(file.created_at)}，{file.uploaded ? '已上傳' : '尚未上傳'}</li>)}</ul>
       <ScheduleForm area="backup" status={status} reload={reload} disabled={Boolean(tracking)} />
       <p>備份會短暫暫停服務以確保資料一致。</p>
-      <div className="backup-time-row">
-        <button type="button" disabled={busyOrTracking} onClick={() => setConfirm(true)}>立即執行備份</button>
-        {confirm && <><button type="button" disabled={busyOrTracking} onClick={() => {
+      <div className="ubuntu-ops-actions">
+        <button className={confirm ? "ubuntu-ops-secondary" : "ubuntu-ops-primary"} type="button" disabled={busyOrTracking} onClick={() => setConfirm(true)}>立即執行備份</button>
+        {confirm && <><button className="ubuntu-ops-primary" type="button" disabled={busyOrTracking} onClick={() => {
           const previousFinishedAt = status.last_run?.finished_at ?? null;
           setConfirm(false);
           setPollOutcome(null);
@@ -179,8 +180,8 @@ function BackupCard() {
             }
           });
         }}>確認開始備份</button>
-        <button type="button" onClick={() => setConfirm(false)}>取消</button></>}
-        <button type="button" disabled={m.busy} onClick={() => void m.perform(reload)}>重新整理備份狀態</button>
+        <button className="ubuntu-ops-secondary" type="button" onClick={() => setConfirm(false)}>取消</button></>}
+        <button className="ubuntu-ops-secondary" type="button" disabled={m.busy} onClick={() => void m.perform(reload)}>重新整理備份狀態</button>
       </div>
       {tracking && <p role="status">{tracking.interruptedStart ? '已送出備份要求；服務可能已短暫暫停進行備份，系統將自動輪詢結果。' : '正在執行備份並短暫暫停服務（約 1～2 分鐘），完成後將自動更新狀態，請勿關閉分頁。'}</p>}
       {!tracking && pollOutcome === 'succeeded' && <p role="status">備份完成{latestArchive ? `（${latestArchive.uploaded ? '已上傳雲端硬碟' : '尚未上傳雲端硬碟'}）` : ''}。</p>}
@@ -210,14 +211,14 @@ function DriveForm({ status, reload }: { status: Drive; reload: () => Promise<vo
         } catch (cause) { setStale(true); throw cause; }
       }, '已儲存共用雲端硬碟設定。');
     }}>
-      <div className="backup-time-row">
-        <label>共用雲端硬碟 ID <input value={driveId} onChange={e => setDriveId(e.target.value)} required disabled={m.busy} /></label>
-        <label>資料夾 ID <input value={folderId} onChange={e => setFolderId(e.target.value)} required disabled={m.busy} /></label>
-        <button disabled={m.busy || stale}>儲存雲端設定</button>
-        {stale && <button type="button" onClick={() => void m.perform(async () => { await reload(); setStale(false); }, '已讀取最新設定。原輸入已保留。')} disabled={m.busy}>重新載入雲端設定</button>}
+      <div className="ubuntu-ops-form-row">
+        <label className="ubuntu-ops-field">共用雲端硬碟 ID <input className="ubuntu-ops-input" value={driveId} onChange={e => setDriveId(e.target.value)} required disabled={m.busy} /></label>
+        <label className="ubuntu-ops-field">資料夾 ID <input className="ubuntu-ops-input" value={folderId} onChange={e => setFolderId(e.target.value)} required disabled={m.busy} /></label>
+        <button className="ubuntu-ops-primary" disabled={m.busy || stale}>儲存雲端設定</button>
+        {stale && <button className="ubuntu-ops-secondary" type="button" onClick={() => void m.perform(async () => { await reload(); setStale(false); }, '已讀取最新設定。原輸入已保留。')} disabled={m.busy}>重新載入雲端設定</button>}
       </div>
     </form>
-    <label>上傳 Service Account JSON <input type="file" disabled={m.busy} accept=".json,application/json" onChange={event => {
+    <label className="ubuntu-ops-field">上傳 Service Account JSON <input className="ubuntu-ops-file" type="file" disabled={m.busy} accept=".json,application/json" onChange={event => {
       const field = event.currentTarget;
       const file = field.files?.[0];
       field.value = '';
@@ -231,7 +232,7 @@ function DriveForm({ status, reload }: { status: Drive; reload: () => Promise<vo
         await reload();
       }, '已安裝憑證。');
     }} /></label>
-    <div className="backup-time-row"><button type="button" disabled={m.busy || !status.configured || !status.credential_configured}
+    <div className="ubuntu-ops-actions"><button className="ubuntu-ops-secondary" type="button" disabled={m.busy || !status.configured || !status.credential_configured}
       onClick={() => void m.perform(async () => { await api.checkDrive(); await reload(); })}>測試連線</button></div>
     {m.notice && <p role="status">{m.notice}</p>}{m.error && <p role="alert">{m.error}</p>}
   </>;
@@ -312,13 +313,13 @@ function UpdaterCard() {
       <StatusResult value={status.last_check && { status: status.last_check.status, time: status.last_check.checked_at }} />
       {target && <p>可更新版本：{target}</p>}
       <ScheduleForm area="updater" status={status} reload={reload} disabled={blocked} />
-      <div className="backup-time-row">
-        <button type="button" disabled={m.busy || blocked || !status.configured} onClick={() => void m.perform(async () => { await api.checkUpdate(); await reload(); })}>立即檢查更新</button>
-        {target && <button type="button" disabled={m.busy || blocked || !ready} onClick={() => {
+      <div className="ubuntu-ops-actions">
+        <button className="ubuntu-ops-secondary" type="button" disabled={m.busy || blocked || !status.configured} onClick={() => void m.perform(async () => { await api.checkUpdate(); await reload(); })}>立即檢查更新</button>
+        {target && <button className={confirm ? "ubuntu-ops-secondary" : "ubuntu-ops-primary"} type="button" disabled={m.busy || blocked || !ready} onClick={() => {
           if (status.current) setConfirm({ current: status.current, target });
         }}>手動更新至 {target}</button>}
         {(applyUnknown || poll === 'unknown' || status.operation?.status === 'running') && !tracking &&
-          <button type="button" disabled={m.busy} onClick={() => void m.perform(async () => {
+          <button className="ubuntu-ops-secondary" type="button" disabled={m.busy} onClick={() => void m.perform(async () => {
             const latest = await api.updater();
             setStatus(latest);
             const op = latest.operation;
@@ -331,10 +332,10 @@ function UpdaterCard() {
             // If the acknowledgement was lost, the operation ID is unknown. Only show the server status.
           })}>查詢更新結果</button>}
       </div>
-      {confirm && <div className="backup-confirm" role="region" aria-label="確認手動更新">
+      {confirm && <div className="ubuntu-ops-confirm" role="region" aria-label="確認手動更新">
         <p>目前 {confirm.current} → 目標 {confirm.target}。系統可能中斷約 1 分鐘；若更新失敗，系統會嘗試回滾。</p>
-        <div className="backup-time-row">
-          <button type="button" disabled={m.busy || blocked} onClick={() => {
+        <div className="ubuntu-ops-actions">
+          <button className="ubuntu-ops-primary" type="button" disabled={m.busy || blocked} onClick={() => {
             if (m.busy || blocked) return;
             const currentConfirm = confirm;
             setConfirm(null); setPoll(null);
@@ -353,13 +354,13 @@ function UpdaterCard() {
               }
             });
           }}>確認更新</button>
-          <button type="button" onClick={() => setConfirm(null)}>取消</button>
+          <button className="ubuntu-ops-secondary" type="button" onClick={() => setConfirm(null)}>取消</button>
         </div>
       </div>}
       {m.error && <p role="alert">{m.error}</p>}
       {tracking && <p role="status">正在更新與重啟服務，請勿關閉分頁。</p>}
       {poll === 'unknown' && <p role="alert">更新狀態未知。請先查詢結果，不要重送更新。</p>}
-      {accepted?.status === 'succeeded' && <div className="backup-time-row"><p role="status">已更新至 {accepted.target_version}</p><button type="button" onClick={() => window.location.reload()}>重新載入頁面</button></div>}
+      {accepted?.status === 'succeeded' && <div className="ubuntu-ops-actions"><p role="status">已更新至 {accepted.target_version}</p><button className="ubuntu-ops-secondary" type="button" onClick={() => window.location.reload()}>重新載入頁面</button></div>}
       {accepted && (accepted.status === 'rolled_back' || accepted.status === 'failed') &&
         <p role="alert">{accepted.status === 'rolled_back' ? '更新失敗，已回滾。' : '更新失敗。'}目前運作版本：{status.current ?? '未知'}。{updaterErrorLabel(accepted.error)}</p>}
     </>}
@@ -369,7 +370,7 @@ function UpdaterCard() {
 export function UbuntuOpsPage() {
   return <>
     <ManagementPageHeader title="系統備份與維運" description="管理 Ubuntu 主機的備份、異地備份和版本。" />
-    <div className="database-backup-page">
+    <div className="ubuntu-ops-page">
       <BackupCard /><DriveCard /><UpdaterCard />
     </div>
   </>;

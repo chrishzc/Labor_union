@@ -140,10 +140,15 @@
 .import-simple-busy { padding: 38px 20px; text-align: center; color: #74593f; font-size: 14px; }
 .import-not-imported-details { margin-top: 20px; font-size: 14px; }
 .import-not-imported-details h4 { margin: 0 0 12px; color: #9a3412; }
-.import-details-scroll { overflow-x: auto; }
-.import-not-imported-details table, .import-error-details-table { width: 100%; border-collapse: collapse; text-align: left; }
-.import-not-imported-details :is(th, td), .import-error-details-table :is(th, td) { padding: 10px; border-bottom: 1px solid #f2e2dc; vertical-align: top; overflow-wrap: anywhere; }
-.import-not-imported-details th { background: #fffaf7; white-space: nowrap; }
+.import-details-scroll { min-width: 0; max-width: 100%; overflow-x: auto; }
+.import-result-details-table, .import-error-details-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.875rem; background: var(--md-sys-color-surface-container); }
+.import-result-details-table :is(th, td), .import-error-details-table :is(th, td) { padding: 10px 12px; border-bottom: 1px solid var(--md-sys-color-outline-variant); vertical-align: top; overflow-wrap: anywhere; }
+.import-result-details-table { min-width: 420px; color: var(--md-sys-color-on-surface); }
+.import-result-details-table th { background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface-variant); white-space: nowrap; }
+.import-result-details-table td:first-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.import-result-details-table th:nth-child(2) { min-width: 7rem; }
+.import-not-imported-details:not(.beclass-binding-results) .import-result-details-table th:last-child { min-width: 15rem; }
+.import-result-details-table th:nth-child(3):nth-last-child(2) { min-width: 8rem; }
 .import-error-details-table { margin-top: 6px; background: #fff; border-radius: 6px; }
 .import-error-details-table th { background: #fee2e2; color: #7f1d1d; white-space: nowrap; }
 .import-error-details-table :is(th, td) { border-bottom-color: #fecaca; }

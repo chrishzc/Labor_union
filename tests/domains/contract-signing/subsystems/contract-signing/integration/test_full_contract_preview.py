@@ -1407,7 +1407,7 @@ class _PrecontractCursor:
         if "FROM caregiver_matching_plans plan" in statement:
             assert "plan.status IN ('proposed','accepted')" in statement
             assert "matching_response_events" not in statement
-            self.rows = ({"id": 51},)
+            self.rows = ({"id": 51, "status": "proposed"},)
         elif "FROM caregiver_matching_plan_segments segment" in statement:
             self.rows = ({
                 "id": 71,
@@ -1417,8 +1417,13 @@ class _PrecontractCursor:
                 "staff_name": "月嫂甲",
                 "staff_phone": "0900000000",
             },)
+        elif "FROM confirmed_service_date_versions" in statement:
+            self.rows = ()
         else:
             raise AssertionError(statement)
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
 
     def fetchall(self):
         return self.rows

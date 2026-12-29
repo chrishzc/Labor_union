@@ -1,3 +1,4 @@
+import './OrderActionPanels.css';
 import { taipeiDate } from '../shared/taipeiTime';
 import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
 import { useUnsavedDraft } from './UnsavedChanges';
@@ -796,13 +797,18 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
   const confirmationDeliveryStatus = current?.contact.customer_confirmation_status
     ?? current?.contact.customer_profiles_status
     ?? null;
+  const missingResumeNote = !resumeNote.trim();
+  const confirmationStatusLabel = confirmationDeliveryStatus === null && canCommunicate && current?.contact.all_willing
+    ? missingResumeNote ? '待填備註'
+      : confirmationPreview.status === 'ready' && confirmationPreview.data.send_allowed ? '可寄送' : '尚未寄送'
+    : profileStatusLabel(confirmationDeliveryStatus);
   const visibleStatus = current?.contact.segments.some(segment => segment.willingness === 'unwilling') ? '需要換人' : current === null
     ? '尚未選定月嫂'
     : current.contact.customer_decision !== 'pending'
       ? decisionLabel(current.contact.customer_decision)
       : pendingWillingnessCount > 0
         ? `待確認 ${pendingWillingnessCount} 位月嫂意願`
-        : profileStatusLabel(confirmationDeliveryStatus);
+        : confirmationStatusLabel;
 
   const webProfiles = confirmationPreview.status === 'ready' ? confirmationPreview.data.caregiver_web_profiles : [];
   const informationLabels = [
@@ -844,14 +850,14 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           {!contractNote.data.editable && <p>{contractNote.data.reason ?? '契約備註目前不可編輯。'}</p>}
           <div className="formal-recommendation-actions">
             <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || !contractNote.data.editable || !contractNoteDirty} onClick={() => void saveContractNote()}>保存契約備註</button>
-            <button type="button" disabled={protectedOperation || !contractNote.data.editable || (contractNote.data.saved === '' && contractNoteDraft === '')} onClick={() => void saveContractNote('')}>清除契約備註</button>
-            <button type="button" disabled={protectedOperation} onClick={() => void loadContractNote(false)}>重新載入契約備註</button>
+            <button className="formal-recommendation-secondary" type="button" disabled={protectedOperation || !contractNote.data.editable || (contractNote.data.saved === '' && contractNoteDraft === '')} onClick={() => void saveContractNote('')}>清除契約備註</button>
+            <button className="formal-recommendation-secondary" type="button" disabled={protectedOperation} onClick={() => void loadContractNote(false)}>重新載入契約備註</button>
           </div>
         </>}
       </section>
       {active.status === 'ready' && current === null && createBlocker !== null && <section className="formal-recommendation-selection">
         <p role="status">{createBlocker}</p>
-        {onOpenServiceDates && <button type="button" disabled={protectedOperation} onClick={onOpenServiceDates}>前往服務日期與排班</button>}
+        {onOpenServiceDates && <button className="formal-recommendation-primary" type="button" disabled={protectedOperation} onClick={onOpenServiceDates}>前往服務日期與排班</button>}
       </section>}
       {active.status === 'ready' && current === null && createBlocker === null && <section className="formal-recommendation-selection">
         <header className="formal-recommendation-summary"><div><h3>選定推薦月嫂</h3><p>只列出已願意承接的人選；選定後即可準備客戶確認資訊。</p></div><button type="button" disabled={protectedOperation || candidates.status === 'loading'} onClick={() => void loadCandidates()}>更新人選</button></header>
@@ -896,7 +902,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           {!current.contact.all_willing && <div className="formal-recommendation-blockers" role="alert">{current.contact.segments.some(segment => segment.willingness === 'unwilling') ? <><strong>推薦月嫂已通知不承接</strong><p>請更換推薦人選，再重新交由客戶確認。</p></> : <><strong>仍有月嫂尚未同意本次服務</strong><p>請先在「尋找月嫂與詢問意願」記錄接案同意，或更換推薦人選。</p>{onOpenCandidates && <button type="button" disabled={protectedOperation} onClick={onOpenCandidates}>前往詢問人選</button>}</>}</div>}
           {current.contact.customer_decision === 'declined' && <div role="alert"><strong>客戶未接受本次推薦</strong><p>請確認客戶需求後，在上方「更換月嫂」選擇新的人選。</p></div>}
           {current.contact.customer_decision === 'contact_requested' && <div role="status"><strong>客戶希望進一步聯絡</strong><p>請查看客戶留言並回覆；客戶仍可由原 LINE 卡片接受配對，也可由人員記錄決定。</p></div>}
-          {current.contact.customer_decision !== 'accepted' && <section className="formal-recommendation-customer-info" aria-label="客戶確認資訊"><div className="formal-recommendation-summary"><div><h4>客戶確認資訊</h4><p>本次推薦方案的確認內容與寄送狀態。</p></div><span>{profileStatusLabel(confirmationDeliveryStatus)}</span></div>
+          {current.contact.customer_decision !== 'accepted' && <section className="formal-recommendation-customer-info" aria-label="客戶確認資訊"><div className="formal-recommendation-summary"><div><h4>客戶確認資訊</h4><p>本次推薦方案的確認內容與寄送狀態。</p></div><span>{confirmationStatusLabel}</span></div>
             <LineNotificationTaskAlert taskId={current.contact.customer_confirmation_task_id}
               status={confirmationDeliveryStatus} title="客戶確認包"
               canRetry={!protectedOperation && current.contact.customer_decision === 'pending'}
@@ -965,13 +971,16 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
               </li>)}</ul>
             </div>}
             {canCommunicate && current.contact.all_willing && <>
-              <details><summary>調整寄送訊息</summary><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></details>
-              <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || confirmationPreview.status !== 'ready' || !confirmationPreview.data.send_allowed || !resumeNote.trim()} onClick={() => void sendProfiles()}>{current.contact.customer_profiles_status === null ? '寄送確認資訊給客戶' : '重新寄送確認資訊給客戶'}</button>
+              <details><summary>調整寄送訊息{missingResumeNote && <span className="req-pill">必填</span>}</summary><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></details>
+              <div className="formal-recommendation-actions">
+                <button className="formal-recommendation-primary" type="button" disabled={protectedOperation || confirmationPreview.status !== 'ready' || !confirmationPreview.data.send_allowed || missingResumeNote} onClick={() => void sendProfiles()}>{current.contact.customer_profiles_status === null ? '寄送確認資訊給客戶' : '重新寄送確認資訊給客戶'}</button>
+                {missingResumeNote && <span className="inline-reason">請先填寫備註</span>}
+              </div>
             </>}
             {confirmationDeliveryStatus !== null && <p className="formal-recommendation-hint">{['pending', 'processing'].includes(confirmationDeliveryStatus) ? '已建立寄送工作，等待系統送出；尚不代表 LINE 已送達。' : `確認資訊狀態：${profileStatusLabel(confirmationDeliveryStatus)}。`}</p>}
             {current.contact.all_willing && current.contact.customer_decision !== 'declined' && current.plan.activeLockId === null && <><button className="formal-recommendation-text-action" type="button" disabled={protectedOperation} onClick={() => setShowManualDecision(value => !value)}>手動記錄客戶決定</button>{showManualDecision && <section className="formal-recommendation-inline-form" aria-label="手動記錄客戶決定"><h4>手動記錄客戶決定</h4><p>客戶透過電話、面談或其他方式確認時，在此記錄；不會將人工紀錄標示為 LINE 送達。</p><label>客戶回覆依據（選填）<textarea ref={decisionReasonRef} aria-label={`方案 ${current.plan.planId} 客戶決策依據`} value={decisionReason} maxLength={500} disabled={protectedOperation} onChange={event => setDecisionReason(event.target.value)} /></label><div className="formal-recommendation-actions"><button className="formal-recommendation-primary" type="button" aria-label={`記錄方案 ${current.plan.planId} 客戶接受`} disabled={protectedOperation} onClick={() => void recordDecision('accepted')}>客戶接受</button><button type="button" aria-label={`記錄方案 ${current.plan.planId} 客戶拒絕`} disabled={protectedOperation} onClick={() => void recordDecision('declined')}>客戶拒絕</button><button type="button" disabled={protectedOperation} onClick={() => setShowManualDecision(false)}>取消</button></div></section>}</>}
           </section>}
-            {current.contact.all_willing && current.contact.customer_decision === 'accepted' && <section className="formal-recommendation-customer-info" aria-label={`方案 ${current.plan.planId} 等待訂金鎖`}><p>客戶已接受配對，請接續辦理雙方簽約；完成簽約後再建立本案服務群組。</p><h4>{assignmentExists ? '已轉為正式班表' : current.plan.activeLockId === null ? '等待服務日期確認' : '推薦已確認・檔期已自動保留'}</h4>{assignmentExists ? <p>等待訂金鎖已轉為正式排班，無須再次保留檔期。</p> : current.plan.activeLockId !== null ? <p>配對及服務日期已確認，系統已自動建立等待訂金鎖；契約與排班依後續步驟辦理。</p> : <p>配對及服務日期確認後，系統會自動保留月嫂檔期，不需另行操作。</p>}{onOpenServiceDates && <button type="button" disabled={protectedOperation} onClick={onOpenServiceDates}>{current.plan.activeLockId === null && !assignmentExists ? '前往確認服務日期' : '接續服務日期與排班'}</button>}</section>}
+            {current.contact.all_willing && current.contact.customer_decision === 'accepted' && <section className="formal-recommendation-customer-info" aria-label={`方案 ${current.plan.planId} 等待訂金鎖`}><p>客戶已接受配對，請接續辦理雙方簽約；完成簽約後再建立本案服務群組。</p><h4>{assignmentExists ? '已轉為正式班表' : current.plan.activeLockId === null ? '等待服務日期確認' : '推薦已確認・檔期已自動保留'}</h4>{assignmentExists ? <p>等待訂金鎖已轉為正式排班，無須再次保留檔期。</p> : current.plan.activeLockId !== null ? <p>配對及服務日期已確認，系統已自動建立等待訂金鎖；契約與排班依後續步驟辦理。</p> : <p>配對及服務日期確認後，系統會自動保留月嫂檔期，不需另行操作。</p>}{onOpenServiceDates && <button className="formal-recommendation-primary" type="button" disabled={protectedOperation} onClick={onOpenServiceDates}>{current.plan.activeLockId === null && !assignmentExists ? '前往確認服務日期' : '接續服務日期與排班'}</button>}</section>}
           <footer className="formal-recommendation-footer"><small>本案推薦、寄送及客戶回覆狀態</small><button className="formal-recommendation-text-action" type="button" aria-label={`重新讀取方案 ${current.plan.planId} 確認資訊送達狀態`} disabled={protectedOperation} onClick={() => void reload()}>更新狀態</button></footer>
         </>}
       </div>}

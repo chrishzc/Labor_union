@@ -633,6 +633,10 @@ describe('Data Import simple result flows', () => {
     expect(details).toHaveTextContent('本列「服務時間」無法解析成有效的開始與結束時間');
     expect(details).toHaveTextContent('Excel 第 15 列（案件 CASE-015，2026-08-01～2026-08-10）的服務時段無法確認，請查看該列原因。');
     const payroll = within(card).getByLabelText('月嫂應付待核對');
+    for (const table of [within(details).getByRole('table'), within(payroll).getByRole('table')]) {
+      expect(table).toHaveClass('import-result-details-table');
+      expect(table.parentElement).toHaveClass('import-details-scroll');
+    }
     expect(payroll).toHaveTextContent('CASE-002');
     expect(payroll).toHaveTextContent('客戶期款或實收款金額與分別入款安排不符');
     expect(details).not.toHaveTextContent('CASE-002');

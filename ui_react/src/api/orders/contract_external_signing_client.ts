@@ -484,6 +484,7 @@ export const ContractSigningDateStateSchema = z.strictObject({
   service_days: z.number().int().nonnegative().nullable(),
   contract_signing_date: IsoDateSchema.nullable(),
   deposit_due_date: IsoDateSchema.nullable(),
+  first_payment_due_date: IsoDateSchema.nullable(),
   deposit_due_date_frozen: z.boolean(),
   deposit_freeze_reason: z.string().nullable(),
   deposit_settled: z.boolean(),

@@ -91,16 +91,111 @@ h1, h2, h3, h4, h5, h6 {
   color: var(--md-sys-color-on-surface);
 }
 
-button {
-  font-family: inherit;
+/* Keep inherited control typography at the same weight as the fallback so
+   the later font-size/weight declarations work without overriding modules. */
+:where(button, input, select, textarea, summary) {
+  font: inherit;
 }
 
-button,
-input,
-select,
-textarea,
-summary {
-  font: inherit;
+/* ==========================================================================
+   Zero-specificity Nurture Core baseline for semantic HTML elements.
+   Deliberately place every state inside :where() so scoped styles win.
+   ========================================================================== */
+:where(table) {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.875rem;
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface-container);
+}
+
+:where(thead th) {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+:where(th, td) {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  vertical-align: top;
+}
+
+:where(tbody tr:last-child th, tbody tr:last-child td) {
+  border-bottom: 0;
+}
+
+:where(tbody tr:hover) {
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-high) 45%, transparent);
+}
+
+:where(fieldset) {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+:where(legend) {
+  padding: 0 6px;
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--md-sys-color-on-surface);
+}
+
+:where(button:not([class])) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+:where(button:not([class]):hover:not(:disabled)) {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-primary);
+}
+
+:where(button:not([class]):disabled) {
+  background: var(--md-sys-color-disabled-container);
+  border-color: var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-disabled);
+  cursor: not-allowed;
+}
+
+:where(
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']):not([class]),
+  select:not([class]),
+  textarea:not([class])
+) {
+  padding: 7px 10px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+:where(
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']):not([class]):disabled,
+  select:not([class]):disabled,
+  textarea:not([class]):disabled
+) {
+  background: var(--md-sys-color-disabled-container);
+  color: var(--md-sys-color-disabled);
+  cursor: not-allowed;
 }
 
 button:focus-visible,
@@ -138,4 +233,66 @@ body.modal-open {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Compact, inline guidance for existing forms and action rows. */
+.field-label-inline,
+.project-field-label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  justify-self: start;
+  min-width: 0;
+}
+
+.req-pill {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: fit-content;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface);
+  border: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.4;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+summary > .req-pill {
+  margin-inline-start: var(--space-1);
+}
+
+.inline-reason {
+  color: var(--md-sys-color-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.inline-reason.is-error {
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.inline-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--md-sys-color-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.inline-alert-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
 }

@@ -1,3 +1,4 @@
+import './LineActionPanels.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 /**
@@ -205,7 +206,7 @@ function ReviewQueuePanel(props: ReviewQueuePanelProps) {
                 <td>#{item.requestId}</td><td>{item.reviewTypeLabel}</td>
                 <td>{item.subjectTypeLabel === '月嫂' && item.subjectReference ? staffIdentity.label(Number(item.subjectReference), item.displayName) : item.displayName}<br /><small>{item.subjectTypeLabel}｜{item.subjectReference ?? '尚未連結'}</small></td>
                 <td><code>{item.lineUserId}</code></td><td>{item.statusLabel}</td>
-                <td><button type="button" aria-label={`查看審核 #${item.requestId}`} onClick={() => props.onOpenDetail(item.requestId)}>查看審核明細</button></td>
+                <td><button className="line-secondary-btn" type="button" aria-label={`查看審核 #${item.requestId}`} onClick={() => props.onOpenDetail(item.requestId)}>查看審核明細</button></td>
               </tr>
             ))}</tbody>
           </table>
@@ -214,8 +215,8 @@ function ReviewQueuePanel(props: ReviewQueuePanelProps) {
       {page.value && (
         <div className="line-action-row" aria-label="審核清單分頁">
           <span>顯示 {first}-{last} / {page.value.total} 件</span>
-          <button type="button" disabled={page.value.page <= 1} onClick={() => props.onPageChange(page.value!.page - 1)}>上一頁</button>
-          <button type="button" disabled={page.value.page >= totalPages} onClick={() => props.onPageChange(page.value!.page + 1)}>下一頁</button>
+          <button className="line-secondary-btn" type="button" disabled={page.value.page <= 1} onClick={() => props.onPageChange(page.value!.page - 1)}>上一頁</button>
+          <button className="line-secondary-btn" type="button" disabled={page.value.page >= totalPages} onClick={() => props.onPageChange(page.value!.page + 1)}>下一頁</button>
         </div>
       )}
     </>
@@ -243,7 +244,7 @@ function ReviewDetailPanel(props: ReviewDetailPanelProps) {
   if (detail.status === 'error') return <div className="line-error" role="alert">{detail.error}</div>;
   if (!detail.value) return null;
   return (
-    <div className="line-action-panel" aria-label="LINE 身分審核明細">
+    <div className="line-action-panel line-identity-review-detail" aria-label="LINE 身分審核明細">
       <h4>審核 #{detail.value.requestId}｜{detail.value.reviewTypeLabel}</h4>
       <p>{detail.value.subjectTypeLabel === '月嫂' && detail.value.subjectReference ? staffIdentity.label(Number(detail.value.subjectReference), detail.value.displayName) : detail.value.displayName}｜{detail.value.subjectTypeLabel}｜<code>{detail.value.lineUserId}</code></p>
       <p>目前狀態：<strong>{detail.value.statusLabel}</strong></p>
@@ -257,7 +258,7 @@ function ReviewDetailPanel(props: ReviewDetailPanelProps) {
           </select>
           <label htmlFor="line-identity-review-reason">審核原因（選填）</label>
           <textarea id="line-identity-review-reason" rows={3} maxLength={1000} value={props.reason} onChange={(event) => props.onReasonChange(event.target.value)} />
-          <button type="button" disabled={props.mutationStatus === 'loading' || Boolean(receipt)} onClick={props.onPreview}>提交審核決定</button>
+          <button className="line-primary-btn" type="button" disabled={props.mutationStatus === 'loading' || Boolean(receipt)} onClick={props.onPreview}>提交審核決定</button>
         </>
       )}
       {preview && (
@@ -273,7 +274,7 @@ function ReviewDetailPanel(props: ReviewDetailPanelProps) {
         <div className="line-success" role="status">
           <strong>審核決定已受理</strong><p>{receipt.statusLabel}</p>
           <p>{receipt.outcomeLabel}</p>
-          <p>{receipt.notice}</p><button type="button" onClick={props.onReadBack}>重新查詢審核結果</button>
+          <p>{receipt.notice}</p><button className="line-secondary-btn" type="button" onClick={props.onReadBack}>重新查詢審核結果</button>
         </div>
       )}
     </div>

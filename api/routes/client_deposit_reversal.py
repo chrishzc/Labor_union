@@ -17,6 +17,7 @@ from api.dependencies.client_deposit_reversal import (
 from api.schemas.base import BaseResponse
 from api.schemas.client_deposit_reversal import (
     DepositReversalApplyBody,
+    DepositReversalCandidatesView,
     DepositReversalPreviewBody,
     DepositReversalPreviewView,
     DepositReversalReceiptView,
@@ -42,6 +43,22 @@ router = APIRouter(
 )
 _CorrelationHeader = Annotated[str, Header(alias="X-Correlation-ID", min_length=1, max_length=191)]
 _IdempotencyHeader = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=191)]
+
+
+@router.get("/candidates", response_model=BaseResponse[DepositReversalCandidatesView])
+def get_deposit_reversal_candidates(
+    case_no: str = Path(..., min_length=1, max_length=50),
+    correlation_id: _CorrelationHeader = "deposit-reversal-candidates",
+    principal: AdminPrincipal = Depends(require_system_admin),
+    application: ClientDepositReversalApplication = Depends(get_client_deposit_reversal_application),
+):
+    del principal
+    correlation = CorrelationId(correlation_id)
+    return _call(
+        lambda: _materialize(application.query_candidates(case_no.strip())),
+        "成功查詢可沖正訂金收款",
+        correlation,
+    )
 
 
 @router.post("/preview", response_model=BaseResponse[DepositReversalPreviewView])

@@ -22,8 +22,57 @@ def _is_covered(expected, segments):
         return False
 
 
-def _load(cursor, case_no, *, lock):
-    from infrastructure.mysql.contract_full_preview_repository import _expected_service_dates
+def accepted_alignment(cursor, case_no, plan_id, expected, *, covered, lock):
+    # An existing inconsistent confirmation must never silently permit a
+    # signing date just because the historical lock agrees with the formula.
+    from infrastructure.mysql.order_terms_read_model import _select_confirmed_service_dates
+    confirmed_version, confirmed_dates = _select_confirmed_service_dates(cursor, case_no, lock)
+    confirmation_required = "已確認的服務日期與新日期不同，請先重新確認服務日期。"
+    if confirmed_version is not None and confirmed_dates != expected:
+        return False, confirmation_required
+    if covered:
+        # Accepted interval coverage alone is insufficient: rest/day edits
+        # must release obsolete dates and reserve newly needed dates.
+        suffix = " FOR UPDATE" if lock else ""
+        cursor.execute("SELECT d.lock_date FROM caregiver_availability_lock_days d "
+                       "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
+                       "WHERE l.plan_id=%s AND l.status='active' AND l.is_active=1 AND d.active_marker=1 "
+                       "ORDER BY d.lock_date" + suffix, (plan_id,))
+        covered = tuple(row["lock_date"] for row in cursor.fetchall()) == expected
+    if not covered and confirmed_dates != expected:
+        return False, confirmation_required
+    return covered, None
+
+
+def _precontract_edit_blocker(cursor, order, *, lock):
+    if order["contract_signing_date"] is not None:
+        return "本案已登錄簽約日，不可自動變更媒合方案。"
+    suffix = " FOR UPDATE" if lock else ""
+    for sql in (
+        "SELECT id FROM precontract_service_commitments WHERE case_no=%s LIMIT 1",
+        "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
+        "SELECT id FROM contract_signing_events WHERE case_no=%s AND event_type='signed_received' LIMIT 1",
+    ):
+        cursor.execute(sql + suffix, (order["case_no"],))
+        if cursor.fetchone():
+            return "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
+    return None
+
+
+def _reconfirmation_required(cursor, order, plan, segments, suggested, reason, *, lock):
+    # Only enable the date-choice actions when precontract edits are legal.
+    # Actual sync still uses its ordinary occupancy, deposit and version guards.
+    blocker = _precontract_edit_blocker(cursor, order, lock=lock)
+    return (
+        order, {**plan, "requires_date_reconfirmation": blocker is None and bool(suggested)},
+        segments, suggested, "manual_required", blocker or reason,
+    )
+
+
+def _load(cursor, case_no, *, lock, prefer_confirmed_dates=True):
+    from infrastructure.mysql.contract_full_preview_repository import (
+        resolve_authoritative_precontract_service_dates,
+    )
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT o.case_no,o.status,o.lifecycle_version,o.start_date,o.end_date,o.actual_start_date,"
@@ -52,32 +101,40 @@ def _load(cursor, case_no, *, lock):
         "WHERE plan_id=%s ORDER BY segment_order" + suffix, (plan["id"],),
     )
     segments = tuple(cursor.fetchall())
-    expected = _expected_service_dates(order)
+    from infrastructure.mysql.precontract_date_reconfirmation import requires_precontract_date_reconfirmation
+    if requires_precontract_date_reconfirmation(cursor, order, lock=lock):
+        suggested = resolve_authoritative_precontract_service_dates(
+            cursor, order, lock=lock, prefer_confirmed_dates=False,
+        )
+        return _reconfirmation_required(
+            cursor, order, plan, segments, suggested,
+            "排休方式已變更，原確認日期與新建議日期不同，請重新確認服務日期。",
+            lock=lock,
+        )
+    # Explicit profile edits evaluate the new formula above. A retained
+    # valid confirmation must not be overwritten on an equivalent alias
+    # change or when the new formula agrees; missing/invalid dates fall back.
+    expected = resolve_authoritative_precontract_service_dates(
+        cursor, order, lock=lock, prefer_confirmed_dates=True,
+    )
     if not expected:
         return order, plan, segments, expected, "manual_required", "訂單服務日期或排休方式尚未完整，請先核對。"
     covered = _is_covered(expected, segments)
-    if covered and plan["status"] == "accepted":
-        # Accepted interval coverage alone is insufficient: rest/day edits
-        # must release obsolete dates and reserve newly needed dates.
-        cursor.execute("SELECT d.lock_date FROM caregiver_availability_lock_days d "
-                       "JOIN caregiver_availability_locks l ON l.id=d.lock_id "
-                       "WHERE l.plan_id=%s AND l.status='active' AND l.is_active=1 AND d.active_marker=1 "
-                       "ORDER BY d.lock_date" + suffix, (plan["id"],))
-        covered = tuple(row["lock_date"] for row in cursor.fetchall()) == expected
+    if plan["status"] == "accepted":
+        covered, reason = accepted_alignment(
+            cursor, case_no, plan["id"], expected, covered=covered, lock=lock,
+        )
+        if reason:
+            return _reconfirmation_required(
+                cursor, order, plan, segments, expected, reason, lock=lock,
+            )
     if covered:
         return order, plan, segments, expected, "unchanged", None
     if len(segments) != 1:
         return order, plan, segments, expected, "manual_required", "媒合方案為多月嫂或缺少區段，請先調整各月嫂服務日期。"
-    if order["contract_signing_date"] is not None:
-        return order, plan, segments, expected, "manual_required", "本案已登錄簽約日，不可自動變更媒合方案。"
-    for sql in (
-        "SELECT id FROM precontract_service_commitments WHERE case_no=%s LIMIT 1",
-        "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
-        "SELECT id FROM contract_signing_events WHERE case_no=%s AND event_type='signed_received' LIMIT 1",
-    ):
-        cursor.execute(sql + suffix, (case_no,))
-        if cursor.fetchone():
-            return order, plan, segments, expected, "manual_required", "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
+    blocker = _precontract_edit_blocker(cursor, order, lock=lock)
+    if blocker:
+        return order, plan, segments, expected, "manual_required", blocker
     return order, plan, segments, expected, "stale", "訂單預期服務日期與目前媒合方案區段不一致。"
 
 
@@ -91,15 +148,19 @@ def _view(plan, segments, expected, status, reason):
         status == "stale", int(plan["id"]) if plan else None,
         int(plan["version"]) if plan else None,
         int(segments[0]["id"]) if len(segments) == 1 else None,
+        requires_date_reconfirmation=bool(plan and plan.get("requires_date_reconfirmation", False)),
     )
 
 
-def query_precontract_matching_plan(cursor, case_no):
-    cursor.execute("SELECT id FROM caregiver_matching_plans WHERE case_no=%s AND is_active=1 "
-                   "AND status IN ('proposed','accepted')", (case_no,))
-    if not cursor.fetchone():
-        return None
-    _, plan, segments, expected, status, reason = _load(cursor, case_no, lock=False)
+def query_precontract_matching_plan(cursor, case_no, *, lock=False):
+    if not lock:
+        cursor.execute("SELECT id FROM caregiver_matching_plans WHERE case_no=%s AND is_active=1 "
+                       "AND status IN ('proposed','accepted')", (case_no,))
+        if not cursor.fetchone():
+            return None
+    # A caller requiring the current locking read must acquire order/plan
+    # locks in the same order as the sync writer, not lock the plan first.
+    _, plan, segments, expected, status, reason = _load(cursor, case_no, lock=lock)
     return None if plan is None else _view(plan, segments, expected, status, reason)
 
 
@@ -194,6 +255,7 @@ def prelock_matching_staff(connection, case_no, *, all_client_cases=False):
 def sync_precontract_matching_plan_on_order_dates_change(
     connection, case_no, *, actor, expected_order_version=None,
     expected_plan_id=None, expected_plan_version=None, prelocked_staff_ids=None,
+    prefer_confirmed_dates=True, sync_client_due_dates=True,
 ):
     from subsystems.scheduling.availability_lock_acquisition_workflow import (
         _occupancy_conflicts, _persist_acquired_lock,
@@ -210,7 +272,9 @@ def sync_precontract_matching_plan_on_order_dates_change(
                            "AND status IN ('proposed','accepted')", (case_no,))
             if not cursor.fetchone():
                 return None
-        order, plan, segments, expected, status, reason = _load(cursor, case_no, lock=True)
+        order, plan, segments, expected, status, reason = _load(
+            cursor, case_no, lock=True, prefer_confirmed_dates=prefer_confirmed_dates,
+        )
         view = _view(plan, segments, expected, status, reason)
         if expected_order_version is not None and (
             int(order["lifecycle_version"]) != expected_order_version
@@ -371,6 +435,16 @@ def sync_precontract_matching_plan_on_order_dates_change(
             _persist_acquired_lock(cursor, {"case_no": case_no, "plan_id":new_plan_id,
                                            "event_key":f"sync-acquire:{event_ref}", "actor":actor},
                                    snapshot, advance_plan=False)
+        from infrastructure.mysql.service_date_confirmation_repository import (
+            sync_negotiation_order_service_date_bounds,
+        )
+        accounting = sync_negotiation_order_service_date_bounds(
+            cursor, case_no, expected, actor=actor,
+            mutation_identity=f"service-date-due-sync:matching:{event_ref}",
+            sync_client_due_dates=sync_client_due_dates,
+        )
         return MatchingPlanSyncResult("synced", f"已同步更新媒合方案區段至 {new_start}～{new_end}",
                                       tuple(str(day) for day in expected), (str(new_start),str(new_end)),
-                                      False,new_plan_id,new_version,new_segment_id)
+                                      False,new_plan_id,new_version,new_segment_id,
+                                      accounting_freeze_reminder=accounting.accounting_freeze_reminder,
+                                      accounting_due_date_account_version=accounting.accounting_due_date_account_version)

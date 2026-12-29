@@ -187,6 +187,8 @@ describe('LINE 客服完整操作面板', () => {
       />
     );
 
+    expect(screen.getByRole('button', { name: '儲存內部備註' })).toHaveClass('line-secondary-btn');
+    expect(screen.getByRole('button', { name: '送出 LINE 回覆' })).toHaveClass('line-primary-btn');
     expect(screen.getByRole('button', { name: '儲存內部備註' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '送出 LINE 回覆' })).toBeDisabled();
     fireEvent.change(screen.getByRole('textbox', { name: '內部備註' }), {

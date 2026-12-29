@@ -6,6 +6,8 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from domains.client_finance.reconciliation import PaymentStage
+from infrastructure.mysql.client_ledger_allocation_sql import current_receipt_allocation_total
 from infrastructure.mysql.client_obligation_writer import ClientObligationWriter
 from infrastructure.mysql.client_receipt_reconciliation_repository import (
     _ALLOCATION_INSERT_SQL,
@@ -13,6 +15,7 @@ from infrastructure.mysql.client_receipt_reconciliation_repository import (
     _OUTBOX_INSERT_SQL,
     _insert_refund_recipient_snapshot,
     _mark_bank_row_reconciled,
+    _upsert_deposit_settlement_projection,
 )
 from infrastructure.mysql.client_service_end_receipt_preview import (
     ClientServiceEndReceiptPreview,
@@ -20,6 +23,7 @@ from infrastructure.mysql.client_service_end_receipt_preview import (
     preview_client_service_end_receipt,
 )
 from shared_kernel.identities import ActorContext, IdempotencyKey
+from subsystems.client_finance.reconciliation_workflow import ReconciliationSelection
 _TERMINAL_REFUND_EVENT_INSERT_SQL = (
     "INSERT INTO client_obligation_events "
     "(obligation_identity,case_no,obligation_type,direction,event_type,"
@@ -111,6 +115,32 @@ def apply_client_service_end_receipt(
             )
             if cursor.rowcount != 1:
                 raise ValueError("late_service_end_receipt_preview_stale")
+            if item.obligation_type == "deposit" and remaining == 0:
+                selection = ReconciliationSelection(
+                    preview.case_no, PaymentStage.DEPOSIT, (str(preview.row_id),), (item.identity,),
+                )
+                # A previous partially paid deposit may also contribute, but
+                # its cash total is not the authority for the original charge.
+                # A legacy reversal without its allocation must not turn the
+                # stale cash sum into a new, inflated deposit contract.
+                cursor.execute(
+                    "SELECT e.after_amount_ntd AS nominal FROM client_obligations o "
+                    "JOIN client_obligation_events e ON e.id=o.current_event_id "
+                    "AND e.case_no=o.case_no AND e.obligation_identity=o.obligation_identity "
+                    "WHERE o.case_no=%s AND o.obligation_identity=%s AND o.current_event_id=%s "
+                    "AND o.obligation_type='deposit' AND o.direction='receivable_from_client' "
+                    "AND o.status='settled' AND o.amount_due_ntd=0 FOR UPDATE",
+                    (preview.case_no, item.identity, item.event_id),
+                )
+                current = cursor.fetchone()
+                nominal = int(current["nominal"]) if current is not None else 0
+                cash = current_receipt_allocation_total(cursor, preview.case_no, item.identity)
+                if nominal <= 0 or cash != nominal:
+                    raise ValueError("late_service_end_receipt_deposit_projection_requires_review")
+                _upsert_deposit_settlement_projection(
+                    cursor, selection, {item.identity: nominal},
+                    {str(preview.row_id): entry_id}, token, version,
+                )
         if refund is not None:
             source = allocations[-1][0].identity if allocations else None
             surplus = preview.balance.new_refund_ntd

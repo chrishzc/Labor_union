@@ -1,0 +1,50 @@
+.registry-accounting-summary-scroll {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  margin-block: var(--space-2);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+}
+
+.registry-accounting-summary-table {
+  width: 100%;
+  min-width: 37rem;
+  border-collapse: collapse;
+  font-size: .875rem;
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface-container);
+}
+
+.registry-accounting-summary-table :is(th, td) {
+  padding: 10px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  overflow-wrap: anywhere;
+}
+
+.registry-accounting-summary-table th {
+  white-space: nowrap;
+  font-weight: 700;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.registry-accounting-summary-table :is(th, td):nth-child(3),
+.registry-accounting-summary-table :is(th, td):nth-child(4) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.registry-accounting-summary-table td:nth-child(2),
+.registry-accounting-summary-table td:nth-child(3) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.registry-accounting-summary-table tbody tr:last-child td { border-bottom: 0; }
+.registry-accounting-summary-table td small {
+  display: block;
+  color: var(--md-sys-color-on-surface-variant);
+}

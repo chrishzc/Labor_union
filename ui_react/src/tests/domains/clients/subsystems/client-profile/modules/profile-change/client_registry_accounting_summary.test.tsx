@@ -89,6 +89,8 @@ it('preserves same-period dates, balances and historical evidence without exposi
   render(<ClientRegistryAccountingSummary caseNo="SYNTHETIC-1" revision={0}/>);
   const originalRows=within(await screen.findByRole('region',{name:'歷史客戶原款項'}));
   expect(originalRows.getAllByRole('row')).toHaveLength(3);
+  expect(originalRows.getByRole('table')).toHaveClass('registry-accounting-summary-table');
+  expect(originalRows.getByRole('table').parentElement).toHaveClass('registry-accounting-summary-scroll');
   expect(originalRows.getByRole('row', {name:/第一期.*待收 600 元/})).toHaveTextContent('2025-12-31');
   expect(originalRows.getByRole('row', {name:/第一期.*歷史已付證據，非銀行入帳/})).toHaveTextContent('2025-12-20');
   expect(screen.getByRole('region',{name:'歷史客戶原款項'})).not.toHaveTextContent(/original-[ab]|source-a/);

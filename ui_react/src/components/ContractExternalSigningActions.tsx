@@ -154,14 +154,18 @@ function addDaysIso(isoDate: string, days: number): string | null {
 function previewDepositDueDate(
   signingDate: string,
   plannedStartDate: string | null,
-): { date: string; capped: boolean } | null {
+  firstPaymentDueDate: string | null,
+): { date: string; capped: boolean; capLabel: string } | null {
   if (!signingDate) return null;
   const plus2 = addDaysIso(signingDate, 2);
   if (!plus2) return null;
-  const capped = Boolean(plannedStartDate && plus2 > plannedStartDate);
+  const firstPaymentCaps = Boolean(firstPaymentDueDate && (!plannedStartDate || firstPaymentDueDate < plannedStartDate));
+  const upperBound = firstPaymentCaps ? firstPaymentDueDate : plannedStartDate;
+  const capped = Boolean(upperBound && plus2 > upperBound);
   return {
-    date: capped && plannedStartDate ? plannedStartDate : plus2,
+    date: capped && upperBound ? upperBound : plus2,
     capped,
+    capLabel: firstPaymentCaps ? '第一期應繳日' : '預計開始日',
   };
 }
 
@@ -395,21 +399,24 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   }, [caseNo, query, preparation, preparationSegments]);
 
   const saveSigningDate = async () => {
-    if (!draftSigningDate || savingSigningDate) return;
+    if ((!draftSigningDate && !signingDateState?.contract_signing_date) || savingSigningDate) return;
     if (typeof contractExternalSigningClient.updateSigningDate !== 'function') return;
     setSavingSigningDate(true);
     setSigningDateError(null);
     setNotice(null);
     try {
       const updated = await contractExternalSigningClient.updateSigningDate(caseNo, {
-        contract_signing_date: draftSigningDate,
-        sync_deposit_due_date: !signingDateState?.deposit_due_date_frozen && syncDepositChecked,
+        contract_signing_date: draftSigningDate || null,
+        sync_deposit_due_date: Boolean(draftSigningDate) && !signingDateState?.deposit_due_date_frozen && syncDepositChecked,
       });
       setSigningDateState(updated);
       setDraftSigningDate(updated.contract_signing_date ?? '');
       setSigningDateRevision(prev => prev + 1);
       await reloadMetadataPreview();
-      if (updated.deposit_due_date_updated) {
+      if (!updated.contract_signing_date) {
+        setNotice('已清除簽約日期，訂金應繳日維持原設定。');
+        await onCommitted?.();
+      } else if (updated.deposit_due_date_updated) {
         const cancelNote = updated.cancelled_line_reminder_count > 0
           ? `（已取消 ${updated.cancelled_line_reminder_count} 筆待發 LINE 提醒）`
           : '';
@@ -1124,19 +1131,24 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     void downloadArchiveFile(fileId);
   };
   const signingDateFrozen = signingDateState?.deposit_due_date_frozen ?? false;
-  const freezeDescription = signingDateState?.deposit_freeze_reason === 'deposit_already_settled_or_allocated'
-    ? '訂金已入帳／已有核銷，原訂金應繳日受保護不異動。'
-    : signingDateState?.deposit_freeze_reason === 'order_in_service_or_completed'
-      ? '案件已進入服務中或已完成，原訂金應繳日受保護不異動。'
-      : '';
+  const freezeReasons: Record<string, string> = {
+    deposit_already_settled_or_allocated: '訂金已入帳／已有核銷，原訂金應繳日受保護不異動。',
+    deposit_payment_history_exists: '訂金已有收款或沖正紀錄，原訂金應繳日受保護不異動。',
+    deposit_manual_override: '訂金金額已人工調整，原訂金應繳日受保護不異動。',
+    deposit_noncash_disposition: '訂金已有非現金差額處置，原訂金應繳日受保護不異動。',
+    order_in_service_or_completed: '案件已進入服務中或已完成，原訂金應繳日受保護不異動。',
+  };
+  const freezeDescription = freezeReasons[signingDateState?.deposit_freeze_reason ?? '']
+    ?? '原訂金應繳日受保護不異動。';
   const liveDepositPreview = previewDepositDueDate(
     draftSigningDate,
     signingDateState?.planned_start_date ?? null,
+    signingDateState?.first_payment_due_date ?? null,
   );
   const signingDateUnsaved = signingDateState !== null && !signingDateState.contract_signing_date;
   const signingDateDirty = signingDateState !== null
-    && Boolean(draftSigningDate)
     && draftSigningDate !== (signingDateState.contract_signing_date ?? '');
+  const clearingSigningDate = Boolean(signingDateState?.contract_signing_date) && !draftSigningDate;
 
   return (
     <section aria-label="外部平台簽約與最終 PDF" data-control-id="orders.contract-external-signing.actions" className="contract-signing-workflow">
@@ -1179,15 +1191,15 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
               <button
                 type="button"
                 className="formal-recommendation-primary"
-                disabled={savingSigningDate || !draftSigningDate}
+                disabled={savingSigningDate || (!draftSigningDate && !clearingSigningDate)}
                 onClick={() => void saveSigningDate()}
-              >{savingSigningDate ? '儲存中…' : '儲存簽約日期'}</button>
+              >{savingSigningDate ? '儲存中…' : clearingSigningDate ? '清除簽約日期' : '儲存簽約日期'}</button>
             </div>
             <label className="contract-sync-deposit-toggle">
               <input
                 type="checkbox"
-                checked={!signingDateFrozen && syncDepositChecked}
-                disabled={savingSigningDate || signingDateFrozen}
+                checked={!clearingSigningDate && !signingDateFrozen && syncDepositChecked}
+                disabled={savingSigningDate || signingDateFrozen || clearingSigningDate}
                 onChange={event => setSyncDepositChecked(event.target.checked)}
               />
               <span>
@@ -1203,7 +1215,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
                   : !syncDepositChecked && archiveCompleted
                     ? '已歸檔完約預設不勾選，避免換人重簽誤改訂金日或重發 LINE。'
                     : liveDepositPreview
-                      ? `儲存後訂金應繳日將為 ${liveDepositPreview.date}${liveDepositPreview.capped ? `（已依預計開始日 ${signingDateState.planned_start_date} 上限截斷）` : ''}`
+                      ? `儲存後訂金應繳日將為 ${liveDepositPreview.date}${liveDepositPreview.capped ? `（已依${liveDepositPreview.capLabel} ${liveDepositPreview.date} 上限截斷）` : ''}`
                       : '公式：min(簽約日 + 2 天, 預計服務開始日)'}
               </small>
             )}

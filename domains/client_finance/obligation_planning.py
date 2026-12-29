@@ -752,10 +752,14 @@ def build_preassignment_client_finance_terms_impact(
         return build_preassignment_client_finance_noop(
             source_facts, after, scheduling, change_identity,
         )
-    terms = _payment_terms_for_order(source_facts.payment_terms, after, source_facts.effective_start_date)
     dates = service_dates if service_dates is not None else tuple(
         after.planned_start_date + timedelta(days=i) for i in range(after.service_days)
     )
+    if len(dates) != after.service_days or len(set(dates)) != len(dates):
+        raise ValueError("preassignment_client_finance_service_dates_conflict")
+    first = source_facts.effective_start_date or min(dates)
+    terms = replace(source_facts.payment_terms, first_payment_due_date=first,
+                    deposit_due_date=min(source_facts.payment_terms.deposit_due_date, first))
     facts = _terms_facts_from_service_dates(
         replace(source_facts, payment_terms=terms), after, dates,
     )

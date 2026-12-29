@@ -1,5 +1,5 @@
 """Coverage/persistence readback for immutable unsigned matching-plan successors."""
-from datetime import date
+from datetime import date, datetime, timedelta
 from copy import deepcopy
 from contextlib import nullcontext
 import json
@@ -28,6 +28,12 @@ class Database:
         self.accepted = accepted
         self.locks = [{"id":15,"plan_id":7,"status":"active","is_active":1}] if accepted else []
         self.events = []
+        self.confirmed = tuple(date(2027, 1, d) for d in range(4,8)) if accepted else None
+        self.confirmed_at = datetime(2026, 12, 1)
+        self.profile_events = []
+        self.lock_days = (date(2027, 1, 4),) if accepted else ()
+        self.line_interactions = [{"plan_id":7, "interaction_status":"active"}]
+        self.order_bounds_writes = 0
         self.lastrowid = 20
         self.rowcount = 1
 
@@ -45,7 +51,7 @@ class Database:
             self.current = [self.order]
         elif sql.startswith("SELECT id FROM case_staff_assignments"):
             self.current = []
-        elif sql.startswith(("SELECT id,version,status", "SELECT id FROM caregiver_matching_plans", "SELECT plan.id FROM caregiver_matching_plans")):
+        elif sql.startswith(("SELECT id,version,status", "SELECT id FROM caregiver_matching_plans", "SELECT plan.id,plan.status FROM caregiver_matching_plans")):
             self.current = [p.copy() for p in self.plans if p["is_active"] == 1]
         elif sql.startswith(("SELECT id,staff_id,assigned_start_date", "SELECT segment.id,segment.staff_id")):
             self.current = [s.copy() for s in self.segments if s["plan_id"]==params[0]]
@@ -53,8 +59,24 @@ class Database:
             self.current = [{"id":1}] if self.signing else []
         elif sql.startswith("SELECT id FROM caregiver_availability_locks"):
             self.current = [row for row in self.locks if row["plan_id"]==params[0] and row["is_active"]==1]
-        elif sql.startswith("SELECT d.service_date"):
-            self.current = [{"service_date":date(2027, 1, d)} for d in range(4,8)]
+        elif sql.startswith("SELECT id,confirmed_at_utc FROM confirmed_service_date_versions"):
+            self.current = [{"id":17, "confirmed_at_utc":self.confirmed_at}] if self.confirmed is not None else []
+        elif sql.startswith("SELECT NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.before_values_json"):
+            assert params[0] == self.order["case_no"]
+            self.current = [
+                {"before_mode":event["before_values_json"]["service_type"],
+                 "after_mode":event["after_values_json"]["service_type"]}
+                for event in sorted(self.profile_events, key=lambda event:event["resulting_version"])
+                if event["created_at_utc"] > params[1]
+                and "service_type" in event["before_values_json"]
+                and "service_type" in event["after_values_json"]
+            ]
+        elif sql.startswith("SELECT id,version FROM confirmed_service_date_versions"):
+            self.current = [{"id":17, "version":3}] if self.confirmed is not None else []
+        elif sql.startswith(("SELECT service_date FROM confirmed_service_date_days", "SELECT d.service_date")):
+            self.current = [{"service_date":day} for day in self.confirmed or ()]
+        elif sql.startswith("SELECT d.lock_date FROM caregiver_availability_lock_days"):
+            self.current = [{"lock_date":day} for day in self.lock_days]
         elif sql.startswith("SELECT id,segment_id,response_type"):
             self.current = [{"id":31,"segment_id":None,"response_type":"customer_decision","response_value":"accepted"}] if self.accepted else []
         elif sql.startswith("SELECT id FROM caregiver_matching_plan_events"):
@@ -64,7 +86,17 @@ class Database:
         elif sql.startswith("UPDATE caregiver_matching_plans"):
             self.plans[0].update(status="superseded",is_active=None)
         elif sql.startswith("UPDATE matching_line_interactions"):
-            pass
+            for row in self.line_interactions:
+                if row["plan_id"] == params[0] and row["interaction_status"] == "active":
+                    row["interaction_status"] = "revoked"
+        elif sql.startswith("UPDATE orders SET start_date"):
+            self.rowcount = int((self.order["start_date"], self.order["end_date"]) != params[:2])
+            self.order.update(start_date=params[0],end_date=params[1])
+            self.order_bounds_writes += self.rowcount
+        elif sql.startswith(("SELECT aggregate_version FROM client_finance_accounts",
+                             "SELECT deposit_due_date,first_payment_due_date,second_payment_due_date",
+                             "SELECT id FROM order_lifecycle_state_events")):
+            self.current = []
         elif sql.startswith("INSERT INTO caregiver_matching_plans"):
             _, version, status, start, end, _ = params
             self.lastrowid += 1
@@ -174,3 +206,122 @@ def test_accepted_successor_stage_stays_ready_without_fabricating_current_respon
     assert state.prior_matching_confirmation["prior_customer_decision"]=="accepted"
     assert state.prior_matching_confirmation["prior_caregiver_willingness"]=="willing"
     assert state.customer_decision.value=="pending" and not state.all_willing
+
+
+def test_proposed_shortening_must_make_successor_with_exact_bounds_and_noop_replay():
+    db = Database()
+    db.order.update(service_days=2,end_date=date(2027,1,5))
+    db.plans[0]["end_date"] = date(2027,1,7)
+    db.segments[0]["assigned_end_date"] = date(2027,1,7)
+    original = deepcopy(db.segments[0])
+    assert query_precontract_matching_plan(db, db.order["case_no"]).status == "stale"
+    with pytest.raises(FullContractPreviewError) as error:
+        _load_precontract_plan(db, db.order["case_no"], db.order)
+    assert error.value.code == "contract_preview_service_dates_stale"
+    result = sync(db, db.order["case_no"], actor="fixture")
+    assert result.status == "synced"
+    assert db.segments[0] == original
+    assert db.segments[-1]["assigned_end_date"] == db.order["end_date"] == date(2027,1,5)
+    assert db.line_interactions[0]["interaction_status"] == "revoked"
+    assert db.order_bounds_writes == 0  # bounds already matched, no needless date/finance sync
+    assert sync(db, db.order["case_no"], actor="fixture").status == "unchanged"
+    assert db.order_bounds_writes == 0 and len(db.plans) == 2
+
+
+@pytest.mark.parametrize("holiday", [date(2027, 6, 9), date(2027, 2, 1)])
+def test_confirmed_holiday_calendar_is_shared_even_when_order_end_has_drifted(holiday):
+    db = Database()
+    start = holiday - timedelta(days=5)
+    expected = tuple(day for i in range(40)
+                     if (day := start + timedelta(days=i)).weekday() != 6 and day != holiday)[:20]
+    db.order.update(start_date=expected[0],service_days=20,end_date=expected[-1]-timedelta(days=1),
+                    service_type="休周日",custom_rest_dates=None)
+    db.confirmed = expected
+    db.plans[0].update(start_date=expected[0],end_date=db.order["end_date"])
+    db.segments[0].update(assigned_start_date=expected[0],assigned_end_date=db.order["end_date"])
+    query = query_precontract_matching_plan(db, db.order["case_no"])
+    assert query.status == "stale"
+    assert query.expected_service_dates == tuple(map(str,expected))
+    assert str(holiday) not in query.expected_service_dates
+    result = sync(db,db.order["case_no"],actor="fixture")
+    assert result.status == "synced"
+    assert db.order["end_date"] == expected[-1]
+    assert tuple(day for _,day in _load_precontract_plan(db,db.order["case_no"],db.order)["allocations"]) == expected
+    assert query_precontract_matching_plan(db,db.order["case_no"]).status == "unchanged"
+
+
+def test_accepted_with_invalid_confirmation_is_manual_even_if_bounds_and_locks_match_formula():
+    db = Database(accepted=True)
+    db.plans[0]["end_date"] = db.segments[0]["assigned_end_date"] = db.order["end_date"]
+    db.lock_days = tuple(date(2027,1,d) for d in range(4,8))
+    db.confirmed = tuple(date(2027,1,d) for d in range(5,9))
+    before = deepcopy((db.plans,db.segments,db.locks,db.events))
+    assert query_precontract_matching_plan(db,db.order["case_no"]).status == "manual_required"
+    result = sync(db,db.order["case_no"],actor="fixture")
+    assert result.status == "manual_required" and not result.can_align
+    with pytest.raises(FullContractPreviewError) as error:
+        _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert error.value.code == "contract_preview_service_dates_stale"
+    assert (db.plans,db.segments,db.locks,db.events) == before
+
+
+def test_accepted_aligned_exact_without_confirmation_preserves_legacy_read_only_behavior():
+    db = Database(accepted=True)
+    db.plans[0]["end_date"] = db.segments[0]["assigned_end_date"] = db.order["end_date"]
+    db.lock_days = tuple(date(2027,1,d) for d in range(4,8))
+    db.confirmed = None
+    assert query_precontract_matching_plan(db,db.order["case_no"]).status == "unchanged"
+    assert sync(db,db.order["case_no"],actor="fixture").status == "unchanged"
+    assert db.order_bounds_writes == 0
+    assert len(_load_precontract_plan(db,db.order["case_no"],db.order)["allocations"]) == 4
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("protected", [None, "signed", "commitment"])
+def test_rest_mode_conflict_persists_without_mutation_and_explicit_reconfirmation_clears(accepted, protected):
+    db = Database(accepted=accepted)
+    old = tuple(date(2027, 1, 8) + timedelta(days=i) for i in range(4))
+    suggested = (old[0], old[1], old[3], old[3]+timedelta(days=1))
+    db.order.update(start_date=old[0], end_date=old[-1], service_type="休周日")
+    db.plans[0].update(start_date=old[0], end_date=old[-1])
+    db.segments[0].update(assigned_start_date=old[0], assigned_end_date=old[-1])
+    db.confirmed = old
+    db.lock_days = old if accepted else ()
+    db.profile_events = [
+        dict(created_at_utc=datetime(2026,12,2), resulting_version=2,
+             before_values_json={"service_type":"連續服務"},
+             after_values_json={"service_type":"休周日"}),
+        # A later edit of another field is not a new rest-mode event.
+        dict(created_at_utc=datetime(2026,12,3), resulting_version=3,
+             before_values_json={"notes":"old"},after_values_json={"notes":"new"}),
+    ]
+    if protected == "signed":
+        db.order["contract_signing_date"] = date(2026,12,4)
+    elif protected == "commitment":
+        db.signing = True
+    before = deepcopy((db.order,db.plans,db.segments,db.locks,
+                       db.confirmed,db.profile_events,db.line_interactions))
+    for result in (
+        query_precontract_matching_plan(db,db.order["case_no"]),
+        sync(db,db.order["case_no"],actor="fixture",prefer_confirmed_dates=False),
+        query_precontract_matching_plan(db,db.order["case_no"],lock=True),
+    ):
+        assert result.status == "manual_required" and not result.can_align
+        assert result.requires_date_reconfirmation is (protected is None)
+        assert result.expected_service_dates == tuple(map(str,suggested))
+    with pytest.raises(FullContractPreviewError) as error:
+        _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert error.value.code == "contract_preview_service_dates_stale"
+    assert (db.order,db.plans,db.segments,db.locks,db.confirmed,
+            db.profile_events,db.line_interactions) == before
+    assert not db.events and db.order_bounds_writes == 0
+    if protected is None:
+        # The operator may intentionally retain the old exact dates; only a
+        # genuinely later confirmed version, never merely querying, clears it.
+        db.confirmed_at = datetime(2026,12,4)
+        current = query_precontract_matching_plan(db,db.order["case_no"])
+        assert current.status == "unchanged" and not current.requires_date_reconfirmation
+        assert current.expected_service_dates == tuple(map(str,old))
+        assert sync(db,db.order["case_no"],actor="fixture").status == "unchanged"
+        assert tuple(day for _,day in _load_precontract_plan(db,db.order["case_no"],db.order)["allocations"]) == old
+        assert len(db.plans) == 1 and db.order_bounds_writes == 0

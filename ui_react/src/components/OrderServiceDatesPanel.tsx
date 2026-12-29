@@ -53,6 +53,7 @@ interface OrderServiceDatesPanelProps {
   completedCorrection?: boolean;
   adjustmentOnly?: boolean;
   coordinatedStart?: boolean;
+  plannedDateReconfirmation?: boolean;
   officeScheduleStaff?: ServiceDateConfirmationQueryView['bound_staff'];
 }
 
@@ -109,7 +110,7 @@ export const OrderServiceDatesPanel: FC<OrderServiceDatesPanelProps> = (props) =
   ? <OrderOfficialDateCorrectionPanel caseNo={props.caseNo} revision={props.projectionRevision} view={props.view} onOpenArrangement={props.onOpenArrangement} onOpenDates={props.onOpenDates} onObserved={props.onObserved} onBusyChange={props.onBusyChange} />
   : <OrderPreCompletionServiceDatesPanel {...props} />;
 
-const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ caseNo, onObserved, onOpenActualStart, calculationRevision = 0, projectionRevision = 0, onBusyChange, currentAssignmentPlan, view = 'dates', onOpenArrangement, onArrangementPendingChange, onBoundStaffChange, coordinatedStart = false, officeScheduleStaff = [], adjustmentOnly = false }) => {
+const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ caseNo, onObserved, onOpenActualStart, calculationRevision = 0, projectionRevision = 0, onBusyChange, currentAssignmentPlan, view = 'dates', onOpenArrangement, onArrangementPendingChange, onBoundStaffChange, coordinatedStart = false, plannedDateReconfirmation = false, officeScheduleStaff = [], adjustmentOnly = false }) => {
   const staffIdentity = useStaffIdentityLabels();
   const staffDirectory = useStaffIdentityDirectory();
   const [officeStaff, setOfficeStaff] = useState<typeof officeScheduleStaff | null>(null);
@@ -184,7 +185,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   const queriedEffectiveDates = queryView?.case_no === caseNo ? queryView.effective_service_dates : undefined;
   const effectiveServiceDates = queriedEffectiveDates?.length ? queriedEffectiveDates : assignmentPlanDates;
   const officeSchedule = scheduleRecovery?.office ?? (!arrangementPending && officeScheduleStaff.length > 0 && effectiveServiceDates === null);
-  const schedulePending = arrangementPending || officeSchedule;
+  const schedulePending = arrangementPending || (officeSchedule && !plannedDateReconfirmation);
   const displayedDates = effectiveServiceDates ?? selectedDates;
   const adjustment = queryView?.case_no === caseNo ? queryView.date_adjustment : null;
   const scheduledDayHours = adjustment ? Object.fromEntries(adjustment.days.map(day => [day.service_date, day.service_hours])) : undefined;
@@ -523,9 +524,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   };
 
   const runApply = async (saveDates = saveDatesIntent.current) => {
-    if (actionInFlight.current.has(caseNo) || isRecoveryActive || needsBasisUpdate || readController.current !== null || resetPending) return;
+    if (actionInFlight.current.has(caseNo) || isRecoveryActive || needsBasisUpdate || readController.current !== null || resetPending || plannedReconfirmationBlocked) return;
     if (!saveValidation.validate([
-      ...(actualStart && effectiveServiceDates === null ? [{ value: startDate, label: '實際開始日', ref: startDateRef, valid: /^\d{4}-\d{2}-\d{2}$/.test(startDate) && Number.isFinite(Date.parse(`${startDate}T00:00:00Z`)), message: '請填寫有效的實際開始日後再儲存。' }] : []),
+      ...(!plannedDateReconfirmation && actualStart && effectiveServiceDates === null ? [{ value: startDate, label: '實際開始日', ref: startDateRef, valid: /^\d{4}-\d{2}-\d{2}$/.test(startDate) && Number.isFinite(Date.parse(`${startDate}T00:00:00Z`)), message: '請填寫有效的實際開始日後再儲存。' }] : []),
       ...(saveDates ? [{ value: selectedDates.length, label: '服務日期', ref: dateSelectionRef, valid: selectedDates.length > 0 && selectedDates.length === (queryView?.contracted_service_days ?? 0), message: `請選滿 ${queryView?.contracted_service_days ?? 0} 天服務日期後再儲存。` }] : []),
     ])) return;
     saveDatesIntent.current = saveDates;
@@ -535,10 +536,10 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     setError(null);
     setSuccess(null);
     let conflictMessage: string | null = null;
-    let candidate = startPreview;
+    let candidate = plannedDateReconfirmation ? null : startPreview;
     const stillCurrent = () => renderedCaseNo.current === caseNo && calculationSequence.current === basisSequence;
     try {
-      if (!candidate && actualStart && startDate && actualStart.current_actual_start_date !== startDate) {
+      if (!plannedDateReconfirmation && !candidate && actualStart && startDate && actualStart.current_actual_start_date !== startDate) {
         candidate = await orderActualStartClient.preview(caseNo, { new_actual_start_date: startDate });
         if (!stillCurrent()) return;
         const previewCase = candidate.operation === 'date_only' ? candidate.case_no : candidate.actual_start.case_no;
@@ -601,7 +602,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.queryView.current_dates);
 
       finishStartConfirmation(candidate);
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {
@@ -670,7 +673,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.queryView.current_dates);
 
       finishStartConfirmation();
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {
@@ -698,7 +703,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       setSelectedDates(observed.current_dates);
 
       finishStartConfirmation();
-      setSuccess('服務日期已確認。' + (matchingPlanSyncResultText(orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView?.matching_plan_sync) || ''));
+      const receipt = orderMutationFlowStore.getServiceDatesDraft(caseNo)?.receiptView;
+      setSuccess('服務日期已確認。' + matchingPlanSyncResultText(receipt?.matching_plan_sync)
+        + (receipt?.accounting_freeze_reminder ?? receipt?.matching_plan_sync?.accounting_freeze_reminder ?? ''));
       onObserved?.();
       onOpenArrangement?.();
     } catch (caught) {
@@ -841,7 +848,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
   };
 
   const requiredDateCount = queryView?.contracted_service_days ?? 0;
-  const canSave = queryView !== null
+  const plannedReconfirmationBlocked = plannedDateReconfirmation && (startUnresolved || startPreview !== null || arrangementPending
+    || !!scheduleRecovery || actualStart?.has_formal_assignments || actualStart?.service_data_locked);
+  const canSave = !plannedReconfirmationBlocked && queryView !== null
     && scheduleDates.every((date) => queryView.selectable_dates.includes(date))
     && working === null
     && !isRecoveryActive
@@ -859,14 +868,14 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     : null;
 
   useEffect(() => {
-    if (initialCalculation.current === caseNo || queryView?.case_no !== caseNo || queryView.current_dates.length > 0
+    if (plannedDateReconfirmation || initialCalculation.current === caseNo || queryView?.case_no !== caseNo || queryView.current_dates.length > 0
       || selectedDates.length > 0 || serviceMode === null || !actualStart || (actualStart.has_formal_assignments && !officeSchedule)
       || working !== null || isRecoveryActive || startUnresolved || needsBasisUpdate || !startDate) return;
     initialCalculation.current = caseNo;
     void loadServiceDates('calculate', startDate);
     // Only the first empty date table is calculated; saved dates and manual drafts are preserved.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caseNo, queryView, selectedDates.length, serviceMode, actualStart, working, isRecoveryActive, startUnresolved, needsBasisUpdate, startDate, officeSchedule]);
+  }, [plannedDateReconfirmation, caseNo, queryView, selectedDates.length, serviceMode, actualStart, working, isRecoveryActive, startUnresolved, needsBasisUpdate, startDate, officeSchedule]);
   useUnsavedDraft('服務日期', { '開始日期': startDate, '休息星期': restWeekdays, '服務日期': selectedDates, '原因': reason, '月嫂分配': allocation, '首排月嫂': officeStaff }, { enabled: !!queryView, resetKey: queryView, busy: saving || startUnresolved || isRecoveryActive || !!scheduleRecovery });
 
   const adjustmentButton = !resetPending && Boolean(adjustmentDraft?.staff.length) && <button type="button"
@@ -910,7 +919,7 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
     {success && <p role="status">{success}</p>}
   </section>;
 
-  if (coordinatedStart && queryView && queryView.bound_staff.length === 0
+  if (coordinatedStart && !plannedDateReconfirmation && !isRecoveryActive && queryView && queryView.bound_staff.length === 0
     && !schedulePending && !adjustment?.staff.length && historicalArrangementCase.current !== caseNo) return (
     <section className="order-service-dates-panel" aria-label="服務日期協調結果">
       <p>客戶與月嫂在原服務群組協調，由月嫂提交約定開始日；通過檢查即自動更新日期、排班及第一期款期限。</p>
@@ -938,7 +947,9 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
       </div>
       {adjustmentEditor}
     {!adjustmentEditing && adjustment?.accounting_result && <HolidayRepricingResults results={[adjustment.accounting_result]} />}
-      {(effectiveServiceDates === null || resetPending) && <div className="service-date-settings">
+      {plannedDateReconfirmation && <p>自訂日期確認：請在下方月曆調整預計服務日並儲存；不會設定實際開始日。</p>}
+      {plannedReconfirmationBlocked && <p role="status">本案另有實際開始日、正式班表或未完成操作，請先完成原操作後再確認預計日期。</p>}
+      {!plannedDateReconfirmation && (effectiveServiceDates === null || resetPending) && <div className="service-date-settings">
         <div className="service-date-start-field">
           <label>實際開始日
             <input ref={startDateRef} aria-required="true" type="date" aria-label="實際開始日" value={startDate}
@@ -1132,8 +1143,8 @@ const OrderPreCompletionServiceDatesPanel: FC<OrderServiceDatesPanelProps> = ({ 
             {!schedulePending && effectiveServiceDates === null && queryView.current_dates.length > 0 &&
               <p>雙方確認後會依服務日期自動排班。</p>}
             {effectiveServiceDates ? onOpenArrangement && <button type="button" onClick={onOpenArrangement}>查看排班結果 →</button> : <button type="button" className="order-v2-open-drawer service-date-primary"
-              disabled={schedulePending ? working !== null || (!scheduleRecovery && !canSaveSchedule) : !canSave}
-              onClick={() => void (schedulePending ? runScheduleSave() : runApply(true))}>
+              disabled={plannedReconfirmationBlocked || (schedulePending ? working !== null || (!scheduleRecovery && !canSaveSchedule) : !canSave)}
+              onClick={() => void (schedulePending && !plannedDateReconfirmation ? runScheduleSave() : runApply(true))}>
               {working === 'apply' ? '儲存並確認中…' : schedulePending
                 ? scheduleRecovery ? scheduleRecovery.receipt ? '重新讀取班表' : '確認原儲存結果'
                   : '儲存班表'

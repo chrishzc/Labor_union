@@ -1,3 +1,4 @@
+import './FinanceRemediationForms.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: GovernmentOverpaymentRecoveryWorkbench.tsx
@@ -317,11 +318,11 @@ export const GovernmentOverpaymentRecoveryWorkbench: React.FC<Props> = ({
   useUnsavedDraft('政府溢收退回', { '退回金額': targetAmounts, '原因': reason, '佐證': evidence }, { enabled: !!query, busy: busy || outcomeUnknown || readbackUnavailable, resetKey: completionVerified });
 
 
-  if (status === 'loading' && !query) return <section aria-label="政府溢撥處置" data-surface-id="government-overpayment-recovery-loading">正在讀取政府溢撥資料…</section>;
-  if (!query) return <section aria-label="政府溢撥處置" data-surface-id="government-overpayment-recovery-error"><div role="alert">{error ?? '政府溢撥資料無法讀取。'}</div><button type="button" onClick={() => void reload()}>重新查詢</button></section>;
+  if (status === 'loading' && !query) return <section className="finance-remediation-workbench" aria-label="政府溢撥處置" data-surface-id="government-overpayment-recovery-loading">正在讀取政府溢撥資料…</section>;
+  if (!query) return <section className="finance-remediation-workbench" aria-label="政府溢撥處置" data-surface-id="government-overpayment-recovery-error"><div role="alert">{error ?? '政府溢撥資料無法讀取。'}</div><button className="finance-btn-secondary remediation-action" type="button" onClick={() => void reload()}>重新查詢</button></section>;
 
   return (
-    <section aria-label="政府溢撥人工處置" data-surface-id="government-overpayment-recovery-workbench" style={{ border: '1px solid #fed7aa', borderRadius: 12, padding: 16, marginTop: 12 }}>
+    <section className="finance-remediation-workbench" aria-label="政府溢撥人工處置" data-surface-id="government-overpayment-recovery-workbench">
       <h3 style={{ marginTop: 0 }}>政府溢撥人工處置</h3>
       <div data-surface-id="government-overpayment-recovery-root-evidence">
         <div>目前狀態：<strong>{statusLabel(query.status)}</strong></div>
@@ -336,28 +337,28 @@ export const GovernmentOverpaymentRecoveryWorkbench: React.FC<Props> = ({
         <div role="status" style={{ color: '#166534', fontWeight: 700, marginTop: 12 }}>政府溢撥已離開待人工判定狀態，最新資料已重新查詢確認。</div>
       ) : (
         <>
-          <fieldset disabled={busy || commandLocked} style={{ border: 0, padding: 0, margin: '14px 0' }}>
+          <fieldset disabled={busy || commandLocked}>
             <legend>處置方式</legend>
             <span>抵扣已核准且尚未清償的補助標的</span>
           </fieldset>
 
-          {canOffset && <div>
+          {canOffset && <div className="remediation-fields">
             <div style={{ fontWeight: 700 }}>可抵扣的已核准補助標的</div>
             {query.offset_targets.length === 0 ? <div role="alert">目前沒有合法抵扣標的，不能猜測未來案件。</div> : query.offset_targets.map((target) => (
-              <label key={target.claim_item_id} style={{ display: 'block', marginTop: 8 }}>
+              <label key={target.claim_item_id}>
                 {target.claim_item_id}／批次 {target.claim_batch_id}（最多 {target.outstanding_amount_ntd.toLocaleString('zh-TW')} 元）
                 <input aria-label={`抵扣標的 ${target.claim_item_id} 金額`} type="number" min="1" max={target.outstanding_amount_ntd} step="1" value={targetAmounts[target.claim_item_id] ?? ''} disabled={busy || commandLocked} onChange={(event) => updateInput(setTargetAmounts, { ...targetAmounts, [target.claim_item_id]: event.target.value })} />
               </label>
             ))}
           </div>}
 
-          <label style={{ display: 'block', marginTop: 12 }}>處置證據（獨立欄位）
+          <label>處置證據（獨立欄位）
             <input aria-label="處置證據" type="text" maxLength={500} value={evidence} disabled={busy || commandLocked} onChange={(event) => updateInput(setEvidence, event.target.value)} />
           </label>
-          <label style={{ display: 'block', marginTop: 8 }}>人工處置原因（選填）
+          <label>人工處置原因（選填）
             <textarea aria-label="人工處置原因" rows={2} maxLength={500} value={reason} disabled={busy || commandLocked} onChange={(event) => updateInput(setReason, event.target.value)} />
           </label>
-          <button type="button" style={{ marginTop: 12 }} disabled={!request || busy || commandLocked} onClick={() => void previewDisposition()}>{status === 'previewing' ? '正在檢查處置影響…' : '儲存處置'}</button>
+          <button className="finance-btn-primary remediation-action" type="button" style={{ marginTop: 12 }} disabled={!request || busy || commandLocked} onClick={() => void previewDisposition()}>{status === 'previewing' ? '正在檢查處置影響…' : '儲存處置'}</button>
 
           {preview && <div style={{ background: '#fff7ed', borderRadius: 8, padding: 12, marginTop: 12 }} data-surface-id="government-overpayment-recovery-preview">
             <div>預計處置：{dispositionLabel(preview.disposition_kind)}，{preview.disposition_amount_ntd.toLocaleString('zh-TW')} 元</div>
@@ -367,10 +368,10 @@ export const GovernmentOverpaymentRecoveryWorkbench: React.FC<Props> = ({
       )}
 
       {receipt && <div data-surface-id="government-overpayment-recovery-receipt" style={{ marginTop: 12 }}>處置已受理，正在重新查詢最新資料與問題清單。</div>}
-      {outcomeUnknown && <div role="alert" style={{ marginTop: 12 }}>套用結果尚未確認；原操作已保留，系統只會重新查詢，不會再次送出處置。<button type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢並安全確認結果</button></div>}
-      {readbackUnavailable && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料或問題清單暫時無法確認；提醒仍保留。<button type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
-      {staleOwnerRefreshRequired && <div role="alert" style={{ marginTop: 12 }}>資料版本已更新；舊預覽已清除，請取得最新資料後重新檢查處置影響。<button type="button" disabled={busy} onClick={() => void reload()}>重新查詢最新資料</button></div>}
-      {needsRecheck && !outcomeUnknown && !readbackUnavailable && !completionVerified && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料與問題清單尚未完成雙重確認；提醒仍保留。<button type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
+      {outcomeUnknown && <div role="alert" style={{ marginTop: 12 }}>套用結果尚未確認；原操作已保留，系統只會重新查詢，不會再次送出處置。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢並安全確認結果</button></div>}
+      {readbackUnavailable && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料或問題清單暫時無法確認；提醒仍保留。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
+      {staleOwnerRefreshRequired && <div role="alert" style={{ marginTop: 12 }}>資料版本已更新；舊預覽已清除，請取得最新資料後重新檢查處置影響。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reload()}>重新查詢最新資料</button></div>}
+      {needsRecheck && !outcomeUnknown && !readbackUnavailable && !completionVerified && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料與問題清單尚未完成雙重確認；提醒仍保留。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
       {effectiveReadback && receipt && <div role="status" data-surface-id="government-overpayment-recovery-readback" style={{ marginTop: 8, color: completionVerified ? '#166534' : '#92400e', fontWeight: 700 }}>
         最新狀態：{statusLabel(effectiveReadback.status)}；剩餘 {effectiveReadback.remaining_amount_ntd.toLocaleString('zh-TW')} 元。{completionVerified ? '最新問題清單已確認解除這筆提醒。' : '最新資料與問題清單尚未完成雙重確認，提醒保留。'}
       </div>}

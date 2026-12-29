@@ -151,7 +151,7 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
     { staff_id: 2, segment_index: 0, work_date: '2026-10-03', reason_code: 'buffer' },
   ] });
   publishStaffAvailabilityChange(2);
-  expect(await card.findByText('案件最新期間：2026-10-02 ～ 2026-10-03')).toBeVisible();
+  expect(await card.findByText('期間變更：2026-10-01–2026-10-02 → 2026-10-02–2026-10-03')).toBeVisible();
   expect(card.getByText('七天緩衝期重疊，僅提醒：2026-10-03')).toBeInTheDocument();
   expect(card.queryByText('有日期警示', { exact: true })).not.toBeInTheDocument();
   expect(card.queryByText('七天緩衝期重疊，僅提醒', { exact: true })).not.toBeInTheDocument();
@@ -182,11 +182,12 @@ it('無 LINE 綁定的舊期間同意須先更新，回讀待回覆後才可線�
   const openConfirmation = vi.fn();
   render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" onOpenCustomerConfirmation={openConfirmation} />);
   const card = within(await screen.findByRole('article'));
-  expect(await card.findByText('原詢問期間：2026-09-30 ～ 2026-10-02')).toBeVisible();
-  expect(card.getByText('案件最新期間：2026-10-01 ～ 2026-10-02')).toBeVisible();
+  expect(await card.findByText('期間變更：2026-09-30–2026-10-02 → 2026-10-01–2026-10-02')).toBeVisible();
+  expect(card.getByText('更新後可記錄意願與確認')).toBeVisible();
+  expect(card.getByRole('button', { name: '更新詢問期間' })).toHaveClass('btn-primary-action');
   expect(card.getByRole('button', { name: '寄送通知（測試月嫂）' })).toBeDisabled();
-  expect(card.getByRole('button', { name: /前往客戶確認準備/ })).toBeDisabled();
-  fireEvent.click(card.getByRole('button', { name: /前往客戶確認準備/ }));
+  expect(card.queryByRole('button', { name: /前往客戶確認準備/ })).not.toBeInTheDocument();
+  expect(card.queryByRole('button', { name: /手動記錄接案意願/ })).not.toBeInTheDocument();
   expect(openConfirmation).not.toHaveBeenCalled();
   fireEvent.click(card.getByRole('button', { name: '更新詢問期間' }));
   expect(await card.findByText(/詢問期間已更新，請重新記錄接案意願/)).toBeVisible();
@@ -195,6 +196,9 @@ it('無 LINE 綁定的舊期間同意須先更新，回讀待回覆後才可線�
     candidates: [{ staff_id: 2, start_date: '2026-10-01', end_date: '2026-10-02' }],
   }));
   expect(card.getByText('待回覆')).toBeVisible();
+  expect(card.queryByText('更新後可記錄意願與確認')).not.toBeInTheDocument();
+  expect(card.queryByRole('button', { name: '更新詢問期間' })).not.toBeInTheDocument();
+  expect(card.getByRole('button', { name: /手動記錄接案意願/ })).toBeEnabled();
   expect(card.queryByRole('button', { name: /前往客戶確認準備/ })).not.toBeInTheDocument();
   fireEvent.click(card.getByRole('button', { name: '手動記錄接案意願（測試月嫂）' }));
   const current = card.getByRole('radio', { name: '願意承接' });
@@ -363,7 +367,7 @@ it('blocks shared preview until service dates have been saved while keeping cand
   vi.mocked(client.previewCaseInformation).mockResolvedValue({ ...preview, send_allowed: false });
   const onAddCandidates = vi.fn();
   render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" onAddCandidates={onAddCandidates} />);
-  expect(await screen.findByText('目前尚未具備新增候選月嫂所需的服務日期。未有正式安排時，請先保存每週服務說明；已有正式安排時，請依「服務安排」中的現行日期及月嫂安排核對處理。')).toBeInTheDocument();
+  expect(await screen.findByText('需先存步驟 1 日期')).toBeInTheDocument();
   const add = screen.getByRole('button', { name: '新增候選月嫂' });
   expect(add).toBeDisabled();
   fireEvent.click(add);

@@ -11,3 +11,25 @@
 @media(max-width:560px){.ctm-page{padding:0 12px 125px}.ctm-heading{flex-wrap:wrap;gap:12px}.ctm-heading h1 span{font-size:9px;margin-left:3px}.ctm-heading p{font-size:11px}.ctm-heading-controls>label{width:100%;font-size:0}.ctm-heading-controls>label select{width:100%;font-size:12px}.ctm-steps{gap:9px;font-size:10px;margin:15px 0 17px}.ctm-steps>button{font-size:10px}.ctm-steps b{width:20px;height:20px;font-size:10px}.ctm-steps>i{min-width:7px}.ctm-steps>span,.ctm-steps>strong,.ctm-steps>button{gap:4px}.ctm-upload{padding:12px;gap:12px;flex-wrap:wrap}.ctm-upload-actions{width:100%;justify-content:flex-end;flex-wrap:wrap}.ctm-file{gap:9px}.ctm-file strong{font-size:11px}.ctm-file>svg{width:32px;height:36px;padding:6px}.ctm-file span{font-size:9px}.ctm-instruction{font-size:10px;padding:9px 10px}.ctm-sheet-toolbar{padding:10px;gap:8px;flex-wrap:wrap}.ctm-sheet-toolbar>strong{font-size:12px}.ctm-modes button{font-size:9px;padding:4px 6px;min-height:24px}.ctm-sheet-viewport{height:480px}.ctm-sheet-bottom{padding:0 9px;gap:7px;font-size:9px}.ctm-sheet-bottom label select{max-width:140px}.ctm-caption{font-size:9px}.ctm-sidebar{display:flex;flex-direction:column;gap:12px}.ctm-settings,.ctm-summary{width:100%}.ctm-bottom{margin-left:-12px;margin-right:-12px;margin-bottom:-105px;padding:10px 12px;flex-wrap:wrap;gap:9px}.ctm-bottom>div:first-child{width:100%;font-size:10px}.ctm-bottom-actions{width:100%;justify-content:flex-end;gap:5px}.ctm-bottom .ctm-btn{font-size:10px;padding:6px 8px;min-height:34px;gap:4px}.ctm-bottom .ctm-btn svg{width:13px;height:13px}.ctm-dialog-head{padding:17px 18px 12px}.ctm-dialog-head h2{font-size:17px}.ctm-dialog-note,.ctm-dialog-copy{padding-left:18px;padding-right:18px}.ctm-version-row{padding:12px 18px}}
 #ctm-activate-title { overflow-wrap: anywhere; }
 .ctm-dialog[aria-labelledby="ctm-activate-title"] .ctm-dialog-note { overflow-wrap: anywhere; }
+
+/* Preserve workbook dimensions and original cell colors over semantic HTML
+   fallbacks. The workbook, not the surrounding page, owns these styles. */
+.ctm-grid {
+  font-size: inherit;
+  color: inherit;
+  text-align: start;
+}
+.ctm-grid th {
+  padding: 0;
+  vertical-align: middle;
+}
+.ctm-grid td {
+  vertical-align: middle;
+}
+.ctm-grid tbody tr:hover {
+  background: transparent;
+}
+.ctm-sheet-bottom button {
+  border-radius: 0;
+  font: inherit;
+}

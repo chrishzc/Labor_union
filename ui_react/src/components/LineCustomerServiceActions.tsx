@@ -1,3 +1,4 @@
+import './LineActionPanels.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: LineCustomerServiceActions.tsx
@@ -260,10 +261,11 @@ export const LineCustomerServiceActions: React.FC<LineCustomerServiceActionsProp
 
 
   return (
-    <section className="line-action-panel" aria-label="客服工單操作">
+    <section className="line-action-panel line-ticket-actions" aria-label="客服工單操作">
       <h4>客服處理</h4>
       {detail.ticket.status === 'waiting' && (
         <button
+          className="line-primary-btn"
           type="button"
           disabled={busy}
           onClick={() => void previewUpdate('handling', '工單已進入處理中。')}
@@ -288,6 +290,7 @@ export const LineCustomerServiceActions: React.FC<LineCustomerServiceActionsProp
         }}
       />
       <button
+        className="line-secondary-btn"
         type="button"
         disabled={busy || noteUnchanged}
         onClick={() => void previewUpdate(detail.ticket.status, '內部備註已更新。')}
@@ -328,6 +331,7 @@ export const LineCustomerServiceActions: React.FC<LineCustomerServiceActionsProp
         回覆後結案
       </label>
       <button
+        className="line-primary-btn"
         type="button"
         disabled={busy || replyText.trim().length === 0}
         onClick={() => void previewReply()}

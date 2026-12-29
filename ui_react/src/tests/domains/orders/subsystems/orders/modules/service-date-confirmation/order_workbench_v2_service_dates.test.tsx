@@ -137,6 +137,40 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     });
   });
 
+  it('簽約前日期需重新確認時，明確開啟自訂日曆並只保存預計日期，不設定實際開始日', async () => {
+    actualStart = null;
+    currentQuery = { ...currentQuery, current_version: 2, current_dates: initialDates };
+    render(<OrderServiceDatesPanel caseNo={CASE} coordinatedStart plannedDateReconfirmation />);
+    await ready();
+    expect(screen.queryByLabelText('實際開始日')).not.toBeInTheDocument();
+    changeSelection();
+    await save();
+    await screen.findByText('服務日期已確認。');
+    expect(mocks.previewActualStart).not.toHaveBeenCalled();
+    expect(mocks.applyActualStart).not.toHaveBeenCalled();
+    expect(mocks.applyServiceDates).toHaveBeenCalledOnce();
+    expect(currentQuery.current_dates).toEqual(revisedDates);
+  });
+
+  it('已確認日期但凍結帳務時，即使無媒合方案仍顯示帳務未更新提醒', async () => {
+    actualStart = null;
+    currentQuery = { ...currentQuery, current_version: 2, current_dates: initialDates };
+    mocks.applyServiceDates.mockImplementationOnce(async (_case: string, payload: Parameters<typeof ordersMutationClient.applyServiceDates>[1]) => {
+      currentQuery = { ...currentQuery, order_version: currentQuery.order_version + 1,
+        current_version: 3, current_dates: payload.service_dates };
+      return {case_no:CASE, confirmed_version:3, order_version:currentQuery.order_version,
+        scheduling_version:currentQuery.scheduling_version, service_dates:payload.service_dates,
+        preview_fingerprint:payload.preview_fingerprint, matching_plan_sync:null,
+        accounting_freeze_reminder:'帳務已凍結，未自動更新到期日。'};
+    });
+    render(<OrderServiceDatesPanel caseNo={CASE} coordinatedStart plannedDateReconfirmation />);
+    await ready(); changeSelection(); await save();
+    expect(await screen.findByText('服務日期已確認。帳務已凍結，未自動更新到期日。')).toBeInTheDocument();
+    expect(currentQuery.current_dates).toEqual(revisedDates);
+    expect(mocks.applyServiceDates).toHaveBeenCalledOnce();
+    expect(mocks.applyActualStart).not.toHaveBeenCalled();
+  });
+
   it('自動精算但不寫入，儲存時依序 Preview、Apply 並回讀正式日期', async () => {
     const onObserved = vi.fn();
     const onOpenActualStart = vi.fn();

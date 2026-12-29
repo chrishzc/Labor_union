@@ -99,6 +99,49 @@ describe('第四批帳號命令回歸', () => {
     expect(create.mock.calls[1]?.[0].idempotency_key).toBe(create.mock.calls[0]?.[0].idempotency_key);
   });
 
+  it('refreshes the actual account version and preserves the password before explicit retry', async () => {
+    const user = { id: 2, username: 'operator-user', display_name: '操作員', enabled: true, is_root: false, access_control_version: 2 };
+    const query = vi.spyOn(accountDirectoryClient, 'query').mockResolvedValueOnce([user]).mockResolvedValue([{ ...user, access_control_version: 3 }]);
+    const reset = vi.spyOn(accountCenterClient, 'resetPassword').mockRejectedValueOnce(new ApiHttpError(409, 'admin_version_conflict', 'stale')).mockResolvedValue({ ...receipt, operation: 'account-password-reset', resulting_access_control_version: 4 });
+    render(<AccountManagementPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '重設密碼' }));
+    fireEvent.change(screen.getByLabelText('重設密碼'), { target: { value: password } });
+    fireEvent.change(screen.getByLabelText('備註（選填）'), { target: { value: '原備註' } });
+    submit();
+    expect(await screen.findByRole('alert')).toHaveClass('inline-alert-row');
+    fireEvent.click(screen.getByRole('button', { name: '重新載入' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '確認執行' })).toBeEnabled());
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(reset).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText('重設密碼')).toHaveValue(password);
+    expect(screen.getByLabelText('備註（選填）')).toHaveValue('原備註');
+    submit();
+    await screen.findByText('帳號密碼已重設。');
+    expect(reset).toHaveBeenNthCalledWith(1, 2, expect.objectContaining({ expected_version: 2 }));
+    expect(reset).toHaveBeenNthCalledWith(2, 2, expect.objectContaining({ expected_version: 3, password, reason: '原備註' }));
+  });
+
+  it('reloads the account directory after a known version conflict without discarding draft or repeating mutation', async () => {
+    const query = vi.spyOn(accountDirectoryClient, 'query').mockResolvedValue([]);
+    const create = vi.spyOn(accountCenterClient, 'create').mockRejectedValueOnce(new ApiHttpError(409, 'admin_version_conflict', 'stale')).mockResolvedValue(receipt);
+    render(<AccountManagementPage />);
+    await openCreate();
+    fillDraft();
+    submit();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveClass('inline-alert-row');
+    expect(screen.getByRole('button', { name: '確認執行' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '重新載入' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '確認執行' })).toBeEnabled());
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText('新帳號')).toHaveValue(username);
+    expect(screen.getByLabelText('新密碼')).toHaveValue(password);
+    submit();
+    await screen.findByText('工作人員帳號已建立。');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ['admin_account_conflict', '帳號可能已存在'],
     ['admin_version_conflict', '帳號版本已變更'],

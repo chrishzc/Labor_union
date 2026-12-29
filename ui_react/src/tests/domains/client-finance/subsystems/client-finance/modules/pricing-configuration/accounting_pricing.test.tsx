@@ -206,12 +206,16 @@ describe('Subsidy pricing protections', () => {
     render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
     expect(await screen.findByLabelText('非市民 客戶補助內時薪')).toHaveValue(0);
     expect(screen.getByLabelText('非市民 月嫂補助內時薪')).toHaveValue(0);
+    expect(screen.getByRole('rowheader', { name: '非市民（不適用補助）' })).toBeInTheDocument();
+    expect(screen.getByLabelText('非市民 月嫂補助內時薪')).toBeDisabled();
     expect(screen.getByLabelText('非市民 客戶用盡後時薪')).toHaveValue(320);
     fireEvent.change(screen.getByLabelText('補助市民 客戶補助內時薪'), { target: { value: '351' } });
     const save = screen.getByRole('button', { name: '儲存新版本' });
     expect(save).toBeDisabled();
+    expect(save).toHaveAccessibleDescription('補助市民：補助內時薪必須相等（351 ≠ 350）。');
     fireEvent.change(screen.getByLabelText('補助市民 月嫂補助內時薪'), { target: { value: '351' } });
     expect(save).toBeEnabled();
+    expect(save).not.toHaveAttribute('aria-describedby');
     fireEvent.change(screen.getByLabelText('雙胞胎客戶補助內時薪'), { target: { value: '451' } });
     expect(save).toBeDisabled();
     fireEvent.change(screen.getByLabelText('雙胞胎月嫂補助內時薪'), { target: { value: '451' } });
@@ -495,4 +499,19 @@ it('FLS-L01: invalid schema values display one alert and do not send a policy wr
   fireEvent.change(screen.getByLabelText('補助市民 客戶補助內時薪'), { target: { value: '351' } });
   expect(screen.getAllByRole('alert')).toHaveLength(1);
   expect(screen.getByRole('alert')).toHaveTextContent('時薪必須相等');
+});
+
+it.each([
+  [400, { detail: '生效日期錯誤' }, '欄位錯誤（400）：生效日期錯誤'],
+  [422, { detail: [{ msg: '時薪須為正整數', input: 'RAW_SECRET' }] }, '欄位錯誤（422）：時薪須為正整數'],
+  [401, { detail: 'RAW_SECRET' }, '權限不足（401）：目前帳號僅可檢視，請聯絡工會管理員。'],
+  [403, { detail: 'RAW_SECRET' }, '權限不足（403）：目前帳號僅可檢視，請聯絡工會管理員。'],
+] as const)('顯示政策儲存具體錯誤 %s，不暴露原始欄位值', async (status, raw, message) => {
+  vi.mocked(accountingPricingClient.catalog).mockResolvedValue({ revision: 0, versions: [] });
+  vi.mocked(accountingPricingClient.savePolicy).mockRejectedValue(new ApiHttpError(status, 'synthetic_error', 'synthetic', false, raw));
+  render(<UnsavedChangesProvider><AccountingParametersPage /></UnsavedChangesProvider>);
+  await screen.findByLabelText('補助市民 客戶用盡後時薪');
+  fireEvent.click(screen.getByRole('button', { name: '儲存新版本' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(screen.queryByText(/RAW_SECRET/)).not.toBeInTheDocument();
 });

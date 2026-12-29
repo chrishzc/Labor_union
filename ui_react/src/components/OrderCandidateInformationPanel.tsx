@@ -1,3 +1,4 @@
+import './OrderActionPanels.css';
 import { staffDisplayLabel } from '../adapters/staff/staff_directory_adapter';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { candidateContactPoolClient, createCandidateInformationSendCommand, type CandidateContactPool, type CandidateInformationPackagePreview,
@@ -13,7 +14,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : '
 export function CandidateWeeklyServiceTable({ weekly }: { weekly: CaseWeeklyServicePreview }) {
   return <>
     {weekly.warnings.map(value => <p key={value} role="status">{value}</p>)}
-    {weekly.rows.length > 0 && <div className="candidate-weekly-table"><table><thead><tr><th>週次</th><th>服務期間</th><th>每日時數</th><th>服務天數</th><th>每週時數</th></tr></thead><tbody>{weekly.rows.map(row => <tr key={row.serial_number}>
+    {weekly.rows.length > 0 && <div className="candidate-weekly-table"><table className="candidate-weekly-data-table"><thead><tr><th>週次</th><th>服務期間</th><th>每日時數</th><th>服務天數</th><th>每週時數</th></tr></thead><tbody>{weekly.rows.map(row => <tr key={row.serial_number}>
       <td>{row.serial_number}</td><td>{row.week_start_date} ～ {row.week_end_date}{row.special_leave_text && <><br />{row.special_leave_text}</>}</td><td>{row.service_hours_per_day}</td><td>{row.weekly_work_days}</td><td>{row.weekly_hours}</td>
     </tr>)}</tbody></table></div>}
   </>;
@@ -180,13 +181,13 @@ export function OrderCandidateInformationSendPanel({ caseNo, candidate, revision
         <h4 ref={heading} tabIndex={-1}>寄送預覽</h4>
         <p>收件月嫂 {staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</p>
       </div>
-      <button type="button" disabled={blocked || sending} onClick={onClose}>關閉預覽</button>
+      <button className="order-secondary-action" type="button" disabled={blocked || sending} onClick={onClose}>關閉預覽</button>
     </header>
     {!preview && !error && <p role="status">正在讀取寄送內容…</p>}
     {preview && <>
       <CandidateInformationPages documents={preview.documents} reply={preview} />
       <div className="candidate-package-footer">
-        {!preview.preview_fingerprint && <button type="button" disabled={blocked || sending} onClick={onViewDates}>查看並保存服務日期</button>}
+        {!preview.preview_fingerprint && <button className="order-secondary-action" type="button" disabled={blocked || sending} onClick={onViewDates}>查看並保存服務日期</button>}
         <button type="button" className="btn-primary-action" disabled={!preview.preview_fingerprint || blocked || sending}
           onClick={() => { void confirm(); }}>確認寄送</button>
       </div>

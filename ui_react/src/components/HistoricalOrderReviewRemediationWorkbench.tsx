@@ -1,3 +1,4 @@
+import './FinanceRemediationForms.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: HistoricalOrderReviewRemediationWorkbench.tsx
@@ -239,11 +240,11 @@ export const HistoricalOrderReviewRemediationWorkbench: React.FC<HistoricalOrder
   useUnsavedDraft('歷史訂單覆核', { '檔案': fileName, '原因': reason, '佐證': evidence }, { busy: busy || unknownOutcome, enabled: !applyResult, baseline: { '檔案': '', '原因': '', '佐證': '' } });
 
 
-  if (loading && !context) return <section aria-label="歷史訂單覆核更正"><p>正在讀取歷史訂單覆核資料…</p></section>;
-  if (queryError && !context) return <section aria-label="歷史訂單覆核更正"><p role="alert">{queryError}</p><button type="button" onClick={() => void readOwner()}>重新查詢</button></section>;
+  if (loading && !context) return <section className="finance-remediation-workbench" aria-label="歷史訂單覆核更正"><p>正在讀取歷史訂單覆核資料…</p></section>;
+  if (queryError && !context) return <section className="finance-remediation-workbench" aria-label="歷史訂單覆核更正"><p role="alert">{queryError}</p><button className="finance-btn-secondary remediation-action" type="button" onClick={() => void readOwner()}>重新查詢</button></section>;
   if (!context) return null;
 
-  return <section aria-label="歷史訂單覆核更正" data-review-identity={context.review_identity}>
+  return <section className="finance-remediation-workbench" aria-label="歷史訂單覆核更正" data-review-identity={context.review_identity}>
     <h3>歷史訂單欄位衝突更正</h3>
     <p>案件：{context.case_identity}</p>
     <p>完成條件：{context.completion_condition}</p>
@@ -261,14 +262,14 @@ export const HistoricalOrderReviewRemediationWorkbench: React.FC<HistoricalOrder
         applyResult.readback.remaining_issues,
         '原覆核尚未解除的欄位衝突',
       )}
-      {applyResult.prior_alert_active && <button type="button" onClick={() => void reconcileProjection()} disabled={busy}>重新檢核異常狀態</button>}
+      {applyResult.prior_alert_active && <button className="finance-btn-secondary remediation-action" type="button" onClick={() => void reconcileProjection()} disabled={busy}>重新檢核異常狀態</button>}
       {applyResult.successor ? <div>{renderIssues(applyResult.successor.issues, `後續覆核：${applyResult.successor.case_identity}`)}<p>請使用後續覆核的新修正入口。</p></div> : <p>後續流程可繼續推進；原覆核僅保留於歷史紀錄。</p>}
     </div> : <>
       <label>單列更正 .xlsx（必須符合上述契約）<input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void selectWorkbook(event)} disabled={busy || unknownOutcome} /></label>
       {fileName && <><p>已選檔案：{fileName}</p></>}
       <label>處理原因（選填）<textarea disabled={busy || unknownOutcome} value={reason} onChange={(event) => invalidate(() => setReason(event.target.value))} /></label>
       <label>佐證（必填，可填電話或紙本紀錄索引）<textarea disabled={busy || unknownOutcome} value={evidence} onChange={(event) => invalidate(() => setEvidence(event.target.value))} /></label>
-      <div><button type="button" onClick={() => void previewAction()} disabled={!canPreview || unknownOutcome}>{busy ? '處理中…' : '儲存更正'}</button></div>
+      <div><button className="finance-btn-primary remediation-action" type="button" onClick={() => void previewAction()} disabled={!canPreview || unknownOutcome}>{busy ? '處理中…' : '儲存更正'}</button></div>
       {previewCurrent && preview && <div aria-label="更正處理結果">
         <h4>本次處理結果</h4>
         <p>預計處理：{dispositionLabel(preview.outcome)}</p>
@@ -276,7 +277,7 @@ export const HistoricalOrderReviewRemediationWorkbench: React.FC<HistoricalOrder
 
       </div>}
     </>}
-    {unknownOutcome && <div role="alert"><p>套用結果尚未確認；原操作已保留，可先重新查詢再安全重試。</p><button type="button" onClick={() => void readOwner()} disabled={busy}>重新查詢結果</button>{previewCurrent && <button type="button" onClick={() => void applyAction()} disabled={busy}>安全重試原操作</button>}</div>}
+    {unknownOutcome && <div role="alert"><p>套用結果尚未確認；原操作已保留，可先重新查詢再安全重試。</p><button className="finance-btn-secondary remediation-action" type="button" onClick={() => void readOwner()} disabled={busy}>重新查詢結果</button>{previewCurrent && <button className="finance-btn-primary remediation-action" type="button" onClick={() => void applyAction()} disabled={busy}>安全重試原操作</button>}</div>}
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}
     {queryError && <p role="alert">{queryError}</p>}

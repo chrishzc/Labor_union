@@ -135,3 +135,16 @@
   .finance-ongoing-toolbar label:first-child{max-width:none;flex-basis:100%}
   .finance-ongoing-count{margin-left:0;border:0;padding:0;flex-basis:100%}
 }
+
+/* Only mismatched, owner-eligible first installments show a compact row action. */
+.finance-due-date-action .finance-due-date-mismatch { color: var(--md-sys-color-on-surface-variant, #856b5d); line-height: 1.5; white-space: normal; }
+.finance-due-date-action .finance-btn-link { padding: 4px 0; }
+.finance-due-date-dialog { position: fixed; inset: 0; margin: auto; box-sizing: border-box; width: min(440px, calc(100vw - 32px)); max-height: 85vh; overflow: auto; padding: 22px; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 12px; background: var(--md-sys-color-surface, #fff); color: var(--md-sys-color-on-surface, #30251e); text-align: left; white-space: normal; }
+.finance-due-date-dialog::backdrop { background: #10182088; }
+.finance-due-date-dialog form, .finance-due-date-dialog label { display: grid; gap: 10px; }
+.finance-due-date-dialog h3, .finance-due-date-dialog p { margin: 0; line-height: 1.5; }
+.finance-due-date-dialog input, .finance-due-date-dialog textarea { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }
+.finance-due-date-dialog [role=alert] { color: var(--md-sys-color-error, #a32d19); }
+.finance-due-date-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+
+.finance-deposit-reversal-dialog select { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }

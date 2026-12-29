@@ -20,6 +20,9 @@ class ClientDepositReversalApplication:
     repository: MySqlClientDepositReversalRepository
     workflow: DepositReversalWorkflow
 
+    def query_candidates(self, case_no):
+        return self.repository.query_candidates(case_no)
+
     def preview(self, selection):
         return self.workflow.preview(selection)
 

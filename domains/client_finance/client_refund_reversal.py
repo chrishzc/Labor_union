@@ -74,6 +74,7 @@ class ClientRefundObligation:
 class ClientLedgerAllocationFact:
     obligation_identity: str
     amount: MoneyNTD
+    obligation_type: str | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.obligation_identity, "obligation identity")
@@ -361,6 +362,15 @@ def _validate_reversal_scope(case_no, targets) -> None:
         raise ValueError("reversal_target_invalid")
     if any(item.already_reversed.amount > 0 for item in targets):
         raise ValueError("reversal_amount_exceeded")
+    if any(is_deposit_only_receipt(item) for item in targets):
+        raise ValueError("deposit_receipt_requires_deposit_reversal_workflow")
+
+
+def is_deposit_only_receipt(target: ClientReversalTarget) -> bool:
+    """Purpose comes from the persisted allocations, not an identity suffix."""
+    return target.entry_type == "receipt" and all(
+        item.obligation_type == "deposit" for item in target.allocations
+    )
 
 
 def _reversal_entry(target):

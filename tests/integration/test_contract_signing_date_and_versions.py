@@ -28,6 +28,7 @@ from infrastructure.mysql.deposit_payment_query_repository import MySqlDepositPa
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
 from infrastructure.mysql.line_receipt_outbox_audit import MySqlLineAuditRepository
 from infrastructure.mysql.payment_reminder_notification_repository import MySqlPaymentReminderNotificationRepository
+from infrastructure.mysql.root_obligation_settlement import root_obligation_is_open_sql
 from shared_kernel.clock import FixedBusinessClock
 from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
 from subsystems.access.authentication_session import AdminPrincipal
@@ -74,6 +75,19 @@ class _Cursor:
         self._cursor.close()
 
     def execute(self, sql: str, params=()) -> None:
+        # JSON_TABLE is MySQL-specific. The exact predicate over the same
+        # marker snapshot is translated to SQLite's JSON row iterator.
+        for alias in ("o", "d"):
+            sql = sql.replace(
+                root_obligation_is_open_sql(f"{alias}.case_no", f"{alias}.obligation_identity", include_legacy=True),
+                f"""NOT EXISTS (SELECT 1 FROM finance_case_accounting_markers m
+                WHERE m.case_no={alias}.case_no AND
+                (JSON_EXTRACT(m.accounting_snapshot,'$.line_settlement_recorded') IS NULL OR EXISTS
+                (SELECT 1 FROM json_each(m.accounting_snapshot,'$.amounts') j
+                WHERE CAST(JSON_EXTRACT(j.value,'$.identity') AS TEXT) COLLATE BINARY =
+                    CAST({alias}.obligation_identity AS TEXT) COLLATE BINARY
+                AND COALESCE(CAST(JSON_EXTRACT(j.value,'$.root_settled_ntd') AS INTEGER),0)>0)))""",
+            )
         sql = (
             sql.replace(" FOR UPDATE SKIP LOCKED", "")
             .replace(" FOR UPDATE", "")
@@ -107,7 +121,7 @@ class _Cursor:
                         continue
                     except ValueError:
                         pass
-                elif key in {"start_date", "end_date", "contract_signing_date", "deposit_due_date", "due_date", "return_date", "signing_date_snapshot"}:
+                elif key in {"start_date", "end_date", "contract_signing_date", "deposit_due_date", "first_payment_due_date", "second_payment_due_date", "due_date", "before_due_date", "after_due_date", "return_date", "signing_date_snapshot", "assigned_start_date", "assigned_end_date", "service_date", "lock_date"}:
                     try:
                         result[key] = date.fromisoformat(value[:10])
                         continue
@@ -156,6 +170,9 @@ def sqlite_db() -> sqlite3.Connection:
     raw.row_factory = sqlite3.Row
     raw.create_function("JSON_UNQUOTE", 1, lambda v: v)
     raw.create_function("JSON_EXTRACT", 2, lambda v, p: None if v is None else json.loads(v).get(p.replace("$.", "")))
+    raw.create_function("JSON_CONTAINS_PATH", 3, lambda v, mode, p: (
+        None if v is None else int(p.removeprefix("$.") in json.loads(v))
+    ))
     raw.create_function("CONCAT", -1, lambda *vals: "".join(str(v) for v in vals))
     raw.create_function("SUBSTRING_INDEX", 3, lambda val, delim, count: delim.join(str(val).split(delim)[:count]))
     raw.executescript(
@@ -175,7 +192,8 @@ def sqlite_db() -> sqlite3.Connection:
             id INTEGER PRIMARY KEY,
             case_no TEXT,
             name TEXT,
-            line_user_id TEXT
+            line_user_id TEXT,
+            identity_status TEXT DEFAULT '一般市民'
         );
         CREATE TABLE client_finance_accounts (
             case_no TEXT PRIMARY KEY,
@@ -194,7 +212,8 @@ def sqlite_db() -> sqlite3.Connection:
             source_event_identity TEXT NOT NULL,
             idempotency_key TEXT NOT NULL,
             actor TEXT NOT NULL,
-            reason TEXT NOT NULL
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE client_payment_terms (
             case_no TEXT PRIMARY KEY,
@@ -233,7 +252,16 @@ def sqlite_db() -> sqlite3.Connection:
             due_date TEXT,
             status TEXT NOT NULL,
             current_event_id INTEGER NOT NULL,
-            projection_version INTEGER NOT NULL
+            projection_version INTEGER NOT NULL,
+            source_obligation_identity TEXT
+        );
+        CREATE TABLE client_finance_amount_controls (
+            obligation_identity TEXT PRIMARY KEY, case_no TEXT, amount_mode TEXT,
+            computed_ntd INTEGER, effective_ntd INTEGER
+        );
+        CREATE TABLE client_finance_noncash_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, case_no TEXT, target_identity TEXT,
+            target_kind TEXT, action TEXT, amount_ntd INTEGER
         );
         CREATE TABLE client_deposit_settlement_projection (
             case_no TEXT PRIMARY KEY,
@@ -320,6 +348,7 @@ def sqlite_db() -> sqlite3.Connection:
             case_no TEXT,
             virtual_account TEXT
         );
+        CREATE TABLE finance_case_accounting_markers(case_no TEXT,accounting_snapshot TEXT);
         CREATE TABLE client_finance_outbox (
             id INTEGER PRIMARY KEY,
             case_no TEXT,
@@ -443,11 +472,18 @@ def _seed_case(
         "INSERT INTO client_finance_accounts(case_no, aggregate_version) VALUES (?, 1)",
         (case_no,),
     )
+    terms_event_id = db.execute(
+        "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
+        "expected_account_version,source_event_identity,idempotency_key,actor,reason) "
+        "VALUES (?,'v1',300,3,?,'2027-01-18','2027-02-05',0,'init',?,'system','init')",
+        (case_no, deposit_due_date, f"terms:{case_no}"),
+    ).lastrowid
     db.execute(
         "INSERT INTO client_payment_terms(case_no, policy_version, client_hourly_rate_ntd, deposit_service_days, "
         "deposit_due_date, first_payment_due_date, second_payment_due_date, current_event_id) "
         "VALUES (?, 'v1', 300, 3, ?, '2027-01-18', '2027-02-05', ?)",
-        (case_no, deposit_due_date, client_id * 10),
+        (case_no, deposit_due_date, terms_event_id),
     )
     ob_ev_cur = db.execute(
         "INSERT INTO client_obligation_events(obligation_identity, case_no, obligation_type, direction, "
@@ -647,6 +683,320 @@ def test_deposit_due_date_stays_frozen_when_settled_allocated_or_started(
     assert result.deposit_due_date_updated is False
     terms_due = sqlite_db.execute("SELECT deposit_due_date FROM client_payment_terms WHERE case_no=?", (case_no,)).fetchone()[0]
     assert terms_due == "2026-12-10"
+
+
+def _seed_precontract_signing_guard(db, *, signing_date=None, plan_kind="stale"):
+    """The signing gate queries actual synthetic plan rows, not a mocked status."""
+    db.executescript("""
+        ALTER TABLE orders ADD COLUMN lifecycle_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE orders ADD COLUMN custom_rest_dates TEXT;
+        ALTER TABLE clients ADD COLUMN service_type TEXT;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN communication_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN start_date TEXT;
+        ALTER TABLE caregiver_matching_plans ADD COLUMN end_date TEXT;
+        ALTER TABLE caregiver_matching_plan_segments ADD COLUMN assigned_start_date TEXT;
+        ALTER TABLE caregiver_matching_plan_segments ADD COLUMN assigned_end_date TEXT;
+        CREATE TABLE staff (id INTEGER PRIMARY KEY);
+        CREATE TABLE confirmed_service_date_versions (
+            id INTEGER PRIMARY KEY, case_no TEXT NOT NULL, version INTEGER NOT NULL,
+            is_current INTEGER, confirmed_at_utc TEXT NOT NULL
+        );
+        CREATE TABLE client_profile_admin_change_events (
+            id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL,
+            expected_version INTEGER NOT NULL, resulting_version INTEGER NOT NULL,
+            actor_id TEXT NOT NULL, reason TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE, correlation_id TEXT NOT NULL,
+            before_values_json TEXT NOT NULL CHECK (json_valid(before_values_json)),
+            after_values_json TEXT NOT NULL CHECK (json_valid(after_values_json)),
+            created_at_utc TEXT NOT NULL, UNIQUE(client_id, resulting_version)
+        );
+        CREATE TABLE confirmed_service_date_days (
+            confirmed_version_id INTEGER, ordinal INTEGER, service_date TEXT
+        );
+        CREATE TABLE precontract_service_commitments (id INTEGER PRIMARY KEY, case_no TEXT);
+        CREATE TABLE contract_signing_events (id INTEGER PRIMARY KEY, case_no TEXT, event_type TEXT);
+        CREATE TABLE caregiver_availability_locks (id INTEGER PRIMARY KEY, plan_id INTEGER, status TEXT, is_active INTEGER);
+        CREATE TABLE caregiver_availability_lock_days (
+            lock_id INTEGER, lock_date TEXT, active_marker INTEGER
+        );
+    """)
+    case_no = "CASE-MATCH-GUARD"
+    _seed_case(db, case_no, status="洽談中", planned_start="2027-01-18",
+               planned_end="2027-02-01", signing_date=signing_date)
+    db.execute("UPDATE clients SET name='Synthetic signing guard', service_type='連續服務'")
+    db.execute("DELETE FROM order_contract_flow_events WHERE case_no=?", (case_no,))
+    db.execute("INSERT INTO staff(id) VALUES (9)")
+    end = "2027-02-01" if plan_kind == "aligned" else "2027-01-24"
+    db.execute("UPDATE caregiver_matching_plans SET status='proposed',start_date='2027-01-18',end_date=?", (end,))
+    db.execute("UPDATE caregiver_matching_plan_segments SET assigned_start_date='2027-01-18',assigned_end_date=?", (end,))
+    if plan_kind == "no_plan":
+        db.execute("DELETE FROM caregiver_matching_plan_segments")
+        db.execute("DELETE FROM caregiver_matching_plans")
+    elif plan_kind == "assigned":
+        db.execute("INSERT INTO case_staff_assignments(id,case_no,status) VALUES(99,?,'active')", (case_no,))
+    elif plan_kind == "started":
+        db.execute("UPDATE orders SET status='服務中',actual_start_date='2027-01-18' WHERE case_no=?", (case_no,))
+    db.execute(
+        "INSERT INTO line_delivery_tasks(source_aggregate_type,source_aggregate_identity,idempotency_key,"
+        "processing_status,completed_attempts) VALUES('client_deposit_reminder',?,"
+        "'synthetic-guard-reminder','pending',0)", (case_no + ":old",),
+    )
+    db.commit()
+    return case_no
+
+
+def _build_signing_date_api(db):
+    workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(_Connection(db)), lambda: _Uow(db))
+    app = FastAPI()
+    install_typed_error_handlers(app)
+    app.add_middleware(CorrelationBoundaryMiddleware)
+    app.include_router(route.router)
+    app.dependency_overrides[require_persisted_admin] = lambda: AdminPrincipal(
+        id=1, username="synthetic", display_name="Synthetic", role="admin", is_root=True,
+    )
+    app.dependency_overrides[route._application] = lambda: SimpleNamespace(signing_dates=workflow)
+    return TestClient(app)
+
+
+def _signing_effects(db):
+    return tuple(tuple(map(tuple, db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()))
+                 for table in ("orders", "client_finance_accounts", "client_payment_terms",
+                               "client_payment_terms_events", "client_obligations",
+                               "client_obligation_events", "client_finance_outbox", "line_delivery_tasks"))
+
+
+@pytest.mark.parametrize(
+    "history,expected_reason",
+    [
+        ("reversed_to_zero", "deposit_payment_history_exists"),
+        ("direct_projection_history", "deposit_payment_history_exists"),
+        ("manual", "deposit_manual_override"),
+        ("noncash", "deposit_noncash_disposition"),
+    ],
+)
+def test_signing_api_preserves_frozen_deposit_history_and_versions(sqlite_db, history, expected_reason):
+    case_no = "A114-0601"
+    _seed_case(sqlite_db, case_no, deposit_due_date="2026-12-20")
+    obligation_identity = f"deposit:{case_no}"
+    if history == "reversed_to_zero":
+        for ledger_id, kind in ((11, "receipt"), (12, "reversal")):
+            sqlite_db.execute(
+                "INSERT INTO client_ledger_entries(id,case_no,entry_type,occurred_on) VALUES(?,?,?,'2026-12-01')",
+                (ledger_id, case_no, kind),
+            )
+            sqlite_db.execute(
+                "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd) "
+                "VALUES(?,?,12000)", (ledger_id, obligation_identity),
+            )
+    elif history == "direct_projection_history":
+        sqlite_db.execute("INSERT INTO client_ledger_entries(id,case_no,entry_type,occurred_on) "
+                          "VALUES(13,?,'reversal','2026-12-01')", (case_no,))
+        sqlite_db.execute(
+            "INSERT INTO client_deposit_settlement_projection VALUES (?,?,'unsettled',?,12000,0,13)",
+            (case_no, obligation_identity, "f" * 64),
+        )
+    elif history == "manual":
+        sqlite_db.execute(
+            "INSERT INTO client_finance_amount_controls VALUES (?,?,'manual',12000,12000)",
+            (obligation_identity, case_no),
+        )
+    else:
+        sqlite_db.execute(
+            "INSERT INTO client_finance_noncash_events(case_no,target_identity,target_kind,action,amount_ntd) "
+            "VALUES(?,?,'obligation','loss',100)", (case_no, obligation_identity),
+        )
+    sqlite_db.commit()
+    before = _signing_effects(sqlite_db)
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        state = api.get(url).json()["data"]
+        assert state["deposit_due_date_frozen"] and state["deposit_freeze_reason"] == expected_reason
+        assert not state["default_sync_deposit_due_date"]
+        updated = api.put(url, json={
+            "contract_signing_date": "2026-12-15", "sync_deposit_due_date": True,
+        })
+        assert updated.status_code == 200, updated.text
+        result = updated.json()["data"]
+        assert result["contract_signing_date"] == "2026-12-15"
+        assert result["deposit_due_date"] == "2026-12-20"
+        assert result["deposit_freeze_reason"] == expected_reason
+        assert not result["deposit_due_date_updated"] and not result["cancelled_line_reminder_count"]
+    assert _signing_effects(sqlite_db)[1:] == before[1:]
+
+
+@pytest.mark.parametrize("deposit_exists", [True, False])
+def test_signing_api_caps_to_first_payment_and_advances_root_once(sqlite_db, deposit_exists):
+    case_no = "A114-0602"
+    _seed_case(sqlite_db, case_no, planned_start="2027-01-18", deposit_due_date="2026-12-20")
+    sqlite_db.execute("UPDATE client_payment_terms SET first_payment_due_date='2026-12-17'")
+    sqlite_db.execute("UPDATE client_payment_terms_events SET first_payment_due_date='2026-12-17'")
+    if not deposit_exists:
+        sqlite_db.execute("DELETE FROM client_obligations")
+        sqlite_db.execute("DELETE FROM client_obligation_events")
+    sqlite_db.commit()
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        updated = api.put(url, json={"contract_signing_date": "2026-12-18", "sync_deposit_due_date": True})
+        assert updated.status_code == 200, updated.text
+        result = updated.json()["data"]
+        assert result["first_payment_due_date"] == result["deposit_due_date"] == "2026-12-17"
+        assert result["deposit_due_date_updated"]
+        assert sqlite_db.execute("SELECT aggregate_version FROM client_finance_accounts").fetchone()[0] == 2
+        assert tuple(sqlite_db.execute(
+            "SELECT expected_account_version,deposit_due_date FROM client_payment_terms_events ORDER BY id DESC"
+        ).fetchone()) == (1, "2026-12-17")
+        if deposit_exists:
+            assert tuple(sqlite_db.execute(
+                "SELECT expected_account_version,before_amount_ntd,after_amount_ntd,after_due_date "
+                "FROM client_obligation_events ORDER BY id DESC"
+            ).fetchone()) == (1, 12000, 12000, "2026-12-17")
+        outbox = tuple(sqlite_db.execute("SELECT intent_type,payload_snapshot FROM client_finance_outbox").fetchone())
+        assert outbox[0] == "projection_refresh" and json.loads(outbox[1])["account_version"] == 2
+        before = _signing_effects(sqlite_db)
+        replay = api.put(url, json={"contract_signing_date": "2026-12-18", "sync_deposit_due_date": True})
+        assert replay.status_code == 200 and not replay.json()["data"]["deposit_due_date_updated"]
+        assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_api_terms_only_changes_version_even_without_obligation(sqlite_db):
+    case_no = "A114-0604"
+    _seed_case(sqlite_db, case_no, deposit_due_date="2026-12-20")
+    sqlite_db.execute("DELETE FROM client_obligations")
+    sqlite_db.execute("DELETE FROM client_obligation_events")
+    sqlite_db.commit()
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        updated = api.put(url, json={"contract_signing_date": "2026-12-15", "sync_deposit_due_date": True})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["data"]["deposit_due_date"] == "2026-12-17"
+        assert sqlite_db.execute("SELECT aggregate_version FROM client_finance_accounts").fetchone()[0] == 2
+        assert sqlite_db.execute("SELECT COUNT(*) FROM client_finance_outbox").fetchone()[0] == 1
+
+
+def test_signing_api_cas_conflict_rolls_back_order_terms_and_events(sqlite_db):
+    case_no = "A114-0605"
+    _seed_case(sqlite_db, case_no, deposit_due_date="2026-12-20")
+    # Simulate SQL rejecting the CAS at the actual version update. A trigger
+    # producing rowcount=0 tests the real UOW rollback, not a mocked repo.
+    sqlite_db.execute("""CREATE TRIGGER deny_root_version BEFORE UPDATE ON client_finance_accounts
+                       BEGIN SELECT RAISE(IGNORE); END""")
+    sqlite_db.commit()
+    before = _signing_effects(sqlite_db)
+    with _build_signing_date_api(sqlite_db) as api:
+        updated = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-15", "sync_deposit_due_date": True,
+        })
+        assert updated.status_code == 409, updated.text
+        assert updated.json()["detail"]["error"]["code"] == "client_due_date_version_conflict"
+    assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_api_preserves_override_lineage_and_other_terms_event_expires_it(sqlite_db):
+    case_no = "A114-0603"
+    _seed_case(sqlite_db, case_no)
+    sqlite_db.execute("UPDATE client_payment_terms_events SET source_event_identity='deposit-gate-override:fixture'")
+    sqlite_db.commit()
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(url, json={"contract_signing_date": "2026-12-15", "sync_deposit_due_date": True})
+        assert result.status_code == 200, result.text
+    from infrastructure.mysql.client_deposit_skip_repository import MySqlClientDepositSkipRepository
+    from subsystems.client_finance.deposit_skip_workflow import DepositSkipSelection
+    skip_reader = MySqlClientDepositSkipRepository(_Connection(sqlite_db))
+    assert skip_reader.load(DepositSkipSelection(case_no), for_update=False).override_active
+    from infrastructure.mysql.deposit_gate_override_sql import deposit_gate_override_active_sql, deposit_gate_override_at_sql
+    statement = ("SELECT " + deposit_gate_override_active_sql("e") + ","
+                 + deposit_gate_override_at_sql("e")
+                 + " FROM client_payment_terms t JOIN client_payment_terms_events e ON e.id=t.current_event_id")
+    first = sqlite_db.execute("SELECT created_at FROM client_payment_terms_events ORDER BY id LIMIT 1").fetchone()[0]
+    assert tuple(sqlite_db.execute(statement).fetchone()) == (1, first)
+    new_id = sqlite_db.execute(
+        "INSERT INTO client_payment_terms_events(case_no,policy_version,client_hourly_rate_ntd,"
+        "deposit_service_days,deposit_due_date,first_payment_due_date,second_payment_due_date,"
+        "expected_account_version,source_event_identity,idempotency_key,actor,reason) "
+        "SELECT case_no,policy_version,client_hourly_rate_ntd+10,deposit_service_days,deposit_due_date,"
+        "first_payment_due_date,second_payment_due_date,2,'substantive-terms:revision','revision','fixture','repricing' "
+        "FROM client_payment_terms"
+    ).lastrowid
+    sqlite_db.execute("UPDATE client_payment_terms SET current_event_id=?,client_hourly_rate_ntd=310", (new_id,))
+    assert tuple(sqlite_db.execute(statement).fetchone()) == (0, None)
+    assert not skip_reader.load(DepositSkipSelection(case_no), for_update=False).override_active
+
+
+@pytest.mark.parametrize("existing_signing_date", [None, "2026-12-12"])
+def test_signing_date_api_blocks_stale_or_manual_matching_plan_without_any_writes(
+    sqlite_db, existing_signing_date,
+):
+    case_no = _seed_precontract_signing_guard(sqlite_db, signing_date=existing_signing_date)
+    before = _signing_effects(sqlite_db)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+        })
+        assert result.status_code == 409, result.text
+        error = result.json()["detail"]["error"]
+        assert error["code"] == "contract_signing_matching_plan_stale"
+        assert "請先對齊媒合方案" in error["message"]
+    assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_date_api_rejects_audited_rest_mode_change_after_date_confirmation(sqlite_db):
+    case_no = _seed_precontract_signing_guard(sqlite_db, plan_kind="aligned")
+    # Original daily confirmation aligns with the plan. The profile change
+    # is newer, so the retained dates must not silently permit signing.
+    sqlite_db.execute(
+        "INSERT INTO confirmed_service_date_versions(case_no,version,is_current,confirmed_at_utc) "
+        "VALUES(?,1,1,'2026-12-20 01:00:00.000000')", (case_no,),
+    )
+    sqlite_db.executemany(
+        "INSERT INTO confirmed_service_date_days(confirmed_version_id,ordinal,service_date) VALUES(1,?,?)",
+        [(i + 1, (date(2027, 1, 18) + timedelta(days=i)).isoformat()) for i in range(15)],
+    )
+    sqlite_db.execute("UPDATE clients SET service_type='週休2日' WHERE case_no=?", (case_no,))
+    sqlite_db.execute(
+        "INSERT INTO client_profile_admin_change_events(client_id,expected_version,resulting_version,"
+        "actor_id,reason,idempotency_key,correlation_id,before_values_json,after_values_json,created_at_utc) "
+        "SELECT id,0,1,'synthetic','rest mode edit','synthetic-profile-change','synthetic-correlation',"
+        "?,?,'2026-12-20 02:00:00.000000' FROM clients WHERE case_no=?",
+        (json.dumps({"service_type": "連續服務"}), json.dumps({"service_type": "週休2日"}), case_no),
+    )
+    sqlite_db.commit()
+    before = _signing_effects(sqlite_db)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": True,
+        })
+        assert result.status_code == 409, result.text
+        assert result.json()["detail"]["error"]["code"] == "contract_signing_matching_plan_stale"
+    assert _signing_effects(sqlite_db) == before
+
+
+def test_signing_date_api_can_clear_recorded_date_to_recover_stale_plan_without_deposit_sync(sqlite_db):
+    case_no = _seed_precontract_signing_guard(sqlite_db, signing_date="2026-12-12")
+    before = _signing_effects(sqlite_db)
+    url = f"/api/v1/orders/{case_no}/contract-external-signing/signing-date"
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(url, json={"contract_signing_date": None, "sync_deposit_due_date": True})
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] is None
+        assert result.json()["data"]["deposit_due_date"] == "2026-12-20"
+        assert result.json()["data"]["cancelled_line_reminder_count"] == 0
+        assert api.get(url).json()["data"]["contract_signing_date"] is None
+    after = _signing_effects(sqlite_db)
+    assert after[1:] == before[1:]
+
+
+@pytest.mark.parametrize("plan_kind", ["aligned", "no_plan", "assigned", "started"])
+def test_signing_date_api_keeps_existing_success_paths_when_matching_guard_is_not_blocked(sqlite_db, plan_kind):
+    case_no = _seed_precontract_signing_guard(sqlite_db, plan_kind=plan_kind)
+    with _build_signing_date_api(sqlite_db) as api:
+        result = api.put(f"/api/v1/orders/{case_no}/contract-external-signing/signing-date", json={
+            "contract_signing_date": "2026-12-25", "sync_deposit_due_date": False,
+        })
+        assert result.status_code == 200, result.text
+        assert result.json()["data"]["contract_signing_date"] == "2026-12-25"
+        assert result.json()["data"]["deposit_due_date"] == "2026-12-20"
 
 
 # ---------------------------------------------------------------------------

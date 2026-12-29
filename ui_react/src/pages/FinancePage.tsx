@@ -67,7 +67,7 @@ function normalizeFinanceTab(tab: string | null, overdue: boolean, hasCaseNo: bo
   }
 }
 
-function financeErrorMessage(error: unknown, fallback: string): string {
+function financeErrorMessage(error: unknown, fallback: string, reloadable = false): string {
   const detail = error !== null && typeof error === 'object'
     ? error as Record<string, unknown>
     : {};
@@ -77,7 +77,7 @@ function financeErrorMessage(error: unknown, fallback: string): string {
   if (status === 401 || code.includes('unauthenticated')) return '請先登入後再執行此操作。';
   if (status === 403 || code.includes('forbidden')) return '目前帳號無法執行此操作，請洽系統管理員。';
   if (status === 409 || code.includes('stale') || code.includes('conflict') || code.includes('mismatch')) {
-    return '資料已變更，請重新整理後再儲存。';
+    return reloadable ? '資料已更新，請重新載入（已輸入內容將保留）。' : '資料已變更，請重新整理後再儲存。';
   }
   if (status >= 500 || code.includes('unavailable') || code.includes('network') || code.includes('timeout')) {
     return '服務暫時無法使用，請稍後再試。';
@@ -328,7 +328,7 @@ export const FinancePage: React.FC = () => {
       if (route.kind === 'subsidy-batch') void previewBankBatch(route.batchIdentity, undefined, false, fresh.row_identity);
     } catch (error) {
       if (current('bank-review-row', request.sequence, request.controller)) {
-        setBankReviewCurrent({ kind: 'error', message: financeErrorMessage(error, '無法讀取原銀行流水，請重新查詢。') });
+        setBankReviewCurrent({ kind: 'error', message: financeErrorMessage(error, '無法讀取原銀行流水，請重新查詢。', true) });
       }
     }
   };
@@ -362,7 +362,7 @@ export const FinancePage: React.FC = () => {
         setIngestion({ kind: 'error', message: '本次匯入結果尚未確認，請查詢原次結果。' });
       } else {
         setReload(value => value + 1);
-        setIngestion({ kind: 'error', message: financeErrorMessage(error, '銀行交易明細上傳失敗，請確認檔案。') });
+        setIngestion({ kind: 'error', message: financeErrorMessage(error, '銀行交易明細上傳失敗，請確認檔案。', true) });
       }
     } finally { setImportBusy(false); }
   };
@@ -412,7 +412,7 @@ export const FinancePage: React.FC = () => {
     catch (error) {
       if (current('batch-preview', request.sequence, request.controller)) {
         setBatchPreview({ kind: 'error', message: financeErrorMessage(error, rowIdentity
-          ? '本筆補助出款預檢失敗，請重新查詢。' : '銀行交易檢查未完成，請重新按「匯入銀行交易明細」。') });
+          ? '本筆補助出款預檢失敗，請重新查詢。' : '銀行交易檢查未完成，請重新按「匯入銀行交易明細」。', !rowIdentity) });
         setReload(value => value + 1);
       }
     }
@@ -655,6 +655,9 @@ export const FinancePage: React.FC = () => {
           applyJob={applyJob}
           batchOutcome={batchOutcome}
           onIngest={() => void ingestWorkbook()}
+          onReloadConflict={ingestion.kind === 'ready' && batchPreview.kind === 'error' && !submittedFinanceCommand
+            ? () => void previewBankBatch(ingestion.data.batch_identity, undefined, false)
+            : !unconfirmedIngestion ? () => setReload(value => value + 1) : undefined}
           onApply={(preview) => void applyImportedBatch(preview)}
           onObserveApplyOutcome={(jobId, expected) => void observeApplyOutcome(jobId, expected)}
           onReconcile={openBankReview}
@@ -751,9 +754,9 @@ export const FinancePage: React.FC = () => {
             </div>}
             {reviewRoute?.kind !== 'case' && reviewRoute?.kind !== 'staff-combined' && <BankTransactionFacts row={scopedBatchPosted ? {...bankReview, status:'posted'} : bankReview} />}
             {bankReviewCurrent.kind === 'loading' && <p role="status">正在查詢原流水及最新核對款項…</p>}
-            {bankReviewCurrent.kind === 'error' && <div role="alert">
-              <p>{bankReviewCurrent.message}</p>
-              <button type="button" className="finance-btn-secondary" onClick={refreshReviewedRow}>重新查詢原流水</button>
+            {bankReviewCurrent.kind === 'error' && <div role="alert" className="inline-alert-row">
+              <span>{bankReviewCurrent.message}</span>
+              <button type="button" className="finance-btn-secondary" onClick={refreshReviewedRow}>重新載入</button>
             </div>}
             {reviewedRow?.status === 'posted' && <p role="status">原流水已核銷，可在交易明細查閱記錄。</p>}
             {reviewedRow && reviewRoute?.kind === 'service-end' && terminalReceiptCase && <FinanceImportCorrectionForm key={`service-end:${reviewedRow.row_identity}`}

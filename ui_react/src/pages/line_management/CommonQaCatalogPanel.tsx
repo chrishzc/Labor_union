@@ -506,8 +506,8 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
             onChange={(event) => { setFormData({ ...formData, question: event.target.value }); setEditorError(null); }} />
         </label>
         <label className="qa-editor-field">
-          <span>標準回答</span>
-          <textarea ref={answerRef} required rows={5} readOnly={editorWriteDisabled} value={formData.answer}
+          <span className="field-label-inline"><span id={`${idPrefix}-answer-label`}>標準回答</span>{!formData.answer.trim() && <span className="req-pill" aria-hidden="true">必填</span>}</span>
+          <textarea ref={answerRef} aria-labelledby={`${idPrefix}-answer-label`} required rows={5} readOnly={editorWriteDisabled} value={formData.answer}
             aria-invalid={editorError?.field === 'answer' || undefined}
             aria-describedby={editorError?.field === 'answer' ? `${idPrefix}-validation` : undefined}
             onChange={(event) => { setFormData({ ...formData, answer: event.target.value }); setEditorError(null); }} />
@@ -543,7 +543,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
               if (menu) { menu.open = false; menu.querySelector('summary')?.focus(); }
             }}>
               <button type="button" disabled={operationPending} onClick={() => void importBuiltinCatalog()}><Download aria-hidden="true" />匯入／補齊內建 54 題</button>
-              <button type="button" disabled={operationPending || publishedCount === 0} onClick={() => void requestIndex()}><SearchCheck aria-hidden="true" />更新問答搜尋資料</button>
+              <button type="button" disabled={operationPending || publishedCount === 0} onClick={() => void requestIndex()}><SearchCheck aria-hidden="true" />更新問答搜尋資料{readStatus === 'ready' && publishedCount === 0 && <span className="inline-reason">需 ≥1 題已發布</span>}</button>
               <button type="button" disabled={operationPending || readStatus === 'loading'} onClick={() => void loadState()}><RefreshCw aria-hidden="true" />重新整理</button>
             </div>
           </details>
@@ -579,7 +579,7 @@ export const CommonQaCatalogPanel: React.FC<{ initialQaId?: string; initialQuest
                 <span className={`qa-lifecycle-badge is-${item.lifecycle_status}`}>{lifecycleLabels[item.lifecycle_status]}</span>
               </summary>
               <div className="qa-catalog-detail">
-                <div className="studio-answer-text"><strong>標準回答：</strong>{item.qa.answer || '尚無答案'}</div>
+                <div className="studio-answer-text"><strong>標準回答：</strong>{item.qa.answer.trim() ? item.qa.answer : <>未填寫 <span className="req-pill">發布必填</span></>}</div>
                 {item.qa.notes && <div><strong>備註：</strong>{item.qa.notes}</div>}
                 <div className="qa-catalog-actions">
                   {(item.lifecycle_status === 'draft' || item.lifecycle_status === 'reviewed') && <button type="button" className="line-primary-btn" disabled={operationPending || !item.qa.answer.trim()} onClick={(event) => askRowPublish(item, event.currentTarget)}>發布</button>}

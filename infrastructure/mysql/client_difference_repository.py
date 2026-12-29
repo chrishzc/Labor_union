@@ -146,7 +146,12 @@ def correct_unpaid_subsidy_return(cursor, case_no, identity, latest_ntd, expecte
     )
     if cursor.rowcount != 1:
         raise ClientDifferenceConflict("subsidy_return_adjustment_stale")
-    cursor.execute("UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s", (version, case_no))
+    cursor.execute(
+        "UPDATE client_finance_accounts SET aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s",
+        (version, case_no, version - 1),
+    )
+    if cursor.rowcount != 1:
+        raise ClientDifferenceConflict("subsidy_return_adjustment_stale")
     cursor.execute(
         "INSERT INTO client_finance_outbox(case_no,intent_type,intent_key,payload_snapshot) "
         "VALUES(%s,'projection_refresh',%s,%s)",

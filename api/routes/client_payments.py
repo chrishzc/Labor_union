@@ -1,10 +1,14 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from typing import Annotated, Literal
 from datetime import date
+from dataclasses import asdict
+from pymysql.err import IntegrityError, OperationalError
+from api.error_contracts import typed_http_error
 from pydantic import BaseModel, Field, field_validator, model_validator
 from api.dependencies.client_payments import (
     get_client_finance_query_application,
     get_historical_client_payment_workflow,
+    get_installment_due_date_application,
 )
 from api.schemas.base import BaseResponse
 from api.schemas.client_payments import (
@@ -22,8 +26,9 @@ from api.schemas.client_payments import (
     HistoricalClientPaymentQueryView,
     HistoricalClientPaymentReadbackView,
     HistoricalClientPaymentReceiptView,
+    InstallmentDueDateApplyBody, InstallmentDueDateQueryView, InstallmentDueDateReceiptView,
 )
-from api.dependencies.admin_auth import require_admin, require_system_admin
+from api.dependencies.admin_auth import admin_actor_context, require_admin, require_system_admin
 from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.client_finance.client_payments_query import (
     ClientFinanceQueryApplication,
@@ -44,6 +49,12 @@ from subsystems.client_finance.historical_payment_settlement import (
     ApplyHistoricalClientPayment,
     HistoricalClientPaymentError,
     HistoricalClientPaymentWorkflow,
+)
+
+from domains.client_finance.installment_due_date import InstallmentDueDateConflict, InstallmentDueDateNotFound
+from infrastructure.mysql.client_finance_due_date_writer import DueDateWriteConflict
+from subsystems.client_finance.installment_due_date_workflow import (
+    AdjustInstallmentDueDate, InstallmentDueDateApplication,
 )
 
 router = APIRouter(prefix="/api/v1/client-payments", tags=["Client Payments 客戶帳務"])
@@ -208,6 +219,51 @@ def get_client_payment_by_case_no(
         raise HTTPException(status_code=400, detail="client_finance_query_invalid") from error
     except Exception as error:
         raise HTTPException(status_code=500, detail="client_finance_query_failed") from error
+
+
+@router.get("/{case_no}/due-date-adjustments", response_model=BaseResponse[InstallmentDueDateQueryView])
+def query_installment_due_dates(
+    case_no: str = Path(..., min_length=1, max_length=50),
+    principal: AdminPrincipal = Depends(require_admin),
+    application: InstallmentDueDateApplication = Depends(get_installment_due_date_application),
+):
+    del principal
+    return _due_date_call(lambda: InstallmentDueDateQueryView(**asdict(application.query(case_no))),
+                          f"installment-due-date-query:{case_no}")
+
+
+@router.post("/{case_no}/due-date-adjustments", response_model=BaseResponse[InstallmentDueDateReceiptView])
+def adjust_installment_due_date(
+    body: InstallmentDueDateApplyBody,
+    case_no: str = Path(..., min_length=1, max_length=50),
+    idempotency_key: _IdempotencyHeader = ...,
+    correlation_id: _CorrelationHeader = ...,
+    principal: AdminPrincipal = Depends(require_system_admin),
+    application: InstallmentDueDateApplication = Depends(get_installment_due_date_application),
+):
+    command = AdjustInstallmentDueDate(
+        case_no, body.obligation_identity, body.new_due_date, body.expected_account_version,
+        body.reason, idempotency_key, admin_actor_context(principal).actor_id,
+    )
+    return _due_date_call(lambda: InstallmentDueDateReceiptView(**asdict(application.apply(command))), correlation_id)
+
+
+def _due_date_call(action, correlation_id):
+    try:
+        return BaseResponse(data=action())
+    except InstallmentDueDateNotFound as error:
+        raise typed_http_error(404, "not_found", str(error), "本案尚未建立正式客戶帳務。", correlation_id) from error
+    except (InstallmentDueDateConflict, DueDateWriteConflict) as error:
+        raise typed_http_error(
+            409, "conflict", str(error),
+            "該筆期款已有帳務紀錄或資料已變動，請重新查詢；本次未修改到期日。",
+            correlation_id,
+        ) from error
+    except (IntegrityError, OperationalError) as error:
+        if error.args and error.args[0] in (1062, 1205, 1213):
+            raise typed_http_error(409, "conflict", "client_due_date_write_conflict",
+                                   "資料已由其他操作更新，請重新查詢。", correlation_id) from error
+        raise
 
 
 @router.get(

@@ -62,13 +62,17 @@ class MySqlOrderTermsRepository:
             facts = load_terms_query_facts(cursor, case_no)
             return replace(facts, matching_plan_sync=query_precontract_matching_plan(cursor, case_no))
 
-    def sync_matching_plan(self, case_no, *, actor):
-        return sync_precontract_matching_plan_on_order_dates_change(self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff)
+    def sync_matching_plan(self, case_no, *, actor, sync_client_due_dates=True):
+        return sync_precontract_matching_plan_on_order_dates_change(
+            self._connection, case_no, actor=actor, prelocked_staff_ids=self._prelocked_matching_staff,
+            sync_client_due_dates=sync_client_due_dates,
+        )
 
-    def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False) -> TermsWorkflowFacts:
+    def load_for_preview(self, case_no: str, *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False, has_replacement_service_dates: bool = False) -> TermsWorkflowFacts:
         with self._connection.cursor() as cursor:
             facts = load_terms_preview_facts(cursor, case_no, proposed_terms, floor_fee_correction=floor_fee_correction,
-                                             allow_started_service_change=allow_started_service_change)
+                                             allow_started_service_change=allow_started_service_change,
+                                             has_replacement_service_dates=has_replacement_service_dates)
             if (proposed_terms is not None and not facts.order.historical_terms_correction_available
                     and facts.order.terms.service_time != proposed_terms.service_time):
                 _validate_active_reservation_time(
@@ -140,6 +144,7 @@ class MySqlOrderTermsRepository:
         case_no: str,
         preflight_staff_ids: tuple[int, ...],
         *, proposed_terms=None, floor_fee_correction: bool = False, allow_started_service_change: bool = False,
+        has_replacement_service_dates: bool = False,
     ) -> TermsWorkflowFacts:
         self._prelocked_matching_staff = prelock_matching_staff(self._connection, case_no)
         with self._connection.cursor() as cursor:
@@ -147,6 +152,7 @@ class MySqlOrderTermsRepository:
                 cursor, case_no, preflight_staff_ids, proposed_terms=proposed_terms,
                 floor_fee_correction=floor_fee_correction,
                 allow_started_service_change=allow_started_service_change,
+                has_replacement_service_dates=has_replacement_service_dates,
             )
             if (proposed_terms is not None and not facts.order.historical_terms_correction_available
                     and facts.order.terms.service_time != proposed_terms.service_time):
@@ -235,7 +241,8 @@ class MySqlOrderTermsRepository:
         candidate,
         request: OrderTermsApplyRequest,
         command_fingerprint: PreviewFingerprint,
-    ) -> None:
+        *, sync_client_due_dates: bool = False,
+    ):
         from infrastructure.mysql.matching_schedule_confirmation_repository import (
             MySqlMatchingScheduleConfirmationRepository,
         )
@@ -243,17 +250,19 @@ class MySqlOrderTermsRepository:
             MySqlServiceDateConfirmationRepository,
         )
 
-        MySqlServiceDateConfirmationRepository(self._connection).save(
+        receipt = MySqlServiceDateConfirmationRepository(self._connection).save(
             candidate,
             actor=request.actor.actor_id,
             reason=request.reason,
             idempotency_key=cast(IdempotencyKey, request.idempotency_key).value,
             command_fingerprint=command_fingerprint.value,
             sync_matching_plan=False,
+            sync_client_due_dates=sync_client_due_dates,
         )
         MySqlMatchingScheduleConfirmationRepository(
             self._connection
         ).invalidate_current_snapshot(candidate.case_no)
+        return receipt
 
     def persist_client_finance_impact(
         self,

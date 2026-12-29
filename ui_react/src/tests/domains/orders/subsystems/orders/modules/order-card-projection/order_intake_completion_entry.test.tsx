@@ -351,18 +351,29 @@ describe('Orders intake repair entry', () => {
         client_name: '合成補件姓名', preview_fingerprint: FP1, replayed: false };
     });
     render(<OrderIntakeRepairPanel caseNo="CASE-153" registry />);
-    fireEvent.change(await screen.findByLabelText('客戶姓名'), { target: { value: '合成補件姓名' } });
+    const nameInput = await screen.findByLabelText('客戶姓名');
+    expect(screen.getAllByText('必填')).toHaveLength(2);
+    expect(screen.getByText('需 > 0')).toBeInTheDocument();
+    fireEvent.change(nameInput, { target: { value: '合成補件姓名' } });
+    expect(screen.getAllByText('必填')).toHaveLength(1);
     expect(screen.getByLabelText('備註（選填）')).toHaveValue('');
     fireEvent.click(screen.getByRole('button', { name: '儲存姓名' }));
     expect(screen.queryByRole('button', { name: '確認儲存姓名' })).not.toBeInTheDocument();
     if (mismatched) {
       await screen.findByRole('button', { name: '只重新讀取補件結果' });
       expect(screen.getByLabelText('約定服務開始日')).toBeDisabled();
+      expect(screen.getByText('其他操作進行中，暫時鎖定')).toBeInTheDocument();
+      expect(screen.queryByText('必填')).not.toBeInTheDocument();
+      expect(screen.queryByText('需 > 0')).not.toBeInTheDocument();
       expect(screen.queryByText('客戶姓名已補齊並完成回讀。')).not.toBeInTheDocument();
     } else {
       await screen.findByText('客戶姓名已補齊並完成回讀。');
       expect(screen.getByLabelText('約定服務開始日')).toBeEnabled();
       expect(screen.getByLabelText('服務天數')).toBeEnabled();
+      fireEvent.change(screen.getByLabelText('約定服務開始日'), { target: { value: '2026-10-15' } });
+      fireEvent.change(screen.getByLabelText('服務天數'), { target: { value: '12' } });
+      expect(screen.queryByText('必填')).not.toBeInTheDocument();
+      expect(screen.queryByText('需 > 0')).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: '只重新讀取補件結果' })).not.toBeInTheDocument();
     }
     expect(apply).toHaveBeenCalledWith('CASE-153', expect.any(Object), '', expect.any(String));

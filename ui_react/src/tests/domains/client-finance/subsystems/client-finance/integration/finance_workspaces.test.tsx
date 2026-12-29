@@ -131,6 +131,24 @@ async function openGovernment() {
   return within(await drawer.findByRole('region', { name: '政府補助整期核銷' }));
 }
 
+it('reloads the original bank transaction after a version conflict, without applying a mutation', async () => {
+  const query = vi.mocked(financeImportQueryClient.listBankTransactions);
+  query.mockImplementation(async (filter) => {
+    if (filter.row_id) throw Object.assign(new Error('stale'), { status: 409 });
+    return { items: [governmentRow], pending_count: 1, next_before_row_id: null };
+  });
+  openFinance('bank');
+  fireEvent.click(await screen.findByRole('button', { name: '核對交易 G-9' }));
+  const drawer = within(await screen.findByRole('dialog', { name: '核對交易' }));
+  const alert = await drawer.findByRole('alert');
+  expect(alert).toHaveClass('inline-alert-row');
+  query.mockResolvedValue({ items: [governmentRow], pending_count: 1, next_before_row_id: null });
+  fireEvent.click(within(alert).getByRole('button', { name: '重新載入' }));
+  await drawer.findByRole('region', { name: '政府補助整期核銷' });
+  expect(query.mock.calls.filter(([filter]) => filter.row_id === governmentRow.row_id)).toHaveLength(2);
+  expect(transport.post).not.toHaveBeenCalled();
+});
+
 function changeCategory(category: AccountingRange['category']) {
   fireEvent.change(screen.getByLabelText('案件類別'), { target: { value: category } });
 }

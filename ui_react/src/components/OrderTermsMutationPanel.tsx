@@ -1,7 +1,7 @@
 import { FullSubsidyCashSettlementPreview } from './FullSubsidyCashSettlementPreview';
 import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
 import { MatchingPlanSyncNotice } from './MatchingPlanSyncNotice';
-import { matchingPlanSyncRevision } from '../api/orders/matching_plan_sync_schemas';
+import { matchingPlanSyncRevision, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import { OrderCaregiverScheduleCalendars } from './OrderCaregiverScheduleCalendars';
 import { OrderServiceDateCalendar } from './OrderServiceDateCalendar';
@@ -329,6 +329,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const plansRef = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<OrderTermsPreview | null>(null);
   const [receipt, setReceipt] = useState<OrderTermsReceipt | null>(null);
+  const [dateSyncResult, setDateSyncResult] = useState<{caseNo: string; orderVersion: number; result: MatchingPlanSync} | null>(null);
   const [readback, setReadback] = useState<OrderTerms | null>(null);
   const [reason, setReason] = useState('');
   const [ordinaryApplied, setOrdinaryApplied] = useState(false);
@@ -875,14 +876,18 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
         ? '儲存後會依更正的服務條件重新計算帳務。'
         : '調整服務條件後即可儲存。調整日期或總天數時，預設沿用案件原排休方式，自動試算服務日期。'}</p>
       <MatchingPlanSyncNotice key={caseNo} caseNo={caseNo} orderVersion={currentQuery.order_version}
-        sync={currentQuery.matching_plan_sync} applyResult={receipt?.matching_plan_sync}
+        sync={currentQuery.matching_plan_sync} applyResult={receipt?.matching_plan_sync ?? (dateSyncResult?.caseNo === caseNo && dateSyncResult.orderVersion === currentQuery.order_version
+          && dateSyncResult.result.plan_id === currentQuery.matching_plan_sync?.plan_id && dateSyncResult.result.plan_version === currentQuery.matching_plan_sync?.plan_version
+          ? dateSyncResult.result : null)}
         disabled={savingLocked || termsDirty || hasDateDraft}
         onBusyChange={setMatchingSyncBusy}
-        onRefreshed={async refreshed => {
+        onRefreshed={async (refreshed, result) => {
           if (!mounted.current || activeCase.current !== caseNo) return;
           setReadback(refreshed); setReceipt(null); setPreview(null);
+          setDateSyncResult({caseNo, orderVersion: refreshed.order_version, result});
           await onObserved?.();
         }}
+        onOpenServiceDates={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=service`; })}
         onOpenMatching={() => requestLeave(() => { window.location.hash = `#order-workbench-v2?case=${encodeURIComponent(caseNo)}&work=recommendation`; })} />
       <p className="order-v2-drawer-note">原條件：{currentQuery.terms.service_days} 天・{persistedChoices ? `分段合計 ${orderedPlanSummary(persistedChoices).serviceHours} 小時` : `每日 ${currentQuery.terms.service_hours_per_day} 小時`}・{currentQuery.service_mode ?? '排休尚未設定'}</p>
       {closedService && (

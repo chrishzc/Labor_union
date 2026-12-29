@@ -62,6 +62,8 @@ class ServiceDateConfirmationReceipt:
     service_dates: tuple[date, ...]
     fingerprint: PreviewFingerprint
     matching_plan_sync: object | None = None
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None
 
 
 class ServiceDateConfirmationRepository(Protocol):

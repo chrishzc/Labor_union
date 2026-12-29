@@ -1,0 +1,174 @@
+/* Finance remediation panels own their visual controls even when mounted outside FinancePage. */
+.finance-remediation-workbench,
+.historical-attribution-form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--md-sys-color-on-surface);
+}
+
+.finance-remediation-workbench:not(.finance-correction-form) {
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.finance-remediation-workbench > h3,
+.historical-attribution-form > h3 {
+  margin: 0;
+}
+
+.finance-remediation-workbench > fieldset,
+.historical-attribution-form .historical-attribution-fields {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.finance-remediation-workbench > fieldset > legend {
+  padding-inline: var(--space-2);
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+}
+
+.finance-remediation-workbench > label,
+.finance-remediation-workbench > fieldset > label,
+.finance-remediation-workbench > fieldset > div > label,
+.finance-remediation-workbench .remediation-fields,
+.finance-remediation-workbench .remediation-fields > label,
+.historical-attribution-form > label,
+.historical-attribution-form .historical-attribution-fields > label,
+.historical-attribution-form .order-case-action-row > label {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.finance-remediation-workbench label:has(> input[type='checkbox']),
+.historical-attribution-form label:has(> input:is([type='checkbox'], [type='radio'])) {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.finance-remediation-workbench :is(label, .remediation-fields) > :is(input:not([type='checkbox']):not([type='radio']), select, textarea),
+.historical-attribution-form .historical-attribution-fields label > :is(input:not([type='checkbox']):not([type='radio']), select) {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font: inherit;
+}
+
+.finance-remediation-workbench label > textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.finance-remediation-workbench label > input[type='file'] {
+  overflow: hidden;
+  padding: var(--space-2);
+}
+
+.finance-remediation-workbench label > input[type='file']::file-selector-button {
+  padding: 6px 10px;
+  margin-inline-end: var(--space-2);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font: inherit;
+  cursor: pointer;
+}
+
+.finance-remediation-workbench label > :is(input:not([type='checkbox']):not([type='radio']), select, textarea):disabled,
+.historical-attribution-form .historical-attribution-fields label > :is(input:not([type='checkbox']):not([type='radio']), select):disabled {
+  background: var(--md-sys-color-disabled-container);
+  color: var(--md-sys-color-disabled);
+  cursor: not-allowed;
+}
+
+.finance-remediation-workbench .remediation-action,
+.historical-attribution-form .remediation-action {
+  justify-self: start;
+  min-height: 40px;
+  max-width: 100%;
+  white-space: normal;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.finance-remediation-workbench .remediation-action.finance-btn-primary,
+.historical-attribution-form .remediation-action.btn-primary-action {
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.finance-remediation-workbench .remediation-action.finance-btn-secondary,
+.historical-attribution-form .remediation-action.btn-secondary-action {
+  background: var(--md-sys-color-surface-container);
+  border-color: var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface);
+}
+
+.finance-remediation-workbench .remediation-action.finance-btn-primary:hover:not(:disabled),
+.historical-attribution-form .remediation-action.btn-primary-action:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-hover);
+  border-color: var(--md-sys-color-primary-hover);
+}
+
+.finance-remediation-workbench .remediation-action.finance-btn-secondary:hover:not(:disabled),
+.historical-attribution-form .remediation-action.btn-secondary-action:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-primary);
+}
+
+.finance-remediation-workbench .remediation-action:disabled,
+.finance-remediation-workbench fieldset:disabled .remediation-action,
+.historical-attribution-form .remediation-action:disabled,
+.historical-attribution-form fieldset:disabled .remediation-action {
+  background: var(--md-sys-color-disabled-container);
+  border-color: var(--md-sys-color-outline);
+  color: var(--md-sys-color-disabled);
+  cursor: not-allowed;
+  opacity: 1;
+}
+
+.finance-remediation-workbench [role='alert'] .remediation-action {
+  display: inline-flex;
+  margin-inline-end: var(--space-2);
+  margin-block-start: var(--space-2);
+}
+
+.finance-remediation-workbench > ul,
+.finance-remediation-workbench > div > ul,
+.historical-attribution-form > ul {
+  padding-inline-start: var(--space-5);
+}
+
+.finance-remediation-workbench > div > ul > li {
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.finance-remediation-workbench .government-subsidy-correction-section label {
+  min-width: 0;
+}

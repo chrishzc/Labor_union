@@ -49,18 +49,18 @@ class MySqlPaymentReminderNotificationRepository:
         with self.connection.cursor() as cursor:
             cursor.execute('SELECT 1 FROM line_delivery_tasks WHERE source_aggregate_type=%s '
                 "AND source_aggregate_identity=%s AND NOT (processing_status='cancelled' "
-                "AND completed_attempts=0 AND COALESCE(error_code,'')='superseded_by_signing_date') "
+                "AND completed_attempts=0 AND COALESCE(error_code,'') IN ('superseded_by_signing_date','superseded_by_payment_due_date')) "
                 "LIMIT 1 FOR UPDATE",(FOLLOWUP,identity))
             return cursor.fetchone() is not None
 
     def superseded_followup(self, identity, idempotency_key):
-        """Only the never-attempted task explicitly superseded by signing-date save may be replaced."""
+        """Only a never-attempted task explicitly superseded by an audited due-date change may be replaced."""
         with self.connection.cursor() as cursor:
             cursor.execute(
                 'SELECT 1 FROM line_delivery_tasks WHERE source_aggregate_type=%s '
                 "AND source_aggregate_identity=%s AND idempotency_key=%s "
                 "AND processing_status='cancelled' AND completed_attempts=0 "
-                "AND error_code='superseded_by_signing_date' LIMIT 1 FOR UPDATE",
+                "AND error_code IN ('superseded_by_signing_date','superseded_by_payment_due_date') LIMIT 1 FOR UPDATE",
                 (FOLLOWUP, identity, idempotency_key),
             )
             return cursor.fetchone() is not None

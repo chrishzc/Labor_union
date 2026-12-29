@@ -72,6 +72,9 @@ it('previews before confirmation and requires a matching terminal receipt before
   await preview();
   expect(await screen.findByText(/本次核銷 NT\$/)).toHaveTextContent('100');
   expect(corrections.apply).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: '確認核銷' })).toHaveClass('finance-btn-primary');
+  expect(screen.getByRole('button', { name: '預覽核銷' })).toHaveClass('finance-btn-secondary');
+  expect(screen.getByRole('button', { name: '查詢待核銷款項' })).toHaveClass('finance-btn-secondary');
   fireEvent.click(screen.getByRole('button', { name: '確認核銷' }));
   await waitFor(() => expect(corrections.apply).toHaveBeenCalledOnce());
   expect(await screen.findByText('更正收據尚未確認，不能判定完成。 請重新查詢更正結果。')).toBeInTheDocument();
@@ -89,7 +92,7 @@ it('clears old selections when the target changes before saving', async () => {
   fireEvent.click(await screen.findByRole('checkbox'));
   expect(screen.getByRole('button', { name: '預覽核銷' })).toBeEnabled();
   fireEvent.change(screen.getByLabelText('案件編號'), { target: { value: 'CASE-2' } });
-  expect(screen.getByRole('button', { name: '預覽核銷' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
   expect(corrections.apply).not.toHaveBeenCalled();
 });
 
@@ -97,6 +100,8 @@ it('searches partial case numbers and client names, pages results and only queri
   render(<FinanceImportCorrectionForm rowIdentity="row:1" sourceLabel="bank sheet row 1" staff={[]} />);
   await screen.findByRole('option', { name: 'CASE-1｜測試客戶一' });
   expect(screen.getByRole('button', { name: '查詢待核銷款項' })).toBeDisabled();
+  expect(screen.getByText('先選案件')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
   vi.mocked(ordersQueryClient.getOrderSummaries).mockResolvedValueOnce({ items: [{ case_no: 'CASE-2', client_name: '同名客戶' }], next_cursor: 'CASE-2' } as never);
   fireEvent.change(screen.getByLabelText('搜尋案件'), { target: { value: 'CASE-' } });
   await screen.findByRole('option', { name: 'CASE-2｜同名客戶' });
@@ -106,11 +111,17 @@ it('searches partial case numbers and client names, pages results and only queri
   await screen.findByRole('option', { name: 'CASE-3｜同名客戶' });
   expect(ordersQueryClient.getOrderSummaries).toHaveBeenLastCalledWith({ query_text: 'CASE-', page_size: 50, after_case_no: 'CASE-2' }, expect.anything());
   fireEvent.change(screen.getByLabelText('案件編號'), { target: { value: 'CASE-3' } });
+  expect(screen.queryByText('先選案件')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '查詢待核銷款項' }));
   await waitFor(() => expect(clientReceiptQueryClient.query).toHaveBeenCalledWith('CASE-3'));
-  fireEvent.click(await screen.findByRole('checkbox'));
-  fireEvent.change(screen.getByLabelText('搜尋案件'), { target: { value: '測試客戶' } });
+  const check = await screen.findByRole('checkbox');
+  expect(screen.getByText('請勾選款項')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: '預覽核銷' })).toBeDisabled();
+  fireEvent.click(check);
+  expect(screen.queryByText('請勾選款項')).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText('搜尋案件'), { target: { value: '測試客戶' } });
+  expect(screen.queryByRole('button', { name: '預覽核銷' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: '查詢待核銷款項' })).toBeDisabled();
   await waitFor(() => expect(ordersQueryClient.getOrderSummaries).toHaveBeenLastCalledWith({ query_text: '測試客戶', page_size: 50 }, expect.anything()));
 });

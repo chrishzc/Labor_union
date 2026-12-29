@@ -134,7 +134,7 @@ export function StaffProfileChangeReview({ requestId, returnToWeb = false }: { r
     : review?.status === 'rejected' || review?.status === 'conflict'
       ? 'is-rejected'
       : 'is-pending';
-  return <section className="staff-holiday-op-card" aria-labelledby="staff-change-review">
+  return <section className="staff-holiday-op-card staff-web-change-review" aria-labelledby="staff-change-review">
     <h2 id="staff-change-review">月嫂資料異動申請 #{requestId}</h2>
     <p className="staff-web-review-nav">{returnToWeb
       ? <a className="staff-web-back-btn" href="#staff?tab=web&view=review"><span aria-hidden="true">←</span>返回照片審核</a>
@@ -155,16 +155,22 @@ export function StaffProfileChangeReview({ requestId, returnToWeb = false }: { r
         if (!change) return null;
         const keys = [...new Set([...Object.keys(change.before ?? {}), ...Object.keys(change.after ?? {})])]
           .filter(key => labels[key]);
-        return <section key={section}>
+        return <section key={section} className="staff-web-review-section">
           <h3>{title}</h3>
-          <table>
-            <thead><tr><th scope="col">欄位</th><th scope="col">目前資料</th><th scope="col">申請變更</th></tr></thead>
-            <tbody>{keys.map(key => <tr key={key}><th scope="row">{labels[key]}</th>
-              <td>{formatValue(change.before?.[key])}</td><td>{formatValue(change.after?.[key])}</td></tr>)}</tbody>
-          </table>
+          <div className="staff-web-table-wrap">
+            <table className="staff-web-table">
+              <thead><tr><th scope="col">欄位</th><th scope="col">目前資料</th><th scope="col">申請變更</th></tr></thead>
+              <tbody>{keys.map(key => {
+                const before = formatValue(change.before?.[key]);
+                const after = formatValue(change.after?.[key]);
+                return <tr key={key}><th scope="row">{labels[key]}</th>
+                  <td>{before}</td><td className={before !== after ? 'staff-web-review-changed' : undefined}>{after}</td></tr>;
+              })}</tbody>
+            </table>
+          </div>
         </section>;
       })}
-      {(hasWebPhotos || hasPublications) && <section aria-label="履歷網頁照片">
+      {(hasWebPhotos || hasPublications) && <section className="staff-web-review-section" aria-label="履歷網頁照片">
         <h3>履歷網頁照片</h3>
         <button type="button" className="staff-secondary-btn" aria-expanded={showPublished}
           onClick={() => setShowPublished(value => !value)}>{showPublished ? '收起已發布網頁' : '查看已發布網頁'}</button>
@@ -182,6 +188,6 @@ export function StaffProfileChangeReview({ requestId, returnToWeb = false }: { r
           onClick={() => decide('reject')}>退回整張申請</button>}
       </div>}
     </>}
-    {error && <><p role="alert">{error}</p><button type="button" onClick={() => setReload(count => count + 1)}>重新讀取</button></>}
+    {error && <><p role="alert">{error}</p><button type="button" className="staff-secondary-btn" onClick={() => setReload(count => count + 1)}>重新讀取</button></>}
   </section>;
 }

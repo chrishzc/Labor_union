@@ -117,6 +117,31 @@ describe('Staff current six-relation preference flow', () => {
     );
   });
 
+  it.each([false, true])('asks in-line before discarding a draft when preferences really changed (discard=%s)', async discard => {
+    vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(new ApiHttpError(409, 'staff_case_preference_stale_snapshot', 'stale_snapshot'));
+    const changed = { ...SNAPSHOT, after: { ...SNAPSHOT.after, service_regions: [{ value: '東區', detail: null }] }, snapshot_fingerprint: 'd'.repeat(64) };
+    vi.mocked(staffCasePreferenceManualClient.query).mockResolvedValueOnce(SNAPSHOT).mockResolvedValueOnce(changed)
+      .mockResolvedValue(discard ? changed : { ...SNAPSHOT, snapshot_fingerprint: 'e'.repeat(64) });
+    await openPreferences();
+    fireEvent.change(screen.getByLabelText('接案條件備註（選填）'), { target: { value: '原草稿備註' } });
+    fireEvent.click(preferenceEditor().getByRole('button', { name: '儲存服務偏好' }));
+    await screen.findByText('stale_snapshot');
+    fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
+    expect(await screen.findByText('最新服務偏好已變更，重新載入會清除未儲存輸入。')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '儲存服務偏好' })).not.toBeInTheDocument();
+    if (discard) {
+      fireEvent.click(await screen.findByRole('button', { name: '放棄變更並重新載入' }));
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: '保留原輸入' }));
+      expect(screen.getByText(/已取消重新載入，原輸入仍保留/)).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
+    }
+    expect(await screen.findByRole('combobox', { name: '可承接區域值1' })).toBeEnabled();
+    expect(screen.getByLabelText('接案條件備註（選填）')).toHaveValue(discard ? '' : '原草稿備註');
+    expect(staffCasePreferenceManualClient.query).toHaveBeenCalledTimes(3);
+    expect(staffCasePreferenceManualClient.apply).toHaveBeenCalledOnce();
+  });
+
   it('fails closed on stale Apply and requires a fresh Query', async () => {
     vi.mocked(staffCasePreferenceManualClient.apply).mockRejectedValueOnce(new ApiHttpError(409, 'staff_case_preference_stale_snapshot', 'stale_snapshot'));
     await openPreferences();
@@ -129,6 +154,7 @@ describe('Staff current six-relation preference flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
     expect(await screen.findByRole('combobox', { name: '可承接區域值1' })).toBeEnabled();
     expect(staffCasePreferenceManualClient.query).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('接案條件備註（選填）')).toHaveValue('測試 stale');
     expect(screen.queryByText('服務偏好已儲存。')).not.toBeInTheDocument();
   });
 });

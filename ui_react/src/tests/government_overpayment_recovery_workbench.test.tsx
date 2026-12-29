@@ -70,6 +70,7 @@ describe('GovernmentOverpaymentRecoveryWorkbench', () => {
     const checked = client.preview.getMockImplementation()!;
     client.preview.mockImplementationOnce(async () => { await pending.promise; return checked(); });
     const save = screen.getByRole('button', { name: '儲存處置' });
+    expect(save).toHaveClass('finance-btn-primary');
     fireEvent.click(save);
     await waitFor(() => expect(client.preview).toHaveBeenCalledTimes(1));
     expect(client.apply).not.toHaveBeenCalled();

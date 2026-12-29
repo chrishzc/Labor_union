@@ -909,6 +909,17 @@ export const LineManagementPage: React.FC<LineManagementPageProps> = ({
               && (activePublicationLock?.state === 'editable' || activePublicationLock?.state === 'published') && <LineRichMenuDraftSaveActions
                 publicationAction={null}
                 draft={richMenuDraftSnapshot} definition={localDefinition} client={richMenuDraft} onBusyChange={setRichMenuBusy} onReloadRequired={() => setRichMenuReloadRequired(true)}
+                onReloadConflict={async (signal, discard) => {
+                  const fresh = await richMenuDraft.query({ signal });
+                  if (signal.aborted) return 'cancelled';
+                  const unchanged = JSON.stringify(fresh.definition) === JSON.stringify(richMenuDraftSnapshot.definition);
+                  if (!unchanged && !discard) return 'requires_confirmation';
+                  if (!unchanged) setRichMenuLocalDefinition(null);
+                  setRichMenuDraftSnapshot(fresh);
+                  setRichMenuConfiguration(loadedState(adaptLineRichMenuDraft(fresh)));
+                  setRichMenuReloadRequired(false);
+                  return unchanged ? 'preserved' : 'discarded';
+                }}
                 onCancel={() => { setRichMenuLocalDefinition(null); setActiveSimLiff(null); setSimChatMessages([]); }} onApplied={(readback) => {
                   setRichMenuLocalDefinition(null); setRichMenuReloadRequired(false); setRichMenuDraftSnapshot(readback); setRichMenuConfiguration(loadedState(adaptLineRichMenuDraft(readback)));
                 }} />}

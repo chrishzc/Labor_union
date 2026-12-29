@@ -28,6 +28,8 @@ import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ApiHttpError} from '../api/shared/typed_errors';
 import {FinanceSubsidyPlanForm,FinanceCaseBankMemos,subsidyPlanLabels,subsidyPlanTargets} from './FinanceSubsidyPlanForm';
 import {CaseManualSupplementWorkbench} from './CaseManualSupplementWorkbench';
+import {ClientFirstDueDateAdjustment} from './ClientFirstDueDateAdjustment';
+import {ClientDepositReversal} from './ClientDepositReversal';
 import type { FinanceBankTransaction } from '../api/finance_import/finance_import_query_schemas';
 import { ClientReceiptReconciliationPanel } from './ClientReceiptReconciliationPanel';
 import { StaffPayoutRemediationWorkbench } from './StaffPayoutRemediationWorkbench';
@@ -697,8 +699,12 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    old=>mismatch?(old?.caseNo===initialCase&&old.revision===revision?old:{caseNo:initialCase,revision})
      :old?.caseNo===initialCase&&old.revision===revision?null:old,
  ),[initialCase,revision]);
- const accountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy||adjustmentBusy;
- const accountingDraft=termsEditState.dirty||pricingEditState.dirty;
+ const[dueDateEditState,setDueDateEditState]=useState({dirty:false,busy:false});
+ const[depositReversalEditState,setDepositReversalEditState]=useState({dirty:false,busy:false});
+ const otherAccountingBusy=reconciliationBusy||termsEditState.busy||pricingEditState.busy||adjustmentBusy;
+ const otherAccountingDraft=termsEditState.dirty||pricingEditState.dirty;
+ const accountingBusy=otherAccountingBusy||dueDateEditState.busy||depositReversalEditState.busy;
+ const accountingDraft=otherAccountingDraft||dueDateEditState.dirty||depositReversalEditState.dirty;
  const[pendingAccountingRefresh,setPendingAccountingRefresh]=useState(false);
  const[freshBankRow,setFreshBankRow]=useState<FinanceBankTransaction|null>(null);
   const[cancellationObservedRowId,setCancellationObservedRowId]=useState<number|null>(null);
@@ -804,6 +810,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    : !selected || planEvent?.scheme !== selected ? null
    : planEvent.source === 'receipt' ? '依正式客戶實收確認方案'
    : planEvent.source === 'bank' ? '依正式補助出款確認方案' : '人工確認';
+ const dueDateServiceStart=state.order?.actual_start_date??state.order?.start_date;
+ const canManageClientAccounting=sessionClient.getCurrentUser()?.capabilities?.includes('system.administration')===true;
  const clientRows: {item: CaseAccounting['client_items'][number]|undefined;stage:Stage|null}[] =
   data?.historical_stages
    ? data.client_items.filter(row=>row.direction==='receivable').map(item=>({item,stage:item.payment_stage??null}))
@@ -1238,14 +1246,30 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const projectedZero=item?.collection_remaining_ntd===0&&item.remaining_ntd!=null&&item.remaining_ntd>0;
  const receipts=item?data.transactions.filter(row=>row.item_identity===item.identity).slice().sort((a,b)=>b.occurred_on.localeCompare(a.occurred_on)):[];
  const name=stage===null?item?.label??'期別待確認':collectionStageLabels[stage];
+ const dueDateAction=stage==='first'&&item&&item.has_payment===false&&!data.historical_stages
+  &&canManageClientAccounting&&dueDateServiceStart&&item.due_date!==dueDateServiceStart
+  &&clientRows.filter(row=>row.stage==='first'&&row.item).length===1;
  return <tr key={item ? `item:${item.identity}` : `stage:${stage}`} data-payment-stage={stage??undefined} data-payment-identity={item?.identity} className={stage!==null&&data.collection_progress?.stage===stage?'is-current':''}>
   <td><strong>{name}</strong>{stage==='deposit'&&<small>含樓層／其他費用</small>}{data.historical_stages&&item&&stage===null&&<small>期別待確認</small>}</td>
   <td>{item?.due_date??(!data.historical_stages&&expected===0?'不需繳納':item?'日期待確認':'尚未建帳')}{remaining!=null&&remaining>0&&item?.due_date&&<small>{item.due_date>today?'未到期':item.due_date===today?'今日到期':'逾期'}</small>}</td>
   <td>{money(expected)}</td><td>{exemptZero?<span>免繳</span>:<><span>已收 {money(actual)}</span>{remaining===0?<small className="finance-paid">{expected===0?'免繳':(item?.root_settled_ntd??0)>0?'Root 已結清':item?.payment_evidence?'依歷史證據結清':projectedZero?'自備款已繳齊':item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0?'已結清':'已繳齊'}</small>:<small>待收 {money(remaining)}</small>}{item?.subsidy_covered_ntd!=null&&item.subsidy_covered_ntd>0&&<small>補助抵充 {money(item.subsidy_covered_ntd)}</small>}{item?.noncash_ntd!=null&&item.noncash_ntd>0&&<small>非現金結清 {money(item.noncash_ntd)}</small>}</>}</td>
   <td>{receipts.length?<>{receipts.map(row=><p key={row.identity}><span>{row.occurred_on} · {receiptSource(row.bank)}</span> · {row.kind==='reversal'||row.amount_ntd<0?'沖正':'入帳'} · {money(row.amount_ntd)}</p>)}</>:<span>{item?.payment_evidence==='historical_paid'?'歷史已付證據，非銀行入帳':item?.payment_evidence==='historical_settled'?'歷史結清證據，非銀行入帳':expected===0?'免繳':item||exempt?'尚無已核銷入帳':'尚未建帳'}</span>}{item?.payment_date&&<small>歷史付款證據日期 {item.payment_date}</small>}</td>
-  <td>{remaining===0?(exemptZero?'—':(item?.subsidy_covered_ntd??0)>0||(item?.noncash_ntd??0)>0?'已結清':'款項已結清'):remaining!=null?'待收款':'待確認'}</td><td>—</td>
+  <td>{remaining===0?(exemptZero?'—':(item?.subsidy_covered_ntd??0)>0||(item?.noncash_ntd??0)>0?'已結清':'款項已結清'):remaining!=null?'待收款':'待確認'}</td><td>{dueDateAction&&item&&dueDateServiceStart
+   ? <ClientFirstDueDateAdjustment key={`${initialCase}:${item.identity}`} caseNo={initialCase} identity={item.identity}
+       dueDate={item.due_date} serviceStartDate={dueDateServiceStart} revision={revision}
+       disabled={otherAccountingBusy||otherAccountingDraft||depositReversalEditState.busy||depositReversalEditState.dirty||state.loading===true}
+       onEditState={setDueDateEditState} onCommitted={fresh=>{
+         setState(old=>old.caseNo===fresh.case_no?{...old,data:fresh}:old);
+         refreshAfterAccountingChange();
+       }}/>: '—'}</td>
  </tr>;
  })}{renderRefundRows(subsidyRefundItems)}</tbody></table></div>}
+ {canManageClientAccounting&&<ClientDepositReversal key={initialCase} caseNo={initialCase} revision={revision}
+   disabled={otherAccountingBusy||otherAccountingDraft||dueDateEditState.busy||dueDateEditState.dirty||state.loading===true}
+   onEditState={setDepositReversalEditState} onCommitted={fresh=>{
+     setState(old=>old.caseNo===fresh.case_no?{...old,data:fresh}:old);
+     refreshAfterAccountingChange();
+   }}/>}
  {unallocatedClientTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>{unallocatedClientTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {receiptSource(row.bank)} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)}</p>)}</section>}
  {subsidyRefundPending && <>
    <div className="finance-refund-summary-bar">補助退款待結：<strong>{subsidyRefundSummary}</strong></div>

@@ -40,8 +40,10 @@ it('saves an actual start date before formal assignment without downstream roots
   });
   const onOpenServiceDates = vi.fn();
   render(<OrderActualStartPanel caseNo="MOCK-1" onOpenServiceDates={onOpenServiceDates} />);
+  expect(screen.getByRole('button', { name: '讀取實際開始日' })).toHaveClass('order-secondary-action');
   fireEvent.click(screen.getByRole('button', { name: '讀取實際開始日' }));
   fireEvent.change(await screen.findByLabelText('更正實際開始日期'), { target: { value: '2026-09-15' } });
+  expect(await screen.findByRole('button', { name: '儲存實際開始日' })).toHaveClass('btn-primary-action');
   fireEvent.click(await screen.findByRole('button', { name: '儲存實際開始日' }));
   expect(await screen.findByText('實際開始日已完成正式回讀：2026-09-15')).toBeInTheDocument();
   expect(apply).toHaveBeenCalledWith('MOCK-1', {

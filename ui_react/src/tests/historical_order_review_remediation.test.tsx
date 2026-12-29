@@ -81,6 +81,7 @@ describe('HistoricalOrderReviewRemediationWorkbench', () => {
     const owner = fakeClient();
     render(<HistoricalOrderReviewRemediationWorkbench reviewIdentity={context.review_identity} client={owner} />);
     await waitFor(() => expect(screen.getByText(/CASE-\*\*\*1/)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '儲存更正' })).toHaveClass('finance-btn-primary');
     expect(screen.getByRole('button', { name: '儲存更正' })).toBeDisabled();
     fireEvent.change(screen.getByLabelText(/處理原因/), { target: { value: '電話確認資料後更正' } });
     fireEvent.change(screen.getByLabelText(/佐證/), { target: { value: 'phone-log:1' } });

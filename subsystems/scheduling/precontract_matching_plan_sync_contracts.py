@@ -13,6 +13,9 @@ class MatchingPlanSyncResult:
     plan_id: int | None = None
     plan_version: int | None = None
     matching_segment_id: int | None = None
+    requires_date_reconfirmation: bool = False
+    accounting_freeze_reminder: str | None = None
+    accounting_due_date_account_version: int | None = None
 
     @classmethod
     def from_snapshot(cls, payload):
@@ -29,6 +32,13 @@ class MatchingPlanDatesStale(ValueError):
 
 def allocate_expected_service_dates(expected, segments):
     """Produce exactly one real segment owner per expected service date."""
+    # A wider predecessor is not aligned: its extra endpoints would still
+    # appear in matching notifications and signing targets after shortening.
+    if expected and segments and (
+        min(segment["assigned_start_date"] for segment in segments) != expected[0]
+        or max(segment["assigned_end_date"] for segment in segments) != expected[-1]
+    ):
+        raise MatchingPlanDatesStale("預期服務日期與目前月嫂區段邊界不一致。")
     allocations = []
     owners = set()
     for day in expected:

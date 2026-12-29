@@ -1,3 +1,4 @@
+import './OrderActionPanels.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useRef as useValidationRef } from 'react';
 import { useSaveValidation } from './useSaveValidation';
@@ -492,10 +493,10 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
 
 
   return (
-    <section ref={draftRef} aria-label={`案件 ${caseNo} 實際開始日`}>
+    <section className="order-actual-start-panel" ref={draftRef} aria-label={`案件 ${caseNo} 實際開始日`}>
       <h4>確認／更正實際開始日</h4>
       <p>請輸入實際開始日。若變更會影響排班或合併／分裂結果，請先核對預覽再確認。</p>
-      {(!autoLoad || error) && <button type="button" disabled={busy} onClick={() => void load()}>讀取實際開始日</button>}
+      {(!autoLoad || error) && <button className="order-secondary-action" type="button" disabled={busy} onClick={() => void load()}>讀取實際開始日</button>}
       {phase === 'loading' && <p role="status">讀取實際開始日中…</p>}
       {query && (
         <>
@@ -517,7 +518,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
               }} />
           </label>{saveValidation.feedback}</>
           <label>原因（選填）<textarea maxLength={500} value={reason} disabled={busy || query.service_data_locked} onChange={event => setReason(event.target.value)} /></label>
-          {!reset && <button type="button" disabled={busy || query.service_data_locked} onClick={() => void confirm()}>
+          {!reset && <button className={preview ? "order-secondary-action" : "btn-primary-action"} type="button" disabled={busy || query.service_data_locked} onClick={() => void confirm()}>
             {query.has_formal_assignments ? '預覽日期與逐段排班' : '儲存實際開始日'}
           </button>}
         </>
@@ -583,6 +584,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
                         </select>
                       </label>
                       <button
+                        className="btn-primary-action"
                         type="button"
                         disabled={busy || !substituteStaffId || Boolean(query?.service_data_locked)}
                         onClick={() => void applySubstituteOverrides(Number(substituteStaffId), conflictDates)}
@@ -596,7 +598,7 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
               {!reset && hasStaffOverrides && (
                 <p>
                   已指定代班日期（{Object.keys(staffOverrides).length} 天）。
-                  <button type="button" disabled={busy || Boolean(query?.service_data_locked)} onClick={() => void clearSubstituteOverrides()}>
+                  <button className="order-secondary-action" type="button" disabled={busy || Boolean(query?.service_data_locked)} onClick={() => void clearSubstituteOverrides()}>
                     清除代班指派
                   </button>
                 </p>
@@ -604,29 +606,29 @@ export const OrderActualStartPanel: FC<Props> = ({ caseNo, onObserved, onBusyCha
               {edited
                 ? <p>預計結束日 {selectedDates.toSorted().at(-1) ?? '未選'}。{!validSelection && '請補足或減少各段天數，並依人員順序排班，每天只排一段。'}</p>
                 : <p>正式結束：{preview.actual_end_date}；狀態：{preview.lifecycle_impact.before_status} → {preview.lifecycle_impact.after_status}</p>}
-              {!reset && edited && <button type="button" disabled={busy || !validSelection || query?.service_data_locked}
+              {!reset && edited && <button className="btn-primary-action" type="button" disabled={busy || !validSelection || query?.service_data_locked}
                 onClick={() => void checkEditedSchedule()}>重新預覽調整後的排班</button>}
-              {!reset && <button type="button" disabled={busy || edited || !canApply || query?.service_data_locked}
+              {!reset && <button className="btn-primary-action" type="button" disabled={busy || edited || !canApply || query?.service_data_locked}
                 onClick={() => void applyPreview()}>確認調整開始日與排班</button>}
             </>}
-          {reset && !unresolved && <button type="button" disabled={busy || query?.service_data_locked}
+          {reset && !unresolved && <button className="btn-primary-action" type="button" disabled={busy || query?.service_data_locked}
             onClick={() => void applyReset(preview)}>取消合併／分裂結果並重新排班</button>}
         </>
       )}
       {phase === 'previewing' && <p role="status">正在確認實際開始日…</p>}
       {(flowPhase === 'applying' || flowPhase === 'observing' || phase === 'applying') && <p role="status">實際開始日套用／回讀中…</p>}
       {flow?.command.resetPreview && (flowPhase === 'outcome_unknown' || flowPhase === 'observation_failed') &&
-        <button type="button" onClick={() => void applyReset()}>讀取重排結果</button>}
-      {!flow?.command.resetPreview && (flowPhase === 'outcome_unknown' || phase === 'outcome_unknown') && <button type="button" onClick={() => void retryApply()}>以原操作重新確認實際開始日</button>}
-      {!flow?.command.resetPreview && (flowPhase === 'observation_failed' || phase === 'observation_failed') && <button type="button" onClick={() => void retryObservation()}>只重新讀取實際開始日結果</button>}
+        <button className="order-secondary-action" type="button" onClick={() => void applyReset()}>讀取重排結果</button>}
+      {!flow?.command.resetPreview && (flowPhase === 'outcome_unknown' || phase === 'outcome_unknown') && <button className="order-secondary-action" type="button" onClick={() => void retryApply()}>以原操作重新確認實際開始日</button>}
+      {!flow?.command.resetPreview && (flowPhase === 'observation_failed' || phase === 'observation_failed') && <button className="order-secondary-action" type="button" onClick={() => void retryObservation()}>只重新讀取實際開始日結果</button>}
       {unresolved && !requestPending && onLeavePending && <>
         <p>原操作已保留於本次工作階段。可先返回待辦看板，再次開啟案件後繼續確認；確認前請勿重新整理或關閉分頁。</p>
-        <button type="button" onClick={onLeavePending}>保留原操作並返回待辦看板</button>
+        <button className="order-secondary-action" type="button" onClick={onLeavePending}>保留原操作並返回待辦看板</button>
       </>}
       {(flowPhase === 'observed' || phase === 'observed') && <p role="status">實際開始日已完成正式回讀{query?.current_actual_start_date ? `：${query.current_actual_start_date}` : '。'}</p>}
       {(flow?.error ?? error) && <p role="alert">{flow?.error ?? error}</p>}
       {missingAssignments && onOpenServiceDates && (
-        <button type="button" onClick={onOpenServiceDates}>前往精算並確認服務日期</button>
+        <button className="btn-primary-action" type="button" onClick={onOpenServiceDates}>前往精算並確認服務日期</button>
       )}
     </section>
   );

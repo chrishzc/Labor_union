@@ -63,6 +63,7 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
   const [selected, setSelected] = useState(new Map<number, string[]>());
   const [discarded, setDiscarded] = useState(new Set<number>());
   const [activeRow, setActiveRow] = useState<number | null>(null);
+  const [pendingJump, setPendingJump] = useState<{ row: number } | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [paths, setPaths] = useState<Array<{ caseNo: string; path: string }>>([]);
   const boardRef = useRef<HTMLDivElement>(null);
@@ -118,14 +119,35 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
     if (confirming) backRef.current?.focus();
     else checkRef.current?.focus();
   }, [confirming]);
-  const progress = `已配對 ${selected.size} / ${manualRows.length} 筆 · 已捨棄 ${discarded.size} 筆`;
   const notImported = preview.reviewRequiredCount + preview.existingConflictCount;
 
   const pendingByGroup = groups.map(item => item.rows.filter(row => !selected.has(row.source_row) && !discarded.has(row.source_row)).length);
+  const pendingCount = pendingByGroup.reduce((sum, count) => sum + count, 0);
+  const pendingGroups = pendingByGroup.flatMap((count, index) => count ? [index] : []);
+  const jumpToPending = (index: number) => {
+    const row = groups[index]?.rows.find(item => !selected.has(item.source_row) && !discarded.has(item.source_row));
+    if (!row) return;
+    setOpen(true);
+    setGroupIndex(index);
+    setActiveRow(row.source_row);
+    setPendingJump({ row: row.source_row });
+  };
+  useLayoutEffect(() => {
+    if (!open || confirming || !pendingJump) return;
+    const button = sourcePorts.current.get(pendingJump.row)?.parentElement?.querySelector('button');
+    button?.scrollIntoView?.({ block: 'nearest' });
+    button?.focus({ preventScroll: true });
+  }, [open, confirming, pendingJump]);
+  const progress = pendingCount > 0
+    ? <>尚餘 {pendingCount} 筆待配對（第 {pendingGroups.map((index, position) => <span key={index}>
+      {position > 0 && '、'}<button type="button" className="inline-link-btn" aria-label={`前往第 ${index + 1} 組待配對`} onClick={() => jumpToPending(index)}>{index + 1}</button>
+    </span>)} 組）{discarded.size > 0 && ` · 已捨棄 ${discarded.size} 筆`}</>
+    : <>{selected.size} / {manualRows.length} 已配對{discarded.size > 0 && ` · 已捨棄 ${discarded.size} 筆`}</>;
   const nextPending = pendingByGroup.findIndex((pending, index) => index > groupIndex && pending > 0);
   const nextGroup = nextPending === -1 ? pendingByGroup.findIndex((pending, index) => index !== groupIndex && pending > 0) : nextPending;
   const chooseGroup = (index: number) => {
     setActiveRow(null);
+    setPendingJump(null);
     setGroupIndex(index);
   };
 
@@ -135,7 +157,7 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
       <p>{groups.length} 組 · {progress}</p>
       <button type="button" className="import-apply-btn" onClick={() => setOpen(true)}>開啟人工配對</button>
     </div>
-    <Drawer isOpen={open} onClose={() => { setOpen(false); setActiveRow(null); }}
+    <Drawer isOpen={open} onClose={() => { setOpen(false); setActiveRow(null); setPendingJump(null); }}
       title={confirming ? '確認這次的配對' : '客戶 BeClass 人工配對'} closeLabel="關閉配對抽屜" size="xl"
       footer={<div className="beclass-drawer-actions">
         <p role="status">{progress}{active ? ` · 已選 ${active.query_no}，請點右側案件` : ''}</p>
@@ -143,9 +165,9 @@ export function ClientBeClassWorkbookPairing({ preview, onConfirm }: Props) {
           <button ref={backRef} type="button" className="beclass-pairing-secondary" onClick={() => setConfirming(false)}>返回修改</button>
           <button type="button" className="import-apply-btn" onClick={confirm}>確認匯入</button>
         </> : <>
-          {nextGroup !== -1 && <button type="button" className="beclass-pairing-secondary" onClick={() => chooseGroup(nextGroup)}>下一組待配對</button>}
+          {nextGroup !== -1 && <button type="button" className="beclass-pairing-secondary" onClick={() => jumpToPending(nextGroup)}>下一組待配對</button>}
           <button ref={checkRef} type="button" className="import-apply-btn" disabled={selected.size + discarded.size !== manualRows.length}
-            onClick={() => { setActiveRow(null); setConfirming(true); }}>檢查配對</button>
+            onClick={() => { setActiveRow(null); setPendingJump(null); setConfirming(true); }}>檢查配對</button>
         </>}
       </div>}>
     <div className="beclass-pairing">

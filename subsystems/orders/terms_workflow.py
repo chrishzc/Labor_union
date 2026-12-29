@@ -131,6 +131,9 @@ class TermsWorkflowFacts:
     protected_payroll_obligation_ids: frozenset[str] = frozenset()
     prepared_order_terms: Any | None = None
     ordered_pricing_change: OrderedPricingChange | None = None
+    # Proposed-date formula from the same Orders resolver as matching. None
+    # means no owner facts were requested; an empty tuple means unavailable.
+    preassignment_finance_service_dates: tuple[date, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +195,7 @@ class OrderTermsPreview:
     early_end_accounting_reconciled: bool = False
     started_service_accounting_reconciled: bool = False
     ordered_pricing_change: OrderedPricingChange | None = None
+    previous_planned_end_date: date | None = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +378,8 @@ class OrderTermsWorkflow:
         options = {"floor_fee_correction": True} if floor_fee_correction else {}
         if allow_started_service_change:
             options["allow_started_service_change"] = True
+        if replacement_service_dates is not None:
+            options["has_replacement_service_dates"] = True
         return self._build_preview(
             self._repository.load_for_preview(case_no, proposed_terms=proposed_terms, **options), proposed_terms,
             replacement_service_dates, replacement_allocations, floor_fee_correction,
@@ -404,6 +410,7 @@ class OrderTermsWorkflow:
             request.case_no, staff_ids, proposed_terms=request.proposed_terms,
             **({"floor_fee_correction": True} if request.floor_fee_correction else {}),
             **({"allow_started_service_change": True} if request.allow_started_service_change else {}),
+            **({"has_replacement_service_dates": True} if request.replacement_service_dates is not None else {}),
         )
         preview = self._fresh_preview(request, facts, staff_ids)
         receipt = _build_receipt(preview)
@@ -495,6 +502,7 @@ class OrderTermsWorkflow:
                 fingerprint_payload({'cooking': proposed_terms.canonical_payload(),
                     'order_version': facts.order.version,
                     'scheduling_version': facts.scheduling.aggregate_version}), False,
+                previous_planned_end_date=facts.planned_end_date,
             )
         historical_contract = facts.order.historical_terms_correction_available and not floor_fee_correction
         if not historical_contract:
@@ -533,7 +541,8 @@ class OrderTermsWorkflow:
                 fingerprint_payload({('historical_terms_correction' if historical_contract else 'historical_floor_fee_correction'):
                     asdict(plan) if plan is not None else None, 'before': facts.order.terms.canonical_payload(),
                     'after': proposed_terms.canonical_payload(), 'order_version': facts.order.version,
-                    'scheduling_version': facts.scheduling.aggregate_version}), True, plan)
+                    'scheduling_version': facts.scheduling.aggregate_version}), True, plan,
+                previous_planned_end_date=facts.planned_end_date)
         schedule_days = sum(
             len(segment.official_service_dates) or segment.service_day_count
             for segment in facts.scheduling.segments
@@ -622,11 +631,14 @@ class OrderTermsWorkflow:
                     self._clock.now(),
                 )
             else:
+                if (replacement_service_dates is None and facts.confirmed_service_date_version is not None
+                        and proposed_terms.service_days != facts.order.terms.service_days):
+                    raise ValueError("confirmed_service_dates_reconfirmation_required")
                 day_shift = (proposed_terms.planned_start_date - facts.order.terms.planned_start_date).days
                 finance_dates = (
                     replacement_service_dates if replacement_service_dates is not None else
                     tuple(value + timedelta(days=day_shift) for value in facts.confirmed_service_dates)
-                    if facts.confirmed_service_date_version is not None else None
+                    if facts.confirmed_service_date_version is not None else facts.preassignment_finance_service_dates
                 )
                 client_finance = build_preassignment_client_finance_terms_impact(
                     facts.client_finance, facts.order.terms, proposed_terms, scheduling, change_identity,
@@ -781,12 +793,17 @@ class OrderTermsWorkflow:
     def _sync_matching_plan(self, request, preview, receipt):
         if (preview.before.planned_start_date == preview.after.planned_start_date
                 and preview.before.service_days == preview.after.service_days
+                and preview.previous_planned_end_date == preview.planned_end_date
                 and preview.confirmed_service_date_candidate is None):
             return receipt
         sync = getattr(self._repository, "sync_matching_plan", None)
         if sync is None:
             return receipt
-        result = sync(request.case_no, actor=request.actor.actor_id)
+        result = sync(
+            request.case_no, actor=request.actor.actor_id,
+            sync_client_due_dates=not _terms_owns_finance_write(preview),
+        )
+        receipt = _merge_date_finance_receipt(receipt, result)
         return replace(receipt, matching_plan_sync=result)
 
     def _persist(self, request, preview, command_fingerprint, receipt):
@@ -859,11 +876,13 @@ class OrderTermsWorkflow:
         if preview.ordered_pricing_change is not None:
             self._repository.persist_ordered_pricing_change(request, preview, receipt.order_version)
         if preview.confirmed_service_date_candidate is not None:
-            self._repository.replace_confirmed_service_dates(
+            date_receipt = self._repository.replace_confirmed_service_dates(
                 preview.confirmed_service_date_candidate,
                 request,
                 command_fingerprint,
+                sync_client_due_dates=not _terms_owns_finance_write(preview),
             )
+            receipt = _merge_date_finance_receipt(receipt, date_receipt)
         # The government estimate and completion refund resolve from the
         # effective order dates, so do not read the pre-shortening projection.
         if _started_service_reconciled(preview) or preview.ordered_pricing_change is not None:
@@ -1253,6 +1272,7 @@ def _preview_result(
         payroll_impact=payroll,
         lifecycle_impact=lifecycle,
         planned_end_date=planned_end_date,
+        previous_planned_end_date=facts.planned_end_date,
         confirmed_service_date_candidate=confirmed_service_date_candidate,
         confirmed_service_date_current_version=facts.confirmed_service_date_version,
         scheduling_replacement_required=scheduling_replacement_required,
@@ -1505,6 +1525,23 @@ def _confirmed_service_date_candidate(
         scheduling_version=scheduling_version,
         service_dates=shifted_dates,
         contracted_service_days=proposed_terms.service_days,
+    )
+
+
+def _terms_owns_finance_write(preview):
+    impact = preview.client_finance_impact
+    return impact is not None and _client_finance_impact_mutates(impact)
+
+
+def _merge_date_finance_receipt(receipt, date_receipt):
+    if date_receipt is None:
+        return receipt
+    version = date_receipt.accounting_due_date_account_version
+    reminder = date_receipt.accounting_freeze_reminder
+    return replace(
+        receipt,
+        client_finance_version=version if version is not None else receipt.client_finance_version,
+        accounting_freeze_reminder=receipt.accounting_freeze_reminder or reminder,
     )
 
 

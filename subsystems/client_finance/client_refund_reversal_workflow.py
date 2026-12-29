@@ -100,5 +100,10 @@ def _facts(s,f):
  if s.correction_type is ClientFinanceCorrectionType.REVERSAL and (not f.reversal_targets or any(x.case_no!=s.case_no for x in f.reversal_targets)):raise ValueError("invalid_client_finance_intent")
 def _payload(s):return {"case_no":s.case_no,"type":s.correction_type.value,"purpose":s.refund_purpose.value,"bank":s.bank_fact_identities,"obligation":s.obligation_identities,"target":s.reversal_target_identities,"occurred_on":s.reversal_occurred_on,"allow_partial_refund_recovery":s.allow_partial_refund_recovery}
 def _command(r):return fingerprint_payload({"selection":_payload(r.selection),"expected":r.expected_account_version.value,"preview":r.preview_fingerprint.value,"actor":r.actor.actor_id,"reason":r.reason})
-def _error(c,category,code,retryable=False,current=None):return ClientRefundReversalError(TypedError(category,code or "transaction_failed","Client refund/reversal failed.",c,retryable=retryable,current_version=None if current is None else ExpectedVersion(current)))
+def _error(c,category,code,retryable=False,current=None):
+ message = {
+  "deposit_receipt_requires_deposit_reversal_workflow": "純訂金收款請改用專屬訂金沖正流程。",
+  "composite_deposit_reversal_requires_review": "複合收款的訂金結算資料不完整或不一致，請先核對原始收款與分攤紀錄。",
+ }.get(code, "Client refund/reversal failed.")
+ return ClientRefundReversalError(TypedError(category,code or "transaction_failed",message,c,retryable=retryable,current_version=None if current is None else ExpectedVersion(current)))
 __all__=[name for name in globals() if name.startswith("Client") or name.startswith("Stored")]

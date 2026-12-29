@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react';
+import './ClientRegistryAccountingSummary.css';
 import {financeAccountingClient, type CaseAccounting} from '../api/finance_import/finance_accounting_client';
 import {subsidyPlanLabels, subsidyPlanTargets} from './FinanceSubsidyPlanForm';
 import {CancellationSettlementAccounting} from './CancellationSettlementAccounting';
@@ -37,11 +38,11 @@ export function ClientRegistryAccountingSummary({caseNo, revision}: {caseNo: str
         {state.data.accounting_pending_reasons?.map(reason=><p key={reason} role="status">{accountingReason(reason)}</p>)}
         {!!state.data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><ul>{state.data.pending_bank_row_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
         {!!state.data.stale_payment_evidence_identities?.length&&<section aria-label="歷史付款證據待核對"><p>歷史付款證據已過期待核對</p><ul>{state.data.stale_payment_evidence_identities.map(identity=><li key={identity}>{identity}</li>)}</ul></section>}
-        <section aria-label="歷史客戶原款項" tabIndex={0} style={{overflowX:'auto'}}><h4>歷史客戶原款項</h4>
+        <section aria-label="歷史客戶原款項"><h4>歷史客戶原款項</h4>
           {originalClientItems.length===0?<p>{state.data.full_subsidy&&!state.data.scheme_conflict
             ?'沒有原期款證據；免自備判定不代表原款已付或帳務結清。'
             :'沒有原期款證據；整案總額僅供查閱，原期款與收付仍待核對。'}</p>
-            :<table><thead><tr><th>原款項</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳來源</th></tr></thead><tbody>
+            :<div className="registry-accounting-summary-scroll" tabIndex={0}><table className="registry-accounting-summary-table"><thead><tr><th>原款項</th><th>原到期日</th><th>應繳</th><th>已收／待收</th><th>入帳來源</th></tr></thead><tbody>
               {originalClientItems.map(item=>{
                 const itemReceipts = state.data?.transactions.filter(row=>row.item_identity===item.identity) ?? [];
                 const exemptZero = item.payment_stage != null && !state.data?.scheme_conflict
@@ -59,7 +60,7 @@ export function ClientRegistryAccountingSummary({caseNo, revision}: {caseNo: str
                   </td>
                 </tr>;
               })}
-            </tbody></table>}
+            </tbody></table></div>}
         </section>
         {unallocatedTransactions.length>0&&<section aria-label="期別待確認的原收付款"><p>以下原收付款尚未分配到期款，保留原來源供核對。</p>
           {unallocatedTransactions.map(row=><p key={row.identity}>{row.occurred_on} · {row.bank?receiptSources[row.bank]??'原來源':'原來源'} · {unallocatedPaymentLabel(row.kind)} · {money(row.amount_ntd)}</p>)}

@@ -16,6 +16,7 @@ interface Props {
   onCancel: () => void;
   onBusyChange: (busy: boolean) => void;
   onReloadRequired: () => void;
+  onReloadConflict?: (signal: AbortSignal, discard: boolean) => Promise<'preserved' | 'discarded' | 'cancelled' | 'requires_confirmation'>;
   publicationAction: React.ReactNode;
 }
 
@@ -40,11 +41,13 @@ function changedFields(before: RichMenuDraftDefinition, after: RichMenuDraftDefi
   });
 }
 
-export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definition, client, onApplied, onCancel, onBusyChange, onReloadRequired, publicationAction }) => {
+export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definition, client, onApplied, onCancel, onBusyChange, onReloadRequired, onReloadConflict, publicationAction }) => {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [stale, setStale] = useState(false);
+  const [reloadDiscardRequired, setReloadDiscardRequired] = useState(false);
   const request = useRef<AbortController | null>(null);
   const intent = useRef<{ signature: string; command: RichMenuDraftApplyRequest } | null>(null);
   const dirty = JSON.stringify(definition) !== JSON.stringify(draft.definition);
@@ -65,7 +68,7 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
     if (!controller.signal.aborted) { setBusy(false); onBusyChange(false); }
   };
   const apply = async () => {
-    if (busy || !dirty) return;
+    if (busy || !dirty || stale) return;
     const controller = start();
     try {
       const signature = JSON.stringify([draft.revision, definition, reason.trim()]);
@@ -95,22 +98,63 @@ export const LineRichMenuDraftSaveActions: React.FC<Props> = ({ draft, definitio
       setReason('');
       setMessage('草稿已儲存並重新載入；尚未發布至 LINE。');
     } catch (error) {
-      if (!controller.signal.aborted) { setFailed(true); setMessage(error instanceof Error ? error.message : '草稿儲存或重新載入失敗，請查詢目前版本後再試。'); }
+      if (!controller.signal.aborted) {
+        const detail = error instanceof Error ? error.message : '草稿儲存或重新載入失敗，請查詢目前版本後再試。';
+        const conflict = /草稿已被(?:其他人)?更新|草稿版本已變更|預覽內容已過期或變更/.test(detail);
+        setStale(conflict);
+        if (conflict) onReloadRequired();
+        setFailed(true);
+        setMessage(conflict ? `${detail} 資料已更新，請重新載入；若其他人已修改選單，必須先確認是否放棄目前草稿。` : detail);
+      }
     } finally { finish(controller); }
   };
+  const reloadConflict = async (discard = false) => {
+    if (!onReloadConflict || busy) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    onBusyChange(true);
+    try {
+      const result = await onReloadConflict(controller.signal, discard);
+      if (controller.signal.aborted) return;
+      if (result === 'cancelled') return;
+      if (result === 'requires_confirmation') {
+        setReloadDiscardRequired(true);
+        setMessage('最新選單已被其他人修改。重新載入會放棄目前未儲存的草稿及備註。');
+        return;
+      }
+      setReloadDiscardRequired(false);
+      intent.current = null;
+      setStale(false);
+      setFailed(false);
+      if (result === 'discarded') setReason('');
+      setMessage(result === 'preserved' ? '已重新載入，原輸入已保留。請再次確認儲存。' : '已重新載入最新選單。');
+    } catch {
+      if (!controller.signal.aborted) setMessage('重新載入失敗，原草稿仍保留，請稍後重試。');
+    } finally {
+      finish(controller);
+    }
+  };
   const changes = changedFields(draft.definition, definition);
-  useUnsavedDraft('圖文選單草稿', { '變更內容': dirty && !changes.length ? ['選單定義已變更'] : changes, '原因': reason }, { baseline: { '變更內容': [], '原因': '' }, busy, save: dirty ? apply : undefined,
+  useUnsavedDraft('圖文選單草稿', { '變更內容': dirty && !changes.length ? ['選單定義已變更'] : changes, '原因': reason }, { baseline: { '變更內容': [], '原因': '' }, busy, save: dirty && !stale ? apply : undefined,
     discard: () => { onCancel(); setMessage(null); setReason(''); } });
 
 
   return <>
-    {message && <p className={failed ? 'line-error richmenu-save-message' : 'richmenu-save-message'} role={failed ? 'alert' : 'status'}>{message}</p>}
+    {message && <div className={failed ? `line-error richmenu-save-message ${stale ? 'inline-alert-row' : ''}` : 'richmenu-save-message'} role={failed ? 'alert' : 'status'}>
+      <span>{message}</span>
+      {stale && onReloadConflict && (reloadDiscardRequired ? <>
+        <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => { setReloadDiscardRequired(false); setMessage('已取消重新載入，原草稿仍保留；重新載入後才能儲存。'); }}>保留原輸入</button>
+        <button type="button" className="line-primary-btn" disabled={busy} onClick={() => void reloadConflict(true)}>放棄變更並重新載入</button>
+      </> : <button type="button" className="line-secondary-btn" disabled={busy} onClick={() => void reloadConflict()}>重新載入</button>)}
+    </div>}
     <label className="richmenu-form-field"><span>備註（選填）</span><input className="richmenu-form-input" maxLength={500} value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} /></label>
     <div className="richmenu-save-footer">
       <span className="richmenu-save-state" role="status"><Check aria-hidden="true" />{dirty ? '尚有未儲存的修改' : '草稿已載入'}</span>
       <div className="richmenu-save-buttons">
-        <button type="button" className="line-secondary-btn" disabled={!dirty || busy} onClick={() => { onCancel(); setMessage(null); setReason(''); }}><RotateCcw aria-hidden="true" />取消修改</button>
-        <button type="button" className="line-primary-btn" disabled={!dirty || busy} onClick={() => void apply()}><Save aria-hidden="true" />{busy ? '處理中…' : '儲存草稿'}</button>
+        <button type="button" className="line-secondary-btn" disabled={!dirty || busy} onClick={() => { onCancel(); if (!stale) setMessage(null); setReason(''); }}><RotateCcw aria-hidden="true" />取消修改</button>
+        <button type="button" className="line-primary-btn" disabled={!dirty || busy || stale} onClick={() => void apply()}><Save aria-hidden="true" />{busy ? '處理中…' : '儲存草稿'}</button>
         {publicationAction}
       </div>
     </div>

@@ -289,8 +289,8 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
   }, [postedCase]);
 
   if (preview.kind === 'idle' || preview.kind === 'loading') return <p role="status">正在查詢本筆補助出款預檢…</p>;
-  if (preview.kind !== 'ready') return <div role="alert">
-    <p>{preview.kind === 'error' ? preview.message : '查無本筆補助出款預檢。'}</p>
+  if (preview.kind !== 'ready') return <div role="alert" className="inline-alert-row">
+    <span>{preview.kind === 'error' ? preview.message : '查無本筆補助出款預檢。'}</span>
     <button type="button" className="finance-btn-secondary" disabled={busy} onClick={() => onPreview()}>重新查詢本筆預檢</button>
   </div>;
 
@@ -514,6 +514,7 @@ export interface FinanceBankReconciliationWorkspaceProps {
   applyJob: LoadState<FinanceImportJobAccepted>;
   batchOutcome: LoadState<FinanceImportBatchOutcome>;
   onIngest: () => void;
+  onReloadConflict?: () => void;
   onApply: (preview: FinanceImportBatchPreview) => void;
   onObserveApplyOutcome: (jobId: string, expected?: { batchIdentity: string; previewFingerprint: string }) => void;
   onReconcile: (row: FinanceBankTransaction) => void;
@@ -540,6 +541,7 @@ export function FinanceBankReconciliationWorkspace({
   applyJob,
   batchOutcome,
   onIngest,
+  onReloadConflict,
   onApply,
   onObserveApplyOutcome,
   onReconcile,
@@ -765,7 +767,9 @@ export function FinanceBankReconciliationWorkspace({
         </div>
 
         {/* 上傳與審查即時結果 */}
-        {ingestion.kind === 'error' && <p className="finance-state error" role="alert">{ingestion.message}</p>}
+        {ingestion.kind === 'error' && <div className="finance-state error inline-alert-row" role="alert"><span>{ingestion.message}</span>
+          {ingestion.message.startsWith('資料已更新，請重新載入') && onReloadConflict && <button type="button" className="finance-btn-secondary" disabled={importBusy} onClick={onReloadConflict}>重新載入</button>}
+        </div>}
         {ingestionNeedsLookup && (
           <button type="button" className="finance-btn-secondary" disabled={importBusy} onClick={onLookupIngestion}>
             查詢原次匯入結果
@@ -777,7 +781,9 @@ export function FinanceBankReconciliationWorkspace({
           </button>
         )}
         {!reviewRowIdentity && <>
-        {batchPreview.kind === 'error' && <p className="finance-state error" role="alert">{batchPreview.message}</p>}
+        {batchPreview.kind === 'error' && <div className="finance-state error inline-alert-row" role="alert"><span>{batchPreview.message}</span>
+          {batchPreview.message.startsWith('資料已更新，請重新載入') && onReloadConflict && <button type="button" className="finance-btn-secondary" disabled={importBusy} onClick={onReloadConflict}>重新載入</button>}
+        </div>}
         {batchOutcome.kind === 'error' && <p className="finance-state error" role="alert">{batchOutcome.message}</p>}
         {applyJob.kind === 'error' && Boolean(submittedFinanceCommand) && batchPreview.kind === 'ready' && (
           <button type="button" className="finance-btn-primary" disabled={batchOutcome.kind === 'loading'} onClick={() => onApply(batchPreview.data)}>

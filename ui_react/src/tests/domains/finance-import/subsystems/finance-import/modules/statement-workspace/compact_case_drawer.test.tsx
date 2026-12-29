@@ -8,7 +8,7 @@ import {readFileSync} from 'node:fs';
 import {z} from 'zod';
 import {transport} from '../../../../../../../api/shared/transport';
 import {AdminPublicSchema,sessionClient} from '../../../../../../../api/auth/session_client';
-import {beforeEach,describe,expect,it,vi} from 'vitest';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {FinanceCaseAccounting} from '../../../../../../../components/FinanceCaseAccounting';
 import {ClientRegistryAccountingSummary} from '../../../../../../../components/ClientRegistryAccountingSummary';
 import {subsidyPeriodClient} from '../../../../../../../api/government_subsidy/period_reconciliation_client';
@@ -21,7 +21,7 @@ import {clientRegistryClient} from '../../../../../../../api/client_registry/cli
 import {caseVirtualAccountClient} from '../../../../../../../api/client_finance/case_virtual_account_client';
 import {accountingPricingClient,type UnsettledAdjustment} from '../../../../../../../api/client_finance/accounting_pricing_client';
 import {clientReceiptQueryClient} from '../../../../../../../api/client_finance/client_receipt_query_client';
-import {ApiDecodeError,ApiHttpError} from '../../../../../../../api/shared/typed_errors';
+import {ApiDecodeError,ApiHttpError,ApiNetworkError} from '../../../../../../../api/shared/typed_errors';
 import {notifyCaseAccountingChanged} from '../../../../../../../api/shared/case_accounting_changes';
 import {financeImportQueryClient} from '../../../../../../../api/finance_import/finance_import_query_client';
 import {clientReceiptReconciliationClient} from '../../../../../../../api/client_finance/client_receipt_reconciliation_client';
@@ -3026,4 +3026,405 @@ it('帳務參數顯示已證明的客戶應繳淨額，不覆蓋原期款', asyn
   const card = await screen.findByLabelText('帳務計價依據與核心參數');
   await waitFor(() => expect(card).toHaveTextContent(/客戶應繳\s*NT\$\s*19,200/));
   expect(card).not.toHaveTextContent(/客戶應繳\s*NT\$\s*36,000/);
+});
+
+describe('未收到期日調整（提前開工合成案例）', () => {
+  const route = `/api/v1/client-payments/${caseNo}/due-date-adjustments`;
+  const oldDue = '2027-01-18', start = '2027-01-11';
+  let due: string | null;
+  let accountVersion: number;
+  let eligible: boolean;
+  let original: CaseAccounting;
+  const response = <T,>(data: T) => ({ success: true, message: 'ok', data });
+  const ownerFacts = () => response({
+    case_no: caseNo, account_version: accountVersion, service_start_date: start,
+    candidates: eligible ? [{ obligation_identity: 'first', obligation_type: 'first', due_date: due }] : [],
+  });
+  const installAccounting = () => {
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({
+      ...original, client_items: original.client_items.map(item => item.identity === 'first'
+        ? { ...item, due_date: due } : item),
+    });
+  };
+  const applied = (date: string) => {
+    due = date;
+    accountVersion = 9;
+    installAccounting();
+    return response({
+      case_no: caseNo, obligation_identity: 'first', old_due_date: oldDue,
+      new_due_date: date, resulting_account_version: 9, changed: true, cancelled_reminders: 1,
+    });
+  };
+  beforeEach(() => {
+    due = oldDue;
+    accountVersion = 8;
+    eligible = true;
+    original = {
+      ...facts(), historical_stages: false, received_ntd: 6000,
+      client_items: facts().client_items.map(item => item.identity === 'first'
+        ? { ...item, due_date: oldDue, actual_ntd: 0, has_payment: false, remaining_ntd: item.expected_ntd } : item),
+      transactions: facts().transactions.map(item => ({ ...item,
+        item_identity: 'deposit', amount_ntd: 6000 })),
+    };
+    installAccounting();
+    vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({
+      case_no: caseNo, start_date: oldDue, actual_start_date: start, actual_end_date: null,
+    } as never);
+    vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(AdminPublicSchema.parse({
+      id: 1, username: 'synthetic', display_name: '合成管理員', role: 'system_admin',
+      capabilities: ['system.administration'],
+    }));
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic-token');
+    vi.spyOn(transport, 'get').mockImplementation(async path => {
+      if (path === route) return ownerFacts() as never;
+      return {} as never;
+    });
+    vi.spyOn(transport, 'post').mockImplementation(async (path, body) => {
+      if (path === route) return applied((body as { new_due_date: string }).new_due_date) as never;
+      return {} as never;
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function(this: HTMLDialogElement) { this.open = true; });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function(this: HTMLDialogElement) { this.open = false; });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  async function openEditor() {
+    fireEvent.click(await screen.findByRole('button', { name: '調整到期日' }));
+    return await screen.findByRole('dialog', { name: '調整第一期款到期日' });
+  }
+  function submit(dialog: HTMLElement, date = start) {
+    fireEvent.change(within(dialog).getByLabelText('新到期日'), { target: { value: date } });
+    fireEvent.change(within(dialog).getByLabelText('調整原因'), { target: { value: '實際提早開工，對齊未收第一期款' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '儲存到期日' }));
+  }
+  const mutationCalls = () => vi.mocked(transport.post).mock.calls.filter(([path]) => path === route);
+  it('只在第一期列提示差異；預填實際開工日、原因必填、保存後實讀且原金額不變', async () => {
+    const onChanged = vi.fn();
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged} />);
+    const dialog = await openEditor();
+    expect(within(dialog).getByLabelText('新到期日')).toHaveValue(start);
+    expect(within(dialog).getByRole('button', { name: '儲存到期日' })).toBeDisabled();
+    const firstRow = document.querySelector('[data-payment-stage="first"]') as HTMLElement;
+    expect(within(firstRow).getByText(`與開工日 ${start} 不同`)).toBeInTheDocument();
+    expect(within(document.querySelector('[data-payment-stage="second"]') as HTMLElement).queryByRole('button', { name: '調整到期日' })).not.toBeInTheDocument();
+    submit(dialog);
+    await waitFor(() => expect(mutationCalls()).toHaveLength(1));
+    const [, body, opts] = mutationCalls()[0];
+    expect(body).toEqual({ obligation_identity: 'first', new_due_date: start,
+      expected_account_version: 8, reason: '實際提早開工，對齊未收第一期款' });
+    expect(opts?.headers?.['Idempotency-Key']).toEqual(expect.any(String));
+    expect(opts?.headers?.['X-Correlation-ID']).toEqual(opts?.headers?.['Idempotency-Key']);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog', {name:'調整第一期款到期日'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button',{name:'調整到期日'})).not.toBeInTheDocument();
+    expect(firstRow).toHaveTextContent(start);
+    expect(firstRow).toHaveTextContent('NT$ 15,000');
+    expect(document.querySelector('[data-payment-stage="deposit"]')).toHaveTextContent('NT$ 6,000');
+    expect(financeAccountingClient.query).toHaveBeenCalledWith(caseNo, undefined, 'no-store');
+  });
+
+  it('可自選新日期，逾時只用同一操作與同一內容回放', async () => {
+    const custom = '2027-01-12';
+    let attempts = 0;
+    vi.mocked(transport.post).mockImplementation(async (path, body) => {
+      if (path !== route) return {} as never;
+      attempts++;
+      if (attempts === 1) throw new ApiNetworkError();
+      return applied((body as { new_due_date: string }).new_due_date) as never;
+    });
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    const dialog = await openEditor();
+    submit(dialog, custom);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('操作結果尚未確認');
+    expect(within(dialog).getByLabelText('新到期日')).toBeDisabled();
+    expect(within(dialog).getByLabelText('調整原因')).toBeDisabled();
+    expect(within(dialog).getByRole('button',{name:'取消'})).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole('button', {name:'以原操作確認結果'}));
+    await waitFor(() => expect(mutationCalls()).toHaveLength(2));
+    expect(mutationCalls()[1]).toEqual(mutationCalls()[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog',{name:'調整第一期款到期日'})).not.toBeInTheDocument());
+    expect(document.querySelector('[data-payment-stage="first"]')).toHaveTextContent(custom);
+  });
+
+  it('已取得回執但讀回失敗，僅重讀不重送', async () => {
+    vi.mocked(transport.get).mockImplementation(async path => {
+      if (path !== route) return {} as never;
+      if (accountVersion === 9) throw new ApiNetworkError();
+      return ownerFacts() as never;
+    });
+    const onChanged=vi.fn();
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded onChanged={onChanged}/>);
+    const dialog=await openEditor();
+    submit(dialog);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('尚未核對最新帳務');
+    expect(onChanged).not.toHaveBeenCalled();
+    vi.mocked(transport.get).mockImplementation(async path => path === route ? ownerFacts() as never : {} as never);
+    fireEvent.click(within(dialog).getByRole('button',{name:'重新讀取結果'}));
+    await waitFor(()=>expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(mutationCalls()).toHaveLength(1);
+  });
+
+  it('版本變更的明確拒絕不重送，保留原帳', async () => {
+    vi.mocked(transport.post).mockRejectedValue(new ApiHttpError(409, 'client_due_date_version_conflict', '版本已更新', false, {
+      detail:{error:{category:'conflict',code:'client_due_date_version_conflict',message:'版本已更新',
+        retryable:false,current_version:9,field_errors:[],domain_blockers:[],correlation_id:'synthetic'}},
+    }));
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    const dialog=await openEditor();
+    submit(dialog);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('本次調整未完成');
+    expect(within(dialog).getByRole('button',{name:'取消'})).toBeEnabled();
+    expect(within(dialog).getByRole('button',{name:'儲存到期日'})).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole('button',{name:'取消'}));
+    expect(document.querySelector('[data-payment-stage="first"]')).toHaveTextContent(oldDue);
+    expect(mutationCalls()).toHaveLength(1);
+  });
+
+  it('沖正淨額歸零等後端不合資格情況，沒有操作提示', async () => {
+    eligible=false;
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    await screen.findByRole('region',{name:'客戶收款與補助退款明細'});
+    await waitFor(()=>expect(transport.get).toHaveBeenCalledWith(route, expect.objectContaining({ cache: 'no-store' })));
+    expect(screen.queryByRole('button',{name:'調整到期日'})).not.toBeInTheDocument();
+    expect(screen.queryByText(`與開工日 ${start} 不同`)).not.toBeInTheDocument();
+    expect(mutationCalls()).toHaveLength(0);
+  });
+
+  it.each(['already aligned','paid first','historical','read only'] as const)('不適用情境 %s 完全不顯示', async variant=>{
+    if(variant==='already aligned'){due=start;installAccounting();}
+    if(variant==='paid first'){
+      original={...original,client_items:original.client_items.map(item=>item.identity==='first'
+        ? {...item,has_payment:true,actual_ntd:1000,remaining_ntd:14000}:item)};installAccounting();
+    }
+    if(variant==='historical'){original={...original,historical_stages:true};installAccounting();}
+    if(variant==='read only')vi.mocked(sessionClient.getCurrentUser).mockReturnValue(AdminPublicSchema.parse({
+      id:2,username:'readonly',display_name:'唯讀人員',role:'admin',capabilities:[],
+    }));
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+    await screen.findByRole('region',{name:'客戶收款與補助退款明細'});
+    expect(screen.queryByRole('button',{name:'調整到期日'})).not.toBeInTheDocument();
+    expect(vi.mocked(transport.get).mock.calls.filter(([path])=>path===route)).toHaveLength(0);
+  });
+});
+
+describe('專屬逐筆訂金沖正（權威候選與保存讀回）', () => {
+  const route = `/api/v1/orders/${caseNo}/client-finance/deposit-reversal`;
+  const date = '2027-01-10';
+  const candidates = [
+    { original_ledger_entry_id: 81, occurred_on: '2027-01-01', amount_ntd: 600 },
+    { original_ledger_entry_id: 82, occurred_on: '2027-01-02', amount_ntd: 2000 },
+  ];
+  let present: typeof candidates, version: number, received: number;
+  const ok = <T,>(data: T) => ({ success: true, message: 'ok', data });
+  const ownerFacts = () => ok({
+    case_no: caseNo, account_version: version, deposit_nominal_ntd: 2600,
+    deposit_received_ntd: received, deposit_due_ntd: 2600 - received,
+    deposit_settled: received === 2600, candidates: present,
+  });
+  const previewFor = (id: number) => {
+    const amount = present.find(row => row.original_ledger_entry_id === id)!.amount_ntd;
+    return ok({
+      account_version: version, preview_fingerprint: 'a'.repeat(64),
+      candidate: {
+        case_no: caseNo, deposit_obligation_identity: 'deposit',
+        original_ledger_entry_id: id, reversal_amount_ntd: amount,
+        reversed_settlement_identity: received === 2600 ? 'b'.repeat(64) : null,
+        reversal_occurred_on: date, resulting_account_version: version + 1,
+        lifecycle_impact: received === 2600 ? {
+          lifecycle_intent: 'deposit_reversed', block_enter_service: true,
+          preserve_service_state: false, require_actual_start_reconfirmation: false,
+          anomaly_code: null, fingerprint: 'c'.repeat(64),
+        } : null,
+        fingerprint: 'd'.repeat(64), contracted_amount_ntd: 2600,
+        before_amount_due_ntd: 2600 - received,
+        after_amount_due_ntd: 2600 - received + amount, after_net_received_ntd: received - amount,
+      },
+    });
+  };
+  const applyFor = (id: number) => {
+    const amount = present.find(row => row.original_ledger_entry_id === id)!.amount_ntd;
+    const settled = received === 2600;
+    present = present.filter(row => row.original_ledger_entry_id !== id);
+    received -= amount;
+    version += 1;
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({
+      ...facts(), historical_stages: false, received_ntd: received,
+      client_items: facts().client_items.map(row => row.payment_stage === 'deposit'
+        ? { ...row, expected_ntd: 2600, actual_ntd: received, remaining_ntd: 2600 - received } : row),
+    });
+    return ok({ case_no: caseNo, account_version: version, original_ledger_entry_id: id,
+      reversal_amount_ntd: amount, lifecycle_intent: settled ? 'deposit_reversed' : null, anomaly_code: null });
+  };
+  const postCalls = (suffix: string) => vi.mocked(transport.post).mock.calls.filter(([path]) => path === route + suffix);
+  beforeEach(() => {
+    present = [...candidates]; version = 8; received = 2600;
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({
+      ...facts(), historical_stages: false, received_ntd: received,
+      client_items: facts().client_items.map(row => row.payment_stage === 'deposit'
+        ? { ...row, expected_ntd: 2600, actual_ntd: received, remaining_ntd: 0 } : row),
+    });
+    vi.spyOn(sessionClient, 'getCurrentUser').mockReturnValue(AdminPublicSchema.parse({
+      id: 1, username: 'synthetic', display_name: '合成管理員', role: 'system_admin',
+      capabilities: ['system.administration'],
+    }));
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('synthetic-token');
+    vi.spyOn(transport, 'get').mockImplementation(async path => path === route + '/candidates' ? ownerFacts() as never : {} as never);
+    vi.spyOn(transport, 'post').mockImplementation(async (path, body) => {
+      const id = (body as { original_ledger_entry_id: number }).original_ledger_entry_id;
+      if (path === route + '/preview') return previewFor(id) as never;
+      if (path === route + '/apply') return applyFor(id) as never;
+      return {} as never;
+    });
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function(this: HTMLDialogElement) { this.open = true; });
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(function(this: HTMLDialogElement) { this.open = false; });
+  });
+  afterEach(() => vi.restoreAllMocks());
+  async function openPreview(id = 81) {
+    fireEvent.click(await screen.findByRole('button', { name: '訂金逐筆沖正' }));
+    const dialog = await screen.findByRole('dialog', { name: '訂金逐筆沖正' });
+    fireEvent.change(within(dialog).getByLabelText('選擇原收款'), { target: { value: String(id) } });
+    fireEvent.change(within(dialog).getByLabelText('沖正日期'), { target: { value: date } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '預覽沖正' }));
+    await within(dialog).findByRole('region', { name: '沖正預覽' });
+    return dialog;
+  }
+  function confirm(dialog: HTMLElement) {
+    fireEvent.change(within(dialog).getByLabelText('沖正原因'), { target: { value: '合成驗證：原收款核銷錯誤' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '確認沖正此筆' }));
+  }
+  it('兩筆原訂金選一筆預覽，原因必填，保留另一筆與原應收；真正讀回才成功', async () => {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    const dialog = await openPreview(81);
+    expect(within(dialog).getByRole('button', { name: '確認沖正此筆' })).toBeDisabled();
+    expect(within(dialog).getByRole('region', { name: '沖正預覽' })).toHaveTextContent('沖正後保留已收 NT$ 2,000；原應收 NT$ 2,600 不變');
+    expect(postCalls('/preview')[0][1]).toEqual({ original_ledger_entry_id: 81, reversal_occurred_on: date });
+    expect(postCalls('/apply')).toHaveLength(0);
+    confirm(dialog);
+    await screen.findByText('已沖正原收款 #81（NT$ 600），並核對最新訂金帳務。');
+    expect(postCalls('/apply')).toHaveLength(1);
+    expect(postCalls('/apply')[0][1]).toEqual({
+      original_ledger_entry_id: 81, reversal_occurred_on: date, expected_account_version: 8,
+      preview_fingerprint: 'a'.repeat(64), reason: '合成驗證：原收款核銷錯誤',
+    });
+    expect(financeAccountingClient.query).toHaveBeenCalledWith(caseNo, expect.any(AbortSignal), 'no-store');
+    expect(present).toEqual([candidates[1]]);
+    const second = await openPreview(82);
+    expect(within(second).queryByRole('option', { name: /#81/ })).not.toBeInTheDocument();
+    expect(within(second).getByRole('region', {name:'沖正預覽'})).not.toHaveTextContent('訂金將由結清轉為未結清');
+    confirm(second);
+    await screen.findByText('已沖正原收款 #82（NT$ 2,000），並核對最新訂金帳務。');
+    expect(present).toEqual([]);
+    expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
+  });
+  it('無管理權限不查候選也無入口', async () => {
+    vi.mocked(sessionClient.getCurrentUser).mockReturnValue(null);
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    await screen.findByLabelText('客戶帳務');
+    expect(transport.get).not.toHaveBeenCalledWith(route + '/candidates', expect.anything());
+    expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
+  });
+  it('權威候選為空，不從畫面原收款推測可沖正', async () => {
+    present = [];
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledWith(route + '/candidates', expect.anything()));
+    expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
+  });
+  it('候選回應跨案或多帶未宣告欄位，不開啟沖正入口', async () => {
+    vi.mocked(transport.get).mockImplementation(async path => path === route + '/candidates'
+      ? ok({...ownerFacts().data, case_no:'OTHER-SYNTHETIC', unsafe_field: true}) as never : {} as never);
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    await screen.findByText(/暫時無法讀取可沖正訂金/);
+    expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
+  });
+  it('預覽回應的收款識別與選取不一致，不提供確認儲存', async () => {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    fireEvent.click(await screen.findByRole('button', {name:'訂金逐筆沖正'}));
+    const dialog = screen.getByRole('dialog', {name:'訂金逐筆沖正'});
+    fireEvent.change(within(dialog).getByLabelText('選擇原收款'), {target:{value:'81'}});
+    fireEvent.change(within(dialog).getByLabelText('沖正日期'), {target:{value:date}});
+    vi.mocked(transport.post).mockResolvedValueOnce(previewFor(82) as never);
+    fireEvent.click(within(dialog).getByRole('button', {name:'預覽沖正'}));
+    await within(dialog).findByRole('alert');
+    expect(within(dialog).queryByRole('button', {name:'確認沖正此筆'})).not.toBeInTheDocument();
+    expect(postCalls('/apply')).toHaveLength(0);
+  });
+  it('新版本已不相符，typed stale 拒絕後必須重新預覽', async () => {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    const dialog = await openPreview();
+    version = 9;
+    vi.mocked(transport.post).mockImplementationOnce(async () => {
+      throw new ApiHttpError(409, 'deposit_reversal_candidate_stale', '訂金資料已變更', false, undefined, {
+        code: 'deposit_reversal_candidate_stale', category: 'conflict', message:'訂金資料已變更',
+        field_errors: [], domain_blockers: [], retryable: false, correlation_id: 'test', current_version: 9,
+      });
+    });
+    confirm(dialog);
+    await within(dialog).findByRole('alert');
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: '預覽沖正' })).toBeEnabled());
+    expect(postCalls('/apply')).toHaveLength(1);
+    expect(present).toEqual(candidates);
+    fireEvent.click(within(dialog).getByRole('button', { name: '預覽沖正' }));
+    await within(dialog).findByRole('region', {name:'沖正預覽'});
+    confirm(dialog);
+    await screen.findByText('已沖正原收款 #81（NT$ 600），並核對最新訂金帳務。');
+    expect((postCalls('/apply')[1][1] as {expected_account_version:number}).expected_account_version).toBe(9);
+  });
+  it('未知執行結果沿用原 key 與原 body 重試，不允許另外沖正', async () => {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    const dialog = await openPreview();
+    let stored: ReturnType<typeof applyFor>;
+    vi.mocked(transport.post).mockImplementationOnce(async () => {
+      stored = applyFor(81);
+      throw new ApiNetworkError('寫入後傳輸結果未知');
+    });
+    confirm(dialog);
+    const retry = await within(dialog).findByRole('button', { name: '以原操作確認結果' });
+    expect(present).toEqual([candidates[1]]);
+    vi.mocked(transport.post).mockImplementationOnce(async () => stored as never);
+    expect(within(dialog).getByLabelText('選擇原收款')).toBeDisabled();
+    expect(within(dialog).getByRole('button', {name:'取消'})).toBeDisabled();
+    fireEvent.click(retry);
+    await screen.findByText('已沖正原收款 #81（NT$ 600），並核對最新訂金帳務。');
+    expect(postCalls('/apply')).toHaveLength(2);
+    expect(postCalls('/apply')[1][1]).toEqual(postCalls('/apply')[0][1]);
+    expect(postCalls('/apply')[1][2]?.headers).toEqual(postCalls('/apply')[0][2]?.headers);
+  });
+  it('已取得回執但讀回失敗，只重讀不重送', async () => {
+    wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    const dialog = await openPreview();
+    vi.mocked(transport.get).mockImplementation(async path => {
+      if (path === route + '/candidates') throw new ApiNetworkError('讀回失敗');
+      return {} as never;
+    });
+    confirm(dialog);
+    const retry = await within(dialog).findByRole('button', { name:'重新讀取結果' });
+    expect(screen.queryByText(/已沖正原收款 #81/)).not.toBeInTheDocument();
+    vi.mocked(transport.get).mockImplementation(async path => path === route + '/candidates' ? ownerFacts() as never : {} as never);
+    fireEvent.click(retry);
+    await screen.findByText('已沖正原收款 #81（NT$ 600），並核對最新訂金帳務。');
+    expect(postCalls('/apply')).toHaveLength(1);
+  });
+  it('切換案件中止舊候選查詢，晚回應不顯示舊案入口', async () => {
+    let resolveOld: (value: unknown)=>void = () => {};
+    let oldSignal: AbortSignal | undefined;
+    vi.mocked(transport.get).mockImplementation(async (path, options) => {
+      if (path === route + '/candidates') {
+        oldSignal = options?.signal;
+        return new Promise(resolve => { resolveOld = resolve; }) as never;
+      }
+      if (path.endsWith('/deposit-reversal/candidates')) return ok({
+        case_no: 'OTHER-SYNTHETIC', account_version: null,
+        deposit_nominal_ntd:null, deposit_received_ntd:null, deposit_due_ntd:null,
+        deposit_settled:null, candidates:[],
+      }) as never;
+      return {} as never;
+    });
+    const mount = wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
+    await waitFor(() => expect(oldSignal).toBeDefined());
+    vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),case_no:'OTHER-SYNTHETIC'});
+    mount.rerender(<UnsavedChangesProvider><FinanceCaseAccounting initialCase="OTHER-SYNTHETIC" embedded /></UnsavedChangesProvider>);
+    await waitFor(() => expect(oldSignal?.aborted).toBe(true));
+    await act(async () => resolveOld(ownerFacts()));
+    expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
+  });
 });

@@ -318,7 +318,7 @@ def test_assigned_early_completion_preserves_protected_and_recalculates_mutable(
             return 30
         def update_order_terms(self, cmd):
             calls.append(f"order:{cmd.terms.service_days}:{cmd.actual_end_date.isoformat()}")
-        def replace_confirmed_service_dates(self, *_args):
+        def replace_confirmed_service_dates(self, *_args, **_kwargs):
             calls.append("confirmed_dates")
         def save_receipt(self, command):
             calls.append("save_receipt")
@@ -501,3 +501,17 @@ def test_ordered_plan_api_and_workflow_bind_one_formal_snapshot_before_financial
     ))
     assert receipt.order_version == 2
     assert calls == ["terms_event", "lifecycle", "orders", "pricing_event", "receipt", "commit"]
+
+
+def test_preassignment_finance_uses_shared_candidate_calendar_weekends_and_rest_days():
+    """One actual formula excludes Saturday and a custom rest day before cash allocation."""
+    class Calendar:
+        def execute(self, sql, parameters):
+            assert "c.service_type" in sql and "o.custom_rest_dates" in sql
+            assert parameters == ("SYN-CALENDAR",)
+        def fetchone(self):
+            return {"service_type": "週休2日", "custom_rest_dates": '["2027-01-11"]'}
+    proposed = SimpleNamespace(planned_start_date=date(2027,1,8), service_days=3)
+    assert order_terms_read_model._load_preassignment_finance_service_dates(
+        Calendar(), "SYN-CALENDAR", proposed, lock=False,
+    ) == (date(2027,1,8),date(2027,1,12),date(2027,1,13))

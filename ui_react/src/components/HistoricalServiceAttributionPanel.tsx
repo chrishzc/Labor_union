@@ -1,3 +1,4 @@
+import './FinanceRemediationForms.css';
 import { useState } from 'react';
 import {
   historicalServiceAccountingClient as client,
@@ -211,7 +212,7 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
     }
   }
   const title = completed ? '更正排班與薪資' : schedulePeriod ? '多月嫂排班與帳務' : '按月嫂天數拆應付';
-  return <section className="formal-recommendation-inline-form" aria-label={title}>
+  return <section className="historical-attribution-form formal-recommendation-inline-form" aria-label={title}>
     <h3>{title}</h3>
     {hasOfficialDates && !!facts.accounting_pending?.length && <div role="status">
       <p>正式班表已儲存，以下原因使月嫂薪資尚未更新：</p>
@@ -222,12 +223,12 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
       <p role="status">已選日期晚於原結束日。確認儲存後，實際結束日將更新為 {latestSelectedDate}。</p>}
     {useCalendar ? <p>依服務紀錄選取實際服務日，請假日直接跳過。日期不受原起訖日限制。</p>
       : allowDaysOnly && <p>輸入各月嫂可證實的天數。逐日日期待核對時，先依天數處理應付。</p>}
-    {!pending ? <fieldset disabled={busy}>
-      {canCorrectOrderStart && !correctOrderStart && <button type="button" onClick={() => setMode('order-start')}>更正全案實際開始日</button>}
+    {!pending ? <fieldset className="historical-attribution-fields" disabled={busy}>
+      {canCorrectOrderStart && !correctOrderStart && <button className="btn-secondary-action remediation-action" type="button" onClick={() => setMode('order-start')}>更正全案實際開始日</button>}
       {correctOrderStart && <>
         <p>目前全案實際開始日 {facts.order_actual_start_date ?? '未登記'}</p>
         <label>更正後的全案實際開始日 <input type="date" value={orderStart} onChange={event => setOrderStart(event.target.value)} /></label>
-        <button type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>
+        <button className="btn-secondary-action remediation-action" type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>
       </>}
       {mode === 'dates' && !schedulePeriod && <p role="status">{validationMessage}</p>}
       {schedulePeriod && useCalendar && <OrderCaregiverScheduleCalendars
@@ -244,9 +245,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
             onChange={event => setRows(current => current.map(item => item.staff_id === row.staff_id
               ? { ...item, actual_service_days: Number(event.target.value) } : item))} />
         </label>
-        {!originalStaff.has(row.staff_id) && <button type="button" onClick={() => removeStaff(row.staff_id)}>移除</button>}
+        {!originalStaff.has(row.staff_id) && <button className="btn-secondary-action remediation-action" type="button" onClick={() => removeStaff(row.staff_id)}>移除</button>}
       </div>)}
-      {correctServiceFacts && serviceRows.map(row => <fieldset key={row.assignment_identity}>
+      {correctServiceFacts && serviceRows.map(row => <fieldset className="historical-attribution-fields" key={row.assignment_identity}>
         <p>{staff.label(row.staff_id, facts.assignments.find(item => item.staff_id === row.staff_id)?.staff_name)} · 已確認服務天數 {facts.assignments.find(item => item.assignment_identity === row.assignment_identity)?.actual_service_days ?? '待核對'}</p>
         <label><input type="checkbox" checked={row.enabled} onChange={event => setServiceRows(current => current.map(item => item.assignment_identity === row.assignment_identity ? { ...item, enabled: event.target.checked } : item))} />更正 {staff.label(row.staff_id)} 的已確認服務事實</label>
         {row.enabled && <>
@@ -263,11 +264,11 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
         {[...(directory?.people.values() ?? [])].filter(person => !rows.some(item => item.staff_id === person.id))
           .map(person => <option key={person.id} value={person.id}>{staff.label(person.id)}</option>)}
       </select></label>
-      <button type="button" disabled={!nextStaff || rows.length >= 20} onClick={() => addStaff(nextStaff)}>加入月嫂</button></>}
+      <button className="btn-secondary-action remediation-action" type="button" disabled={!nextStaff || rows.length >= 20} onClick={() => addStaff(nextStaff)}>加入月嫂</button></>}
       {!correctOrderStart && <details>
         <summary>其他更正方式</summary>
         <p>切換方式會保留各方式尚未儲存的內容；只有目前方式會送出預覽。</p>
-        {mode !== 'dates' && <button type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>}
+        {mode !== 'dates' && <button className="btn-secondary-action remediation-action" type="button" onClick={() => setMode('dates')}>返回選擇實際排班日期</button>}
         {facts.lifecycle_status === '歷史訂單－服務完成' && <label><input type="radio" name="historical-correction-mode" checked={correctServiceFacts}
           onChange={() => setMode('service-facts')} />更正實際起訖、服務時段或每日時數</label>}
         {!hasOfficialDates && <label><input type="radio" name="historical-correction-mode" checked={allowDaysOnly}
@@ -306,9 +307,9 @@ export function HistoricalServiceAttributionPanel({ facts, onSaved, onBusyChange
         <input type="checkbox" checked={adoptCalculatedAmounts} disabled={busy || submitted}
           onChange={event => setAdoptCalculatedAmounts(event.target.checked)} />採用拆分後的新計算金額
       </label>}
-      {!submitted && <button type="button" disabled={busy} onClick={() => setPending(null)}>返回編輯</button>}
+      {!submitted && <button className="btn-secondary-action remediation-action" type="button" disabled={busy} onClick={() => setPending(null)}>返回編輯</button>}
     </>}
-    <button type="button" disabled={busy || (!!pending?.preview.manual_amounts.length && !adoptCalculatedAmounts) || (!pending && (!canPreview || !evidence.trim()))}
+    <button className="btn-primary-action remediation-action" type="button" disabled={busy || (!!pending?.preview.manual_amounts.length && !adoptCalculatedAmounts) || (!pending && (!canPreview || !evidence.trim()))}
       onClick={() => void submit()}>{submitted ? '以原操作重新確認'
         : pending ? (pending.command.service_dates_by_staff ? '確認儲存班表與薪資' : '確認更正')
           : correctOrderStart ? '預覽實際開始日更正' : useCalendar ? '預覽班表與薪資' : '預覽帳務影響'}</button>

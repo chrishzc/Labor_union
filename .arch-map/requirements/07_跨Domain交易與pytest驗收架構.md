@@ -110,13 +110,13 @@ lock Orders + Scheduling + unreconciled Finance/Payroll facts
 Client Finance lock deposit obligation + ledger
 → append receipt or reversal + allocations
 → reduce net deposit + settlement identity
-→ Orders lifecycle reevaluation
+→ Orders lifecycle reevaluation only on settled-state transition
 → delayed new settlement 時建立 actual-start reconfirm blocker
 → finance／lifecycle outbox + receipt
 → one commit
 ```
 
-服務前 reversal 阻擋進入服務；已開始／完成後不倒退服務狀態、不取消 assignment、不解除服務資料鎖。reversal 後的新核銷使用新 settlement identity，不能重放原 actual-start reconfirmation。
+服務前 reversal 阻擋進入服務；已開始／完成後不倒退服務狀態、不取消 assignment、不解除服務資料鎖。reversal 後重新結清時使用新 settlement identity，不能重放原 actual-start reconfirmation；未結清的逐筆純訂金沖正只刷新 Finance 投影與 outbox，不再發一次 Orders reversal 事件。
 
 既有測試定位：`tests/test_g14_deposit_reversal_disposable_mysql_e2e.py` L93–108 的服務前沖正案例，以同一請求重試後讀回同一收據，確認只新增一筆對原收據的沖正，並核對原訂金義務重開的金額、狀態與版本。這是既有斷言，未在本次文件核對執行。
 
