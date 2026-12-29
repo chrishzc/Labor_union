@@ -1084,6 +1084,7 @@ def test_subsidy_daily_service_hours_adapter_and_export_consistency():
         "核銷月份": "2026年第三季",
         "核銷狀態": "結案",
     }
+    assert _subsidy_fact({**base_row, "工會編號": "E001"}).staff_union_no == "E001"
     assert _subsidy_fact({**base_row, "每日服務時數": Decimal("9.0")}).notes == "9"
     assert _subsidy_fact({**base_row, "每日服務時數": Decimal("8.50")}).notes == "8.5"
     assert _subsidy_fact({**base_row, "每日服務時數": 10.0}).notes == "10"

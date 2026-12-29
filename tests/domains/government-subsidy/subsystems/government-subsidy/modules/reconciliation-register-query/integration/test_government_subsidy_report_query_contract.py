@@ -16,7 +16,7 @@ from subsystems.access.authentication_session import AdminPrincipal
 
 def _report():
     return {
-        "general_citizen_rows": [{"序號": 1, "市府訂單號碼": "CASE-RPT-001", "補助資格": "一般市民", "服務開始": date(2026, 1, 1), "服務結束": date(2026, 1, 10), "補助時數": Decimal("40"), "補助天數": Decimal("5"), "服務天數": 10, "補助款金額": Decimal("12000"), "單價": Decimal("300"), "雇主": "王小美", "服務人員": "陳月嫂", "身分證字號": "A123456789", "地址": "完整地址", "簽領": ""}],
+        "general_citizen_rows": [{"序號": 1, "市府訂單號碼": "CASE-RPT-001", "補助資格": "一般市民", "服務開始": date(2026, 1, 1), "服務結束": date(2026, 1, 10), "補助時數": Decimal("40"), "補助天數": Decimal("5"), "服務天數": 10, "補助款金額": Decimal("12000"), "單價": Decimal("300"), "雇主": "王小美", "服務人員": "陳月嫂", "工會編號": "E001", "身分證字號": "A123456789", "地址": "完整地址", "簽領": ""}],
         "subsidized_citizen_rows": [],
         "xlsx_bytes": b"sensitive-workbook",
     }
@@ -49,6 +49,7 @@ def test_quarterly_and_annual_reports_are_strict_and_redacted(monkeypatch):
     assert row["identity_card"] == "A123456789"
     assert row["address"] == "完整地址"
     assert row["staff_name"] == "陳月嫂"
+    assert row["staff_union_no"] == "E001"
     assert quarterly.json()["data"]["total_amount_ntd"] == 12000
     assert "A123456789" in quarterly.text
     assert "完整地址" in quarterly.text

@@ -104,6 +104,7 @@ def test_workbook_splits_active_and_retired_preserves_empty_sheet_and_guards_for
     retired = wb["退役月嫂"]
     assert tuple(cell.value for cell in active[1]) == STAFF_ROSTER_HEADERS
     assert tuple(cell.value for cell in retired[1]) == STAFF_ROSTER_HEADERS
+    assert active["A1"].value == retired["A1"].value == "工會編號"
     assert len(STAFF_ROSTER_HEADERS) == 29
 
     # Sorted by union_no ascending

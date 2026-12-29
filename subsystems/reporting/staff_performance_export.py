@@ -77,9 +77,9 @@ def export_staff_performance(report: StaffPerformanceReport, sort_by: str = "ser
         return (getattr(row.totals, sort_by) is None, -(getattr(row.totals, sort_by) or 0), not bool(row.union_no), natural_no, row.staff_id)
     rows = sorted(report.rows, key=row_key)
     comparison = workbook.create_sheet("月嫂表現比較")
-    prepare(comparison, "月嫂表現比較｜逐人比較開案與服務表現", ("排名", "公會編號", "姓名", "接案數", "服務工時（小時，含歷史估算）", "本期認列金額（元）", "前期接案數", "前期服務工時（小時，含歷史估算）", "前期認列金額（元）", *_source_headers(), *_source_headers("前期")))
+    prepare(comparison, "月嫂表現比較｜逐人比較開案與服務表現", ("排名", "工會編號", "姓名", "接案數", "服務工時（小時，含歷史估算）", "本期認列金額（元）", "前期接案數", "前期服務工時（小時，含歷史估算）", "前期認列金額（元）", *_source_headers(), *_source_headers("前期")))
     details = workbook.create_sheet("服務案件")
-    prepare(details, "服務案件｜查核每人每案的工時與認列", ("公會編號", "姓名", "案件編號", "實際開案日", "開案主責月嫂", "本期服務起日", "本期服務迄日", "工作日數（含估算）", "服務工時（小時，含歷史估算）", "整案總額（元）", "本期認列件數", "本期認列金額（元）",
+    prepare(details, "服務案件｜查核每人每案的工時與認列", ("工會編號", "姓名", "案件編號", "實際開案日", "開案主責月嫂", "本期服務起日", "本期服務迄日", "工作日數（含估算）", "服務工時（小時，含歷史估算）", "整案總額（元）", "本期認列件數", "本期認列金額（元）",
         "資料來源", "正式細算件數", "正式細算工時（小時）", "正式細算金額（元）",
         "歷史粗估件數", "歷史粗估工時（小時）", "歷史粗估金額（元）", "待補欄位"))
     for row in rows:

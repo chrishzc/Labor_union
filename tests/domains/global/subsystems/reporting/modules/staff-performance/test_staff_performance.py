@@ -127,6 +127,8 @@ def test_xlsx_contains_same_totals_and_forces_text_cells():
     book = load_workbook(BytesIO(export_staff_performance(report)))
     assert book.sheetnames == ["期間摘要", "月嫂表現比較", "服務案件", "期間趨勢"]
     assert tuple(cell.value for cell in book["期間摘要"][7][:5]) == ("2026年10月", 2, 1, 32.5, 20000)
+    assert book["月嫂表現比較"]["B6"].value == "工會編號"
+    assert book["服務案件"]["A6"].value == "工會編號"
     assert book["月嫂表現比較"]["B7"].data_type == "s"
     assert book["月嫂表現比較"]["C7"].data_type == "s"
     assert book["服務案件"].max_row == 9

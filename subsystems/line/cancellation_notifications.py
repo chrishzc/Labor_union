@@ -118,7 +118,7 @@ def notice_details(source: CancellationNoticeSource, kind: NoticeKind) -> str:
                 lines.append(f"繳款方式：轉帳至永豐銀行（807）本案專屬虛擬帳號 {source.collection_account}")
                 if item.due_date:
                     lines.append(f"繳款期限：{item.due_date}")
-                lines.append("若已轉帳，請勿重複繳納，待公會核對入帳。")
+                lines.append("若已轉帳，請勿重複繳納，待工會核對入帳。")
     return "\n".join(lines)
 
 

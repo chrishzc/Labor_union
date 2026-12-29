@@ -282,7 +282,7 @@ def _select_established_cases(
                        {OFFICIAL_DAILY_SERVICE_HOURS_SQL} AS official_daily_service_hours
                 FROM orders o
                 LEFT JOIN ({CASE_PRICING_FACTS_SQL}) pricing ON pricing.case_no=o.case_no
-                JOIN clients c ON c.id = o.client_id AND c.case_no = o.case_no
+                JOIN clients c ON c.id = o.client_id
                 LEFT JOIN scheduling_aggregates current_schedule ON current_schedule.case_no=o.case_no
                 LEFT JOIN scheduling_generations current_generation
                     ON current_generation.id=current_schedule.effective_generation_id
@@ -754,7 +754,7 @@ def _register_row(
         "雇主": source.get("employer_name") or "",
         "服務人員": source.get("staff_name") or "",
         "綁定月嫂列表": _assigned_staff_names(source),
-        "公會編號": source.get("staff_union_no"),
+        "工會編號": source.get("staff_union_no"),
         "身分證字號": extract_employer_identity_card(source.get("survey_details")),
         "地址": source.get("employer_address") or "",
         "區域": source.get("employer_district"),
@@ -813,7 +813,7 @@ def _to_claim_register_row(source: dict) -> dict | None:
         "單價": unit_price,
         "雇主": source.get("employer_name") or "",
         "服務人員": source.get("staff_name") or "",
-        "公會編號": source.get("staff_union_no"),
+        "工會編號": source.get("staff_union_no"),
         "身分證字號": extract_employer_identity_card(source.get("survey_details")),
         "地址": source.get("employer_address") or "",
         "區域": source.get("employer_district"),

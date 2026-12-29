@@ -85,6 +85,8 @@ def test_partial_collection_preview_and_one_immutable_private_task(service):
     unit, app = service
     preview, = app.previews(SOURCE.case_no, ACTOR)
     assert all(value in preview.text for value in ("NT$ 4,000", "剩餘待收：NT$ 2,000", SOURCE.collection_account, "2026-11-20"))
+    assert "若已轉帳，請勿重複繳納，待工會核對入帳。" in preview.text
+    assert "公會" not in preview.text
     assert not unit.requests and not unit.events and unit.commits == 0
 
     assert app.send(SOURCE.case_no, preview.kind, preview.fingerprint, ACTOR) == (1, "pending")

@@ -144,7 +144,8 @@ def test_quarterly_register_includes_established_orders_without_claim_batch():
     assert "INSERT" not in connection.cursor_instance.executed[0][0].upper()
     assert "c.identity_status" in connection.cursor_instance.executed[0][0]
     assert "clients.identity_status" not in connection.cursor_instance.executed[0][0]
-    assert "JOIN clients c ON c.id = o.client_id AND c.case_no = o.case_no" in connection.cursor_instance.executed[0][0]
+    assert "JOIN clients c ON c.id = o.client_id" in connection.cursor_instance.executed[0][0]
+    assert "c.case_no = o.case_no" not in connection.cursor_instance.executed[0][0]
     assert "subsidy_claim_batches" not in connection.cursor_instance.executed[0][0]
     assert "LEFT JOIN case_payroll_rate_policy_snapshots" in connection.cursor_instance.executed[0][0]
     assert "LEFT JOIN historical_service_day_projections" in connection.cursor_instance.executed[0][0]
@@ -705,9 +706,33 @@ def test_subsidy_registers_keep_number_and_name_from_same_caregiver(report_sourc
         quarterly["general_citizen_rows"], annual["general_citizen_rows"],
         combined["quarterly_general_rows"], combined["annual_general_rows"], completed["general_citizen_rows"],
     ):
-        assert [(row["服務人員"], row["公會編號"]) for row in rows] == [
+        assert all("公會編號" not in row for row in rows)
+        assert [(row["服務人員"], row["工會編號"]) for row in rows] == [
             ("指派月嫂", "E012"), ("缺編號月嫂", None),
         ]
+
+
+@pytest.mark.parametrize("stored_case_no", ["115000099", None])
+def test_subsidy_register_uses_canonical_client_id_for_repeat_customer(report_source, stored_case_no):
+    source = report_source()
+    # Both established orders reference the same client. The profile case number
+    # is only a legacy reference and must not select or exclude either order.
+    source.connection.execute("UPDATE orders SET client_id=1 WHERE case_no='115000002'")
+    source.connection.execute("UPDATE clients SET case_no=? WHERE id=1", (stored_case_no,))
+    quarterly = register.build_quarterly_subsidy_register(2026, 1, report_source)
+    annual = register.build_annual_subsidy_summary(2026, report_source)
+    for rows in (quarterly["general_citizen_rows"], annual["general_citizen_rows"]):
+        assert [(row["市府訂單號碼"], row["雇主"], row["補助款金額"]) for row in rows] == [
+            ("115000001", "客戶甲", Decimal(12000)),
+            ("115000002", "客戶甲", Decimal(12000)),
+        ]
+
+    # A coincidentally matching clients.case_no must NOT authorize an order
+    # with a dangling client_id (the fixture has another client whose case_no
+    # equals the order's).
+    source.connection.execute("UPDATE orders SET client_id=99 WHERE case_no='115000002'")
+    rows = register.build_quarterly_subsidy_register(2026, 1, report_source)["general_citizen_rows"]
+    assert [row["市府訂單號碼"] for row in rows] == ["115000001"]
 
 
 @pytest.mark.parametrize("status", ["訂單完成", "訂單取消"])
@@ -1027,6 +1052,8 @@ def test_ordered_submitted_report_preserves_claim_amount_and_submission_date(rep
     """)
     rows = register.build_claim_submission_period_subsidy_rows(date(2027,1,1),date(2027,1,31),report_source)
     claim = rows["subsidized_citizen_rows"][0]
+    assert claim["工會編號"] == "E012"
+    assert "公會編號" not in claim
     assert (claim["服務開始"],claim["服務結束"],claim["服務天數"],claim["補助時數"],
             claim["補助天數"],claim["補助款金額"],claim["核銷月份"],claim["核銷狀態"]) == (
         date(2026,12,30),date(2026,12,31),2,8,1,2400,"2027-01","已撥款")
