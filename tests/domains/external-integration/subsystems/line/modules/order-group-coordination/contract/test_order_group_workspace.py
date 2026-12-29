@@ -261,7 +261,7 @@ class Connection:
         connection = self
         class Cursor:
             def execute(self, sql, args=()):
-                assert connection.writes or sql.lstrip().startswith(('SELECT', 'WITH scoped_orders AS')), 'workspace attempted a mutation'
+                assert connection.writes or sql.lstrip().startswith(('SELECT', 'WITH')), 'workspace attempted a mutation'
                 connection.executed.append((sql, tuple(args)))
                 if connection.writes and sql.startswith('SET @line_group_history_delete_'):
                     return  # MySQL session state and immutable triggers are exercised by the schema tests.
@@ -316,6 +316,7 @@ def store():
 def test_server_paging_search_and_attention_priority(store):
     connection, repository = store
     for index in range(1,42): seed(connection,index,status='attention' if index==41 else 'bound')
+    event(connection, 1, 'CASE-041', 'member_left', 'U-s41')
     first=repository.workspace_list(search=None,status=None,page=1,page_size=25)
     second=repository.workspace_list(search=None,status=None,page=2,page_size=25)
     assert (first.total,first.total_pages,len(first.items),len(second.items))==(41,2,25,16)
@@ -516,7 +517,7 @@ def test_case_status_distinguishes_never_bound_released_bound_and_missing_orders
     assert absent.status_code == 404
     assert absent.json()['detail']['error']['code'] == 'order_not_found'
     assert client.get(f'{path}/workspace/CASE-003').status_code == 404
-    assert all(sql.lstrip().startswith('SELECT') for sql, _ in connection.executed)
+    assert all(sql.lstrip().startswith(('SELECT', 'WITH')) for sql, _ in connection.executed)
 
 
 @pytest.mark.parametrize('suffix',['numbered?page=0','numbered?page_size=201','numbered?status=unknown','numbered?search='+('x'*51),'CASE-001/events/numbered?page=0'])
@@ -917,3 +918,68 @@ def test_message_from_current_replacement_staff_repairs_missing_participant_not_
     assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2
     message("U-new")
     assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("invited,expected_status", [(True,"inviting"),(False,"bound")])
+def test_workspace_status_projection_filters_and_pages_follow_current_participants(writable_group_workspace, invited, expected_status):
+    from subsystems.line.order_group_application import LineOrderGroupApplication
+    from domains.line.identities import LineSourceType
+    conn, repository, original, case, _ = writable_group_workspace
+    db = conn.db
+    repository.sync_membership_targets(case, repository.membership_targets(case))
+    db.execute("UPDATE line_order_group_participants SET invitation_status='joined',joined_at_utc='2026-10-15 02:00:00' WHERE case_no=?", (case,))
+    if not invited:
+        db.execute("UPDATE line_order_group_bindings SET last_invitation_at_utc=NULL WHERE case_no=?", (case,))
+    assert repository.workspace_get(case).status.value == "active"
+    db.execute("INSERT INTO staff (id,name,line_user_id) VALUES (2,'新月嫂','U-new')")
+    db.execute("INSERT INTO line_identity_role_bindings VALUES ('staff','2','bound','U-new')")
+    db.execute("INSERT INTO scheduling_aggregates VALUES (?,7)", (case,))
+    db.executemany("INSERT INTO case_staff_assignments(case_no,staff_id,status,generation_id) VALUES (?,?,?,?)",
+                   [(case,1,'ended',6), (case,2,'planned',7)])
+    db.commit()
+    conn.executed.clear()
+    detail = repository.workspace_get(case)
+    assert detail.status.value == expected_status
+    assert [m.membership_status for m in detail.members] == ["joined","pending"]
+    assert repository.workspace_list(search=None,status="active",page=1,page_size=1).total == 0
+    filtered = repository.workspace_list(search=None,status=expected_status,page=1,page_size=1)
+    assert filtered.total == 1 and filtered.items[0] == detail
+    assert repository.workspace_list(search=None,status=expected_status,page=2,page_size=1).items == ()
+    assert all(sql.startswith(("SELECT","WITH")) for sql,_ in conn.executed)
+    assert db.execute("SELECT binding_status FROM line_order_group_bindings WHERE case_no=?", (case,)).fetchone()[0] == "active"
+
+    # Same-state positive evidence repairs persisted projection too; no
+    # duplicate event, and no write on the preceding workspace read.
+    factory = original._unit_of_work_factory
+    msg = SimpleNamespace(event=SimpleNamespace(
+        source=SimpleNamespace(source_type=LineSourceType.GROUP, source_id="C-group-1", user_id=LineUserId("U-c1")),
+        event_id=SimpleNamespace(value="new-existing-customer"), occurred_at=datetime(2026,10,15,5,tzinfo=timezone.utc),
+    ))
+    with factory() as unit:
+        LineOrderGroupApplication.recognize_group_message(msg, unit)
+        unit.commit()
+    assert db.execute("SELECT binding_status FROM line_order_group_bindings WHERE case_no=?", (case,)).fetchone()[0] == expected_status
+    assert db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+    msg.event.source.user_id = LineUserId("U-new")
+    msg.event.event_id.value = "new-matching-caregiver"
+    with factory() as unit:
+        LineOrderGroupApplication.recognize_group_message(msg, unit)
+        unit.commit()
+    assert repository.workspace_get(case).status.value == "active"
+    assert repository.workspace_list(search=None,status="active",page=1,page_size=1).total == 1
+    db.execute("UPDATE line_order_group_participants SET invitation_status='failed' WHERE line_user_id='U-new'")
+    db.commit()
+    assert repository.workspace_get(case).status.value == "attention"
+    assert repository.workspace_list(search=None,status="attention",page=1,page_size=1).total == 1
+
+
+@pytest.mark.parametrize("status,group_id", [("unbound",None),("released",None),("replaced","C-group-1")])
+def test_workspace_projection_preserves_noncurrent_binding_status(store, status, group_id):
+    connection, repository = store
+    case = seed(connection, status=status)
+    connection.db.execute("UPDATE line_order_group_bindings SET group_id=? WHERE case_no=?", (group_id,case))
+    event(connection, 1, case, "member_left", "U-c1")
+    event(connection, 2, case, "member_joined", "U-s1")
+    assert repository.workspace_get(case).status.value == status
+    filtered = repository.workspace_list(search=None,status=status,page=1,page_size=1)
+    assert filtered.total == 1 and filtered.items[0].status.value == status

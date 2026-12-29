@@ -182,21 +182,21 @@ class MySqlLineOrderGroupBindingRepository:
     def workspace_list(self, *, search, status, page, page_size) -> LineOrderGroupWorkspacePage:
         conditions = [_WORKSPACE_VISIBLE_SQL]
         parameters = []
-        if status:
-            conditions.append("g.binding_status=%s")
-            parameters.append(status)
         if search:
             conditions.append("g.case_no LIKE %s ESCAPE '='")
             literal = search.replace("=", "==").replace("%", "=%").replace("_", "=_")
             parameters.append(f"%{literal}%")
-        where = " WHERE " + " AND ".join(conditions)
+        projection = _workspace_projection_sql(" AND ".join(conditions))
+        status_filter = " WHERE binding_status=%s" if status else ""
+        if status:
+            parameters.append(status)
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT COUNT(*) AS total FROM line_order_group_bindings g" + where, parameters)
+            cursor.execute(projection + "SELECT COUNT(*) AS total FROM group_projection" + status_filter, parameters)
             total = int(cursor.fetchone()["total"])
             cursor.execute(
-                _WORKSPACE_RECORD_SQL + where +
-                " ORDER BY CASE WHEN g.binding_status='attention' THEN 0 ELSE 1 END,"
-                "g.updated_at_utc DESC,g.case_no LIMIT %s OFFSET %s",
+                projection + "SELECT * FROM group_projection" + status_filter +
+                " ORDER BY CASE WHEN binding_status='attention' THEN 0 ELSE 1 END,"
+                "updated_at_utc DESC,case_no LIMIT %s OFFSET %s",
                 [*parameters, page_size, (page - 1) * page_size],
             )
             rows = tuple(cursor.fetchall())
@@ -220,34 +220,20 @@ class MySqlLineOrderGroupBindingRepository:
 
     def workspace_get(self, case_no) -> LineOrderGroupWorkspaceRecord | None:
         with self._connection.cursor() as cursor:
-            cursor.execute(_WORKSPACE_RECORD_SQL + " WHERE g.case_no=%s AND " + _WORKSPACE_VISIBLE_SQL, (case_no,))
+            cursor.execute(
+                _workspace_projection_sql("g.case_no=%s AND " + _WORKSPACE_VISIBLE_SQL) +
+                "SELECT * FROM group_projection", (case_no,),
+            )
             row = cursor.fetchone()
         return self._workspace_records((row,))[0] if row else None
 
     def _workspace_people(self, cases):
         slots = ",".join(["%s"] * len(cases))
-        identity_customer = (
-            " LEFT JOIN line_identity_role_bindings identity_binding ON "
-            "identity_binding.subject_type='customer' AND identity_binding.binding_status='bound' "
-            "AND identity_binding.subject_reference=CAST(c.id AS CHAR CHARACTER SET utf8mb4) "
-            "COLLATE utf8mb4_unicode_ci AND identity_binding.line_user_id=c.line_user_id "
-        )
-        identity_staff = (
-            " LEFT JOIN line_identity_role_bindings identity_binding ON "
-            "identity_binding.subject_type='staff' AND identity_binding.binding_status='bound' "
-            "AND identity_binding.subject_reference=CAST(s.id AS CHAR CHARACTER SET utf8mb4) "
-            "COLLATE utf8mb4_unicode_ci AND identity_binding.line_user_id=s.line_user_id "
-        )
         with self._connection.cursor() as cursor:
             cursor.execute(
                 "WITH scoped_orders AS (SELECT case_no,client_id,staff_id FROM orders "
                 f"WHERE case_no IN ({slots})), " + ORDER_GROUP_STAFF_CTES +
-                "SELECT o.case_no,'customer' AS role,c.name,NULL AS staff_union_no,identity_binding.line_user_id "
-                "FROM scoped_orders o LEFT JOIN clients c ON c.id=o.client_id " + identity_customer +
-                "UNION ALL "
-                "SELECT assigned.case_no,'staff' AS role,s.name,s.union_no AS staff_union_no,identity_binding.line_user_id "
-                "FROM order_group_staff assigned JOIN staff s ON s.id=assigned.staff_id " + identity_staff +
-                "ORDER BY case_no,role,name",
+                _WORKSPACE_PEOPLE_SELECT_SQL + " ORDER BY case_no,role,name",
                 cases,
             )
             return tuple(cursor.fetchall())
@@ -256,32 +242,14 @@ class MySqlLineOrderGroupBindingRepository:
         if not rows:
             return ()
         cases = tuple(str(row["case_no"]) for row in rows)
-        people = self._workspace_people(cases)
         slots = ",".join(["%s"] * len(cases))
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT case_no,line_user_id,event_type FROM ("
-                "SELECT e.case_no,e.line_user_id,e.event_type,ROW_NUMBER() OVER ("
-                "PARTITION BY e.case_no,e.line_user_id ORDER BY e.occurred_at_utc DESC,e.id DESC) AS rn "
-                "FROM line_order_group_runtime_events e JOIN line_order_group_bindings g ON g.case_no=e.case_no " +
-                _WORKSPACE_BIND_JOIN +
-                f" WHERE e.case_no IN ({slots}) AND e.event_type IN ('member_joined','member_left') "
-                "AND e.occurred_at_utc>=latest_binding.occurred_at_utc) ranked WHERE rn=1",
+                _workspace_projection_sql(f"g.case_no IN ({slots})") +
+                "SELECT * FROM member_states ORDER BY case_no,role,name",
                 cases,
             )
-            membership = {
-                (str(row["case_no"]), str(row["line_user_id"])): str(row["event_type"])
-                for row in cursor.fetchall()
-            }
-            cursor.execute(
-                "SELECT case_no,participant_type,line_user_id,invitation_status,joined_at_utc,left_at_utc "
-                f"FROM line_order_group_participants WHERE case_no IN ({slots})",
-                cases,
-            )
-            participants = {
-                (str(row["case_no"]), str(row["participant_type"]), str(row["line_user_id"])): row
-                for row in cursor.fetchall()
-            }
+            people = tuple(cursor.fetchall())
             cursor.execute(
                 "SELECT * FROM (SELECT events.*,ROW_NUMBER() OVER (PARTITION BY case_no "
                 "ORDER BY occurred_at_utc DESC,event_key DESC) AS rn FROM (" +
@@ -298,15 +266,8 @@ class MySqlLineOrderGroupBindingRepository:
                 if str(person["case_no"]) != case:
                     continue
                 identity = person["line_user_id"]
-                event = membership.get((case, str(identity))) if identity else None
-                participant = participants.get((case, str(person["role"]), str(identity))) if identity else None
-                if not identity or bound_at is None:
-                    state = "unknown"
-                else:
-                    current = _current_participant_status(participant, bound_at)
-                    if current in {None, "pending", "sent"} and event is not None:
-                        current = {"member_joined": "joined", "member_left": "left"}.get(event, "pending")
-                    state = current if current in {"joined", "left"} else "pending"
+                current = person["member_state"]
+                state = current if current in {"joined", "left", "unknown"} else "pending"
                 members.append(LineOrderGroupParticipant(
                     person["role"], person["name"], state, person.get("staff_union_no"), bool(identity),
                 ))
@@ -676,36 +637,15 @@ class MySqlLineOrderGroupBindingRepository:
         }
 
     def _refresh_locked_membership_status(self, cursor, binding) -> None:
-        bound_at = self._bound_at(cursor, binding)
-        people = self._workspace_people((str(binding["case_no"]),))
-        participants = self._membership_rows(cursor, str(binding["case_no"]))
-        membership = {}
-        if bound_at is not None:
-            cursor.execute(
-                "SELECT line_user_id,event_type FROM line_order_group_runtime_events "
-                "WHERE case_no=%s AND occurred_at_utc>=%s "
-                "AND event_type IN ('member_joined','member_left') "
-                "ORDER BY occurred_at_utc,id",
-                (binding["case_no"], database_utc(bound_at)),
-            )
-            membership = {
-                str(row["line_user_id"]): row["event_type"]
-                for row in cursor.fetchall()
-            }
-        current_states = []
-        for person in people:
-            user = person["line_user_id"]
-            state = _current_participant_status(participants.get((str(person["role"]), str(user))), bound_at)
-            if state in {None, "pending", "sent"} and str(user) in membership:
-                state = {"member_joined": "joined", "member_left": "left"}[membership[str(user)]]
-            current_states.append(state or "pending")
-        all_joined = bool(current_states) and all(status == "joined" for status in current_states)
-        any_attention = any(status in {"left", "failed"} for status in current_states)
-        invitation_sent = any(status == "sent" for status in current_states)
         cursor.execute(
-            _GROUP_STATUS_FROM_MEMBERS_SQL,
-            (all_joined, any_attention, invitation_sent, all_joined, binding["case_no"]),
+            _workspace_projection_sql("g.case_no=%s") +
+            "SELECT binding_status FROM group_projection", (binding["case_no"],),
         )
+        projection = cursor.fetchone()
+        if projection is None:
+            return
+        status = projection["binding_status"]
+        cursor.execute(_GROUP_STATUS_FROM_MEMBERS_SQL, (status, status, binding["case_no"]))
 
     def refresh_membership_status(self, case_no: str) -> None:
         with self._connection.cursor() as cursor:
@@ -835,6 +775,7 @@ class MySqlLineOrderGroupBindingRepository:
                             (participant_status, participant_status, database_utc(occurred_at),
                              participant_status, database_utc(occurred_at), case_no, line_user_id.value, role),
                         )
+                    self._refresh_locked_membership_status(cursor, binding)
                 return False
             cursor.execute(
                 _GROUP_MEMBERSHIP_EVENT_INSERT_SQL,
@@ -961,13 +902,67 @@ _WORKSPACE_VISIBLE_SQL = (
     "WHERE history.case_no=g.case_no) OR EXISTS (SELECT 1 FROM line_order_group_runtime_events history "
     "WHERE history.case_no=g.case_no))"
 )
-_WORKSPACE_RECORD_SQL = (
-    "SELECT g.case_no,g.binding_status,c.name AS customer_name,"
-    "latest_binding.occurred_at_utc AS bound_at_utc,g.last_invitation_at_utc,"
-    "g.aggregate_version,g.group_id IS NOT NULL AS group_bound "
-    "FROM line_order_group_bindings g LEFT JOIN orders o ON o.case_no=g.case_no "
-    "LEFT JOIN clients c ON c.id=o.client_id " + _WORKSPACE_BIND_JOIN
+_WORKSPACE_PEOPLE_SELECT_SQL = (
+    "SELECT o.case_no,'customer' AS role,c.name,NULL AS staff_union_no,identity_binding.line_user_id "
+    "FROM scoped_orders o LEFT JOIN clients c ON c.id=o.client_id "
+    "LEFT JOIN line_identity_role_bindings identity_binding ON "
+    "identity_binding.subject_type='customer' AND identity_binding.binding_status='bound' "
+    "AND identity_binding.subject_reference=CAST(c.id AS CHAR CHARACTER SET utf8mb4) "
+    "COLLATE utf8mb4_unicode_ci AND identity_binding.line_user_id=c.line_user_id "
+    "UNION ALL "
+    "SELECT assigned.case_no,'staff' AS role,s.name,s.union_no AS staff_union_no,identity_binding.line_user_id "
+    "FROM order_group_staff assigned JOIN staff s ON s.id=assigned.staff_id "
+    "LEFT JOIN line_identity_role_bindings identity_binding ON "
+    "identity_binding.subject_type='staff' AND identity_binding.binding_status='bound' "
+    "AND identity_binding.subject_reference=CAST(s.id AS CHAR CHARACTER SET utf8mb4) "
+    "COLLATE utf8mb4_unicode_ci AND identity_binding.line_user_id=s.line_user_id"
 )
+
+
+def _workspace_projection_sql(scope: str) -> str:
+    """One current-audience projection for details, pagination, and the writer."""
+    return (
+        "WITH scoped_groups AS (SELECT g.case_no,g.binding_status AS stored_status,"
+        "g.group_id IS NOT NULL AS group_bound,c.name AS customer_name,"
+        "latest_binding.occurred_at_utc AS bound_at_utc,g.last_invitation_at_utc,"
+        "g.aggregate_version,g.updated_at_utc "
+        "FROM line_order_group_bindings g LEFT JOIN orders o ON o.case_no=g.case_no "
+        "LEFT JOIN clients c ON c.id=o.client_id " + _WORKSPACE_BIND_JOIN +
+        f" WHERE {scope}), "
+        "scoped_orders AS (SELECT o.case_no,o.client_id,o.staff_id FROM orders o "
+        "JOIN scoped_groups g ON g.case_no=o.case_no), " + ORDER_GROUP_STAFF_CTES +
+        ", people AS (" + _WORKSPACE_PEOPLE_SELECT_SQL + "), "
+        "ranked_membership AS (SELECT e.case_no,e.line_user_id,e.event_type,"
+        "ROW_NUMBER() OVER (PARTITION BY e.case_no,e.line_user_id "
+        "ORDER BY e.occurred_at_utc DESC,e.id DESC) AS rn "
+        "FROM line_order_group_runtime_events e JOIN scoped_groups g ON g.case_no=e.case_no "
+        "WHERE e.event_type IN ('member_joined','member_left') "
+        "AND e.occurred_at_utc>=g.bound_at_utc), "
+        "member_states AS (SELECT p.*,CASE "
+        "WHEN p.line_user_id IS NULL OR g.bound_at_utc IS NULL THEN 'unknown' "
+        "WHEN m.invitation_status='joined' AND m.joined_at_utc>=g.bound_at_utc THEN 'joined' "
+        "WHEN m.invitation_status='left' AND m.left_at_utc>=g.bound_at_utc THEN 'left' "
+        "WHEN m.invitation_status='failed' THEN 'failed' "
+        "WHEN e.event_type='member_joined' THEN 'joined' "
+        "WHEN e.event_type='member_left' THEN 'left' "
+        "WHEN m.invitation_status='sent' THEN 'sent' ELSE 'pending' END AS member_state "
+        "FROM people p JOIN scoped_groups g ON g.case_no=p.case_no "
+        "LEFT JOIN line_order_group_participants m ON m.case_no=p.case_no "
+        "AND m.participant_type=p.role AND m.line_user_id=p.line_user_id "
+        "LEFT JOIN ranked_membership e ON e.case_no=p.case_no AND e.line_user_id=p.line_user_id AND e.rn=1), "
+        "member_counts AS (SELECT case_no,COUNT(*) AS total_members,"
+        "SUM(CASE WHEN member_state='joined' THEN 1 ELSE 0 END) AS joined_members,"
+        "SUM(CASE WHEN member_state IN ('left','failed') THEN 1 ELSE 0 END) AS attention_members,"
+        "SUM(CASE WHEN member_state='sent' THEN 1 ELSE 0 END) AS sent_members "
+        "FROM member_states GROUP BY case_no), "
+        "group_projection AS (SELECT g.*,CASE "
+        "WHEN NOT g.group_bound OR g.stored_status NOT IN ('bound','inviting','active','attention') THEN g.stored_status "
+        "WHEN m.total_members>0 AND m.total_members=m.joined_members THEN 'active' "
+        "WHEN m.attention_members>0 THEN 'attention' "
+        "WHEN m.sent_members>0 OR g.last_invitation_at_utc>=g.bound_at_utc THEN 'inviting' "
+        "ELSE 'bound' END AS binding_status "
+        "FROM scoped_groups g LEFT JOIN member_counts m ON m.case_no=g.case_no) "
+    )
 
 
 _MEDIA_COLUMNS = (
@@ -1039,12 +1034,11 @@ _GROUP_PARTICIPANT_MEMBERSHIP_SQL = (
     "WHERE case_no=%s AND line_user_id=%s AND participant_type=%s"
 )
 _GROUP_STATUS_FROM_MEMBERS_SQL = (
-    "UPDATE line_order_group_bindings SET binding_status=CASE "
-    "WHEN %s THEN 'active' WHEN %s THEN 'attention' "
-    "WHEN %s OR last_invitation_at_utc IS NOT NULL THEN 'inviting' ELSE 'bound' END,"
-    "activated_at_utc=CASE WHEN %s THEN COALESCE(activated_at_utc,UTC_TIMESTAMP(6)) "
+    "UPDATE line_order_group_bindings SET binding_status=%s,"
+    "activated_at_utc=CASE WHEN %s='active' THEN COALESCE(activated_at_utc,UTC_TIMESTAMP(6)) "
     "ELSE activated_at_utc END WHERE case_no=%s AND group_id IS NOT NULL"
 )
+
 _GROUP_EVENTS_SQL = (
     "SELECT event_id,case_no,event_type,actor_id,occurred_at_utc,"
     "invitation_fingerprint FROM (SELECT id AS event_id,case_no,action AS "

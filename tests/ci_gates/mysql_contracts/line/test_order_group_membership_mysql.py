@@ -90,3 +90,33 @@ def test_group_member_membership_projection_is_scoped_to_binding_and_chronologic
             assert [row["event_type"] for row in cursor.fetchall()] == [
                 "member_joined", "member_joined", "member_left", "member_joined",
             ]
+        # Read-only group projection must follow the current owner audience
+        # with database-side filtering/paging, even without a new webhook.
+        new_staff = "U-synthetic-replacement"
+        with conn.cursor() as cursor:
+            cursor.execute("INSERT INTO staff(name,status,line_user_id) VALUES (%s,'active',%s)",
+                           ("Synthetic replacement",new_staff))
+            replacement_id = cursor.lastrowid
+            cursor.execute("INSERT INTO line_platform_users(line_user_id,friend_status) VALUES (%s,'active')", (new_staff,))
+            cursor.execute(
+                "INSERT INTO line_identity_role_bindings(line_user_id,subject_type,binding_status,subject_reference)"
+                " VALUES (%s,'staff','bound',%s)", (new_staff,str(replacement_id)),
+            )
+            cursor.execute("UPDATE orders SET staff_id=%s WHERE case_no=%s", (replacement_id,case))
+        conn.commit()
+        record = repository.workspace_get(case)
+        assert record.status.value == "bound"
+        assert [member.membership_status for member in record.members] == ["joined","pending"]
+        assert repository.workspace_list(search=case,status="active",page=1,page_size=1).total == 0
+        page = repository.workspace_list(search=case,status="bound",page=1,page_size=1)
+        assert page.total == 1 and page.items[0] == record
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT binding_status FROM line_order_group_bindings WHERE case_no=%s", (case,))
+            assert cursor.fetchone()["binding_status"] == "active"
+        assert not transition(customer, "member_joined", at=now+timedelta(seconds=7))
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT binding_status FROM line_order_group_bindings WHERE case_no=%s", (case,))
+            assert cursor.fetchone()["binding_status"] == "bound"
+        assert transition(new_staff, "member_joined", at=now+timedelta(seconds=8))
+        assert repository.workspace_get(case).status.value == "active"
+        conn.commit()
