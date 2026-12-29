@@ -198,6 +198,23 @@ def _verify_effective_slices(cursor, case_no, generation_id, slices, *, suffix):
     )
     if {int(row["id"]): int(row["staff_id"]) for row in cursor.fetchall()} != identities:
         raise ValueError(_ERROR)
+    origins = {int(row.source_assignment_identity.split(":", 1)[1]) for row in slices}
+    cursor.execute(
+        "SELECT assignment_id,staff_id,work_date,service_hours_override FROM staff_schedule "
+        "WHERE case_no=%s AND assignment_id IN (" + ",".join("%s" for _ in origins)
+        + ") AND is_work_day=1" + suffix,
+        (case_no, *sorted(origins)),
+    )
+    historical = {}
+    for row in cursor.fetchall():
+        key = (int(row["assignment_id"]), int(row["staff_id"]), row["work_date"])
+        historical.setdefault(key, set()).add(row["service_hours_override"])
+    for day_rows in validate_financial_service_slices(slices).values():
+        row = day_rows[0]
+        source = (int(row.source_assignment_identity.split(":", 1)[1]), row.source_staff_id, row.source_date)
+        marks = historical.get(source)
+        if not marks or not any(value is None or Decimal(value) == row.source_day_hours for value in marks):
+            raise ValueError(_ERROR)
 
 
 def load_initial_ordered_leave_slices(cursor, order, generation_id, schedules, *, lock):
