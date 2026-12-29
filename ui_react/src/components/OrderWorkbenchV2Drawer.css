@@ -1229,6 +1229,10 @@
 .order-case-page .service-date-rest-settings .service-date-no-rest { padding: 5px 10px; }
 .order-case-page .service-date-rest-settings .service-date-no-rest[aria-pressed="false"]:not(:disabled) { background: #fffaf5; border-color: #d8c7b9; color: #794b2e; }
 .service-date-inline-status { color: #65564b; margin: 8px 0; }
+.service-date-deviation-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 12px; border: 1px solid #d8c7b9; border-radius: 8px; background: #fffaf5; }
+.service-date-deviation-notice > p { margin: 0; flex: 1 1 18rem; }
+.order-case-page .service-date-deviation-notice button.order-secondary-action { background: #fffaf5; color: #794b2e; border-color: #d8c7b9; }
+.order-case-page .service-date-deviation-notice button.order-secondary-action:hover:not(:disabled) { background: #fff0e5; border-color: #bb430e; }
 .service-date-calculation-details, .service-date-saved-details { margin: 12px 0; color: #65564b; }
 .service-date-summary-strip { display: flex; justify-content: space-between; gap: 10px 22px; flex-wrap: wrap; margin: 16px 0 12px; }
 .service-date-summary-strip > div { display: grid; gap: 4px; }
