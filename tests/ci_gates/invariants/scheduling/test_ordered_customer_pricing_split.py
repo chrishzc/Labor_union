@@ -227,7 +227,8 @@ def test_adjusted_terms_query_map_uses_physical_owner_not_retained_payee(monkeyp
     slices = tuple(FinancialServiceSlice("assignment:1", day, Decimal(8), Decimal(offset),
         Decimal(4), physical, staff, "assignment:1", 1, False, 1)
         for offset, physical, staff in ((0, day, 1), (4, next_day, 2)))
-    order = {"case_no": "SYNTH", "service_days": 1, "ordered_service_plans": ("bound-plan",)}
+    order = {"case_no": "SYNTH", "service_days": 1, "ordered_service_plans": ("bound-plan",),
+             "actual_start_date": day, "status": "服務中", "service_mode": "連續服務"}
     generation = {"id": 7}
     assignments = ({"id": 10, "staff_id": 1}, {"id": 20, "staff_id": 2})
     schedules = tuple({"id": index, "assignment_id": assignment_id, "work_date": physical,
@@ -240,6 +241,20 @@ def test_adjusted_terms_query_map_uses_physical_owner_not_retained_payee(monkeyp
         {"service_date": day, "assignment_id": 10, "staff_id": 1, "hours": Decimal(4)},
         {"service_date": next_day, "assignment_id": 20, "staff_id": 2, "hours": Decimal(4)},
     )},)
+    # Verify the GET read-model actually exposes both fields, not merely a
+    # standalone grouping utility that the HTTP query never invokes.
+    monkeypatch.setattr(repository, "select_order", lambda *a, **k: order)
+    monkeypatch.setattr(repository, "select_scheduling_aggregate", lambda *a, **k: {})
+    monkeypatch.setattr(repository, "_select_generation", lambda *a, **k: generation)
+    monkeypatch.setattr(repository, "_select_assignments", lambda *a, **k: assignments)
+    monkeypatch.setattr(repository, "_select_schedules", lambda *a, **k: schedules)
+    monkeypatch.setattr(repository, "_segments", lambda *a, **k: ())
+    monkeypatch.setattr(repository, "_select_confirmed_service_dates", lambda *a, **k: (1, (day, next_day)))
+    monkeypatch.setattr(repository, "_registry_terms_facts", lambda *a, **k: object())
+    monkeypatch.setattr(repository, "_ordered_plan_options", lambda *a, **k: ())
+    query = repository.load_terms_query_facts(None, "SYNTH")
+    assert query.adjusted_service_source_days == result
+    assert query.adjusted_service_source_days_required is True
     # Legacy/unknown projection cannot be guessed from physical workdays.
     monkeypatch.setattr(repository, "_ordered_current_financial_slices", lambda *a: None)
     monkeypatch.setattr(repository, "_order_facts", lambda *a: object())

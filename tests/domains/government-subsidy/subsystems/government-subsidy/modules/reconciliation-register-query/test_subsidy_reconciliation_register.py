@@ -1186,8 +1186,9 @@ def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("transfer_offset", [0, 4])
+@pytest.mark.parametrize("receipt_family", ["leave", "terms"])
 def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
-    report_source, reverse, transfer_offset,
+    report_source, reverse, transfer_offset, receipt_family, monkeypatch,
 ):
     """Read exact immutable ledger via production SQL, not physical date sort."""
     import json
@@ -1280,6 +1281,22 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     db.execute("INSERT INTO scheduling_leave_substitution_receipts VALUES('fake-batch','115000001','cmd','preview','[1]',3,1,?,1)",
         (json.dumps({"case_no":"115000001","preview_fingerprint":"preview","outcome_event_ids":[1]}),))
 
+    floor_fee = 0
+    if receipt_family == "terms":
+        from infrastructure.mysql.leave_financial_floor_fees import floor_fee_snapshot
+        floor_fee = 200
+        # Same canonical source after a Terms owner transition, including its
+        # verified original-assignment floor allocation envelope.
+        retained = slice_snapshot(slices)
+        retained["version"] = 2
+        retained["original_assignment_floor_fees"] = floor_fee_snapshot(
+            slices, (("assignment:6", MoneyNTD(floor_fee)),))
+        payload = {"case_no": "115000001", "generation_number": 1, "scheduling_version": 3,
+            "assignment_ids": {"a": 2, "b": 5}, "terms_financial_slices": {
+                "source_fingerprint": "a" * 64, "retained": retained, "retained_floor_fee_ntd": floor_fee}}
+        db.execute("DELETE FROM scheduling_leave_substitution_receipts")
+        db.execute("UPDATE scheduling_command_receipts SET command_family='orders_terms_rebuild',result_snapshot=?",
+            (json.dumps(payload),))
     after = load_ordered_subsidy_source(conn, order)
     assert after.projection == before.projection
     # Transfer the covered half or excess half of one original cap unit.
@@ -1309,13 +1326,47 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     from infrastructure.mysql.payroll_rebuild_repository import _financial_slice_schedules, _service_facts, _schedule_index, _payroll_terms
     schedules = _financial_slice_schedules(slices, assignments)
     facts = _service_facts(assignments, _schedule_index(assignments, schedules))
-    payroll_terms = _payroll_terms({"service_days": 4, "service_hours_per_day": 24, "floor_fee": 0,
-        "ordered_pricing_plans": plans, "financial_service_slices": slices}, entitlement)
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_floor_fees
+    floor_fees = load_current_financial_floor_fees(conn, "115000001", 1, lock=False)
+    assert floor_fees == ((("assignment:6", MoneyNTD(200)),) if receipt_family == "terms" else ())
+    payroll_terms = _payroll_terms({"service_days": 4, "service_hours_per_day": 24, "floor_fee": floor_fee,
+        "ordered_pricing_plans": plans, "financial_service_slices": slices,
+        "original_assignment_floor_fees": floor_fees}, entitlement)
     payroll = build_case_payroll_candidate(facts, tuple(rate_snapshot(
         item.assignment_identity, "v1", PayrollPolicyKind.SUBSIDIZED_CITIZEN) for item in facts), payroll_terms)
     transferred = next(item for item in payroll.assignments if item.staff_id == 2)
     assert transferred.actual_hours == 4
     assert transferred.covered_salary == (1200 if transfer_offset == 0 else 0)
     assert transferred.excess_salary == (0 if transfer_offset == 0 else 1280)
+    assert transferred.floor_fee_allocated == MoneyNTD(25 if floor_fee else 0)
+    assert sum(item.floor_fee_allocated.amount for item in payroll.assignments) == floor_fee
+    if floor_fee:
+        # Real rebuild entry must carry the same immutable map rather than
+        # collecting it from current schedule/day counts or mutable payables.
+        from infrastructure.mysql import payroll_rebuild_repository as rebuild
+        from infrastructure.mysql import order_terms_read_model as terms_read
+        from infrastructure.mysql import pricing_configuration_repository as pricing
+        root = {**order, "case_no": "115000001", "effective_generation_id": 1,
+            "aggregate_version": 4, "order_status": "訂單完成", "floor_fee": floor_fee,
+            "staff_payment_due_date": date(2027,8,15), "client_identity_status": "補助市民"}
+        monkeypatch.setattr(rebuild, "_load_root", lambda *a, **k: root)
+        monkeypatch.setattr(rebuild, "_load_assignments", lambda *a, **k: assignments)
+        monkeypatch.setattr(pricing, "find_service_shortening_pricing_basis", lambda *a, **k: None)
+        monkeypatch.setattr(pricing, "load_case_ordered_service_plans", lambda *a, **k: plans)
+        monkeypatch.setattr(pricing, "load_case_pricing", lambda *a, **k: entitlement)
+        monkeypatch.setattr(terms_read, "is_holiday_pricing_excluded", lambda *a, **k: True)
+        monkeypatch.setattr(rebuild, "_load_rates", lambda *a, **k: tuple({
+            "assignment_id": row["id"], "policy_version": "v1", "policy_kind": "subsidized_citizen",
+            "hourly_rate_ntd": 350,
+        } for row in assignments))
+        monkeypatch.setattr(rebuild, "_apply_explicit_case_rate", lambda _c, _case, rows, _lock: rows)
+        monkeypatch.setattr(rebuild, "_load_adjustments", lambda *a, **k: ())
+        monkeypatch.setattr(rebuild, "_load_obligations", lambda *a, **k: ())
+        actual_rebuild = rebuild.MySqlPayrollRebuildRepository(conn).load("115000001", for_update=False)
+        assert actual_rebuild.terms.original_assignment_floor_fees == floor_fees
+        assert actual_rebuild.terms.financial_service_slices == slices
+        actual = build_case_payroll_candidate(
+            actual_rebuild.service_facts, actual_rebuild.rate_snapshots, actual_rebuild.terms)
+        assert next(item for item in actual.assignments if item.staff_id == 2).floor_fee_allocated == MoneyNTD(25)
     with pytest.raises(ValueError, match="payroll_handover_settlement_required"):
         _financial_slice_schedules(slices, ({"id": 2, "staff_id": 1}, {"id": 6, "staff_id": 2}))

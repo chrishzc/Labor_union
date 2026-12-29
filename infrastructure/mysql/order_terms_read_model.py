@@ -286,7 +286,7 @@ def _charge_days_with_holiday_provenance(
     return _financial_charge_days(financial, chronological=False)
 
 
-def _initial_ordered_adjustment_slices(cursor, order, generation, assignments, schedules, *, lock):
+def _initial_ordered_adjustment_slices(cursor, order, generation, assignments, schedules, *, lock, include_floor=False):
     from domains.scheduling.leave_substitution import OfficialScheduleFact
     from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
 
@@ -296,7 +296,11 @@ def _initial_ordered_adjustment_slices(cursor, order, generation, assignments, s
         row["work_date"], service_hours_override=row.get("service_hours_override"),
     ) for row in schedules if row["is_work_day"])
     if not effective:
-        return None
+        return (None, ()) if include_floor else None
+    if include_floor:
+        from infrastructure.mysql.leave_financial_floor_fees import load_initial_ordered_leave_financial_basis
+        return load_initial_ordered_leave_financial_basis(
+            cursor, order, int(generation["id"]), effective, lock=lock)
     return load_initial_ordered_leave_slices(cursor, order, int(generation["id"]), effective, lock=lock)
 
 
@@ -326,6 +330,8 @@ def _physical_source_days(slices, assignments, schedules):
     from domains.orders.financial_service_slices import validate_financial_service_slices
 
     by_date = {row["work_date"]: int(row["assignment_id"]) for row in schedules}
+    if len(by_date) != len(schedules) or set(by_date) != {part.effective_date for part in slices}:
+        raise ValueError("official_service_ownership_conflict")
     staff = {int(row["id"]): int(row["staff_id"]) for row in assignments}
     projected = []
     for source_date, parts in validate_financial_service_slices(slices).items():
@@ -1059,15 +1065,16 @@ def _assemble_facts(
         client_finance = load_confirmed_split_cash_for_service_change(cursor, client_finance, lock=lock)
     if generation_row is not None and (client_finance is not None or isinstance(payroll, PayrollTermsSourceFacts)):
         slices = _ordered_current_financial_slices(cursor, order_row, generation_row, lock)
+        original_floor_fees = None
         # A started-service shortening can be the first owner-changing
         # operation after Step 5 split/merge. Resolve its original-day ledger
         # from active adjustment receipts before the candidate is built.
         if (slices is None and started_volume_candidate and proposed_terms is not None
                 and proposed_terms.service_days < int(order_row["service_days"])
                 and _order_plans_from_row(order_row)):
-            slices = _initial_ordered_adjustment_slices(
+            slices, original_floor_fees = _initial_ordered_adjustment_slices(
                 cursor, current_order or _order_facts(order_row), generation_row,
-                assignment_rows, schedule_rows, lock=lock)
+                assignment_rows, schedule_rows, lock=lock, include_floor=True)
         if slices is not None:
             if client_finance is not None:
                 slices = project_financial_slice_holidays(slices, client_finance.double_pay_dates)
@@ -1077,7 +1084,17 @@ def _assemble_facts(
             else:
                 slices = load_financial_slice_holidays(cursor.connection, slices, lock=lock)
             if isinstance(payroll, PayrollTermsSourceFacts):
-                payroll = replace(payroll, financial_service_slices=slices)
+                if original_floor_fees is None:
+                    if _integer_ntd(order_row["floor_fee"]):
+                        from infrastructure.mysql.terms_financial_slices import load_current_financial_floor_fees
+                        original_floor_fees = load_current_financial_floor_fees(
+                            cursor, str(order_row["case_no"]), int(generation_row["id"]), lock=lock)
+                    if original_floor_fees is None:
+                        original_floor_fees = ()
+                if _integer_ntd(order_row["floor_fee"]) and not original_floor_fees:
+                    raise ValueError("payroll_financial_slice_floor_fee_basis_required")
+                payroll = replace(payroll, financial_service_slices=slices,
+                                  original_assignment_floor_fees=original_floor_fees)
     if ordered_pricing_change is not None:
         if client_finance is not None:
             client_finance = replace(client_finance, pricing=ordered_pricing_change.entitlement,

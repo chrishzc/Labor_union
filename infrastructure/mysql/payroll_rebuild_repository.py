@@ -137,7 +137,15 @@ class MySqlPayrollRebuildRepository:
                           is_holiday_pricing_excluded(cursor, holiday_order, lock=for_update)
                           else load_financial_slice_holidays(cursor.connection, slices, lock=for_update))
                 schedules = _financial_slice_schedules(slices, assignments)
-                root = dict(root, financial_service_slices=slices)
+                original_floor_fees = ()
+                if _integer_ntd(root["floor_fee"]):
+                    from infrastructure.mysql.terms_financial_slices import load_current_financial_floor_fees
+                    original_floor_fees = load_current_financial_floor_fees(
+                        cursor, case_no, int(root["effective_generation_id"]), lock=for_update)
+                    if not original_floor_fees:
+                        raise ValueError("payroll_financial_slice_floor_fee_basis_required")
+                root = dict(root, financial_service_slices=slices,
+                            original_assignment_floor_fees=original_floor_fees)
             rates = _load_rates(cursor, assignments, for_update)
             rates = _apply_explicit_case_rate(
                 cursor,
@@ -760,6 +768,7 @@ def _payroll_terms(root, pricing=None):
         pricing_entitlement=pricing if root.get("ordered_pricing_plans") else None,
         confirmed_plan_shortening=root.get("confirmed_plan_shortening", False),
         financial_service_slices=root.get("financial_service_slices", ()),
+        original_assignment_floor_fees=root.get("original_assignment_floor_fees", ()),
     )
 
 
