@@ -66,7 +66,7 @@ class _Cursor:
                 and ("effective_marker=1" not in sql or row["effective_marker"] == 1))
         elif "FROM service_date_adjustment_receipts" in sql:
             self.result = tuple(self.receipts)
-        elif any(table in sql for table in ("scheduling_rebuild_lineage", "confirmed_service_date_versions",
+        elif any(table in sql for table in ("scheduling_leave_substitution_receipts", "scheduling_rebuild_lineage", "confirmed_service_date_versions",
                 "order_actual_start_apply_receipts")):
             self.result = ()
         else:
