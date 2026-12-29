@@ -41,6 +41,12 @@ jobs:
         run: python -m pip install -r requirements.txt pytest httpx2==2.10.0 playwright
       - name: Install Chromium for the LIFF browser contract
         run: python -m playwright install --with-deps chromium
+      - name: Verify LIFF shell and segmented staff service view
+        run: >-
+          python -m pytest -vv
+          tests/domains/external-integration/subsystems/line/infrastructure/test_line_liff_entrypoint.py
+          tests/domains/external-integration/subsystems/line/modules/staff-order-view/contract/test_staff_order_view_contract.py
+          tests/test_line_staff_liff_preview_api.py
       - name: Verify staff profile photo viewer and storage layout
         env:
           PYTHONPATH: .
