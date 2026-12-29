@@ -119,7 +119,7 @@ class _Fixture:
                                       key=lambda row: row["work_date"])
         elif "service_date_adjustment_receipts" in sql:
             self.current = self.receipts
-        elif any(table in sql for table in ("scheduling_leave_substitution_receipts", "actual_hours_adjustments", "staff_payments",
+        elif any(table in sql for table in ("scheduling_leave_substitution_receipts", "scheduling_command_receipts", "actual_hours_adjustments", "staff_payments",
                  "scheduling_rebuild_lineage", "confirmed_service_date_versions",
                  "order_actual_start_apply_receipts", "service_date_adjustment_receipts")):
             self.current = []
