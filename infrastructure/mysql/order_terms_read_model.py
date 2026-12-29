@@ -197,12 +197,13 @@ def load_contract_client_finance_facts(
     generation_row = _select_generation(cursor, aggregate_row, lock)
     schedule_rows = _select_schedules(cursor, generation_row, lock)
     charge_days = _contract_charge_days(cursor, case_no, schedule_rows, lock)
-    adjusted, _ = _ordered_adjusted_financial_days(cursor, order_row, generation_row, schedule_rows, lock)
+    adjusted, shortened = _ordered_adjusted_financial_days(cursor, order_row, generation_row, schedule_rows, lock)
     if adjusted is not None:
         # Contract facts have never introduced holiday premiums; only their
         # financial day ownership must survive a neutral date adjustment.
         charge_days = _financial_charge_days(adjusted)
     source = _load_client_finance(cursor, order_row, lock, historical_registry=historical_registry)
+    source = _with_authorized_read_shortening(cursor, order_row, charge_days, source, lock, shortened=shortened)
     return _materialize_contract_client_finance_facts(order_row, charge_days, source)
 
 
@@ -284,10 +285,27 @@ def _ordered_adjusted_financial_days(cursor, order, generation, schedules, lock)
     from infrastructure.mysql.service_date_adjustment_repository import load_adjusted_financial_service_days
 
     shortened = find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None
-    return load_adjusted_financial_service_days(
+    authorized_days = int(order["service_days"]) if shortened else sum(plan.service_days for plan in plans)
+    adjusted = load_adjusted_financial_service_days(
         cursor, str(order["case_no"]), int(generation["id"]), effective,
         tuple(plan.quota for plan in plans), lock=lock, confirmed_plan_shortening=shortened,
-    ), shortened
+        financial_service_days=authorized_days,
+    )
+    if adjusted is not None and len(adjusted) != authorized_days:
+        raise ValueError("pricing_service_plan_days_mismatch")
+    return adjusted, shortened
+
+
+def _with_authorized_read_shortening(cursor, order, days, source, lock, *, shortened=False):
+    """Only the existing formal shortening receipt permits a reduced quota."""
+    plans = source.ordered_pricing_plans or _order_plans_from_row(order)
+    if (not plans or source.confirmed_plan_shortening or len(days) != order.get("service_days")
+            or len(days) >= sum(plan.service_days for plan in plans)):
+        return source
+    from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis
+    if shortened or find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None:
+        return replace(source, confirmed_plan_shortening=True)
+    return source
 
 
 def _contract_charge_days(cursor, case_no, schedule_rows, lock):
@@ -306,6 +324,7 @@ def load_calculable_client_finance_facts(
     if not days and not allow_planned:
         return None, None
     source = _load_client_finance(cursor, order_row, lock)
+    source = _with_authorized_read_shortening(cursor, order_row, days, source, lock)
     return _calculable_client_finance_facts(order_row, days, source, preserve_payment_due_dates)
 
 
@@ -313,6 +332,13 @@ def _calculable_client_finance_facts(
     order_row: Mapping[str, Any], days: tuple[ClientChargeDay, ...], source: ClientFinanceTermsSourceFacts,
     preserve_payment_due_dates: bool,
 ) -> tuple[ClientFinanceTermsFacts, ClientFinanceTermsSourceFacts]:
+    # The batched order source already carries the canonical shortening receipt.
+    if not source.confirmed_plan_shortening and order_row.get("shortening_receipt_id") is not None:
+        plans = source.ordered_pricing_plans or _order_plans_from_row(order_row)
+        if plans and len(days) == order_row["service_days"] < sum(plan.service_days for plan in plans):
+            from infrastructure.mysql.pricing_configuration_repository import CaseListPricingFacts
+            if CaseListPricingFacts(order_row, None, None).shortening is not None:
+                source = replace(source, confirmed_plan_shortening=True)
     if not preserve_payment_due_dates and order_row.get("actual_start_date") is not None:
         source = replace(source, effective_start_date=order_row["actual_start_date"],
             payment_terms=replace(source.payment_terms, first_payment_due_date=order_row["actual_start_date"]))
@@ -480,6 +506,7 @@ def client_pricing_charge_days_from_batch(
             adjusted = source.holidays.adjusted_priced_days(
                 int(generation_id), tuple(plan.quota for plan in plans), source.effective,
                 confirmed_plan_shortening=shortened, include_holidays=not order.get("holiday_excluded", False),
+                financial_service_days=int(order["service_days"]) if shortened else None,
             )
             if adjusted is not None:
                 return _financial_charge_days(adjusted)

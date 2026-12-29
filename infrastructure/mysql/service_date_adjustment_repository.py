@@ -3,7 +3,7 @@
 import json
 from dataclasses import asdict
 from subsystems.scheduling.holiday_maintenance import HolidayCaseRepricingResult
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, NotRequired, TypedDict
 from pymysql.cursors import DictCursor
@@ -727,6 +727,18 @@ class BatchHolidayServiceDates:
     confirmations: Mapping[str, Sequence[Mapping[str, Any]]]
     barriers: Mapping[str, int]
     enabled_dates: frozenset[date]
+    leave_barriers: Mapping[str, int] = field(default_factory=dict)
+
+    def _active_receipts(self, case_no: str):
+        versions = self.confirmations.get(case_no, ())
+        current = next((row for row in versions if row["is_current"]), None)
+        receipts = _current_formal_receipts(
+            tuple(self.receipts.get(case_no, ())), current,
+            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(case_no),
+        )
+        leave_version = self.leave_barriers.get(case_no)
+        return (_after_restored_leave_barrier(receipts, leave_version)
+                if leave_version is not None else receipts)
 
     def _payroll_dates(
         self, generation_id: int, assignments: Sequence[Mapping[str, Any]], service_days: int,
@@ -754,6 +766,7 @@ class BatchHolidayServiceDates:
         self, generation_id: int, service_day_quotas: tuple[ServiceDayQuota, ...],
         effective_schedules: Sequence[Mapping[str, Any]], *,
         confirmed_plan_shortening: bool = False, include_holidays: bool = True,
+        financial_service_days: int | None = None,
     ) -> tuple[HolidayPricedServiceDate, ...] | None:
         """Batch-equivalent proof of a neutral adjustment using financial tokens."""
         assignments = tuple(row for row in self.assignments.get(generation_id, ())
@@ -761,17 +774,14 @@ class BatchHolidayServiceDates:
         if not assignments:
             return None
         case_no = str(assignments[0]["case_no"])
-        versions = self.confirmations.get(case_no, ())
-        current = next((row for row in versions if row["is_current"]), None)
-        receipts = _current_formal_receipts(
-            tuple(self.receipts.get(case_no, ())), current,
-            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(case_no),
-        )
+        receipts = self._active_receipts(case_no)
         if not receipts:
             return None
-        financial = self._payroll_dates(
-            generation_id, assignments, sum(quota.service_days for quota in service_day_quotas),
-        )
+        authorized_days = (financial_service_days if financial_service_days is not None
+                           else sum(quota.service_days for quota in service_day_quotas))
+        financial = self._payroll_dates(generation_id, assignments, authorized_days)
+        if len(financial) != authorized_days:
+            raise ValueError("pricing_service_plan_days_mismatch")
         return _holiday_priced_rows(
             financial, tuple(row for row in effective_schedules if row["is_work_day"]),
             {int(row["id"]): int(row["staff_id"]) for row in assignments},
@@ -795,12 +805,7 @@ class BatchHolidayServiceDates:
         if not all_assignments:
             raise HolidayServiceAttributionError("generation_case_binding")
         bound_case = str(all_assignments[0]["case_no"])
-        versions = self.confirmations.get(bound_case, ())
-        current = next((row for row in versions if row["is_current"]), None)
-        receipts = _current_formal_receipts(
-            tuple(self.receipts.get(bound_case, ())), current,
-            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(bound_case),
-        )
+        receipts = self._active_receipts(bound_case)
         return _holiday_priced_rows(
             financial, effective, {int(row["id"]): int(row["staff_id"]) for row in assignments},
             receipts, hours_per_day, self.enabled_dates, service_day_quotas=service_day_quotas,
@@ -823,6 +828,7 @@ def load_batch_holiday_service_dates(
     receipts: dict[str, list[Mapping[str, Any]]] = {}
     versions: dict[str, list[Mapping[str, Any]]] = {}
     barriers: dict[str, int] = {}
+    leave_barriers: dict[str, int] = {}
     dates = {row["work_date"] for rows in schedules.values() for row in rows
              if row["is_work_day"] and row["effective_marker"] == 1}
     enabled = frozenset()
@@ -875,7 +881,19 @@ def load_batch_holiday_service_dates(
                     versions.setdefault(case_no, []).append(row)
                 else:
                     barriers[case_no] = int(row["scheduling_version"])
-    return BatchHolidayServiceDates(schedules, assignments, rebuild, cancellation, receipts, versions, barriers, enabled)
+        leave_cases = tuple(case_no for case_no, rows in receipts.items()
+                            if any(row["reverse_receipt_id"] is not None for row in rows))
+        if leave_cases:
+            leave_marks = ",".join("%s" for _ in leave_cases)
+            cursor.execute(
+                "SELECT receipt.case_no,MAX(receipt.resulting_scheduling_version) AS resulting_scheduling_version "
+                + _RESTORED_LEAVE_BARRIER_SOURCE + f" AND receipt.case_no IN ({leave_marks}) "
+                "GROUP BY receipt.case_no", leave_cases,
+            )
+            leave_barriers.update({str(row["case_no"]): int(row["resulting_scheduling_version"])
+                                   for row in cursor.fetchall()})
+    return BatchHolidayServiceDates(schedules, assignments, rebuild, cancellation, receipts,
+                                    versions, barriers, enabled, leave_barriers)
 
 
 def _validate_formal_targets(
@@ -998,6 +1016,26 @@ def _load_receipts(cursor, case_no, suffix):
     return tuple(cursor.fetchall())
 
 
+# Both direct and batched receipt owners require the same actual leave
+# generation, command/batch fingerprints, and complete immutable outcomes.
+_RESTORED_LEAVE_BARRIER_SOURCE = (
+    "FROM scheduling_command_receipts receipt "
+    "JOIN scheduling_leave_substitution_batches leave_batch "
+    "ON leave_batch.batch_key=receipt.idempotency_key AND leave_batch.case_no=receipt.case_no "
+    "AND leave_batch.command_fingerprint=receipt.command_fingerprint "
+    "AND leave_batch.preview_fingerprint=receipt.preview_fingerprint "
+    "JOIN scheduling_generations generation ON generation.id=receipt.resulting_generation_id "
+    "AND generation.case_no=receipt.case_no AND generation.resulting_aggregate_version=receipt.resulting_scheduling_version "
+    "WHERE receipt.command_family='scheduling_leave_substitution' "
+    "AND leave_batch.item_count=(SELECT COUNT(*) FROM scheduling_leave_substitution_outcomes outcome "
+    "JOIN case_staff_assignments assignment ON assignment.id=outcome.resulting_assignment_id "
+    "AND assignment.case_no=receipt.case_no AND assignment.generation_id=generation.id "
+    "WHERE outcome.batch_key=leave_batch.batch_key) "
+    "AND NOT EXISTS(SELECT 1 FROM scheduling_leave_substitution_outcomes outcome "
+    "WHERE outcome.batch_key=leave_batch.batch_key AND outcome.item_index>=leave_batch.item_count) "
+)
+
+
 def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
     cursor.execute(
         "SELECT receipt.resulting_scheduling_version FROM scheduling_command_receipts receipt "
@@ -1032,21 +1070,9 @@ def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
     # scheduling receipt + immutable batch/outcomes is already established before
     # finance impacts (the final workflow receipt is saved after them in the same UoW).
     cursor.execute(
-        "SELECT receipt.resulting_scheduling_version FROM scheduling_command_receipts receipt "
-        "JOIN scheduling_leave_substitution_batches leave_batch "
-        "ON leave_batch.batch_key=receipt.idempotency_key AND leave_batch.case_no=receipt.case_no "
-        "AND leave_batch.command_fingerprint=receipt.command_fingerprint "
-        "AND leave_batch.preview_fingerprint=receipt.preview_fingerprint "
-        "JOIN scheduling_generations generation ON generation.id=receipt.resulting_generation_id "
-        "AND generation.case_no=receipt.case_no AND generation.resulting_aggregate_version=receipt.resulting_scheduling_version "
-        "WHERE receipt.case_no=%s AND receipt.command_family='scheduling_leave_substitution' "
-        "AND leave_batch.item_count=(SELECT COUNT(*) FROM scheduling_leave_substitution_outcomes outcome "
-        "JOIN case_staff_assignments assignment ON assignment.id=outcome.resulting_assignment_id "
-        "AND assignment.case_no=receipt.case_no AND assignment.generation_id=generation.id "
-        "WHERE outcome.batch_key=leave_batch.batch_key) "
-        "AND NOT EXISTS(SELECT 1 FROM scheduling_leave_substitution_outcomes outcome "
-        "WHERE outcome.batch_key=leave_batch.batch_key AND outcome.item_index>=leave_batch.item_count) "
-        "ORDER BY receipt.resulting_scheduling_version DESC LIMIT 1" + suffix, (case_no,),
+        "SELECT receipt.resulting_scheduling_version " + _RESTORED_LEAVE_BARRIER_SOURCE
+        + " AND receipt.case_no=%s ORDER BY receipt.resulting_scheduling_version DESC LIMIT 1" + suffix,
+        (case_no,),
     )
     leave_barrier = cursor.fetchone()
     if leave_barrier is None:

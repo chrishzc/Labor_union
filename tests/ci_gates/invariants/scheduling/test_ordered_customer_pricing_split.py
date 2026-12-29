@@ -16,7 +16,16 @@ from tests.ci_gates.invariants.scheduling.test_ordered_performance_hours import 
 
 class _CustomerPricingCursor(_Cursor):
     def execute(self, sql, params):
-        if "SELECT case_no FROM case_staff_assignments" in sql:
+        if "SELECT receipt.id,receipt.lifecycle_status,receipt.scheduling_version" in sql:
+            self.result = (self.shortening,) if self.shortening else ()
+        elif "JOIN scheduling_leave_substitution_batches leave_batch" in sql:
+            assert "leave_batch.command_fingerprint=receipt.command_fingerprint" in sql
+            assert "leave_batch.preview_fingerprint=receipt.preview_fingerprint" in sql
+            assert "leave_batch.item_count=(SELECT COUNT(*)" in sql
+            assert "outcome.item_index>=leave_batch.item_count" in sql
+            self.result = ({"case_no": "SYNTH-PERF", "resulting_scheduling_version": self.leave_version},) \
+                if self.leave_version is not None else ()
+        elif "SELECT case_no FROM case_staff_assignments" in sql:
             self.result = ({"case_no": "SYNTH-PERF"},)
         elif "FROM scheduling_generations g" in sql and "JOIN staff_schedule s" in sql:
             self.result = tuple(self.rows)
@@ -33,13 +42,20 @@ class _CustomerPricingCursor(_Cursor):
 
 @pytest.mark.parametrize("entry", ["contract", "calculable", "batch"])
 @pytest.mark.parametrize("reverse_plan", [False, True])
-@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary"])
+@pytest.mark.parametrize("mode", ["split", "reverse_split", "holiday", "excluded_holiday", "invalid", "ordinary_override", "ordinary", "shortened", "unproven_shortened", "restored_leave", "restored_leave_holiday", "unverified_leave"])
 def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, entry, reverse_plan, mode):
     source = _CustomerPricingCursor(reverse=reverse_plan)
     source.connection = source
+    source.leave_version = 4 if mode in ("restored_leave", "restored_leave_holiday") else None
+    if mode in ("shortened", "unproven_shortened"):
+        source.rows = source.rows[:30]
+        source.dates = source.dates[:30]
+    source.shortening = dict(id=17, lifecycle_status="服務中", scheduling_version=1, before_days=44,
+                             after_days=30) if mode == "shortened" else None
     original = source.rows[source.nominal.index(8)]
     targets = (source.dates[-1] + timedelta(days=1), source.dates[-1] + timedelta(days=2))
-    if mode in ("split", "reverse_split", "holiday", "excluded_holiday", "invalid"):
+    if mode in ("split", "reverse_split", "holiday", "excluded_holiday", "invalid", "shortened", "unproven_shortened",
+                "restored_leave", "restored_leave_holiday", "unverified_leave"):
         original["effective_marker"] = None
         source.rows.extend(dict(original, work_date=day, effective_marker=1,
                                 service_hours_override=4, effective_hours=4) for day in targets)
@@ -55,7 +71,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         }]
         if mode == "invalid":
             source.receipts[0]["result_snapshot"]["inserted"][0]["staff_id"] = 2
-        if mode == "reverse_split":
+        if mode in ("reverse_split", "restored_leave", "restored_leave_holiday", "unverified_leave"):
             for row in source.rows[-2:]:
                 row["effective_marker"] = None
             original["effective_marker"] = 1
@@ -67,6 +83,14 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
                     "inserted": source.receipts[0]["result_snapshot"]["removed"],
                 },
             })
+            if mode in ("restored_leave", "restored_leave_holiday", "unverified_leave"):
+                # A verified later canonical leave establishes a new current
+                # financial schedule. The earlier split/reverse receipts have
+                # not been deleted: they must not replay against the new owner.
+                source.rows = [row for row in source.rows if row["effective_marker"] == 1 and row is not original]
+                source.rows.append(dict(original, work_date=targets[0], staff_id=2, assignment_id=2))
+                source.rows.sort(key=lambda row: row["work_date"])
+                source.dates = tuple(row["work_date"] for row in source.rows)
     elif mode == "ordinary_override":
         original["service_hours_override"] = original["effective_hours"] = 4
     for row in source.rows:
@@ -82,10 +106,14 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     if reverse_plan:
         plans = plans[::-1]
     case_no = "SYNTH-PERF"
-    order = dict(case_no=case_no, status="訂單成立", service_days=44,
+    order = dict(case_no=case_no, status="服務中" if mode in ("shortened", "unproven_shortened") else "訂單成立",
+                 service_days=len(source.dates),
                  service_hours_per_day=source.scalar, floor_fee=0, ordered_service_plans=plans,
                  scheduling_case_no=case_no, effective_generation_id=7, valid_generation_id=7,
-                 holiday_excluded=mode == "excluded_holiday")
+                 holiday_excluded=mode == "excluded_holiday",
+                 shortening_receipt_id=17 if source.shortening else None)
+    if source.shortening:
+        order.update(source.shortening)
     facts = ClientFinanceTermsSourceFacts(case_no, 1,
         ClientPaymentTerms(5, MoneyNTD(350), source.dates[0], source.dates[0], source.dates[10]),
         (), (), identity_status="補助市民", pricing=entitlement, ordered_pricing_plans=plans)
@@ -98,7 +126,7 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     monkeypatch.setattr(repository, "_load_client_finance", lambda *a, **kw: facts)
     monkeypatch.setattr(repository, "is_holiday_pricing_excluded", lambda *a, **kw: mode == "excluded_holiday")
     from subsystems.scheduling.holiday_calendar_query import HolidayCalendarFacts, HolidayFact
-    holidays = (HolidayFact(targets[0], "SYNTH-HOLIDAY", True),) if mode in ("holiday", "excluded_holiday") else ()
+    holidays = (HolidayFact(targets[0], "SYNTH-HOLIDAY", True),) if mode in ("holiday", "excluded_holiday", "restored_leave_holiday") else ()
     monkeypatch.setattr("infrastructure.mysql.scheduling_holiday_query.MySqlSchedulingHolidayQuery.query",
                         lambda *a, **kw: HolidayCalendarFacts("synthetic", "v1", holidays))
 
@@ -111,9 +139,13 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
         assert any("FROM service_date_adjustment_receipts" in sql and "UNION ALL" in sql
                    for sql, _ in source.reads)
         days = repository.client_pricing_charge_days_from_batch(order, batch[case_no], allow_planned=False)
-        return repository._materialize_contract_client_finance_facts(order, days, facts)
+        return repository._calculable_client_finance_facts(order, days, facts, False)[0]
 
-    if mode == "invalid":
+    if mode == "unproven_shortened":
+        with pytest.raises(ValueError):
+            project()
+        return
+    if mode in ("invalid", "unverified_leave"):
         from infrastructure.mysql.service_date_adjustment_repository import HolidayServiceAttributionError
         with pytest.raises(HolidayServiceAttributionError):
             project()
@@ -124,15 +156,20 @@ def test_ordered_pricing_uses_original_44_days_after_formal_split(monkeypatch, e
     # 45-day interpretation reproduces the real pricing failure, not just a
     # mismatched displayed total.
     candidate = build_client_finance_terms_candidate(projection, "SYNTH-SPLIT")
-    assert projection.total_charge_hours == (468 if mode == "ordinary_override" else 472)
+    expected_hours = sum(source.nominal[:len(source.dates)])
+    assert projection.total_charge_hours == expected_hours - (4 if mode == "ordinary_override" else 0)
+    assert projection.confirmed_plan_shortening == (mode == "shortened")
     assert tuple(row.service_date for row in projection.charge_days) == source.dates
     assert sum(stage.amount.amount for stage in candidate.stage_plans) > 0
     if mode == "holiday" and entry != "contract":
         day = next(row for row in projection.charge_days if row.service_date == original["work_date"])
         assert day.holiday_hours == 4 and day.holiday_hour_segments == ((Decimal(0), Decimal(4)),)
+    elif mode == "restored_leave_holiday" and entry != "contract":
+        day = next(row for row in projection.charge_days if row.service_date == targets[0])
+        assert day.holiday_hours == source.nominal[-1]
     else:
         assert not any(row.holiday_hours for row in projection.charge_days)
-    if mode != "ordinary_override" and (mode != "holiday" or entry == "contract"):
-        baseline = repository._materialize_contract_client_finance_facts(order,
-            tuple(ClientChargeDay(day, False) for day in source.dates), facts)
+    if mode != "ordinary_override" and (mode not in ("holiday", "restored_leave_holiday") or entry == "contract"):
+        baseline = repository._calculable_client_finance_facts(order,
+            tuple(ClientChargeDay(day, False) for day in source.dates), facts, False)[0]
         assert candidate.stage_plans == build_client_finance_terms_candidate(baseline, "SYNTH-SPLIT").stage_plans
