@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from collections.abc import Iterable
+from itertools import groupby
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
 
 from subsystems.reporting.weekly_report_metrics_service import monday_of, sunday_of
 
@@ -116,6 +118,7 @@ def _week_starts(start: date, end: date) -> tuple[date, ...]:
 
 def project_order_weekly_service(
     service_dates: frozenset[date], hours_per_day: float, *, service_start_date: date | None = None,
+    service_day_quotas: tuple[ServiceDayQuota, ...] = (),
 ) -> tuple[dict[str, object], ...]:
     """Project saved Orders dates without inventing a staff or segment identity."""
     if not service_dates:
@@ -124,14 +127,35 @@ def project_order_weekly_service(
         raise ValueError("order_service_hours_invalid")
     first_work_date = min(service_dates)
     start_date = min(service_start_date, first_work_date) if service_start_date is not None else first_work_date
-    return tuple({
-        "serial_number": index + 1,
-        "week_start_date": start.isoformat(),
-        "week_end_date": sunday_of(start).isoformat(),
-        "service_hours_per_day": hours_per_day,
-        "weekly_work_days": sum(start <= value <= sunday_of(start) for value in service_dates),
-        "weekly_hours": sum(start <= value <= sunday_of(start) for value in service_dates) * hours_per_day,
-    } for index, start in enumerate(_week_starts(start_date, max(service_dates))))
+    if service_day_quotas:
+        # The draft/saved set can be an incomplete prefix; its existing warning
+        # still prevents sending. Never invent hours for days beyond the quotas.
+        allocation = assign_service_day_quotas(
+            service_day_quotas, tuple(sorted(service_dates)), confirmed_shortening=True,
+        )
+        hours_by_date = {day.occurred_on: float(day.nominal_hours) for day in allocation}
+    else:
+        hours_by_date = dict.fromkeys(service_dates, hours_per_day)
+
+    rows = []
+    current_hours = float(service_day_quotas[0].daily_hours) if service_day_quotas else hours_per_day
+    for start in _week_starts(start_date, max(service_dates)):
+        end = sunday_of(start)
+        work_hours = (hours_by_date[day] for day in sorted(hours_by_date) if start <= day <= end)
+        # Keep the existing scalar-hours row contract: a mixed-duration week
+        # has one row per consecutive duration, not an invented average.
+        groups = [(hours, sum(1 for _ in members)) for hours, members in groupby(work_hours)]
+        for hours, days in groups or [(current_hours, 0)]:
+            rows.append({
+                "serial_number": len(rows) + 1,
+                "week_start_date": start.isoformat(),
+                "week_end_date": end.isoformat(),
+                "service_hours_per_day": hours,
+                "weekly_work_days": days,
+                "weekly_hours": days * hours,
+            })
+            current_hours = hours
+    return tuple(rows)
 
 
 def _dates_between(start: date, end: date):

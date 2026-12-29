@@ -479,9 +479,10 @@ class MySqlMatchingNotificationRepository:
 
     def case_weekly_service_preview(self, case_no: str, service_dates: tuple[date, ...] | None = None) -> dict[str, object]:
         from subsystems.scheduling.proposed_weekly_service_projection import project_order_weekly_service
+        from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
 
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT service_days,service_hours_per_day,custom_rest_dates,COALESCE(actual_start_date,start_date) AS service_start_date FROM orders WHERE case_no=%s", (case_no,))
+            cursor.execute("SELECT case_no,pricing_override_event_id,service_days,service_hours_per_day,custom_rest_dates,COALESCE(actual_start_date,start_date) AS service_start_date FROM orders WHERE case_no=%s", (case_no,))
             order = cursor.fetchone()
             cursor.execute(
                 "SELECT d.service_date FROM confirmed_service_date_versions v "
@@ -489,14 +490,18 @@ class MySqlMatchingNotificationRepository:
                 "WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal", (case_no,),
             )
             saved = frozenset(_date(item["service_date"]) for item in cursor.fetchall())
-        if not isinstance(order, Mapping):
-            raise ValueError("order_information_target_not_found")
+            if not isinstance(order, Mapping):
+                raise ValueError("order_information_target_not_found")
+            plans = load_case_ordered_service_plans(cursor, order)
         dates = frozenset(service_dates) if service_dates is not None else saved
         hours = order.get("service_hours_per_day")
         if hours is None or float(hours) <= 0:
             raise ValueError("order_service_hours_invalid")
         service_start_date = _date(order["service_start_date"]) if order.get("service_start_date") else None
-        rows = project_order_weekly_service(dates, float(hours), service_start_date=service_start_date)
+        rows = project_order_weekly_service(
+            dates, float(hours), service_start_date=service_start_date,
+            service_day_quotas=tuple(plan.quota for plan in plans),
+        )
         if dates:
             rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, ({
                 "assigned_start_date": min(service_start_date, min(dates)) if service_start_date else min(dates),
