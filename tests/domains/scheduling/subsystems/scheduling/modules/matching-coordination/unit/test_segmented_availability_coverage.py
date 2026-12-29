@@ -400,14 +400,14 @@ def test_candidate_inquiry_uses_complete_saved_service_dates_and_falls_back_when
     assert stale_draft["feasibility"] == "partial"
 
 
-def test_candidate_inquiry_rejects_complete_saved_service_dates_exceeding_60_days():
+def test_candidate_inquiry_rejects_complete_saved_service_dates_exceeding_orders_range():
     class Facts(_Facts):
         def load_case_facts(self, case_no):
             facts = super().load_case_facts(case_no)
             facts["order"].update(start_date="2026-12-30", end_date="2027-01-08", service_days=2)
             facts["confirmed_service_dates"] = [
                 {"service_date": "2026-12-30"},
-                {"service_date": "2027-03-01"},
+                {"service_date": "2027-02-06"},  # day 39: service_days=2 permits at most 38 days
             ]
             return facts
 
@@ -549,3 +549,11 @@ def test_same_day_schedule_overlap_blocks_while_disjoint_shift_warns_advisory(
     assert conflict["work_date"] == "2027-01-14"
     assert conflict["service_start_at"] == f"2027-01-14T{other_start.isoformat()}+08:00"
     assert conflict["service_end_at"] == f"2027-01-14T{other_end.isoformat()}+08:00"
+
+
+def test_candidate_inquiry_rejects_draft_exceeding_orders_range():
+    with pytest.raises(CandidateMatchingError, match="candidate_inquiry_dates_too_long"):
+        search_candidate_inquiry_availability(
+            "CASE-68", [{"staff_id": 7, "start_date": "2026-08-01", "end_date": "2027-02-01"}],
+            "2026-07-15", _Facts(),
+        )

@@ -20,7 +20,9 @@ from domains.line.delivery import (
     LineRecipientType,
 )
 from domains.line.identities import LineUserId
-from domains.scheduling.matching_communication import CandidateMatchingError, candidate_inquiry_period
+from domains.scheduling.matching_communication import (
+    CandidateMatchingError, candidate_inquiry_period, matching_max_span_days,
+)
 from infrastructure.mysql.replacement_matching_query import require_candidate_matching_open
 from infrastructure.mysql.segmented_availability_repository import lock_active_candidate_staff
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
@@ -964,7 +966,7 @@ def _send_information_in_transaction(
                        "e.coverage_fingerprint,"
                        "e.active_marker,e.status AS candidate_status,"
                        "staff_binding.line_user_id,o.status AS order_status,o.start_date AS order_start_date,"
-                       "o.end_date AS order_end_date FROM caregiver_candidate_contact_pools p "
+                       "o.end_date AS order_end_date,o.service_days FROM caregiver_candidate_contact_pools p "
                        "JOIN caregiver_candidate_contact_entries e ON e.pool_id=p.id "
                        "JOIN staff s ON s.id=e.staff_id "
                        "LEFT JOIN line_identity_role_bindings staff_binding "
@@ -1146,7 +1148,7 @@ def _current_service_period(
         raise CandidateMatchingError("candidate_inquiry_dates_missing")
     if type(start) is not date or type(end) is not date:
         raise CandidateMatchingError("candidate_inquiry_dates_invalid")
-    return candidate_inquiry_period(start, end)
+    return candidate_inquiry_period(start, end, max_span_days=matching_max_span_days(row.get("service_days")))
 
 
 def record_willingness(case_no: Any, candidate_id: Any, willingness: Any, reason: Any, actor: Any, event_key: Any) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 """Fresh candidate information and coverage use the same current Orders period."""
 
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 import json
 
@@ -214,3 +214,19 @@ def test_offline_willing_candidate_refreshes_period_then_records_willingness(por
     assert workflow._candidate_projection(cursor.events)[0] == "willing"
     assert cursor.events[0]["payload"]["reason"] == "old period"
     assert not any("enqueue" in call for call in ports)
+
+
+@pytest.mark.parametrize(("service_days", "cap"), [(41, 194), (None, 180)])
+def test_information_current_period_uses_orders_range_before_any_send(ports, service_days, cap):
+    start = date(2027, 1, 18)
+    cursor = Cursor()
+    cursor.entry.update(service_days=service_days, order_start_date=start,
+                        order_end_date=start + timedelta(days=cap - 1))
+    assert workflow._current_service_period(cursor.entry, ()) == (
+        start, start + timedelta(days=cap - 1),
+    )
+    cursor.entry["order_end_date"] = start + timedelta(days=cap)
+    with pytest.raises(workflow.CandidateMatchingError, match="candidate_inquiry_dates_too_long"):
+        workflow._current_service_period(cursor.entry, ())
+    assert all(sql.startswith("SELECT") for sql, _ in cursor.statements)
+    assert ports == []

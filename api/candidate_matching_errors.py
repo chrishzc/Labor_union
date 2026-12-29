@@ -14,7 +14,7 @@ _CANDIDATE_MATCHING_MESSAGES = {
     "candidate_matching_service_started": "本案已有正式服務紀錄。請重新讀取案件進度。",
     "candidate_inquiry_dates_missing": "請先補存預計服務日期，再重新查詢。",
     "candidate_inquiry_dates_invalid": "預計服務日期不合法。請確認並保存正確日期後再查詢。",
-    "candidate_inquiry_dates_too_long": "預計服務期間超過 60 天。請確認並保存日期後再查詢。",
+    "candidate_inquiry_dates_too_long": "預計服務期間超過本案可選範圍。請確認服務天數並保存正確日期後再查詢。",
     "candidate_staff_not_active": "這位月嫂目前無法加入候選。請確認月嫂名冊並重新查詢。",
 }
 

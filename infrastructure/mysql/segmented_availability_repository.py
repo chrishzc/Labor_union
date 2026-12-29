@@ -10,7 +10,9 @@ import json
 from typing import Any, Callable, Protocol
 
 from domains.orders.actual_start import calculate_service_dates
-from domains.scheduling.matching_communication import CandidateMatchingError, candidate_inquiry_period
+from domains.scheduling.matching_communication import (
+    CandidateMatchingError, candidate_inquiry_period, matching_max_span_days,
+)
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.replacement_matching_query import require_candidate_matching_open
 from infrastructure.mysql.scheduling_occupancy_facts import (
@@ -127,7 +129,7 @@ class MySqlSegmentedAvailabilityFactsRepository:
                 if str(error) == "matching_preference_source_not_ready":
                     raise
                 raise CandidateMatchingError("candidate_inquiry_dates_invalid") from error
-            candidate_inquiry_period(start, end)
+            candidate_inquiry_period(start, end, max_span_days=matching_max_span_days(order.get("service_days")))
         else:
             self._derive_planned_end(order)
         confirmed_service_dates = self._load_confirmed_service_dates(cursor, order["case_no"])
