@@ -390,3 +390,20 @@ def test_complete_candidate_fingerprint_covers_reason_and_authoritative_proof():
         )
     )
     assert first.fingerprint != second.fingerprint
+
+
+def test_r04_waiting_only_uses_real_matching_roots_without_official_assignment():
+    kinds = (
+        ReplacementRootKind.EFFECTIVE_GENERATION,
+        ReplacementRootKind.MATCHING_PLAN,
+        ReplacementRootKind.MATCHING_SEGMENT,
+        ReplacementRootKind.WAITING_LOCK,
+    )
+    roots = tuple(_root(kind, f"{kind.value}:old") for kind in kinds)
+    candidate = preview_service_before_replacement(_facts(ReplacementScenario.R04, roots=roots))
+    assert candidate.can_apply
+    assert {root.kind for root in candidate.superseded_roots} == set(kinds)
+    assert candidate.resume_step is ReplacementResumeStep.STEP_2
+    mixed = roots + (_root(ReplacementRootKind.ASSIGNMENT, "assignment:old"),)
+    assert not preview_service_before_replacement(_facts(ReplacementScenario.R04, roots=mixed)).can_apply
+    assert not preview_service_before_replacement(_facts(ReplacementScenario.R04, roots=roots[:-1])).can_apply

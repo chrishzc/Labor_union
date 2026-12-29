@@ -744,8 +744,25 @@ def _gate_blockers(facts: ServiceBeforeReplacementFacts) -> tuple[str, ...]:
     return ()
 
 
+def _required_root_kinds(facts: ServiceBeforeReplacementFacts) -> set[ReplacementRootKind]:
+    # An accepted recommendation can reserve dates before there is an official
+    # assignment. R-04 retires that real occupancy rather than inventing an
+    # Assignment or OfficialSchedule root.
+    if facts.scenario is ReplacementScenario.R04 and any(
+        root.kind is ReplacementRootKind.WAITING_LOCK and root.current and root.caregiver_bound
+        for root in facts.current_roots
+    ):
+        return {
+            ReplacementRootKind.EFFECTIVE_GENERATION,
+            ReplacementRootKind.MATCHING_PLAN,
+            ReplacementRootKind.MATCHING_SEGMENT,
+            ReplacementRootKind.WAITING_LOCK,
+        }
+    return set(_IMPACTED_KINDS[facts.scenario])
+
+
 def _impacted_current_roots(facts: ServiceBeforeReplacementFacts) -> tuple[ReplacementRootIdentity, ...]:
-    required = set(_IMPACTED_KINDS[facts.scenario])
+    required = _required_root_kinds(facts)
     impacted = (
         item
         for item in facts.current_roots
@@ -755,7 +772,13 @@ def _impacted_current_roots(facts: ServiceBeforeReplacementFacts) -> tuple[Repla
 
 
 def _validate_required_roots(facts: ServiceBeforeReplacementFacts) -> None:
-    required = set(_IMPACTED_KINDS[facts.scenario])
+    required = _required_root_kinds(facts)
+    if facts.scenario is ReplacementScenario.R04 and ReplacementRootKind.WAITING_LOCK in required:
+        if any(
+            item.kind in {ReplacementRootKind.ASSIGNMENT, ReplacementRootKind.OFFICIAL_SCHEDULE}
+            and item.current for item in facts.current_roots
+        ):
+            raise ServiceBeforeReplacementError("replacement_root_kind_cardinality_invalid")
     if facts.scenario is ReplacementScenario.R07:
         return
     impacted = _impacted_current_roots(facts)
