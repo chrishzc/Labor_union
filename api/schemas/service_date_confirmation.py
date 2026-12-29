@@ -3,6 +3,7 @@
 from datetime import date, datetime
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 from api.schemas.order_terms import MatchingPlanSyncView
 from api.schemas.holidays import HolidayCaseRepricingView
 
@@ -62,7 +63,7 @@ class ServiceDateAdjustmentQueryView(BaseModel):
     pairs: list[ServiceDateAdjustmentPairView]
     total_hours: float
     contracted_daily_hours: float
-    nominal_daily_hours: list[Annotated[float, Field(gt=0, le=24, multiple_of=0.5)]] | None = Field(
+    nominal_daily_hours: list[Annotated[float, Field(gt=0, le=24, multiple_of=0.5)]] | SkipJsonSchema[None] = Field(
         default=None, min_length=1, exclude_if=lambda value: value is None,
     )
     first_schedule_days: list[AdjustableServiceDayView]

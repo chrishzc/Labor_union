@@ -105,8 +105,11 @@ def test_step5_segmented_query_split_apply_and_actual_start_reset(disposable_dat
         intent = {"source_dates": [eight.isoformat()], "targets": [
             {"service_date": eight.isoformat(), "staff_id": staff},
             {"service_date": target.isoformat(), "staff_id": staff}]}
-        invalid = http.post(path + "/adjustment/preview", json={**intent, "source_dates": [thirteen.isoformat()]})
-        assert not invalid.json()["success"]
+        invalid = http.post(path + "/adjustment/preview", json={"source_dates": [thirteen.isoformat()], "targets": [
+            {"service_date": thirteen.isoformat(), "staff_id": staff},
+            {"service_date": target.isoformat(), "staff_id": staff}]})
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["detail"]["error"]["code"] == "service_date_adjustment_invalid_hours_or_day_count"
         preview = http.post(path + "/adjustment/preview", json=intent).json()["data"]
         assert [row["service_hours"] for row in preview["removed"]] == [8]
         assert [row["service_hours"] for row in preview["inserted"]] == [4, 4]
