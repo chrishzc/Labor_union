@@ -194,17 +194,32 @@ def ordered_subsidy_return_amount(days: tuple[AllocatedPricingDay, ...]) -> int:
         amount += group[0].terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
     return amount
 
-def ordered_agreed_subsidy_return_amount(
-    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms,
-) -> int:
-    """Before actual service exists, estimate from agreed volume, not invented dates."""
+def _ordered_agreed_coverage(plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms):
     allocate_ordered_pricing_days(plans, (), entitlement, confirmed_shortening=True)
-    amount = 0
     consumed = Decimal(0)
     for plan in plans:
         allocation = _allocate_plan_coverage(
             plan, AgreedVolume(plan.service_days, plan.daily_hours), consumed,
         )
-        amount += plan.terms.subsidy_return(allocation.covered_hours)
+        yield plan, allocation
         consumed = allocation.consumed_after
-    return amount
+
+
+def ordered_agreed_subsidy_return_amount(
+    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms,
+) -> int:
+    """Before actual service exists, estimate from agreed volume, not invented dates."""
+    return sum(plan.terms.subsidy_return(allocation.covered_hours)
+               for plan, allocation in _ordered_agreed_coverage(plans, entitlement))
+
+
+def ordered_agreed_fully_subsidized(
+    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms, *, floor_fee: int,
+) -> bool:
+    """Classify planned funding from the same capped coverage as the actual days."""
+    allocations = tuple(allocation for _, allocation in _ordered_agreed_coverage(plans, entitlement))
+    covered = sum((row.covered_hours for row in allocations), Decimal(0))
+    excess = sum((row.excess_hours for row in allocations), Decimal(0))
+    return entitlement.is_full_subsidy(
+        covered + excess, floor_fee=floor_fee, customer_self_pay_ntd=int(excess > 0),
+    ) is True

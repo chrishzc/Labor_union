@@ -87,12 +87,23 @@ def _cancellation_anchor(cursor: Any, case_no: str, refund_identity: str) -> dat
     return date.fromisoformat(value)
 
 
-def _formal_staff_date(cursor: Any, order: Mapping[str, Any], end: date) -> date:
+def _formal_staff_date(cursor: Any, order: Mapping[str, Any], end: date, *, lock: bool = False) -> date:
     from domains.client_finance.subsidy_coverage import (
         default_subsidy_hour_cap,
         is_full_subsidy_case,
     )
-    from infrastructure.mysql.pricing_configuration_repository import load_case_pricing
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans, load_case_pricing
+    from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired
+
+    if order.get("pricing_override_event_id") is not None:
+        try:
+            plans = load_case_ordered_service_plans(cursor, order, lock=lock)
+            if plans:
+                return funding_due_date(end, directly_subsidized=_ordered_staff_funding(cursor, order, plans, lock=lock))
+        except ValueError as error:
+            # An unverified ordered binding or schedule may not be collapsed
+            # into the first plan's rate/hours to infer a payment month.
+            raise SettlementReviewRequired("staff_ordered_due_date_source_requires_review") from error
 
     identity = order.get("client_identity_status")
     hours = order.get("work_hours")
@@ -107,6 +118,72 @@ def _formal_staff_date(cursor: Any, order: Mapping[str, Any], end: date) -> date
             raise
         is_subsidized = None
     return funding_due_date(end, directly_subsidized=is_subsidized is True)
+
+
+def _ordered_staff_funding(cursor: Any, order: Mapping[str, Any], plans, *, lock: bool) -> bool:
+    from domains.client_finance.ordered_service_pricing import ordered_agreed_fully_subsidized
+    from domains.payroll.calculation import ordered_payroll_fully_subsidized
+    from infrastructure.mysql.formal_payroll_schedule import formal_payroll_evidence_sql
+    from infrastructure.mysql.payroll_rebuild_repository import _load_assignments, _payroll_terms, _schedule_index, _service_facts
+    from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis, load_case_pricing
+    from infrastructure.mysql.service_date_adjustment_repository import load_ordered_effective_service_hours, load_payroll_service_dates
+
+    entitlement = load_case_pricing(cursor, order, lock=lock)
+    if entitlement is None:
+        raise ValueError("pricing_service_plan_entitlement_mismatch")
+    status = order.get("order_status", order.get("status"))
+    cursor.execute(
+        "SELECT agg.effective_generation_id,g.id AS generation_id,g.status AS generation_status,"
+        f"g.effective_marker AS generation_marker,{formal_payroll_evidence_sql()} AS formal_schedule_published,"
+        "EXISTS(SELECT 1 FROM staff_schedule work WHERE work.case_no=agg.case_no "
+        "AND work.generation_id=agg.effective_generation_id AND work.effective_marker=1 AND work.is_work_day=1) AS has_work_days,"
+        "EXISTS(SELECT 1 FROM scheduling_command_receipts receipt WHERE receipt.case_no=agg.case_no "
+        "AND receipt.resulting_generation_id=agg.effective_generation_id AND NOT COALESCE("
+        "receipt.command_family IN ('orders_terms_rebuild','orders_cancellation_rebuild',"
+        "'orders_service_before_rematch','orders_historical_precision_restart') "
+        "AND JSON_TYPE(JSON_EXTRACT(receipt.result_snapshot,'$.assignment_ids'))='OBJECT' "
+        "AND JSON_LENGTH(JSON_EXTRACT(receipt.result_snapshot,'$.assignment_ids'))=0,0)) AS requires_formal_days "
+        "FROM scheduling_aggregates agg LEFT JOIN scheduling_generations g "
+        "ON g.id=agg.effective_generation_id AND g.case_no=agg.case_no WHERE agg.case_no=%s"
+        + (" FOR UPDATE" if lock else ""), (order["case_no"],),
+    )
+    current = cursor.fetchone()
+    generation_id = current["effective_generation_id"] if current else None
+    if generation_id is not None and (
+        current["generation_id"] != generation_id or current["generation_status"] != "effective"
+        or current["generation_marker"] != 1
+    ):
+        raise ValueError("scheduling_effective_generation_invalid")
+    terms = _payroll_terms({**order, "ordered_pricing_plans": plans}, entitlement)
+    # A terms/rematch generation can have an explicit empty assignment receipt
+    # before any service days exist. It is not a published financial schedule.
+    # Conversely, a nonempty or malformed publication receipt without its days
+    # must not be mistaken for a planned estimate.
+    if (status in {"待補件", "洽談中", "訂單成立"} and not order.get("work_hours")
+            and (current is None or not (current["has_work_days"] or current["requires_formal_days"]))):
+        return ordered_agreed_fully_subsidized(plans, entitlement, floor_fee=terms.floor_fee.amount)
+    if not (current and current["formal_schedule_published"]):
+        raise ValueError("payroll_effective_generation_missing")
+    shortening = find_service_shortening_pricing_basis(cursor, {**order, "status": status}, lock=lock) is not None
+    if shortening:
+        terms = _payroll_terms({**order, "ordered_pricing_plans": plans, "confirmed_plan_shortening": True}, entitlement)
+    assignments = _load_assignments(cursor, {**order, "effective_generation_id": generation_id}, lock)
+    if not assignments:
+        raise ValueError("payroll_effective_generation_missing")
+    # Check the actual effective-date receipt chain, then price the financial
+    # original days so a neutral 8h -> 4h+4h split cannot consume extra quota.
+    effective = load_ordered_effective_service_hours(
+        cursor, order["case_no"], generation_id, terms.contracted_service_days,
+        Decimal(str(terms.service_hours_per_day)), tuple(plan.quota for plan in plans),
+        lock=lock, confirmed_plan_shortening=shortening,
+    )
+    schedules = load_payroll_service_dates(
+        cursor, generation_id, assignments, terms.contracted_service_days,
+        lock=lock, include_service_hours=True,
+    )
+    if not effective or not schedules:
+        raise ValueError("payroll_effective_generation_missing")
+    return ordered_payroll_fully_subsidized(terms, _service_facts(assignments, _schedule_index(assignments, schedules)))
 
 
 @dataclass(frozen=True)
@@ -172,7 +249,7 @@ def sync_unpaid_case_due_dates(
             )
 
             orders, staff, installments, rebalanced, projections = refresh_open_staff_payables(
-                cursor, order, end, _formal_staff_date(cursor, order, end), dry_run=dry_run,
+                cursor, order, end, _formal_staff_date(cursor, order, end, lock=True), dry_run=dry_run,
             )
         else:
             orders, staff, installments = _sync_staff_dates(
@@ -209,7 +286,7 @@ def _sync_staff_dates(
     due = None
     if can_move_case_projection:
         due = (projected_root_due if projected_root_due in (client_due, subsidy_due)
-               else _formal_staff_date(cursor, order, end))
+               else _formal_staff_date(cursor, order, end, lock=True))
     orders = int(due is not None and _needs_due_date(order["staff_payment_due_date"], due,
                                                      only_missing=only_missing))
     staff = installments = 0

@@ -99,6 +99,7 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
         load_full_subsidy_client_cash,
     )
     from infrastructure.mysql.staff_payout_repository import _funding_settlements
+    from infrastructure.mysql.staff_payable_refresh_writer import SettlementReviewRequired
     from infrastructure.mysql.subsidy_confirmation_repository import preview_manual_subsidy_plan
 
     eligible_statuses = lifecycle_statuses_sql((
@@ -175,7 +176,11 @@ def load_export_preflight(connection: Any, target: date) -> AccountsPayablePrefl
                 blocked[case_no] = "正式排班資料不完整，無法推算付款日。"
                 continue
             if end is not None and case_no not in root_dates:
-                root_dates[case_no] = _formal_staff_date(cursor, row, end)
+                try:
+                    root_dates[case_no] = _formal_staff_date(cursor, row, end)
+                except SettlementReviewRequired:
+                    blocked[case_no] = "分段服務計價或正式排班資料待核對，無法推算付款日。"
+                    continue
             inferred = root_due or root_dates.get(case_no)
             in_export_month = row["obligation_due"] == target or any(
                 portion.amount and portion.due_date == target for portion in portions
