@@ -95,6 +95,15 @@ export const OrderTermsDetailSchema = z.strictObject({
 });
 export type OrderTermsDetail = z.infer<typeof OrderTermsDetailSchema>;
 
+export const AdjustedServiceSourceDaySchema = z.strictObject({
+  source_date: DateOnlySchema,
+  source_day_hours: z.number().positive().max(24).multipleOf(0.5),
+  physical_days: z.array(z.strictObject({
+    service_date: DateOnlySchema, assignment_id: z.number().int().positive(), staff_id: z.number().int().positive(),
+    hours: z.number().positive().max(24).multipleOf(0.5),
+  })).min(1),
+});
+
 export const OrderTermsSchema = z.strictObject({
   case_no: z.string().min(1),
   order_version: z.number().int().nonnegative(),
@@ -112,6 +121,8 @@ export const OrderTermsSchema = z.strictObject({
   terms: OrderTermsDetailSchema,
   ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
   matching_plan_sync: MatchingPlanSyncSchema.nullish(),
+  adjusted_service_source_days: z.array(AdjustedServiceSourceDaySchema).nullish(),
+  adjusted_service_source_days_required: z.boolean().optional(),
   confirmed_service_dates: z.array(DateOnlySchema).optional(),
   confirmed_service_date_version: z.number().int().nonnegative().nullable().optional(),
   assignments: z.array(z.strictObject({

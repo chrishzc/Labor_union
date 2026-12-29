@@ -337,6 +337,8 @@ def _query_payload(facts) -> dict[str, Any]:
         "service_quantity_lock_reason": facts.service_quantity_lock_reason,
         "actual_start_date": facts.actual_start_date,
         "service_mode": facts.service_mode,
+        "adjusted_service_source_days": facts.adjusted_service_source_days,
+        "adjusted_service_source_days_required": facts.adjusted_service_source_days_required,
         "matching_plan_sync": _materialize(facts.matching_plan_sync),
         "ordered_pricing_options": [
             {"identity_name": item.identity_name, "client": _materialize(item.client),

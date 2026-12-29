@@ -327,3 +327,41 @@ def test_a_nonempty_invalid_birth_override_is_not_treated_as_missing(value):
 
     with pytest.raises(ValueError, match='beclass_multi_birth_count_invalid'):
         _effective_multi_birth_count({'effective_values_json': {'multi_birth_count': value}})
+
+
+def test_adjusted_source_day_map_is_typed_read_only_on_terms_query(order_row):
+    from dataclasses import replace
+    from decimal import Decimal
+
+    order_row.update(scheduled=True, status="服務中", actual_start_date=date(2026, 10, 1))
+    cursor = _QueryCursor(order_row)
+    repository = MySqlOrderTermsRepository(SimpleNamespace(cursor=lambda: nullcontext(cursor)))
+    facts = replace(repository.load_for_query(order_row["case_no"]),
+        adjusted_service_source_days_required=True,
+        adjusted_service_source_days=({
+            "source_date": date(2026, 10, 1), "source_day_hours": Decimal("8"),
+            "physical_days": (
+                {"service_date": date(2026, 10, 1), "assignment_id": 21, "staff_id": 9, "hours": Decimal("3.5")},
+                {"service_date": date(2026, 10, 2), "assignment_id": 21, "staff_id": 9, "hours": Decimal("4.5")},
+            ),
+        },))
+    app = FastAPI()
+    app.include_router(order_terms.router)
+    app.dependency_overrides[order_terms.require_system_admin] = lambda: None
+    app.dependency_overrides[order_terms.get_order_terms_application] = lambda: SimpleNamespace(query=lambda _: facts)
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/orders/{order_row['case_no']}/terms")
+        schema = client.get("/openapi.json").json()["components"]["schemas"]
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["adjusted_service_source_days_required"] is True
+    assert data["adjusted_service_source_days"] == [{
+        "source_date": "2026-10-01", "source_day_hours": 8,
+        "physical_days": [
+            {"service_date": "2026-10-01", "assignment_id": 21, "staff_id": 9, "hours": 3.5},
+            {"service_date": "2026-10-02", "assignment_id": 21, "staff_id": 9, "hours": 4.5},
+        ],
+    }]
+    assert "adjusted_service_source_days" not in data["terms"]
+    assert "adjusted_service_source_days" not in schema["OrderTermsInput"]["properties"]
+    assert "adjusted_service_source_days" in schema["OrderTermsQueryView"]["properties"]

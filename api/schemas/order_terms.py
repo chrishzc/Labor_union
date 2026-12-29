@@ -84,6 +84,21 @@ class TermsAssignmentView(BaseModel):
     service_dates: list[date] = Field(default_factory=list)
 
 
+class AdjustedPhysicalServiceDayView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service_date: date
+    assignment_id: _PositiveId
+    staff_id: _PositiveId
+    hours: float = Field(gt=0, le=24, multiple_of=0.5)
+
+
+class AdjustedServiceSourceDayView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_date: date
+    source_day_hours: float = Field(gt=0, le=24, multiple_of=0.5)
+    physical_days: list[AdjustedPhysicalServiceDayView] = Field(min_length=1)
+
+
 class MatchingPlanSyncView(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["synced", "conflict", "manual_required", "unchanged", "stale"]
@@ -122,6 +137,8 @@ class OrderTermsQueryView(BaseModel):
     confirmed_service_dates: list[date] = Field(default_factory=list)
     confirmed_service_date_version: int | None = Field(default=None, ge=0)
     assignments: list[TermsAssignmentView] = Field(default_factory=list)
+    adjusted_service_source_days: list[AdjustedServiceSourceDayView] | None = None
+    adjusted_service_source_days_required: bool = False
 
 
 class OrderTermsLifecycleImpactView(BaseModel):

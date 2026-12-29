@@ -707,3 +707,106 @@ it.each([
     window.location.hash = oldHash;
   }
 });
+
+function adjustedShorteningQuery(reverse: boolean, mergedAcrossCut = false) {
+  const selfPay = {service_days: 2, daily_hours: '13', identity_name: '非市民', client: orderedPolicies[0].client, payroll: orderedPolicies[0].payroll};
+  const subsidized = {service_days: 2, daily_hours: '8', identity_name: '補助市民', client: orderedPolicies[1].client, payroll: orderedPolicies[1].payroll};
+  const choices = reverse ? [subsidized, selfPay] : [selfPay, subsidized];
+  const dates = ['2026-10-01','2026-10-02','2026-10-03','2026-10-04','2026-10-05'];
+  const sourceDates = ['2026-10-01','2026-10-02','2026-10-03','2026-10-04'];
+  const row = (service_date: string, hours: number) => ({ service_date, hours, assignment_id: 42, staff_id: 7 });
+  const firstHours = Number(choices[0].daily_hours), secondHours = Number(choices[1].daily_hours);
+  return OrderTermsQuerySchema.parse({
+    ...queryFixture(), actual_start_date: dates[0], service_quantity_lock_reason: 'service_started',
+    terms: { ...queryFixture().terms, service_days: 4, service_hours_per_day: firstHours, ordered_pricing_choices: choices,
+      service_day_quotas: choices.map(({service_days, daily_hours}) => ({service_days, daily_hours})) },
+    ordered_pricing_options: orderedPolicies, confirmed_service_dates: sourceDates,
+    assignments: [{assignment_id: 42, staff_id: 7, service_days: 5, service_dates: dates}],
+    adjusted_service_source_days_required: true,
+    adjusted_service_source_days: [
+      { source_date: sourceDates[0], source_day_hours: firstHours, physical_days: [row(dates[0], firstHours)] },
+      { source_date: sourceDates[1], source_day_hours: firstHours, physical_days: [row(dates[1], firstHours)] },
+      { source_date: sourceDates[2], source_day_hours: secondHours, physical_days: [row(dates[2], 4),row(dates[3], secondHours-4)] },
+      { source_date: sourceDates[3], source_day_hours: secondHours, physical_days: mergedAcrossCut
+        ? [row(dates[3], 4), row(dates[4], secondHours-4)] : [row(dates[4], secondHours)] },
+    ],
+  });
+}
+
+it.each([false, true])('shortens the adjusted ordered plan to three contractual and four physical dates (reverse=%s)', async reverse => {
+  const query = adjustedShorteningQuery(reverse);
+  const choices = [query.terms.ordered_pricing_choices![0],
+    {...query.terms.ordered_pricing_choices![1], service_days:1}];
+  const dates = query.assignments![0].service_dates!.slice(0,4);
+  const revised = {...query, order_version:4, scheduling_version:3, scheduling_generation:2,
+    terms:{...query.terms,service_days:3,ordered_pricing_choices:choices,
+      service_day_quotas:choices.map(({service_days,daily_hours})=>({service_days,daily_hours}))},
+    confirmed_service_dates: dates, confirmed_service_date_version:2,
+    assignments:[{assignment_id:43,staff_id:7,service_days:4,service_dates:dates}],
+    adjusted_service_source_days:query.adjusted_service_source_days!.slice(0,3).map(source=>({
+      ...source, physical_days:source.physical_days.map(day=>({...day,assignment_id:43})),
+    })),
+  };
+  const ordinaryPreview = vi.mocked(orderTermsMutationClient.preview).getMockImplementation()!;
+  vi.mocked(orderTermsMutationClient.preview).mockImplementation(async (...args) => ({
+    ...await ordinaryPreview(...args), before:query.terms, requires_formal_apply:true,
+  }));
+  vi.mocked(orderTermsMutationClient.query).mockResolvedValue(revised);
+  vi.mocked(orderTermsMutationClient.apply).mockResolvedValue(OrderTermsReceiptSchema.parse({
+    case_no:query.case_no,order_version:4,scheduling_version:3,scheduling_generation:2,
+    client_finance_version:4,payroll_version:5,lifecycle_status:'服務中',service_data_lock_formed:false,
+    cancelled_assignment_ids:[42],created_assignment_keys:['replacement'],
+    official_service_day_count:4,official_service_hours:choices.reduce((sum,item)=>sum+item.service_days*Number(item.daily_hours),0),
+    preview_fingerprint:'a'.repeat(64),
+  }));
+  render(<OrderTermsMutationPanel caseNo={query.case_no} query={query} />);
+  fireEvent.click(screen.getByRole('button', {name: '解除鎖定並修改'}));
+  fireEvent.change(screen.getByLabelText('服務天數'), {target:{value:'3'}});
+  expect(screen.getByText('約定服務天數', {exact:true})).toBeVisible();
+  expect(screen.getByText('實際班次日數', {exact:true})).toBeVisible();
+  expect(screen.getByText('4 天', {exact:true})).toBeVisible();
+  expect(screen.getByRole('button', {name:'服務日期 2026-10-04'})).toBeDisabled();
+  expect(screen.getByRole('button', {name:'服務日期 2026-10-05'})).toBeDisabled();
+  expect(screen.getByLabelText('方案 A 每日服務時數')).toBeDisabled();
+  const preview = screen.getByRole('button',{name:'預覽服務條件與排班'});
+  expect(preview).toBeEnabled();
+  fireEvent.click(preview);
+  await screen.findByRole('button',{name:'確認並儲存'});
+  expect(vi.mocked(orderTermsMutationClient.preview).mock.calls[0][1]).toMatchObject({
+    allow_started_service_change: true, replacement_service_dates: dates,
+    replacement_allocations: [{assignment_id:42,service_days:4,service_dates:dates}],
+    proposed_terms: {service_days:3, ordered_pricing_choices:[query.terms.ordered_pricing_choices![0],
+       {...query.terms.ordered_pricing_choices![1], service_days:1}]},
+  });
+  expect(orderTermsMutationClient.apply).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'確認並儲存'}));
+  await waitFor(()=>expect(orderTermsMutationClient.apply).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(orderTermsMutationClient.apply).mock.calls[0][1]).toMatchObject({
+    expected_order_version:3,expected_scheduling_version:2,expected_client_finance_version:4,expected_payroll_version:5,
+    replacement_service_dates:dates, replacement_allocations:[{assignment_id:42,service_days:4,service_dates:dates}],
+    proposed_terms:{service_days:3,ordered_pricing_choices:choices},
+  });
+  await screen.findByRole('button',{name:'解除鎖定並修改'});
+  expect(screen.queryByText(/條款已套用，但正式回讀失敗/)).not.toBeInTheDocument();
+  expect(orderTermsMutationClient.query).toHaveBeenCalledTimes(1);
+});
+
+it('blocks an adjusted merge spanning retained and removed source days instead of dropping only part of a physical day', () => {
+  const query = adjustedShorteningQuery(false, true);
+  render(<OrderTermsMutationPanel caseNo={query.case_no} query={query} />);
+  fireEvent.click(screen.getByRole('button', {name:'解除鎖定並修改'}));
+  fireEvent.change(screen.getByLabelText('服務天數'), {target:{value:'3'}});
+  expect(screen.getByRole('button',{name:'預覽服務條件與排班'})).toBeDisabled();
+  expect(screen.getByText(/切開已合併的班次/)).toBeVisible();
+  expect(orderTermsMutationClient.preview).not.toHaveBeenCalled();
+});
+
+it('does not guess a source prefix when an adjusted schedule has no verified map', () => {
+  const query = {...adjustedShorteningQuery(false), adjusted_service_source_days: null};
+  render(<OrderTermsMutationPanel caseNo={query.case_no} query={query} />);
+  fireEvent.click(screen.getByRole('button', {name:'解除鎖定並修改'}));
+  expect(screen.getByLabelText('服務天數')).toBeDisabled();
+  expect(screen.getByRole('button',{name:'預覽服務條件與排班'})).toBeDisabled();
+  expect(screen.getByText(/缺少完整原服務日對照/)).toBeVisible();
+  expect(orderTermsMutationClient.preview).not.toHaveBeenCalled();
+});

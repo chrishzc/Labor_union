@@ -204,6 +204,57 @@ function orderedQuotaMatches(terms: OrderTerms['terms']): boolean {
       quota.service_days === choices[i].service_days && Number(quota.daily_hours) === Number(choices[i].daily_hours))));
 }
 
+// The GET map is a projection of verified financial source slices. A
+// physical day is never a substitute for one contractual pricing day.
+function adjustedSourcePrefix(query: OrderTerms, targetDays: number): { dates: string[] | null; allocation: Record<string, number>; reason: string | null } {
+  const sources = query.adjusted_service_source_days;
+  const unavailable = '既有拆分／合併服務日缺少完整原服務日對照，請先核對或還原後再調整。';
+  const failure = (reason: string) => ({ dates: null, allocation: {}, reason });
+  if (!sources || sources.length !== query.terms.service_days
+    || sources.some((source, i) => i > 0 && source.source_date <= sources[i - 1].source_date)) return failure(unavailable);
+  if (!Number.isInteger(targetDays) || targetDays < 1 || targetDays >= sources.length) {
+    return failure('已調整的班表僅能縮短並保留完整原約定服務日；重新排班請先還原拆分／合併。');
+  }
+  const owners = new Map<string, { assignmentId: number; staffId: number }>();
+  for (const assignment of query.assignments ?? []) {
+    for (const date of assignment.service_dates ?? []) {
+      if (owners.has(date)) return failure(unavailable);
+      owners.set(date, { assignmentId: assignment.assignment_id, staffId: assignment.staff_id });
+    }
+  }
+  const kept = new Set<string>();
+  const removed = new Set<string>();
+  const all = new Set<string>();
+  for (const [index, source] of sources.entries()) {
+    if (source.physical_days.reduce((hours, day) => hours + day.hours, 0) !== source.source_day_hours) return failure(unavailable);
+    for (const day of source.physical_days) {
+      const owner = owners.get(day.service_date);
+      if (!owner || owner.assignmentId !== day.assignment_id || owner.staffId !== day.staff_id) return failure(unavailable);
+      all.add(day.service_date);
+      (index < targetDays ? kept : removed).add(day.service_date);
+    }
+  }
+  if (all.size !== owners.size || !query.actual_start_date || !kept.has(query.actual_start_date)) return failure(unavailable);
+  if ([...kept].some(date => removed.has(date))) {
+    return failure('新約定天數會切開已合併的班次，請先還原該合併服務日後再縮短。');
+  }
+  const dates = [...kept].sort();
+  const allocation = Object.fromEntries(dates.map(date => [date, owners.get(date)!.assignmentId]));
+  if ((query.assignments ?? []).some(assignment => !dates.some(date => allocation[date] === assignment.assignment_id))) {
+    return failure('每位原指派月嫂須保留至少一個實際服務日；請先核對原指派。');
+  }
+  return { dates, allocation, reason: null };
+}
+
+function shortenOrderedChoices(choices: OrderedPricingChoice[], targetDays: number) {
+  let remaining = targetDays;
+  return choices.flatMap(choice => {
+    const count = Math.min(remaining, choice.service_days);
+    remaining -= count;
+    return count > 0 ? [{ ...choice, service_days: count }] : [];
+  });
+}
+
 function readbackTermsDiffer(terms: OrderTerms['terms'], expected: OrderTermsApplyPayload['proposed_terms']) {
   if (!orderedQuotaMatches(terms) || orderedPlanSignature(terms.ordered_pricing_choices)
     !== orderedPlanSignature(expected.ordered_pricing_choices)) return true;
@@ -258,6 +309,7 @@ function conflictMessage(error: unknown): string | null {
   }
   if (code === 'started_service_change_unavailable') return '本案目前無法解除服務條件鎖定，請重新讀取案件確認狀態。';
   if (code === 'started_service_change_scope') return '本次解鎖可改總天數、每日時數、每日時段與服務日期，請恢復其他欄位後再預覽。';
+  if (code === 'ordered_adjusted_shortening_requires_complete_source_days') return '請保留完整原約定服務日與原指派；若需切開既有合併班次，請先還原拆分／合併後再調整。';
   if (code === 'replacement_actual_start_conflict') return '新班表須包含原實際開始日，請核對月曆選取的日期。';
   if (code === 'replacement_assignment_dates_invalid') return '請分配所有服務日期，並為每個既有指派保留至少一天。';
   if (code === 'staff_occupancy_conflict') return '新班表與月嫂的既有檔期重疊。請檢查日期或時段後重新預覽。';
@@ -492,7 +544,12 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       Date.parse(latestCurrentServiceDate || actualStart),
     ))).toISOString().slice(0, 10)
     : '';
-  const replacementDates = !startedServiceUnlocked ? automaticDates : editedReplacementDates ?? (needsReplacement && startedDateRangeReady
+  const adjustedSourceMode = startedServiceUnlocked && segmented && (
+    currentQuery.adjusted_service_source_days_required === true || currentQuery.adjusted_service_source_days != null
+    || (currentAssignmentDates.length > 0 && currentAssignmentDates.length !== currentQuery.terms.service_days)
+  );
+  const sourcePrefix = adjustedSourceMode ? adjustedSourcePrefix(currentQuery, targetDays) : null;
+  const replacementDates = !startedServiceUnlocked ? automaticDates : sourcePrefix ? sourcePrefix.dates : editedReplacementDates ?? (needsReplacement && startedDateRangeReady
     ? Array.from(new Set([actualStart, ...currentServiceDates.filter(date => date >= actualStart && date <= lastSelectableDate)]))
       .slice(0, targetDays)
     : null);
@@ -500,7 +557,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     ? Object.fromEntries((replacementDates ?? []).map(date => [date, assignments[0].assignment_id]))
     : Object.fromEntries(assignments.flatMap(assignment => (assignment.service_dates ?? [])
       .map(date => [date, assignment.assignment_id])));
-  const effectiveAllocation = { ...currentDateAllocation, ...dateAllocation };
+  const effectiveAllocation = sourcePrefix ? sourcePrefix.allocation : { ...currentDateAllocation, ...dateAllocation };
   const datesForAssignment = (id: number) => (replacementDates ?? []).filter(date => effectiveAllocation[date] === id);
   const allocationDays = (assignment: typeof assignments[number]) => assignments.length === 1
     ? targetDays : Number(allocations[assignment.assignment_id] ?? assignment.service_days);
@@ -661,7 +718,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
       || (/^\d{2}:\d{2}$/.test(draft.startTime) && /^\d{2}:\d{2}$/.test(draft.endTime)))
     && timeValidationError === null;
   const replacementReady = !needsReplacement || (startedServiceUnlocked
-    ? replacementDates?.length === targetDays && replacementDates.every(date => effectiveAllocation[date] !== undefined)
+    ? (sourcePrefix ? sourcePrefix.reason === null : replacementDates?.length === targetDays) && !!replacementDates && replacementDates.every(date => effectiveAllocation[date] !== undefined)
       && assignments.every(assignment => datesForAssignment(assignment.assignment_id).length > 0)
     : automaticDates !== null && allocationReady);
   const savingLocked = matchingSyncBusy || status !== 'idle' || (receipt !== null && readback === null) || outcomeUnknown;
@@ -672,7 +729,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
   const lockReason = historicalTermsCorrection ? null : currentQuery.service_quantity_lock_reason;
   const quantityLocked = locked || (lockReason === 'service_started' && !startedServiceUnlocked);
   const replacementLocked = quantityLocked || lockReason === 'service_started_replacement_blocked';
-  const planFieldsLocked = replacementLocked || historicalTermsCorrection || floorCorrection || !!segmentationDisabled || incompleteSavedPlans;
+  const planFieldsLocked = replacementLocked || adjustedSourceMode || historicalTermsCorrection || floorCorrection || !!segmentationDisabled || incompleteSavedPlans;
   const sharedShiftLocked = quantityLocked || (segmented && (planFieldsLocked || !orderedOptions.length));
   const startedChangeReady = !startedServiceUnlocked || termsDirty || needsReplacement;
 
@@ -684,7 +741,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     savingLocked ? '請先完成目前的提交與正式回讀。' : '本案服務已完成，僅能依更正流程調整樓層費。'
   ) : incompleteSavedPlans ? '既有服務方案與條款不一致；請重新讀取正式資料，勿以單一時數保存。'
     : planValidationError ? planValidationError
-    : orderedPlansDirty && planFieldsLocked ? '目前案件狀態不允許調整分段方案。'
+    : orderedPlansDirty && planFieldsLocked && (!adjustedSourceMode || !!segmentationDisabled || replacementLocked || historicalTermsCorrection || floorCorrection) ? '目前案件狀態不允許調整分段方案。'
     : !draftReady ? (timeValidationError
     ?? (!draft.plannedStartDate ? '請填寫約定服務開始日。'
       : !Number.isInteger(targetDays) || targetDays <= 0 ? '總服務天數須為大於零的整數。'
@@ -696,6 +753,8 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
     : scheduleModeRequired && !automaticDates ? '正在試算新服務日期…'
     : needsReplacement && !startedServiceUnlocked && !allocationReady
       ? `月嫂分配天數合計須為 ${targetDays} 天（目前 ${allocatedDays} 天），每位月嫂至少一天。`
+    : adjustedSourceMode && !serviceTimeUnchanged ? '保留既有拆分／合併服務日時不得變更原時段；請先還原原安排。'
+    : adjustedSourceMode && sourcePrefix?.reason ? sourcePrefix.reason
     : needsReplacement && !replacementReady
       ? `請選滿 ${targetDays} 個服務日並完成月嫂分配。`
     : !startedChangeReady || (!termsDirty && !hasDateDraft)
@@ -933,6 +992,18 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
         <label>約定服務開始日
           <input aria-label="約定服務開始日" type="date" value={draft.plannedStartDate} disabled={locked || lockReason === 'service_started'} onChange={(event) => updateDraft('plannedStartDate', event.target.value)} />
         </label>
+        {adjustedSourceMode && <label>總服務天數（原約定）
+          <input aria-label="服務天數" type="number" min="1" max={currentQuery.terms.service_days} value={draft.serviceDays}
+            disabled={replacementLocked || !!segmentationDisabled || incompleteSavedPlans || !currentQuery.adjusted_service_source_days?.length}
+            onChange={event => {
+              const value = event.target.value;
+              const days = Number(value);
+              setDraft(current => ({ ...current, serviceDays: value }));
+              setOrderedChoices(persistedChoices && Number.isInteger(days) && days > 0 && days <= currentQuery.terms.service_days
+                ? shortenOrderedChoices(persistedChoices, days) : persistedChoices);
+              setPreview(null); setReceipt(null); setError(null);
+            }} />
+        </label>}
         {!segmented && <>
         <label>總服務天數
           <input aria-label="服務天數" type="number" min="1" value={draft.serviceDays} disabled={quantityLocked} onChange={(event) => updateDraft('serviceDays', event.target.value)} />
@@ -1066,7 +1137,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
         </div>
       </div>
 
-      {startedServiceUnlocked && !dayCountChanged && !replanDates &&
+      {startedServiceUnlocked && !adjustedSourceMode && !dayCountChanged && !replanDates &&
         <button type="button" disabled={quantityLocked} onClick={() => { setReplanDates(true); setPreview(null); }}>重新排班</button>}
       {(needsReplacement || unstartedDateChange) && <fieldset disabled={replacementLocked}>
         <legend>重新排班</legend>
@@ -1091,16 +1162,19 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
           <dl className="order-terms-schedule-summary">
             <div><dt>服務開始</dt><dd>{replacementDates[0]}</dd></div>
             <div><dt>最後服務日</dt><dd>{replacementDates.at(-1)}</dd></div>
-            <div><dt>服務天數</dt><dd>{replacementDates.length}／{targetDays} 天</dd></div>
+            {adjustedSourceMode
+              ? <><div><dt>約定服務天數</dt><dd>{targetDays} 天</dd></div><div><dt>實際班次日數</dt><dd>{replacementDates.length} 天</dd></div></>
+              : <div><dt>服務天數</dt><dd>{replacementDates.length}／{targetDays} 天</dd></div>}
           </dl>
-          <p>在月曆選滿 {targetDays} 個服務日。原開工日 {actualStart} 已保留。</p>
+          <p>{adjustedSourceMode ? '依原約定服務日順序保留完整班次（包含拆分日期），原指派不變。修改總服務天數即可更新，不需逐日選擇。'
+            : `在月曆選滿 ${targetDays} 個服務日。原開工日 ${actualStart} 已保留。`}</p>
           <div className="caregiver-schedule-block">
           <OrderServiceDateCalendar month={scheduleMonth || actualStart.slice(0, 7)}
             onMonthChange={setScheduleMonth}
             monthRange={[actualStart.slice(0, 7), lastSelectableDate.slice(0, 7)]}
             selectedDates={replacementDates}
             showHolidays={false}
-            isDateDisabled={date => date <= actualStart || date > lastSelectableDate
+            isDateDisabled={date => adjustedSourceMode || date <= actualStart || date > lastSelectableDate
               || (replacementDates.length >= targetDays && !replacementDates.includes(date))}
             onToggle={date => {
               setReplacementDates(replacementDates.includes(date)
@@ -1111,7 +1185,7 @@ const OrderTermsEditor: FC<OrderTermsMutationPanelProps> = ({ caseNo, query, onO
             }}
           />
           </div>
-          {assignments.length > 1 && <OrderCaregiverScheduleCalendars
+          {!adjustedSourceMode && assignments.length > 1 && <OrderCaregiverScheduleCalendars
             blocks={assignments.map(assignment => ({ key: assignment.assignment_id, staffId: assignment.staff_id }))}
             dates={replacementDates}
             allocation={effectiveAllocation}

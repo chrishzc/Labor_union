@@ -100,6 +100,8 @@ class OrderTermsQueryFacts:
     service_mode: str | None = None
     ordered_pricing_options: tuple[CasePricingTerms, ...] = ()
     matching_plan_sync: Any | None = None
+    adjusted_service_source_days: tuple[dict, ...] | None = None
+    adjusted_service_source_days_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
