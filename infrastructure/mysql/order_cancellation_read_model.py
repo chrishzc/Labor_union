@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 from infrastructure.mysql.order_establishment_read_model import load_order_establishment_evidence
 from typing import Any, TypedDict
 
@@ -26,6 +27,7 @@ from .order_terms_read_model import (
     _load_payroll,
     _load_lifecycle,
     _order_facts,
+    _order_plans_from_row,
     _select_generation,
     _select_assignments,
     _select_schedules,
@@ -208,7 +210,7 @@ def _assemble_cancellation_facts(
             cursor, case_no, order_row["status"], lock=lock,
         ),
     )
-    order = _order_facts(order_row)
+    order, assignments = _cancellation_service_volume(cursor, order_row, generation, assignments, lock=lock)
     if lock and generation is not None:
         _lock_dated_occupancy(cursor, generation)
     if historical_origin is None:
@@ -223,6 +225,7 @@ def _assemble_cancellation_facts(
             order.terms.service_hours_per_day, lifecycle.actual_start_date,
             lifecycle.actual_start_date is not None and bool(assignments),
             order.service_data_locked,
+            service_day_quotas=order.terms.service_day_quotas,
         ),
         order.terms,
         CancellationSchedulingFacts(
@@ -237,6 +240,53 @@ def _assemble_cancellation_facts(
         finance_present and confirm_zero_deposit_before_cancellation(cursor, order_row, lock=lock),
     )
 
+
+
+def _cancellation_service_volume(cursor, row, generation, assignments, *, lock):
+    """Read exact physical hours from the whole-case financial receipt owner."""
+    plans = _order_plans_from_row(row)
+    if not plans:
+        return _order_facts(row), assignments
+    from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis
+    from infrastructure.mysql.service_date_adjustment_repository import load_ordered_effective_service_hours
+
+    service_days = int(row["service_days"])
+    quotas = tuple(plan.quota for plan in plans)
+    original_days = sum(plan.service_days for plan in plans)
+    shortened = (
+        service_days < original_days
+        and find_service_shortening_pricing_basis(cursor, row, lock=lock) is not None
+    )
+    if service_days != original_days and not shortened:
+        raise ValueError("pricing_service_plan_days_mismatch")
+    terms_row = row
+    if shortened:
+        remaining = service_days
+        trimmed = []
+        for plan in plans:
+            if remaining <= 0:
+                break
+            retained = min(remaining, plan.service_days)
+            trimmed.append(replace(plan, service_days=retained))
+            remaining -= retained
+        terms_row = {**row, "ordered_service_plans": tuple(trimmed)}
+    order = _order_facts(terms_row)
+    dates = {day for assignment in assignments for day in assignment.service_dates}
+    if not dates:
+        return order, assignments
+    if generation is None:
+        raise ValueError("cancellation_scheduling_facts_inconsistent")
+    effective_hours = load_ordered_effective_service_hours(
+        cursor, str(row["case_no"]), int(generation["id"]), service_days,
+        Decimal(str(row["service_hours_per_day"])), quotas, lock=lock,
+        confirmed_plan_shortening=shortened,
+    )
+    if set(effective_hours) != dates:
+        raise ValueError("cancellation_scheduling_facts_inconsistent")
+    return order, tuple(
+        replace(item, service_hours_by_date=tuple((day, effective_hours[day]) for day in item.service_dates))
+        for item in assignments
+    )
 
 def _historical_subsidy_return_needs_preservation(cursor, case_no, *, lock):
     cursor.execute(
@@ -340,6 +390,10 @@ def _cancellation_assignments(rows):
         grouped.setdefault(assignment_id, _assignment_root(row))
         if row["work_date"] is not None:
             grouped[assignment_id]["service_dates"].append(row["work_date"])
+            if (override := row.get("service_hours_override")) is not None:
+                if override not in (4, 8):
+                    raise ValueError("invalid assignment daily service hours")
+                grouped[assignment_id]["service_hours_overrides"].append((row["work_date"], int(override)))
     return tuple(_cancellation_assignment(value) for value in grouped.values())
 
 
@@ -349,6 +403,7 @@ def _assignment_root(row):
         "staff_id": int(row["staff_id"]),
         "sequence": int(row["assignment_sequence"]),
         "service_dates": [],
+        "service_hours_overrides": [],
     }
 
 
@@ -358,6 +413,7 @@ def _cancellation_assignment(value):
         value["staff_id"],
         value["sequence"],
         tuple(value["service_dates"]),
+        service_hours_overrides=tuple(value["service_hours_overrides"]),
     )
 
 
@@ -431,7 +487,7 @@ def _lock_clause(lock: bool) -> str:
 
 _CANCELLATION_ASSIGNMENTS_SQL = (
     "SELECT a.id AS assignment_id,a.staff_id,a.assignment_sequence,"
-    "s.work_date FROM case_staff_assignments a "
+    "s.work_date,s.service_hours_override FROM case_staff_assignments a "
     "LEFT JOIN staff_schedule s ON s.assignment_id=a.id "
     "AND s.generation_id=a.generation_id AND s.effective_marker=1 "
     "AND s.is_work_day=1 WHERE a.generation_id=%s "
