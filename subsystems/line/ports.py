@@ -124,6 +124,7 @@ from subsystems.line.outbox_contracts import (
     ClaimLineOutboxQuery,
     CompleteLineOutboxCommand,
     LineOutboxWorkItem,
+    LineMenuIntentSnapshot,
 )
 from subsystems.line.feedback_contracts import LineFeedbackRepository
 from subsystems.line.order_group_contracts import (
@@ -553,6 +554,8 @@ class LinePlatformUserRepositoryPort(Protocol):
 
     def apply_friend_event(self, event: LineFriendEvent) -> LinePlatformUserSnapshot: ...
 
+    def was_unblocked_by(self, event: LineFriendEvent) -> bool: ...
+
 
 class LineIdentityFlowRepositoryPort(Protocol):
     def open(self, command: OpenLineIdentityFlowCommand) -> OpenLineIdentityFlowResult: ...
@@ -947,6 +950,10 @@ class LineOutboxRepositoryPort(OutboxWriter, Protocol):
     def lock_menu_lease(self, item: LineOutboxWorkItem, now: datetime) -> bool: ...
 
     def latest_menu_intent_id(self, line_user_id: LineUserId) -> int | None: ...
+
+    def latest_menu_binding(self, line_user_id: LineUserId) -> LineMenuIntentSnapshot | None: ...
+
+    def has_menu_intent(self, idempotency_identity: str) -> bool: ...
 
     def menu_reset_pending(self, line_user_id: LineUserId) -> bool: ...
 

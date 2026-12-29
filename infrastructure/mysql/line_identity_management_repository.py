@@ -13,6 +13,7 @@ from pymysql import MySQLError
 
 from domains.line.identities import LineUserId
 from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
+from domains.line.platform_user import LineFriendStatus
 from infrastructure.mysql.line_configuration_publication_repository import CURRENT_CANONICAL_MENU_PUBLICATION_SQL
 from infrastructure.mysql.line_repository_support import aware_utc
 from infrastructure.mysql.nas_mutations import call_mutation
@@ -735,6 +736,7 @@ def _binding_view(row: dict[str, Any], *, now_utc: datetime | None = None) -> Li
         rich_menu_sync_status=menu_status,
         rich_menu_sync_error_code=menu_error_code if menu_status is LineRichMenuSyncStatus.FAILED else None,
         rich_menu_sync_stale=rich_menu_sync_stale,
+        friend_status=LineFriendStatus(str(row.get("friend_status") or LineFriendStatus.UNKNOWN.value)),
     )
 
 
@@ -915,7 +917,7 @@ _BINDINGS_FROM_SQL = (
 )
 _BASE_SELECT = (
     "SELECT b.line_user_id,b.binding_status,b.aggregate_version,b.subject_type,"
-    "b.subject_reference,b.updated_at_utc,"
+    "b.subject_reference,b.updated_at_utc,COALESCE(platform.friend_status,'unknown') AS friend_status,"
     + _SUBJECT_NAME_SQL
     + " AS subject_name,CASE WHEN b.subject_type='customer' THEN "
     "(SELECT o.case_no FROM orders o WHERE o.client_id=c.id ORDER BY o.created_at DESC,o.case_no DESC LIMIT 1) "
@@ -932,7 +934,8 @@ _BASE_SELECT = (
     "AND audit.aggregate_identity=CAST(menu.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
     f"AND audit.action='{RICH_MENU_BINDING_VERIFIED}') AS menu_verified "
     + _BINDINGS_FROM_SQL
-    + "LEFT JOIN line_identity_revocation_requests r ON r.id = ("
+    + "LEFT JOIN line_platform_users platform ON platform.line_user_id=b.line_user_id "
+    "LEFT JOIN line_identity_revocation_requests r ON r.id = ("
     "SELECT r2.id FROM line_identity_revocation_requests r2 "
     "WHERE r2.line_user_id=b.line_user_id AND r2.subject_type=b.subject_type "
     "AND (r2.active_marker=1 OR (b.binding_status IN ('revoked','revocation_pending') "

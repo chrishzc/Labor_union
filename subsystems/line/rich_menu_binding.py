@@ -6,6 +6,8 @@ import json
 from dataclasses import replace
 from datetime import datetime
 from random import randint
+from hashlib import sha256
+from time import sleep
 from typing import Callable
 
 from domains.line.identities import LineRichMenuPublicationId, LineUserId
@@ -14,6 +16,7 @@ from domains.line.identity_binding import (
     LineIdentityBindingSnapshot,
     LineIdentityBindingStatus,
 )
+from domains.line.platform_user import LineFriendStatus
 from shared_kernel.ports import OutboxIntent
 from subsystems.line.outbox_contracts import (
     ClaimLineOutboxQuery,
@@ -23,6 +26,8 @@ from subsystems.line.outbox_contracts import (
     RICH_MENU_BINDING_VERIFIED,
 )
 _MANUAL_RESYNC_PREFIX = "rich-menu-manual-resync:"
+_FOLLOW_RESYNC_PREFIX = "follow-resync:"
+_NO_PERSONAL_MENU_READBACK = "rich_menu_binding_no_personal_menu_readback"
 from subsystems.line.ports import LineAuditIntent, LineRichMenuProviderPort, LineUnitOfWorkPort
 from subsystems.line.rich_menu_backup import read_rich_menu_id_backup
 from subsystems.line.rich_menu_contracts import (
@@ -76,6 +81,69 @@ def schedule_resolved_identity_menu(unit_of_work, line_user_id, *, selection_ver
         _binding_intent(binding, role_scoped=True, selection_version=selection_version)
     )
     return True
+
+
+def schedule_follow_menu_resync(unit_of_work, event) -> bool:
+    """Requeue a still-needed personal menu on a current, verified follow event."""
+    line_user_id, event_id = event.line_user_id, event.event_id
+    unit_of_work.outbox.lock_menu_user(line_user_id)
+    binding = resolved_identity_binding(unit_of_work, line_user_id, lock=True)
+    if binding is None:
+        return False
+
+    # Hash the event/user pair to bound the SQL key even for long provider IDs.
+    digest = sha256(json.dumps([event_id.value, line_user_id.value]).encode()).hexdigest()
+    intent_identity = f"{_FOLLOW_RESYNC_PREFIX}{digest}"
+    if unit_of_work.outbox.has_menu_intent(intent_identity):
+        return False
+
+    target_menu = _MENU_BY_SUBJECT[binding.subject_type]
+    latest = unit_of_work.outbox.latest_menu_binding(line_user_id)
+    if latest is not None and _latest_matches_binding(latest, binding, target_menu, unit_of_work):
+        if latest.processing_status in {"pending", "processing"}:
+            return False
+        if latest.processing_status == "completed" and latest.verified:
+            # LINE unblocking removes per-user rich menus. Only a recorded
+            # blocked→active transition invalidates proof older than that follow.
+            if not (
+                latest.completed_at is not None
+                and latest.completed_at < event.occurred_at
+                and unit_of_work.platform_users.was_unblocked_by(event)
+            ):
+                return False
+
+    payload = json.loads(_binding_payload(binding, target_menu))
+    payload["binding_version"] = binding.version.value
+    unit_of_work.outbox.append(OutboxIntent(
+        "line_identity",
+        line_user_id.value,
+        RICH_MENU_BINDING_INTENT,
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        intent_identity,
+    ))
+    return True
+
+
+def _latest_matches_binding(latest, binding, target_menu, unit_of_work) -> bool:
+    try:
+        payload = json.loads(latest.payload_json)
+        if (
+            payload["line_user_id"] != binding.line_user_id.value
+            or payload["menu_definition_id"] != target_menu
+            or not _binding_version_matches(latest.idempotency_identity, binding, payload)
+        ):
+            return False
+        # Re-published menus already fan out to the current effective binding.
+        # A historical intent explicitly pinned to another provider ID is not proof
+        # that the target now published was verified by that intent.
+        pinned_menu = payload.get("provider_menu_id")
+        if pinned_menu:
+            current_menu = unit_of_work.rich_menu_publications.published_provider_menu_id(target_menu)
+            if current_menu and pinned_menu != current_menu:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def schedule_revocation_successor_menu(unit_of_work, line_user_id, request_id) -> bool:
@@ -241,12 +309,15 @@ class LineRichMenuBindingWorker:
         worker_identity: str,
         now: Callable[[], datetime],
         batch_size: int = 10,
+        *,
+        readback_pause: Callable[[float], None] = sleep,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._provider = provider
         self._worker_identity = worker_identity
         self._now = now
         self._batch_size = batch_size
+        self._readback_pause = readback_pause
 
     def run_once(self) -> int:
         processed = 0
@@ -353,6 +424,41 @@ class LineRichMenuBindingWorker:
             )
         if linked.outcome_type is not LineRichMenuProviderOutcomeType.SUCCESS:
             return linked
+        if current.error_code == "line_http_404" and current.provider_menu_id is None:
+            # Link HTTP 200 means accepted, not readable. Give LINE one bounded
+            # read-only consistency check, never a second POST in this attempt.
+            if (item.deadline - self._now()).total_seconds() <= 0.5:
+                return _failure("rich_menu_binding_deadline_exhausted", "圖文選單同步已逾時")
+            self._readback_pause(0.5)
+            if self._now() >= item.deadline:
+                return _failure("rich_menu_binding_deadline_exhausted", "圖文選單同步已逾時")
+            current = self._provider.get_user_rich_menu(line_user_id)
+            if current.provider_menu_id == provider_menu_id:
+                return current
+            if current.provider_menu_id is None and current.error_code == "line_http_404":
+                platform_user = unit_of_work.platform_users.get(line_user_id)
+                if (
+                    platform_user is None
+                    or platform_user.friend_status is not LineFriendStatus.ACTIVE
+                    or item.previous_error_code == _NO_PERSONAL_MENU_READBACK
+                ):
+                    return _failure(
+                        "rich_menu_binding_user_not_reachable",
+                        "目前無法確認用戶的專屬選單，可能尚未加入好友、已封鎖或帳號無法觸及；"
+                        "待用戶加入好友或解除封鎖後將自動同步",
+                    )
+                return LineRichMenuProviderOutcome(
+                    LineRichMenuProviderOutcomeType.UNAVAILABLE,
+                    error_code=_NO_PERSONAL_MENU_READBACK,
+                    error_message="LINE 暫未讀回個人圖文選單",
+                )
+            if current.provider_menu_id is None:
+                if current.outcome_type not in _RETRYABLE_OUTCOMES:
+                    return current
+                return replace(
+                    current,
+                    retry_after_seconds=max(current.retry_after_seconds or 0, linked.retry_after_seconds or 0),
+                )
         return LineRichMenuProviderOutcome(
             LineRichMenuProviderOutcomeType.UNAVAILABLE,
             error_code="rich_menu_binding_readback_mismatch",
@@ -409,11 +515,13 @@ def _is_current_target(unit_of_work, item, line_user_id, payload):
         binding is not None
         and binding.status is LineIdentityBindingStatus.BOUND
         and _MENU_BY_SUBJECT[binding.subject_type] == menu_definition_id
-        and _binding_version_matches(item.idempotency_identity, binding)
+        and _binding_version_matches(item.idempotency_identity, binding, payload)
     )
 
 
-def _binding_version_matches(identity, binding):
+def _binding_version_matches(identity, binding, payload=None):
+    if identity.startswith(_FOLLOW_RESYNC_PREFIX):
+        return payload is not None and payload.get("binding_version") == binding.version.value
     if identity.startswith(_MANUAL_RESYNC_PREFIX):
         return identity.removeprefix(_MANUAL_RESYNC_PREFIX).split(":", 1)[0] == str(binding.version.value)
     prefix = f"rich-menu-bind:{binding.line_user_id.value}:"
@@ -439,6 +547,7 @@ __all__ = [
     "schedule_rich_menu_binding",
     "schedule_resolved_identity_menu",
     "schedule_manual_menu_resync",
+    "schedule_follow_menu_resync",
     "resolved_identity_binding",
     "schedule_revocation_successor_menu",
     "schedule_staff_default_restore_menu",

@@ -25,6 +25,8 @@ from subsystems.line.outbox_contracts import (
     IDENTITY_MENU_RESET_INTENT,
     RICH_MENU_BINDING_INTENT,
     RICH_MENU_BINDING_MAX_ATTEMPTS,
+    RICH_MENU_BINDING_VERIFIED,
+    LineMenuIntentSnapshot,
     RICH_MENU_BINDING_WINDOW,
     ClaimLineOutboxQuery,
     CompleteLineOutboxCommand,
@@ -272,6 +274,42 @@ class MySqlLineOutboxWriter:
             row = optional_row(cursor.fetchone())
         return int(row["id"]) if row and row["id"] is not None else None
 
+    def latest_menu_binding(self, line_user_id: LineUserId) -> LineMenuIntentSnapshot | None:
+        # Callers hold the per-user writer lock. A later menu reset invalidates
+        # the earlier personal binding's verification instead of reviving it.
+        latest_id = self.latest_menu_intent_id(line_user_id)
+        if latest_id is None:
+            return None
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT CAST(menu.payload_snapshot AS CHAR) AS payload_snapshot,"
+                "menu.idempotency_identity,menu.processing_status,menu.completed_at_utc,"
+                "EXISTS(SELECT 1 FROM line_domain_audit_events audit "
+                "WHERE audit.aggregate_type='line_domain_outbox' "
+                "AND audit.aggregate_identity=CAST(menu.id AS CHAR CHARACTER SET utf8mb4) "
+                "COLLATE utf8mb4_unicode_ci AND audit.action=%s) AS verified "
+                "FROM line_domain_outbox menu WHERE menu.id=%s AND menu.intent_type=%s",
+                (RICH_MENU_BINDING_VERIFIED, latest_id, RICH_MENU_BINDING_INTENT),
+            )
+            row = optional_row(cursor.fetchone())
+        if row is None:
+            return None
+        return LineMenuIntentSnapshot(
+            canonical_json_value(row["payload_snapshot"]),
+            str(row["idempotency_identity"]),
+            str(row["processing_status"]),
+            bool(row["verified"]),
+            aware_utc(row["completed_at_utc"]) if row["completed_at_utc"] else None,
+        )
+
+    def has_menu_intent(self, idempotency_identity: str) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM line_domain_outbox WHERE idempotency_identity=%s AND intent_type=%s",
+                (idempotency_identity, RICH_MENU_BINDING_INTENT),
+            )
+            return cursor.fetchone() is not None
+
     def menu_reset_pending(self, line_user_id: LineUserId) -> bool:
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -347,7 +385,7 @@ _OUTBOX_SELECT_SQL = (
 _OUTBOX_WORK_COLUMNS = (
     "id,aggregate_type,aggregate_identity,intent_type,"
     "CAST(payload_snapshot AS CHAR) AS payload_snapshot,attempt_count,max_attempts,"
-    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity"
+    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity,error_code"
 )
 _OUTBOX_WORK_SELECT_SQL = (
     f"SELECT {_OUTBOX_WORK_COLUMNS} FROM line_domain_outbox WHERE id=%s"
@@ -425,6 +463,7 @@ def _outbox_work_item(row, deadline=None):
         deadline,
         deadline is not None,
         str(row["idempotency_identity"]),
+        row.get("error_code"),
     )
 
 

@@ -20,7 +20,7 @@ from domains.line.delivery import (
 )
 from domains.line.identities import LineSourceType
 from domains.line.identity_flow import LineIdentityFlowPurpose
-from domains.line.platform_user import LineFriendEvent, LineFriendEventType
+from domains.line.platform_user import LineFriendEvent, LineFriendEventType, LineFriendStatus
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.line.deterministic_ai_router import LEGACY_AI_MENU_COMMANDS
 from subsystems.line.feedback_contracts import FeedbackOutcome, RecordLineFeedback
@@ -34,6 +34,7 @@ from subsystems.line.navigation_catalog import (
     route_aliases,
 )
 from subsystems.line.message_copy_catalog import configured_payload
+from subsystems.line.rich_menu_binding import schedule_follow_menu_resync
 from subsystems.line.liff_chat_messages import is_liff_chat_message_text
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
 from subsystems.line.case_information_query import load_case_information_card
@@ -106,10 +107,14 @@ class LineWebhookIdentityHandlers:
 
     def handle_follow(self, inbox, unit_of_work):
         line_user_id = _required_user_id(inbox)
-        # 加入好友歡迎訊息已退役並改由 LINE 官方帳號設定，系統僅維護好友狀態。
-        unit_of_work.platform_users.apply_friend_event(
-            _friend_event(inbox, line_user_id, LineFriendEventType.FOLLOW)
-        )
+        # 歡迎訊息仍由 LINE 官方帳號負責；本事件同交易恢復必要的身分選單。
+        event = _friend_event(inbox, line_user_id, LineFriendEventType.FOLLOW)
+        current = unit_of_work.platform_users.apply_friend_event(event)
+        if (
+            current.friend_status is LineFriendStatus.ACTIVE
+            and current.last_event_at == inbox.event.occurred_at
+        ):
+            schedule_follow_menu_resync(unit_of_work, event)
 
     def handle_unfollow(self, inbox, unit_of_work):
         line_user_id = _required_user_id(inbox)

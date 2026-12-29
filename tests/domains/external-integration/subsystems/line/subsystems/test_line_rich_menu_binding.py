@@ -20,6 +20,7 @@ from domains.line.identity_binding import (
     LineIdentityBindingStatus,
 )
 from shared_kernel.identities import ExpectedVersion
+from domains.line.platform_user import LineFriendStatus
 from infrastructure.line.rich_menu_api_adapter import LineRichMenuApiAdapter
 from subsystems.line.outbox_contracts import LineOutboxWorkItem
 from subsystems.line.rich_menu_binding import (
@@ -78,10 +79,12 @@ class FakeUow:
         outbox,
         provider_menu_id="richmenu-staff",
         identities=None,
+        friend_status=LineFriendStatus.ACTIVE,
     ) -> None:
         self.outbox = outbox
         self.rich_menu_publications = PublishedMenus(provider_menu_id)
         self.identities = identities or BoundIdentities((_bound_staff(),))
+        self.platform_users = SimpleNamespace(get=lambda _: SimpleNamespace(friend_status=friend_status))
         self.audit = SimpleNamespace(append=lambda _: None)
         self.committed = False
 
@@ -296,7 +299,7 @@ def _response(status, menu_id=None, retry_after=None, request_id=None):
     )
 
 
-def _run_http_attempt(item, responses, *, now=NOW, latest=7, lease_valid=True, audit=None, reset_pending=False):
+def _run_http_attempt(item, responses, *, now=NOW, latest=7, lease_valid=True, audit=None, reset_pending=False, friend_status=LineFriendStatus.ACTIVE, pauses=None):
     outbox = RecordingOutbox((item,), latest=latest, lease_valid=lease_valid, reset_pending=reset_pending)
     calls = []
     outcomes = iter(responses)
@@ -310,10 +313,11 @@ def _run_http_attempt(item, responses, *, now=NOW, latest=7, lease_valid=True, a
         return response
 
     provider = LineRichMenuApiAdapter("test-token", lambda _: None, session=SimpleNamespace(request=request))
-    uow = FakeUow(outbox)
+    uow = FakeUow(outbox, friend_status=friend_status)
     if audit is not None:
         uow.audit = SimpleNamespace(append=audit.append)
-    worker = LineRichMenuBindingWorker(lambda: uow, provider, "worker-1", lambda: now)
+    worker = LineRichMenuBindingWorker(lambda: uow, provider, "worker-1", lambda: now,
+                                        readback_pause=(pauses if pauses is not None else []).append)
     assert worker.run_once() == 1
     return calls, outbox.completed[0] if outbox.completed else None
 
@@ -329,7 +333,7 @@ def test_verified_readback_completes_even_if_post_ack_is_missing(link_response):
     assert audit[0].action == "line.rich_menu.binding.verified"
 
 
-@pytest.mark.parametrize("readback", [_response(404), _response(200, "old-menu"), _response(200)])
+@pytest.mark.parametrize("readback", [_response(200, "old-menu"), _response(200)])
 def test_post_200_without_matching_readback_stays_pending(readback):
     audit = []
     calls, result = _run_http_attempt(_work_item(), [_response(200), readback], audit=audit)
@@ -337,6 +341,77 @@ def test_post_200_without_matching_readback_stays_pending(readback):
     assert not result.succeeded and result.retryable
     assert 15 <= result.retry_after_seconds <= 22
     assert audit == []
+
+
+@pytest.mark.parametrize("friend_status", [LineFriendStatus.UNKNOWN, LineFriendStatus.BLOCKED])
+def test_successful_link_persistent_404_terminates_unreachable_friend(friend_status):
+    audit, pauses = [], []
+    calls, result = _run_http_attempt(
+        _work_item(), [_response(200), _response(404), _response(404)],
+        audit=audit, friend_status=friend_status, pauses=pauses,
+    )
+    assert calls == ["post", "get", "get"]
+    assert pauses == [0.5]
+    assert not result.succeeded and not result.retryable
+    assert result.error_code == "rich_menu_binding_user_not_reachable"
+    assert audit == []
+
+
+def test_active_friend_requires_two_successful_link_persistent_404_attempts():
+    calls, pending = _run_http_attempt(
+        _work_item(), [_response(200), _response(404), _response(404)],
+    )
+    assert calls == ["post", "get", "get"]
+    assert pending.retryable
+    assert pending.error_code == "rich_menu_binding_no_personal_menu_readback"
+    item = replace(_work_item(), attempt_count=2, previous_error_code=pending.error_code)
+    calls, terminal = _run_http_attempt(
+        item, [_response(404), _response(200), _response(404), _response(404)],
+    )
+    assert calls == ["get", "post", "get", "get"]
+    assert not terminal.retryable
+    assert terminal.error_code == "rich_menu_binding_user_not_reachable"
+
+
+def test_active_friend_previous_non_404_retry_is_not_unreachable():
+    item = replace(_work_item(), attempt_count=2, previous_error_code="rich_menu_binding_readback_mismatch")
+    calls, pending = _run_http_attempt(
+        item, [_response(404), _response(200), _response(404), _response(404)],
+    )
+    assert calls == ["get", "post", "get", "get"]
+    assert pending.retryable
+    assert pending.error_code == "rich_menu_binding_no_personal_menu_readback"
+
+
+@pytest.mark.parametrize("second_readback,expected_code", [
+    (_response(200, "richmenu-staff"), None),
+    (_response(200, "other-menu"), "rich_menu_binding_readback_mismatch"),
+    (_response(503), "line_http_503"),
+])
+def test_bounded_readback_does_not_classify_other_provider_outcomes_as_unreachable(
+    second_readback, expected_code,
+):
+    audit = []
+    calls, result = _run_http_attempt(
+        _work_item(), [_response(200), _response(404), second_readback],
+        friend_status=LineFriendStatus.BLOCKED, audit=audit,
+    )
+    assert calls == ["post", "get", "get"]
+    assert result.error_code == expected_code
+    assert result.succeeded == (expected_code is None)
+    assert bool(audit) == result.succeeded
+    if expected_code is not None:
+        assert result.retryable
+
+
+def test_unknown_post_outcome_does_not_prove_unreachable_even_for_blocked_friend():
+    calls, result = _run_http_attempt(
+        _work_item(), [requests.Timeout(), _response(404)],
+        friend_status=LineFriendStatus.BLOCKED,
+    )
+    assert calls == ["post", "get"]
+    assert not result.succeeded and result.retryable
+    assert result.error_code != "rich_menu_binding_user_not_reachable"
 
 
 @pytest.mark.parametrize("status", [429, 503])

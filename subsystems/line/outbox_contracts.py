@@ -54,6 +54,16 @@ class LineOutboxWorkItem:
     deadline: datetime | None = None
     attempt_reserved: bool = False
     idempotency_identity: str = ""
+    previous_error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LineMenuIntentSnapshot:
+    payload_json: str
+    idempotency_identity: str
+    processing_status: str
+    verified: bool
+    completed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
