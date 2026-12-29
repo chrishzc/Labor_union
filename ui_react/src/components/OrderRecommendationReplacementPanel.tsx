@@ -20,17 +20,18 @@ import { serviceHandoverHref } from '../adapters/scheduling/service_handover_nav
 type Props = { allowCancellation?: boolean; caseNo: string; plan: ActiveWaitingDepositPlan; contact: FormalPlanContactState; onClose: () => void;
   onObserved: () => void; onReplacementStarted: () => Promise<void>; onOpenCandidates?: () => void; onEditStateChange: (state: { dirty: boolean; busy: boolean }) => void };
 const subscribe = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
-type DateBasis = { expected: string[]; matching: string[]; signingBlocker: string | null; reconfirm: boolean; generation: number | undefined };
-const emptyBasis: DateBasis = { expected: [], matching: [], signingBlocker: null, reconfirm: false, generation: undefined };
+type DateBasis = { expected: string[]; matching: string[]; signingBlocker: string | null; reconfirm: boolean };
+const emptyBasis: DateBasis = { expected: [], matching: [], signingBlocker: null, reconfirm: false };
 const readBasis = async (caseNo: string, signal?: AbortSignal): Promise<DateBasis> => {
   const terms = await ordersQueryClient.getOrderTerms(caseNo, { signal });
   if (terms.case_no !== caseNo) throw new Error('服務日期查詢案件識別不一致。');
   const sync = terms.matching_plan_sync;
-  return { expected: [...(sync?.expected_service_dates ?? terms.confirmed_service_dates ?? [])].sort(), matching: [...(sync?.matching_service_dates ?? [])].sort(), reconfirm: sync?.requires_date_reconfirmation === true, generation: terms.scheduling_generation, signingBlocker: sync?.reason_code === 'signing_or_commitment_locked' ? sync.reason ?? '本案已進入簽約或確認服務，不能撤銷推薦。' : null };
+  return { expected: [...(sync?.expected_service_dates ?? terms.confirmed_service_dates ?? [])].sort(), matching: [...(sync?.matching_service_dates ?? [])].sort(), reconfirm: sync?.requires_date_reconfirmation === true, signingBlocker: sync?.reason_code === 'signing_or_commitment_locked' ? sync.reason ?? '本案已進入簽約或確認服務，不能撤銷推薦。' : null };
 };
 const depositProtection = (blockers: string[]) => blockers.includes('deposit_not_zero') ? '本案已有已核銷訂金，透過「服務前更換月嫂」可保留原訂金並安全釋放原檔期重選月嫂。' : blockers.includes('deposit_receipt_unconfirmed') ? '本案訂金狀態尚未確認，請透過「服務前更換月嫂」核對並保護原訂金。' : null;
 const releaseBlocker = (blockers: string[]) => {
-  const hard = blockers.find(code => !['deposit_not_zero', 'deposit_receipt_unconfirmed', 'case_not_in_negotiation'].includes(code));
+  const hard = ['recommendation_signing_or_commitment_locked', 'recommendation_service_started', 'recommendation_has_assignment'].find(code => blockers.includes(code))
+    ?? blockers.find(code => !['deposit_not_zero', 'deposit_receipt_unconfirmed', 'case_not_in_negotiation'].includes(code));
   switch (hard) {
     case 'recommendation_signing_or_commitment_locked': return '已有正式簽署或服務承諾，請先至契約與簽署核對，不可直接撤銷。';
     case 'recommendation_service_started': return '本案已有正式服務紀錄，請使用服務中換人或代班。';
@@ -38,8 +39,17 @@ const releaseBlocker = (blockers: string[]) => {
     default: return hard ? '目前不能釋放檔期：' + blockers.join('、') : null;
   }
 };
-const depositProtectionError = (error: unknown) => error instanceof ApiHttpError && ['deposit_not_zero', 'deposit_receipt_unconfirmed'].includes(error.code) ? depositProtection([error.code]) : null;
-const failure = (error: unknown) => error instanceof Error ? error.message : '換人操作暫時無法完成。';
+const depositProtectionError = (error: unknown) => {
+  if (!(error instanceof ApiHttpError) || error.retryable || ![400, 409, 422].includes(error.status)) return null;
+  if (!['deposit_not_zero', 'deposit_receipt_unconfirmed'].includes(error.code)) return null;
+  const blockers = error.typedError?.domain_blockers ?? [];
+  return releaseBlocker(blockers) ? null : depositProtection([error.code]);
+};
+const failure = (error: unknown) => {
+  const hard = error instanceof ApiHttpError ? error.typedError?.domain_blockers?.find(code =>
+    ['recommendation_signing_or_commitment_locked', 'recommendation_service_started', 'recommendation_has_assignment'].includes(code)) : undefined;
+  return hard ? releaseBlocker([hard])! : error instanceof Error ? error.message : '換人操作暫時無法完成。';
+};
 
 /** Recommendation replacement never rewrites an effective assignment; each existing owner operation keeps its own receipt. */
 export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onClose, onObserved, onReplacementStarted, onOpenCandidates, onEditStateChange, allowCancellation = true }: Props) {
@@ -59,6 +69,8 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
   const [reason, setReason] = useState('');
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
+  const [lateProtected, setLateProtected] = useState<{ caseNo: string; sessionScope: number; message: string } | null>(null);
+  const redirectProtection = lateProtected?.caseNo === caseNo && lateProtected.sessionScope === sessionScope ? lateProtected.message : null;
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,7 +104,6 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
         let protection: string | null = null;
         if (!assignment.service_started && !assignment.assignments.length && !flow) {
           basis = await readBasis(caseNo, controller.signal);
-          if (basis.generation === undefined) basis = { ...basis, generation: assignment.scheduling_generation };
           if (plan.activeLockId !== null) {
             const release = await waitingDepositLockClient.previewRelease(caseNo, plan.planId, plan.activeLockId).catch(caught => {
               protection = depositProtectionError(caught);
@@ -100,10 +111,12 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
               return null;
             });
             if (release && (release.case_no !== caseNo || release.plan_id !== plan.planId || release.lock_id !== plan.activeLockId)) throw new Error('檔期釋放預覽識別不一致。');
+            if (protection && basis.signingBlocker) throw new Error(basis.signingBlocker);
             if (release) {
               const blocker = releaseBlocker(release.blockers ?? []);
               if (blocker) throw new Error(blocker);
               protection = depositProtection(release.blockers ?? []);
+              if (protection && basis.signingBlocker) throw new Error(basis.signingBlocker);
               if (!release.apply_allowed && !protection) throw new Error('目前不能釋放檔期：' + (release.blockers ?? []).join('、'));
             }
           }
@@ -161,6 +174,19 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
     finally { running.current = false; setBusy(false); }
   };
   const persist = (value: RecommendationReplacementFlowState) => { requireScope(); orderMutationFlowStore.setRecommendationReplacement(caseNo, value); return value; };
+  const handoffDepositProtected = async (value: RecommendationReplacementFlowState) => {
+    const [observed, assignment] = await Promise.all([
+      waitingDepositLockClient.queryPlan(caseNo), ordersQueryClient.getAssignmentPlan(caseNo),
+    ]);
+    requireScope();
+    const expectedLock = value.released ? null : value.command.lockId;
+    if (observed.planId !== value.command.planId || observed.activeLockId !== expectedLock || assignment.case_no !== caseNo) throw new Error('原推薦或檔期已變更，請先核對目前狀態。');
+    if (assignment.service_started || assignment.assignments.length > 0) throw new Error('本案已有正式服務或指派，請重新核對正式換人入口。');
+    setLateProtected({ caseNo, sessionScope, message: (value.released ? '原檔期已釋放，不會再次釋放或撤銷原命令。' : '') + value.protection });
+    // The original command is definitively rejected and its successful release receipt
+    // remains in the owner's durable audit log. Rematch has its own preview and command.
+    orderMutationFlowStore.clearRecommendationReplacement(caseNo);
+  };
   const cancelOriginal = async (value: RecommendationReplacementFlowState, recovering = true) => {
     if (running.current || !scopeMatches()) return;
     running.current = true; setBusy(true); setError(null);
@@ -170,6 +196,10 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
       requireScope();
       if (command.caseNo !== caseNo || (command.sessionScope !== undefined && command.sessionScope !== sessionScope)) throw new Error('請以原登入範圍確認操作結果。');
       if (sessionClient.getUser()?.username.trim() !== command.actor) throw new Error('請以原操作帳號確認換人結果。');
+      if (current.stage === 'deposit_protected') {
+        await handoffDepositProtected(current);
+        return;
+      }
       if (recovering && !current.cancelled) {
         try {
           const observed = await waitingDepositLockClient.queryPlan(caseNo);
@@ -183,14 +213,32 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
         }
       }
       if (!current.released && command.lockId !== null && !current.cancelled) {
-        const receipt = await waitingDepositLockClient.release(caseNo, command.planId, command.lockId, command.releaseFingerprint!, command.reason, command.releaseKey, command.actor);
+        let receipt;
+        try {
+          receipt = await waitingDepositLockClient.release(caseNo, command.planId, command.lockId, command.releaseFingerprint!, command.reason, command.releaseKey, command.actor);
+        } catch (caught) {
+          const protection = depositProtectionError(caught);
+          if (!protection) throw caught;
+          current = persist({ ...current, stage: 'deposit_protected', protection, error: null });
+          await handoffDepositProtected(current);
+          return;
+        }
         if (receipt.case_no !== caseNo || receipt.plan_id !== command.planId || receipt.lock_id !== command.lockId || receipt.lock_status !== 'released') throw new Error('檔期釋放回條識別不一致，請確認原操作結果。');
-        current = persist({ ...current, released: true, stage: 'cancel', error: null });
+        current = persist({ ...current, released: true, releaseReceipt: receipt, stage: 'cancel', error: null });
       }
       if (!current.cancelled) {
         requireScope();
         current = persist({ ...current, stage: 'cancel' });
-        const receipt = await matchingPlanCommunicationClient.cancelRecommendation(caseNo, command.planId, command.expectedVersion, command.reason, command.cancelKey, command.actor);
+        let receipt;
+        try {
+          receipt = await matchingPlanCommunicationClient.cancelRecommendation(caseNo, command.planId, command.expectedVersion, command.reason, command.cancelKey, command.actor);
+        } catch (caught) {
+          const protection = depositProtectionError(caught);
+          if (!protection) throw caught;
+          current = persist({ ...current, stage: 'deposit_protected', protection, error: null });
+          await handoffDepositProtected(current);
+          return;
+        }
         current = persist({ ...current, cancelled: true, cancellationEventId: receipt.event_id, stage: 'ready', error: null });
       }
       try {
@@ -209,7 +257,7 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
     } catch (caught) {
       const message = failure(caught); setError(message);
       if (!scopeMatches()) return;
-      if (!current.released && !current.cancelled && caught instanceof ApiHttpError && !caught.retryable && caught.status >= 400 && caught.status < 500 && ![408, 429].includes(caught.status)) {
+      if (current.stage !== 'deposit_protected' && !current.released && !current.cancelled && caught instanceof ApiHttpError && !caught.retryable && caught.status >= 400 && caught.status < 500 && ![408, 429].includes(caught.status)) {
         orderMutationFlowStore.clearRecommendationReplacement(caseNo);
       } else persist({ ...current, error: message });
     } finally { running.current = false; setBusy(false); }
@@ -278,8 +326,8 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
     } catch (caught) { setError(failure(caught)); }
     finally { setBusy(false); }
   };
-  if (!flow && source?.protection && !source.assigned && source.basis.generation === 0) return <>
-    <p role="status">{source.protection}</p>
+  if (!flow && (redirectProtection || (source?.protection && !source.assigned))) return <>
+    <p role="status">{redirectProtection || source?.protection}</p>
     <OrderServiceBeforeRematch caseNo={caseNo} onClose={onClose}
       onBusyChange={value => onEditStateChange({ dirty: false, busy: value })}
       onObserved={async receipt => {
@@ -291,8 +339,7 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
         await onReplacementStarted();
       }} />
   </>;
-  if (!flow && (source?.assigned || source?.protection)) return <>
-    {source.protection && <p role="status">{source.protection}</p>}
+  if (!flow && source?.assigned) return <>
     <ServiceBeforeReplacementActions caseNo={caseNo} initialScenario="R-04" hideScenarioPicker onEditStateChange={onEditStateChange} onCommitted={continueReplacement} onSubstitutionReferral={() => { window.location.hash = serviceHandoverHref(caseNo); }} />
     {error && replacementReceipt && <div role="alert"><p>{error}</p><button type="button" disabled={busy} onClick={() => void continueReplacement(replacementReceipt)}>重新讀取換人後的推薦進度</button></div>}
   </>;
@@ -301,7 +348,8 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
     {!source && !error && <p role="status">正在確認本案指派與可接任人選…</p>}
     {error && <div role="alert">{error}{!flow && !source && <button type="button" onClick={() => setRetry(value => value + 1)}>重新查詢</button>}</div>}
     {flow ? <>
-      {flow.stage === 'reselect' ? <><p>新推薦因檔期衝突未能建立。原推薦與回覆紀錄已保留；請改選月嫂，或調整服務日期後重新查詢。</p><button type="button" disabled={busy} onClick={() => void reselectSuccessor(flow)}>返回改選月嫂</button></>
+      {flow.stage === 'deposit_protected' ? <><p>原操作已明確受訂金保護拒絕；只重新讀取目前狀態，不再執行原撤銷或釋放。</p><button type="button" disabled={busy} onClick={() => void cancelOriginal(flow)}>重新讀取服務前換人</button></>
+      : flow.stage === 'reselect' ? <><p>新推薦因檔期衝突未能建立。原推薦與回覆紀錄已保留；請改選月嫂，或調整服務日期後重新查詢。</p><button type="button" disabled={busy} onClick={() => void reselectSuccessor(flow)}>返回改選月嫂</button></>
         : flow.stage === 'ready' && !flow.error && !flow.command.cancelOnly ? <><p>換人已啟動，原推薦與回覆紀錄已保留。請接續建立新推薦，再交由客戶確認。</p><button className="formal-recommendation-primary" type="button" disabled={busy} onClick={() => void createSuccessor(flow)}>建立新推薦並交客戶確認</button></>
         : <><p>原操作結果尚需確認；保留原人員、日期及操作編號，不重複建立新操作。</p><button type="button" disabled={busy} onClick={() => void (flow.cancelled && flow.stage !== 'ready' && !flow.command.cancelOnly ? createSuccessor(flow) : cancelOriginal(flow))}>{flow.stage === 'observe' ? '重新讀取新推薦結果' : '重新確認原換人操作'}</button></>}
     </> : source && <>

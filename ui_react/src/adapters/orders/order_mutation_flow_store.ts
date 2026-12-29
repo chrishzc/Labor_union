@@ -38,7 +38,7 @@ import type {
   FormalPlanContactState,
   CustomerDecisionReceipt,
 } from '../../api/scheduling/matching_plan_communication_client';
-import type { ActiveWaitingDepositPlan } from '../../api/scheduling/waiting_deposit_lock_client';
+import type { ActiveWaitingDepositPlan, waitingDepositLockClient } from '../../api/scheduling/waiting_deposit_lock_client';
 import type { FormalMatchingPlan, MatchingPlanSegmentInput } from '../../api/scheduling/matching_candidate_workflow_client';
 import type {
   HistoricalClientPaymentIntent,
@@ -260,7 +260,9 @@ export interface RecommendationReplacementFlowState {
     originalPlan: ActiveWaitingDepositPlan;
     originalContact: FormalPlanContactState;
   };
-  stage: 'release' | 'cancel' | 'ready' | 'create' | 'observe' | 'reselect';
+  stage: 'release' | 'cancel' | 'ready' | 'create' | 'observe' | 'reselect' | 'deposit_protected';
+  protection?: string;
+  releaseReceipt?: Awaited<ReturnType<typeof waitingDepositLockClient.release>>;
   released: boolean;
   cancelled: boolean;
   cancellationEventId: number | null;

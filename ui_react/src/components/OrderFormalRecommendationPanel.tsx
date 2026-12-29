@@ -897,7 +897,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
             <button type="button" disabled={protectedOperation} onClick={() => { setChangingSegmentId(null); setWillingnessChoice(''); setWillingnessReason(''); }}>取消</button>
           </div>
         </section>}
-        {replacementVisible ? <OrderRecommendationReplacementPanel allowCancellation={!actualServiceRecorded && !assignmentExists} caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => setReplacementOpen(false)} onReplacementStarted={async () => {
+        {replacementVisible ? <OrderRecommendationReplacementPanel allowCancellation={!actualServiceRecorded && !assignmentExists} caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => { setReplacementOpen(false); void reload(); }} onReplacementStarted={async () => {
           const fresh = await readCurrentPlan(caseNo);
           if (fresh !== null) throw new Error('換人已登記，但原推薦仍為有效方案；請重新讀取，不重送換人。');
           setActive({ status: 'ready', data: null }); setCandidates({ status: 'idle' }); setReplacementOpen(false);
