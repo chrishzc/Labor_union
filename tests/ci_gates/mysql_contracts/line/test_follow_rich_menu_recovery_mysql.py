@@ -84,3 +84,44 @@ def test_follow_menu_recovery_mysql(disposable_database, prior, prior_intent, ve
                 assert json.loads(rows[0]["payload_snapshot"])["binding_version"] == 4
             cursor.execute("SELECT friend_status FROM line_platform_users WHERE line_user_id=%s", (user.value,))
             assert cursor.fetchone()["friend_status"] == "active"
+
+
+def test_follow_current_publication_ignores_old_mysql_read_snapshot(disposable_database):
+    from infrastructure.mysql.line_configuration_publication_repository import MySqlLineRichMenuPublicationRepository
+
+    menu = "synthetic-current-read-menu"
+    def insert_publication(connection, revision, provider):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO line_rich_menu_publication_tasks(menu_definition_id,configuration_revision,"
+                "publication_status,definition_snapshot,provider_menu_id,idempotency_key,correlation_id,requested_by_actor_id) "
+                "VALUES (%s,%s,'published','{}',%s,%s,%s,'synthetic-actor')",
+                (menu, revision, provider, f"synthetic-{revision}", f"synthetic-{revision}"),
+            )
+
+    with closing(pymysql.connect(**disposable_database)) as publisher, closing(pymysql.connect(**disposable_database)) as follower:
+        insert_publication(publisher, 1, "old-menu")
+        publisher.commit()
+        with follower.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        follower.begin()
+        repo = MySqlLineRichMenuPublicationRepository(follower)
+        assert repo.published_provider_menu_id(menu) == "old-menu"
+        insert_publication(publisher, 2, "new-menu")
+        publisher.commit()
+        assert repo.published_provider_menu_id(menu) == "old-menu"
+        assert repo.current_provider_menu_id_for_follow(menu) == "new-menu"
+        follower.rollback()
+
+        # Publisher holds uncommitted menu change and may be waiting for a user
+        # lock. Follow must not wait in the reverse direction.
+        with publisher.cursor() as cursor:
+            cursor.execute(
+                "UPDATE line_rich_menu_publication_tasks SET provider_menu_id='uncommitted' "
+                "WHERE menu_definition_id=%s AND configuration_revision=2", (menu,),
+            )
+        follower.begin()
+        assert repo.current_provider_menu_id_for_follow(menu) is None
+        follower.rollback()
+        publisher.rollback()
+        assert repo.current_provider_menu_id_for_follow(menu) == "new-menu"

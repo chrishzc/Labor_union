@@ -174,6 +174,11 @@ class MySqlLineOutboxWriter:
                     row = dict(row, lease_owner=query.lease_owner,
                                lease_expires_at_utc=lease_expires_at,
                                attempt_count=attempts + 1)
+                    # A reclaimed processing lease represents an interrupted,
+                    # unobserved attempt. Retain persisted history, but do not
+                    # treat its earlier pending error as consecutive evidence.
+                    if row.get("processing_status") != "pending":
+                        row["error_code"] = None
                     result.append(_outbox_work_item(row, deadline))
                     continue
                 cursor.execute(
@@ -401,7 +406,7 @@ _OUTBOX_SELECT_SQL = (
 _OUTBOX_WORK_COLUMNS = (
     "id,aggregate_type,aggregate_identity,intent_type,"
     "CAST(payload_snapshot AS CHAR) AS payload_snapshot,attempt_count,max_attempts,"
-    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity,error_code"
+    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity,error_code,processing_status"
 )
 _OUTBOX_WORK_SELECT_SQL = (
     f"SELECT {_OUTBOX_WORK_COLUMNS} FROM line_domain_outbox WHERE id=%s"

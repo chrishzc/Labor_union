@@ -788,6 +788,8 @@ class LineRichMenuPublicationRepositoryPort(Protocol):
         self, menu_definition_id: str, *, before_publication_id: int | None = None,
     ) -> str | None: ...
 
+    def current_provider_menu_id_for_follow(self, menu_definition_id: str) -> str | None: ...
+
     def queue(
         self,
         command: QueueLineRichMenuPublicationCommand,

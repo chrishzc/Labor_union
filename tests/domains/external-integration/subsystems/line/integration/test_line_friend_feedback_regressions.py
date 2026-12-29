@@ -163,7 +163,10 @@ def _bound_menu_follow_unit(status, *, latest=None, roles=None, selected=None):
         latest_menu_binding=lambda user: latest,
         append=lambda intent: appended.setdefault(intent.idempotency_identity, intent),
     )
-    unit.rich_menu_publications = SimpleNamespace(published_provider_menu_id=lambda _: "current-menu")
+    unit.rich_menu_publications = SimpleNamespace(
+        published_provider_menu_id=lambda _: "old-snapshot-menu",
+        current_provider_menu_id_for_follow=lambda _: "current-menu",
+    )
     return unit, state, appended
 
 
@@ -448,3 +451,18 @@ class CanonicalWelcomeRegressionTests(unittest.TestCase):
         self.assertIn("https://example.test/identity", text)
         self.assertNotIn("歡迎加入", text)
         self.assertEqual(delivery.source_aggregate_type, REPLY_ONLY_WEBHOOK_SOURCE)
+
+
+@pytest.mark.parametrize("status,pinned_menu,expected", [
+    ("pending", "current-menu", 0),
+    ("processing", "current-menu", 0),
+    ("completed", "current-menu", 0),
+    ("completed", "old-snapshot-menu", 1),
+])
+def test_follow_uses_current_publication_not_transaction_snapshot(status, pinned_menu, expected):
+    unit, _, appended = _bound_menu_follow_unit(
+        LineFriendStatus.ACTIVE,
+        latest=_latest_menu(status, verified=True, provider_menu_id=pinned_menu),
+    )
+    _handler().handle_follow(_inbox("follow"), unit)
+    assert len(appended) == expected

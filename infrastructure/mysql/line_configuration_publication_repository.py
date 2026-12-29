@@ -263,6 +263,31 @@ class MySqlLineRichMenuPublicationRepository:
             return None
         return str(row["provider_menu_id"])
 
+    def current_provider_menu_id_for_follow(self, menu_definition_id: str) -> str | None:
+        """Current read without waiting on the publication→user lock order."""
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    CURRENT_CANONICAL_MENU_PUBLICATION_SQL + " FOR SHARE NOWAIT",
+                    (menu_definition_id,),
+                )
+                row = optional_row(cursor.fetchone())
+                if row is None:
+                    cursor.execute(
+                        "SELECT line_rich_menu_id FROM line_rich_menu_publications "
+                        "WHERE menu_config_id=%s AND status='published' AND is_current=TRUE "
+                        "AND line_rich_menu_id IS NOT NULL ORDER BY id DESC LIMIT 1 FOR SHARE NOWAIT",
+                        (menu_definition_id,),
+                    )
+                    row = optional_row(cursor.fetchone())
+        except OperationalError as error:
+            if mysql_error_code(error) == 3572:
+                # The publisher may be awaiting our user row to atomically
+                # enqueue a fresh binding. Unknown is not a proven mismatch.
+                return None
+            raise
+        return str(row["line_rich_menu_id"]) if row and row.get("line_rich_menu_id") else None
+
     def queue(
         self,
         command: QueueLineRichMenuPublicationCommand,

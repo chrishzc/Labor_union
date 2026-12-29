@@ -137,8 +137,8 @@ def _latest_matches_binding(latest, binding, target_menu, unit_of_work) -> bool:
         # A historical intent explicitly pinned to another provider ID is not proof
         # that the target now published was verified by that intent.
         pinned_menu = payload.get("provider_menu_id")
-        if pinned_menu:
-            current_menu = unit_of_work.rich_menu_publications.published_provider_menu_id(target_menu)
+        if pinned_menu and latest.processing_status == "completed" and latest.verified:
+            current_menu = unit_of_work.rich_menu_publications.current_provider_menu_id_for_follow(target_menu)
             if current_menu and pinned_menu != current_menu:
                 return False
         return True
