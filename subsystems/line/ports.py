@@ -145,6 +145,7 @@ from subsystems.line.order_group_contracts import (
     OrderLineAudience,
     LineOrderGroupWorkspacePage,
     LineOrderGroupWorkspaceRecord,
+    LineOrderGroupMembershipTarget,
     LineOrderGroupWorkspaceEventPage,
 )
 from subsystems.line.notification_failure_current_fact import (
@@ -917,6 +918,12 @@ class LineOrderGroupBindingRepositoryPort(Protocol):
 
     def sync_participants(self, audience: OrderLineAudience) -> None: ...
 
+    def membership_targets(self, case_no: str) -> tuple[LineOrderGroupMembershipTarget, ...]: ...
+
+    def sync_membership_targets(self, case_no: str, targets: tuple[LineOrderGroupMembershipTarget, ...]) -> None: ...
+
+    def refresh_membership_status(self, case_no: str) -> None: ...
+
     def record_invitation_relay(
         self,
         relay,
@@ -931,6 +938,10 @@ class LineOrderGroupBindingRepositoryPort(Protocol):
         event_type: str,
         idempotency_key: IdempotencyKey,
         occurred_at: datetime,
+        expected_version: ExpectedVersion | None = None,
+        only_if_changed: bool = False,
+        known_only: bool = False,
+        require_joined: bool = False,
     ) -> bool: ...
 
 

@@ -159,13 +159,19 @@ def _event_handlers(now):
         service_start_factory=build_service_start_application,
         faq_reader=faq_reader,
     )
+    token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    group_provider = LineMessagingApiAdapter(token) if token else None
+    group_application = LineOrderGroupApplication(
+        now, alert_group_registrar=register_group_alert_target,
+        member_presence_checker=group_provider.group_member_presences if group_provider else None,
+    )
     identity_handlers = LineWebhookIdentityHandlers(
         now,
         _identity_flow_url,
         # 加入好友歡迎訊息已退役並改由 LINE 官方帳號設定，系統不另行排程或發送。
         follow_scheduler=None,
         media_scheduler=schedule_line_media_archive,
-        group_application=LineOrderGroupApplication(now, alert_group_registrar=register_group_alert_target),
+        group_application=group_application,
         group_helper_application=group_helper,
         candidate_contact_postback_application=LineCandidateContactPostbackApplication(),
         matching_postback_application=LineMatchingPostbackApplication(
@@ -202,8 +208,10 @@ def _event_handlers(now):
     handlers["postback"] = handle_postback
 
     def handle_message(inbox, unit_of_work):
-        if not start_day_payment.handle_message(inbox, unit_of_work):
-            return default_message(inbox, unit_of_work)
+        if start_day_payment.handle_message(inbox, unit_of_work):
+            group_application.recognize_group_message(inbox, unit_of_work)
+            return
+        return default_message(inbox, unit_of_work)
 
     handlers["message"] = handle_message
     return handlers, identity_handlers
@@ -228,9 +236,14 @@ def webhook_reply_dispatcher(now, handoff):
 
     def dispatch(event, unit):
         if handoff(event, unit):
+            if event.event.event_type == "message":
+                LineOrderGroupApplication.recognize_group_message(event, unit)
             return True
         if event.event.event_type == "message":
-            return start_day_payment.handle_message(event, unit) or handlers.handle_reply_message(event, unit)
+            if start_day_payment.handle_message(event, unit):
+                LineOrderGroupApplication.recognize_group_message(event, unit)
+                return True
+            return handlers.handle_reply_message(event, unit)
         return is_retired_start_day_postback(event) or handlers.handle_reply_postback(event, unit)
 
     return dispatch

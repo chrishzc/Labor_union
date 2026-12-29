@@ -235,6 +235,8 @@ class Connection:
         self.db = sqlite3.connect(':memory:', check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.create_function('CONCAT', -1, lambda *values: ''.join(str(value) for value in values))
+        self.db.create_function('IF', 3, lambda condition, yes, no: yes if condition else no)
+        self.db.create_function('UTC_TIMESTAMP', 1, lambda precision: '2026-10-15 04:00:00')
         self.executed = []
         self.db.executescript('''
           CREATE TABLE orders (case_no TEXT PRIMARY KEY, client_id INT, staff_id INT, status TEXT DEFAULT '訂單成立');
@@ -249,7 +251,8 @@ class Connection:
           CREATE TABLE line_identity_role_bindings (subject_type TEXT, subject_reference TEXT, binding_status TEXT, line_user_id TEXT);
           CREATE TABLE line_order_group_bindings (case_no TEXT PRIMARY KEY, group_id TEXT, binding_status TEXT, aggregate_version INT, updated_at_utc TEXT, last_invitation_at_utc TEXT);
           CREATE TABLE line_order_group_binding_events (id INTEGER PRIMARY KEY, case_no TEXT, action TEXT, resulting_group_id TEXT, resulting_version INT, occurred_at_utc TEXT DEFAULT CURRENT_TIMESTAMP);
-          CREATE TABLE line_order_group_runtime_events (id INT PRIMARY KEY, case_no TEXT, event_type TEXT, line_user_id TEXT, occurred_at_utc TEXT);
+          CREATE TABLE line_order_group_runtime_events (id INTEGER PRIMARY KEY, case_no TEXT, event_type TEXT, line_user_id TEXT, occurred_at_utc TEXT DEFAULT CURRENT_TIMESTAMP, invitation_fingerprint TEXT, actor_id TEXT, idempotency_key TEXT UNIQUE, correlation_id TEXT);
+          CREATE TABLE line_order_group_participants (case_no TEXT, participant_type TEXT, line_user_id TEXT, invitation_status TEXT, joined_at_utc TEXT, left_at_utc TEXT, UNIQUE(case_no,participant_type,line_user_id));
         ''')
 
     @contextmanager
@@ -266,6 +269,9 @@ class Connection:
                 sql = re.sub(r'CAST\((\w+\.id) AS CHAR CHARACTER SET utf8mb4\)\s*COLLATE utf8mb4_unicode_ci', r'CAST(\1 AS TEXT)', sql)
                 if connection.writes:
                     sql = sql.replace('INSERT IGNORE', 'INSERT OR IGNORE')
+                    if 'ON DUPLICATE KEY UPDATE' in sql:
+                        sql = sql.split('ON DUPLICATE KEY UPDATE')[0] + 'ON CONFLICT DO NOTHING'
+                        args = args[:-1]
                 cursor.execute(sql, args)
 
             @property
@@ -297,7 +303,7 @@ def seed(connection, index=1, *, status='bound'):
 
 
 def event(connection, index, case, kind, identity, occurred='2026-10-15 02:00:00'):
-    connection.db.execute('INSERT INTO line_order_group_runtime_events VALUES (?,?,?,?,?)', (index,case,kind,identity,occurred))
+    connection.db.execute('INSERT INTO line_order_group_runtime_events (id,case_no,event_type,line_user_id,occurred_at_utc) VALUES (?,?,?,?,?)', (index,case,kind,identity,occurred))
 
 
 @pytest.fixture
@@ -546,9 +552,6 @@ def writable_group_workspace(monkeypatch):
         ALTER TABLE line_order_group_binding_events ADD COLUMN binding_fingerprint TEXT;
         ALTER TABLE line_order_group_binding_events ADD COLUMN idempotency_key TEXT;
         ALTER TABLE line_order_group_binding_events ADD COLUMN correlation_id TEXT;
-        CREATE TABLE line_order_group_participants (
-            case_no TEXT, line_user_id TEXT, invitation_status TEXT, joined_at_utc TEXT, left_at_utc TEXT
-        );
         CREATE TABLE application_command_claims (
             idempotency_key TEXT PRIMARY KEY, command_family TEXT, aggregate_identity TEXT,
             command_fingerprint TEXT, correlation_id TEXT
@@ -557,7 +560,7 @@ def writable_group_workspace(monkeypatch):
             command_family TEXT, idempotency_key TEXT PRIMARY KEY, request_fingerprint TEXT,
             preview_fingerprint TEXT, actor TEXT, reason TEXT, result_snapshot TEXT
         );
-        INSERT INTO line_order_group_participants VALUES ('CASE-001', 'U-c1', 'joined', '2026-10-15 02:00:00', NULL);
+        INSERT INTO line_order_group_participants VALUES ('CASE-001', 'customer', 'U-c1', 'joined', '2026-10-15 02:00:00', NULL);
         UPDATE line_order_group_bindings SET invitation_url='https://line.me/ti/g/private',
             activated_at_utc='2026-10-15 02:00:00', last_invitation_at_utc='2026-10-15 01:30:00';
     ''')
@@ -695,3 +698,106 @@ def test_delete_history_route_requires_binder_and_returns_deleted_count(monkeypa
     receipt = route.endpoint(line_order_groups.LineOrderGroupVersionRequest(expected_version=2), case, principal)
     assert receipt.model_dump() == {'deleted_events': 3}
     assert repository.workspace_get(case) is None
+
+
+def test_sync_members_projection_and_event_idempotency(monkeypatch, writable_group_workspace):
+    from subsystems.line.order_group_contracts import SyncLineOrderGroupMembersCommand
+
+    conn, repository, original, case, commits = writable_group_workspace
+    audit = []
+    checks = {"U-c1": "present", "U-s1": "unknown"}
+    now = datetime(2026, 10, 15, 4, tzinfo=timezone.utc)
+    factory = original._unit_of_work_factory
+    factory.audit = SimpleNamespace(append=audit.append)
+    app = LineOrderGroupAdminApplication(factory, lambda: now, lambda group, users: checks.copy())
+    actor = ActorContext("admin:7", ("line.order_group.bind",))
+    cmd = SyncLineOrderGroupMembersCommand(case, ExpectedVersion(1), actor, CorrelationId("member-sync-one"))
+
+    result, unknown = app.sync_members(cmd)
+    assert unknown == 1
+    assert [(m.role, m.membership_status, m.line_bound) for m in result.members] == [
+        ("customer", "joined", True), ("staff", "pending", True)
+    ]
+    assert result.status.value == "inviting"
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+    checks["U-s1"] = "present"
+    result, unknown = app.sync_members(replace(cmd, correlation_id=CorrelationId("member-sync-two")))
+    assert unknown == 0 and result.status.value == "active"
+    assert {m.membership_status for m in result.members} == {"joined"}
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 2
+
+    now = datetime(2026, 10, 15, 5, tzinfo=timezone.utc)
+    checks["U-c1"] = "absent"
+    result, unknown = app.sync_members(replace(cmd, correlation_id=CorrelationId("member-sync-three")))
+    assert unknown == 0 and result.status.value == "attention"
+    assert [m.membership_status for m in result.members] == ["left", "joined"]
+    result, unknown = app.sync_members(replace(cmd, correlation_id=CorrelationId("member-sync-four")))
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 3
+
+    # A late webhook is older than the accepted leave and cannot restore it.
+    assert not repository.record_membership_event(
+        group_id="C-group-1", line_user_id=LineUserId("U-c1"), event_type="member_joined",
+        idempotency_key=IdempotencyKey("late-message"), occurred_at=datetime(2026, 10, 15, 4, tzinfo=timezone.utc),
+        only_if_changed=True, known_only=True,
+    )
+    now = datetime(2026, 10, 15, 6, tzinfo=timezone.utc)
+    assert repository.record_membership_event(
+        group_id="C-group-1", line_user_id=LineUserId("U-c1"), event_type="member_joined",
+        idempotency_key=IdempotencyKey("ordinary-message"), occurred_at=now,
+        only_if_changed=True, known_only=True,
+    )
+    assert not repository.record_membership_event(
+        group_id="C-group-1", line_user_id=LineUserId("U-c1"), event_type="member_joined",
+        idempotency_key=IdempotencyKey("ordinary-message"), occurred_at=now,
+        only_if_changed=True, known_only=True,
+    )
+    assert repository.workspace_get(case).status.value == "active"
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 4
+
+
+def test_manual_sync_http_permissions_unknown_and_stale(monkeypatch, writable_group_workspace):
+    conn, _, original, case, commits = writable_group_workspace
+    factory = original._unit_of_work_factory
+    called = []
+    def check(group, users):
+        called.append((group, users))
+        return {user: "unknown" for user in users}
+    app = LineOrderGroupAdminApplication(factory, member_presence_checker=check)
+    monkeypatch.setattr(line_order_groups, "get_line_order_group_admin_application", lambda: app)
+    route = next(route for route in line_order_groups.router.routes if route.path.endswith("/sync-members"))
+    assert route.dependant.dependencies[0].call is require_line_order_group_binder
+    server = FastAPI()
+    server.include_router(line_order_groups.router)
+    from fastapi import HTTPException
+    def denied():
+        raise HTTPException(status_code=403)
+    server.dependency_overrides[require_line_order_group_binder] = denied
+    client = TestClient(server)
+    path = f"/api/v1/line/order-groups/workspace/{case}/sync-members"
+    assert client.post(path, json={"expected_version":1}).status_code == 403
+    server.dependency_overrides[require_line_order_group_binder] = lambda: AdminPrincipal(7, "binder", "工會人員", "system_admin")
+    assert client.post(path, json={"expected_version":2}).status_code == 409
+    assert called == []
+    response = client.post(path, json={"expected_version":1})
+    assert response.status_code == 200 and response.json()["unverified_count"] == 2
+    assert not any(value in response.text for value in ["U-c1","U-s1","C-group-1","line_user_id","group_id"])
+    assert not any(sql.startswith(("UPDATE", "INSERT")) for sql, _ in conn.executed)
+    assert len(called) == 1
+
+
+def test_sync_members_rejects_group_replacement_during_provider_check(writable_group_workspace):
+    from subsystems.line.order_group_contracts import SyncLineOrderGroupMembersCommand
+    conn, repository, original, case, commits = writable_group_workspace
+
+    def changed(group, users):
+        conn.db.execute("UPDATE line_order_group_bindings SET group_id='C-new',aggregate_version=2 WHERE case_no=?", (case,))
+        conn.db.commit()
+        return {user: "present" for user in users}
+
+    app = LineOrderGroupAdminApplication(original._unit_of_work_factory, member_presence_checker=changed)
+    actor = ActorContext("admin:7", ("line.order_group.bind",))
+    with pytest.raises(LineOrderGroupBindingConflict, match="stale"):
+        app.sync_members(SyncLineOrderGroupMembersCommand(case, ExpectedVersion(1), actor, CorrelationId("membership-race")))
+    assert repository.get(case).group_id.value == "C-new"
+    assert conn.db.execute("SELECT COUNT(*) FROM line_order_group_runtime_events").fetchone()[0] == 1
+    assert commits == []

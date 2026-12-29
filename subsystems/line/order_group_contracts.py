@@ -253,6 +253,24 @@ class LineOrderGroupParticipant:
     name: str | None
     membership_status: Literal["joined", "left", "pending", "unknown"]
     staff_union_no: str | None = None
+    line_bound: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LineOrderGroupMembershipTarget:
+    role: Literal["customer", "staff"]
+    line_user_id: LineUserId = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SyncLineOrderGroupMembersCommand:
+    case_no: str
+    expected_version: ExpectedVersion
+    actor: ActorContext
+    correlation_id: CorrelationId
+
+    def __post_init__(self) -> None:
+        require_canonical_text(self.case_no, "case number", _CASE_NUMBER_MAXIMUM_LENGTH)
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +344,8 @@ __all__ = [
     "LineOrderGroupQueryResult",
     "LineOrderGroupInvitationSettings",
     "LineOrderGroupParticipant",
+    "LineOrderGroupMembershipTarget",
+    "SyncLineOrderGroupMembersCommand",
     "LineOrderGroupWorkspaceEvent",
     "LineOrderGroupWorkspaceRecord",
     "LineOrderGroupWorkspacePage",

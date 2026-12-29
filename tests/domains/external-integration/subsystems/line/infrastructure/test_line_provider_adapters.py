@@ -9,6 +9,7 @@ import hmac
 import json
 
 import requests
+import pytest
 
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import (
@@ -199,3 +200,34 @@ def test_rich_menu_publish_creates_then_uploads() -> None:
     assert outcome.provider_menu_id == "richmenu-1"
     assert [call[0] for call in session.calls] == ["post", "post"]
     assert json.loads(session.calls[0][2]["data"])["chatBarText"] == "選單"
+
+
+@pytest.mark.parametrize("status,expected", [(200,"present"),(404,"absent"),(429,"unknown"),(403,"unknown"),(500,"unknown")])
+def test_group_single_member_presence_never_exposes_provider_payload(status, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    session = Mock()
+    session.get.return_value = SimpleNamespace(status_code=status)
+    adapter = LineMessagingApiAdapter("fake-token", session=session)
+    assert adapter.get_group_member_presence("C-group", "U-member") == expected
+    assert session.get.call_args.args == ("https://api.line.me/v2/bot/group/C-group/member/U-member",)
+    assert 0 < session.get.call_args.kwargs["timeout"] <= 5
+
+
+@pytest.mark.parametrize("summary_status,expected", [(200,"absent"),(404,"unknown"),(429,"unknown"),(None,"unknown")])
+def test_group_member_absence_requires_current_group_summary(summary_status, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import requests
+    session = Mock()
+    def get(url, **kwargs):
+        assert 0 < kwargs["timeout"] <= 5
+        if url.endswith("/summary"):
+            if summary_status is None:
+                raise requests.Timeout("synthetic-secret")
+            return SimpleNamespace(status_code=summary_status)
+        return SimpleNamespace(status_code=404)
+    session.get.side_effect = get
+    adapter = LineMessagingApiAdapter("fake-token", session=session)
+    assert adapter.group_member_presences("C-group", ("U-one","U-two")) == {"U-one":expected, "U-two":expected}
+    assert sum(call.args[0].endswith("/summary") for call in session.get.call_args_list) == 1

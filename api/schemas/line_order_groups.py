@@ -93,6 +93,7 @@ class LineOrderGroupParticipantResponse(BaseModel):
     name: str | None
     membership_status: Literal["joined", "left", "pending", "unknown"]
     staff_union_no: str | None = None
+    line_bound: bool = False
 
 
 class LineOrderGroupWorkspaceEventResponse(BaseModel):
@@ -118,6 +119,10 @@ class LineOrderGroupWorkspaceRecordResponse(BaseModel):
     binding_version: int
     can_unbind: bool = False
     can_delete_history: bool = False
+
+
+class LineOrderGroupMembershipSyncResponse(LineOrderGroupWorkspaceRecordResponse):
+    unverified_count: int = Field(ge=0)
 
 
 class LineOrderGroupVersionRequest(BaseModel):

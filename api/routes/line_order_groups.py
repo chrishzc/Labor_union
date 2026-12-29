@@ -25,6 +25,7 @@ from api.schemas.line_order_groups import (
     LineOrderGroupRecord,
     LineOrderGroupWorkspacePageResponse,
     LineOrderGroupWorkspaceRecordResponse,
+    LineOrderGroupMembershipSyncResponse,
     LineOrderGroupWorkspaceEventPageResponse,
     LineOrderGroupVersionRequest,
     LineOrderGroupHistoryDeleteResponse,
@@ -41,6 +42,7 @@ from subsystems.access.authentication_session import AdminPrincipal
 from subsystems.line.capabilities import LineCapability
 from subsystems.line.order_group_contracts import (
     DeleteLineOrderGroupHistoryCommand, LineOrderGroupWorkspaceRecord, UnbindLineOrderGroupCommand,
+    SyncLineOrderGroupMembersCommand,
 )
 from datetime import date
 from uuid import uuid4
@@ -173,6 +175,30 @@ def get_order_group_workspace(
     if result is None:
         raise HTTPException(status_code=404, detail="找不到案件的服務群組")
     return _workspace_record(result, actor)
+
+
+@router.post("/workspace/{case_no}/sync-members", response_model=LineOrderGroupMembershipSyncResponse)
+def sync_order_group_members(
+    body: LineOrderGroupVersionRequest,
+    case_no: str = Path(min_length=1, max_length=50, pattern=r"^\S(?:.*\S)?$"),
+    principal: AdminPrincipal = Depends(require_line_order_group_binder),
+):
+    actor = admin_actor_context(principal)
+    correlation_id = CorrelationId(f"line-group-member-sync:{uuid4()}")
+    try:
+        result, unknown = get_line_order_group_admin_application().sync_members(SyncLineOrderGroupMembersCommand(
+            case_no, ExpectedVersion(body.expected_version), actor, correlation_id,
+        ))
+    except LineOrderGroupBindingNotFound as error:
+        raise HTTPException(status_code=404, detail="找不到案件的服務群組") from error
+    except LineOrderGroupBindingConflict as error:
+        raise typed_http_error(
+            409, "conflict", "line_order_group_binding_conflict",
+            "群組綁定或參與者已變動，請重新整理後再操作。", correlation_id.value,
+        ) from error
+    return LineOrderGroupMembershipSyncResponse(
+        **_workspace_record(result, actor).model_dump(), unverified_count=unknown,
+    )
 
 
 @router.post("/workspace/{case_no}/unbind", response_model=LineOrderGroupWorkspaceRecordResponse)

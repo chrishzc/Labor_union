@@ -93,6 +93,7 @@ class Deliveries:
 class Unit:
     def __init__(self):
         self.delivery_tasks = Deliveries()
+        self.order_groups = SimpleNamespace(record_membership_event=Mock(return_value=False))
         self.audit = []
         self._receipts = {}
         self.receipts = SimpleNamespace(

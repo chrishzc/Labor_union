@@ -11,7 +11,7 @@ from typing import Any
 
 from pymysql.err import IntegrityError
 
-from domains.line.identities import LineGroupId
+from domains.line.identities import LineGroupId, LineUserId
 from domains.line.media import LineMediaCategory, LineMediaMetadata
 from domains.line.order_group import (
     LineOrderGroupBindingSnapshot,
@@ -56,6 +56,7 @@ from subsystems.line.order_group_contracts import (
     LineOrderGroupPage,
     OrderLineAudience,
     LineOrderGroupParticipant,
+    LineOrderGroupMembershipTarget,
     LineOrderGroupWorkspaceEvent,
     LineOrderGroupWorkspaceRecord,
     LineOrderGroupWorkspacePage,
@@ -273,6 +274,15 @@ class MySqlLineOrderGroupBindingRepository:
                 for row in cursor.fetchall()
             }
             cursor.execute(
+                "SELECT case_no,participant_type,line_user_id,invitation_status,joined_at_utc,left_at_utc "
+                f"FROM line_order_group_participants WHERE case_no IN ({slots})",
+                cases,
+            )
+            participants = {
+                (str(row["case_no"]), str(row["participant_type"]), str(row["line_user_id"])): row
+                for row in cursor.fetchall()
+            }
+            cursor.execute(
                 "SELECT * FROM (SELECT events.*,ROW_NUMBER() OVER (PARTITION BY case_no "
                 "ORDER BY occurred_at_utc DESC,event_key DESC) AS rn FROM (" +
                 _workspace_event_sql(slots) + ") events) ranked WHERE rn=1",
@@ -283,16 +293,23 @@ class MySqlLineOrderGroupBindingRepository:
         for row in rows:
             case = str(row["case_no"])
             members = []
+            bound_at = _workspace_time(row["bound_at_utc"])
             for person in people:
                 if str(person["case_no"]) != case:
                     continue
                 identity = person["line_user_id"]
                 event = membership.get((case, str(identity))) if identity else None
-                state = "unknown" if not identity or row["bound_at_utc"] is None else {
-                    "member_joined": "joined", "member_left": "left",
-                }.get(event, "pending")
-                members.append(LineOrderGroupParticipant(person["role"], person["name"], state, person.get("staff_union_no")))
-            bound_at = _workspace_time(row["bound_at_utc"])
+                participant = participants.get((case, str(person["role"]), str(identity))) if identity else None
+                if not identity or bound_at is None:
+                    state = "unknown"
+                else:
+                    current = _current_participant_status(participant, bound_at)
+                    if current in {None, "pending", "sent"} and event is not None:
+                        current = {"member_joined": "joined", "member_left": "left"}.get(event, "pending")
+                    state = current if current in {"joined", "left"} else "pending"
+                members.append(LineOrderGroupParticipant(
+                    person["role"], person["name"], state, person.get("staff_union_no"), bool(identity),
+                ))
             invited_at = _workspace_time(row["last_invitation_at_utc"])
             if bound_at is None or invited_at is not None and invited_at < bound_at:
                 invited_at = None
@@ -468,6 +485,11 @@ class MySqlLineOrderGroupBindingRepository:
                 raise RuntimeError("line_group_already_bound_to_another_order") from error
             if cursor.rowcount != 1:
                 raise RuntimeError("line_order_group_binding_conflict")
+            cursor.execute(
+                "UPDATE line_order_group_participants SET invitation_status='pending',"
+                "joined_at_utc=NULL,left_at_utc=NULL WHERE case_no=%s",
+                (command.case_no,),
+            )
             self._append_event(cursor, command, candidate)
         return BindLineOrderGroupResult(LineOrderGroupCommandOutcome.CREATED, candidate)
 
@@ -609,21 +631,88 @@ class MySqlLineOrderGroupBindingRepository:
         )
 
     def sync_participants(self, audience: OrderLineAudience) -> None:
-        participants = [
-            ("customer", audience.customer_line_user_id.value),
-            *(("staff", item.value) for item in audience.staff_line_user_ids),
-        ]
+        targets = (
+            LineOrderGroupMembershipTarget("customer", audience.customer_line_user_id),
+            *(LineOrderGroupMembershipTarget("staff", user) for user in audience.staff_line_user_ids),
+        )
+        self.sync_membership_targets(audience.case_no, targets)
+
+    def membership_targets(self, case_no: str) -> tuple[LineOrderGroupMembershipTarget, ...]:
+        targets = {
+            (str(person["role"]), str(person["line_user_id"]))
+            for person in self._workspace_people((case_no,))
+            if person["line_user_id"]
+        }
+        return tuple(LineOrderGroupMembershipTarget(role, LineUserId(user)) for role, user in sorted(targets))
+
+    def sync_membership_targets(self, case_no, targets) -> None:
         with self._connection.cursor() as cursor:
-            for participant_type, line_user_id in participants:
+            for target in targets:
                 cursor.execute(
                     _GROUP_PARTICIPANT_UPSERT_SQL,
-                    (
-                        audience.case_no,
-                        participant_type,
-                        line_user_id,
-                        line_user_id,
-                    ),
+                    (case_no, target.role, target.line_user_id.value, target.line_user_id.value),
                 )
+
+    def _bound_at(self, cursor, binding) -> object:
+        cursor.execute(
+            "SELECT occurred_at_utc FROM line_order_group_binding_events "
+            "WHERE case_no=%s AND resulting_group_id=%s AND resulting_version=%s "
+            "ORDER BY id DESC LIMIT 1",
+            (binding["case_no"], binding["group_id"], binding["aggregate_version"]),
+        )
+        row = cursor.fetchone()
+        return _workspace_time(row["occurred_at_utc"]) if row else None
+
+    def _membership_rows(self, cursor, case_no, *, lock=False):
+        cursor.execute(
+            "SELECT participant_type,line_user_id,invitation_status,joined_at_utc,left_at_utc "
+            "FROM line_order_group_participants WHERE case_no=%s"
+            + (" FOR UPDATE" if lock else ""),
+            (case_no,),
+        )
+        return {
+            (str(row["participant_type"]), str(row["line_user_id"])): row
+            for row in cursor.fetchall()
+        }
+
+    def _refresh_locked_membership_status(self, cursor, binding) -> None:
+        bound_at = self._bound_at(cursor, binding)
+        people = self._workspace_people((str(binding["case_no"]),))
+        participants = self._membership_rows(cursor, str(binding["case_no"]))
+        membership = {}
+        if bound_at is not None:
+            cursor.execute(
+                "SELECT line_user_id,event_type FROM line_order_group_runtime_events "
+                "WHERE case_no=%s AND occurred_at_utc>=%s "
+                "AND event_type IN ('member_joined','member_left') "
+                "ORDER BY occurred_at_utc,id",
+                (binding["case_no"], database_utc(bound_at)),
+            )
+            membership = {
+                str(row["line_user_id"]): row["event_type"]
+                for row in cursor.fetchall()
+            }
+        current_states = []
+        for person in people:
+            user = person["line_user_id"]
+            state = _current_participant_status(participants.get((str(person["role"]), str(user))), bound_at)
+            if state in {None, "pending", "sent"} and str(user) in membership:
+                state = {"member_joined": "joined", "member_left": "left"}[membership[str(user)]]
+            current_states.append(state or "pending")
+        all_joined = bool(current_states) and all(status == "joined" for status in current_states)
+        any_attention = any(status in {"left", "failed"} for status in current_states)
+        invitation_sent = any(status == "sent" for status in current_states)
+        cursor.execute(
+            _GROUP_STATUS_FROM_MEMBERS_SQL,
+            (all_joined, any_attention, invitation_sent, all_joined, binding["case_no"]),
+        )
+
+    def refresh_membership_status(self, case_no: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(_GROUP_SELECT_SQL + " FOR UPDATE", (case_no,))
+            binding = optional_row(cursor.fetchone())
+            if binding is not None and binding["group_id"] is not None:
+                self._refresh_locked_membership_status(cursor, binding)
 
     def record_invitation_relay(self, relay, idempotency_key) -> bool:
         with self._connection.cursor() as cursor:
@@ -649,10 +738,10 @@ class MySqlLineOrderGroupBindingRepository:
                 ),
             )
             cursor.execute(
-                "UPDATE line_order_group_bindings SET binding_status='inviting',"
-                "last_invitation_at_utc=UTC_TIMESTAMP(6) WHERE case_no=%s",
+                "UPDATE line_order_group_bindings SET last_invitation_at_utc=UTC_TIMESTAMP(6) WHERE case_no=%s",
                 (relay.case_no,),
             )
+            self.refresh_membership_status(relay.case_no)
         return True
 
     def record_membership_event(
@@ -663,6 +752,10 @@ class MySqlLineOrderGroupBindingRepository:
         event_type,
         idempotency_key,
         occurred_at,
+        expected_version=None,
+        only_if_changed=False,
+        known_only=False,
+        require_joined=False,
     ) -> bool:
         if event_type not in {"member_joined", "member_left"}:
             raise ValueError("LINE group membership event type is invalid")
@@ -671,42 +764,83 @@ class MySqlLineOrderGroupBindingRepository:
             binding = optional_row(cursor.fetchone())
             if binding is None:
                 return False
+            if expected_version is not None and int(binding["aggregate_version"]) != expected_version.value:
+                return False
+            # A webhook received late must never establish membership in a newer binding.
+            bound_at = self._bound_at(cursor, binding)
+            if bound_at is None or aware_utc(occurred_at) < bound_at:
+                return False
             cursor.execute(_GROUP_RUNTIME_EVENT_BY_KEY_SQL, (idempotency_key.value,))
             if cursor.fetchone():
                 return False
+            case_no = str(binding["case_no"])
+            rows = self._membership_rows(cursor, case_no, lock=True)
+            participant_rows = [row for (_, user), row in rows.items() if user == line_user_id.value]
+            if known_only and not participant_rows:
+                return False
+            targets = self.membership_targets(case_no)
+            current_roles = {target.role for target in targets if target.line_user_id == line_user_id}
+            matched = [row for row in participant_rows if row["participant_type"] in current_roles]
+            if known_only and not matched:
+                return False
             cursor.execute(
-                _GROUP_RUNTIME_EVENT_INSERT_SQL,
+                "SELECT event_type,occurred_at_utc FROM line_order_group_runtime_events "
+                "WHERE case_no=%s AND line_user_id=%s AND occurred_at_utc>=%s "
+                "AND event_type IN ('member_joined','member_left') "
+                "ORDER BY occurred_at_utc DESC,id DESC LIMIT 1",
+                (case_no, line_user_id.value, database_utc(bound_at)),
+            )
+            latest = cursor.fetchone()
+            statuses = [_current_participant_status(row, bound_at) for row in matched]
+            if latest is not None:
+                statuses = [
+                    {"member_joined": "joined", "member_left": "left"}[latest["event_type"]]
+                    if status in {None, "pending", "sent"} else status
+                    for status in statuses
+                ]
+            if require_joined and "joined" not in statuses:
+                return False
+            participant_status = "joined" if event_type == "member_joined" else "left"
+            if only_if_changed and statuses and all(status == participant_status for status in statuses):
+                return False
+            # Don't let an older observation undo the latest accepted transition.
+            dates = [
+                aware_utc(row[key]) for row in matched for key in ("joined_at_utc", "left_at_utc")
+                if row[key] is not None
+            ]
+            if latest is not None:
+                dates.append(aware_utc(latest["occurred_at_utc"]))
+            if dates and aware_utc(occurred_at) < max(dates):
+                return False
+            cursor.execute(
+                _GROUP_MEMBERSHIP_EVENT_INSERT_SQL,
                 (
-                    binding["case_no"],
+                    case_no,
                     event_type,
                     line_user_id.value,
                     None,
-                    f"line-user:{line_user_id.value}",
+                    f"line-member:{fingerprint_payload({'line_user_id': line_user_id.value}).value}",
                     idempotency_key.value,
                     idempotency_key.value,
-                ),
-            )
-            participant_status = "joined" if event_type == "member_joined" else "left"
-            cursor.execute(
-                _GROUP_PARTICIPANT_MEMBERSHIP_SQL,
-                (
-                    participant_status,
-                    participant_status,
                     database_utc(occurred_at),
-                    participant_status,
-                    database_utc(occurred_at),
-                    binding["case_no"],
-                    line_user_id.value,
                 ),
             )
-            cursor.execute(
-                _GROUP_STATUS_FROM_MEMBERS_SQL,
-                (
-                    binding["case_no"],
-                    binding["case_no"],
-                    binding["case_no"],
-                ),
-            )
+            for role in sorted(current_roles):
+                cursor.execute(
+                    _GROUP_PARTICIPANT_MEMBERSHIP_SQL,
+                    (
+                        participant_status,
+                        participant_status,
+                        database_utc(occurred_at),
+                        participant_status,
+                        database_utc(occurred_at),
+                        case_no,
+                        line_user_id.value,
+                        role,
+                    ),
+                )
+            if matched:
+                self._refresh_locked_membership_status(cursor, binding)
         return True
 
 
@@ -755,6 +889,19 @@ def _optional_text(value):
 
 def _workspace_time(value):
     return aware_utc(value) if value is not None else None
+
+
+def _current_participant_status(row, bound_at):
+    if row is None:
+        return None
+    status = str(row["invitation_status"])
+    if status in {"joined", "left"}:
+        timestamp = row["joined_at_utc" if status == "joined" else "left_at_utc"]
+        if timestamp is None or bound_at is not None and aware_utc(timestamp) < bound_at:
+            # Old projection may predate a historical rebind; never read it
+            # as evidence for the new group.
+            return None
+    return status
 
 
 def _workspace_event(row, people) -> LineOrderGroupWorkspaceEvent:
@@ -826,6 +973,7 @@ _GROUP_SELECT_BY_GROUP_SQL = (
 )
 _GROUP_UPDATE_SQL = (
     "UPDATE line_order_group_bindings SET group_id=%s,binding_status='bound',"
+    "invitation_url=NULL,last_invitation_at_utc=NULL,activated_at_utc=NULL,"
     "aggregate_version=%s WHERE case_no=%s AND aggregate_version=%s"
 )
 _GROUP_EVENT_SELECT_SQL = (
@@ -855,19 +1003,23 @@ _GROUP_RUNTIME_EVENT_INSERT_SQL = (
     "(case_no,event_type,line_user_id,invitation_fingerprint,actor_id,"
     "idempotency_key,correlation_id) VALUES (%s,%s,%s,%s,%s,%s,%s)"
 )
+_GROUP_MEMBERSHIP_EVENT_INSERT_SQL = (
+    "INSERT INTO line_order_group_runtime_events "
+    "(case_no,event_type,line_user_id,invitation_fingerprint,actor_id,"
+    "idempotency_key,correlation_id,occurred_at_utc) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
+)
 _GROUP_PARTICIPANT_MEMBERSHIP_SQL = (
     "UPDATE line_order_group_participants SET invitation_status=%s,"
     "joined_at_utc=IF(%s='joined',%s,joined_at_utc),"
     "left_at_utc=IF(%s='left',%s,left_at_utc) "
-    "WHERE case_no=%s AND line_user_id=%s"
+    "WHERE case_no=%s AND line_user_id=%s AND participant_type=%s"
 )
 _GROUP_STATUS_FROM_MEMBERS_SQL = (
-    "UPDATE line_order_group_bindings SET binding_status=IF("
-    "(SELECT COUNT(*) FROM line_order_group_participants "
-    "WHERE case_no=%s AND invitation_status<>'joined')=0,'active','attention'),"
-    "activated_at_utc=IF((SELECT COUNT(*) FROM line_order_group_participants "
-    "WHERE case_no=%s AND invitation_status<>'joined')=0,UTC_TIMESTAMP(6),"
-    "activated_at_utc) WHERE case_no=%s"
+    "UPDATE line_order_group_bindings SET binding_status=CASE "
+    "WHEN %s THEN 'active' WHEN %s THEN 'attention' "
+    "WHEN %s OR last_invitation_at_utc IS NOT NULL THEN 'inviting' ELSE 'bound' END,"
+    "activated_at_utc=CASE WHEN %s THEN COALESCE(activated_at_utc,UTC_TIMESTAMP(6)) "
+    "ELSE activated_at_utc END WHERE case_no=%s AND group_id IS NOT NULL"
 )
 _GROUP_EVENTS_SQL = (
     "SELECT event_id,case_no,event_type,actor_id,occurred_at_utc,"
