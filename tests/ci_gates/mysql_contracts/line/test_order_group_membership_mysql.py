@@ -71,11 +71,17 @@ def test_group_member_membership_projection_is_scoped_to_binding_and_chronologic
         assert transition(staff, "member_joined", key="first-staff-member-check")
         assert not transition(staff, "member_joined", key="first-staff-member-check")
         assert repository.workspace_get(case).status.value == "active"
-        assert transition(staff, "member_left", at=now+timedelta(seconds=3), require_joined=True)
+        # No duplicate transition event, but a newer present observation
+        # advances the projection's evidence watermark on real MySQL.
+        assert not transition(staff, "member_joined", at=now+timedelta(seconds=4))
+        assert not transition(staff, "member_joined", at=now+timedelta(seconds=2))
+        assert not transition(staff, "member_left", at=now+timedelta(seconds=3), require_joined=True)
+        assert repository.workspace_get(case).status.value == "active"
+        assert transition(staff, "member_left", at=now+timedelta(seconds=5), require_joined=True)
         assert repository.workspace_get(case).status.value == "attention"
         assert not transition(staff, "member_joined", at=now+timedelta(seconds=1))
-        assert not transition(staff, "member_joined", at=now+timedelta(seconds=4), version=2)
-        assert transition(staff, "member_joined", at=now+timedelta(seconds=4))
+        assert not transition(staff, "member_joined", at=now+timedelta(seconds=6), version=2)
+        assert transition(staff, "member_joined", at=now+timedelta(seconds=6))
         assert repository.workspace_get(case).status.value == "active"
         assert not transition("U-unrelated", "member_joined", at=now+timedelta(seconds=5))
         conn.commit()
