@@ -246,12 +246,12 @@ def test_real_finance_arriving_between_release_and_cancel_is_rechecked(configure
             assert cursor.fetchone()["event_count"] == (0 if blocker else 1)
 
 
-def _acquire_sparse_confirmed_lock(connection):
+def _acquire_sparse_confirmed_lock(connection, *, outside_old_header=True):
     """Use the real acquisition snapshot/date binding and lock-event writer."""
     from subsystems.scheduling import availability_lock_acquisition_workflow as acquisition
 
     case, plan, segment, staff, _, version = _seed_case(connection, accepted=False)
-    confirmed = (date(2027, 6, 28), date(2027, 6, 30), date(2027, 7, 3))
+    confirmed = (date(2027, 6, 28), date(2027, 6, 30), date(2027, 7, 3) if outside_old_header else date(2027, 7, 2))
     with connection.cursor() as cursor:
         cursor.execute("UPDATE orders SET service_days=3,end_date=%s WHERE case_no=%s", (confirmed[-1], case))
         cursor.execute(
@@ -268,7 +268,7 @@ def _acquire_sparse_confirmed_lock(connection):
         snapshot = acquisition._canonical_snapshot(case, plan, order, plan_row, segments)
         bound = acquisition._with_current_confirmed_service_dates(cursor, case, snapshot, for_update=True)
         assert snapshot["case_end_date"] == "2027-07-02"
-        assert bound["case_end_date"] == "2027-07-03"
+        assert bound["case_end_date"] == confirmed[-1].isoformat()
         assert [row["lock_date"] for row in bound["lock_rows"]] == [d.isoformat() for d in confirmed]
         receipt = acquisition._persist_acquired_lock(
             cursor, dict(case_no=case, plan_id=plan, event_key=uuid4().hex, actor=_ACTOR), bound,
@@ -333,3 +333,88 @@ def test_sparse_acquired_paid_case_reports_deposit_blocker_without_releasing(con
             assert cursor.fetchone() == {"status": "active", "is_active": 1}
             cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
             assert cursor.fetchone()["active_count"] == 3
+
+
+def _rematch_finance_snapshot(cursor, case):
+    result = []
+    for table in ("client_finance_accounts", "client_obligations", "client_obligation_events",
+                  "client_ledger_entries", "client_deposit_settlement_projection"):
+        cursor.execute(f"SELECT * FROM {table} WHERE case_no=%s", (case,))
+        result.append(tuple(cursor.fetchall()))
+    cursor.execute(
+        "SELECT a.* FROM client_ledger_obligation_allocations a JOIN client_ledger_entries e "
+        "ON e.id=a.ledger_entry_id WHERE e.case_no=%s", (case,),
+    )
+    return (*result, tuple(cursor.fetchall()))
+
+
+@pytest.mark.parametrize("mode", ["original_sparse", "tampered_within_header", "missing_acquired_receipt", "legacy_full"])
+def test_paid_waiting_rematch_validates_original_acquired_workdays(configured_database, monkeypatch, mode):
+    from api.routes import service_before_replacement as routes
+    from infrastructure.mysql.service_before_rematch_scheduling import ServiceBeforeRematchSchedulingConflict
+    from shared_kernel.identities import ActorContext, CorrelationId, IdempotencyKey
+    from subsystems.orders.service_before_rematch import RematchApply
+
+    with closing(pymysql.connect(**configured_database)) as connection:
+        if mode == "legacy_full":
+            case, plan, segment, staff, lock, _ = _seed_case(connection, accepted=True)
+            expected_active = 5
+        elif mode == "missing_acquired_receipt":
+            # A sparse legacy lock has no persisted original day evidence.
+            case, plan, segment, staff, lock, _ = _seed_case(connection, accepted=False)
+            with connection.cursor() as cursor:
+                lock = _SHARED["_insert_lock"](cursor, plan)
+                _insert_day(cursor, lock, segment, staff, "2027-06-28")
+                _insert_day(cursor, lock, segment, staff, "2027-06-30")
+                cursor.execute("UPDATE caregiver_matching_plans SET status='accepted' WHERE id=%s", (plan,))
+            connection.commit()
+            expected_active = 2
+        else:
+            case, plan, segment, staff, lock, _, bound = _acquire_sparse_confirmed_lock(
+                connection, outside_old_header=mode == "original_sparse",
+            )
+            expected_active = len(bound["lock_rows"])
+            if mode == "tampered_within_header":
+                with connection.cursor() as cursor:
+                    _insert_day(cursor, lock, segment, staff, "2027-07-01")
+                connection.commit()
+                expected_active += 1
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO scheduling_aggregates(case_no,aggregate_version,generation_counter) VALUES (%s,0,0)", (case,))
+            _seed_late_deposit(cursor, case, allocated=1000, projected=True)
+            card = _add_interaction(cursor, plan, segment, "active", "customer_decision")
+            finance_before = _rematch_finance_snapshot(cursor, case)
+        connection.commit()
+
+    # The real rematch application owns this paid-waiting lane.
+    monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**configured_database))
+    with closing(routes._rematch_application()) as entry:
+        workflow, _ = next(entry)
+        if mode in {"original_sparse", "legacy_full"}:
+            preview = workflow.preview(case)
+            key = "rematch:" + case.lower()
+            command = RematchApply(
+                case, preview.order_version, preview.fingerprint(), IdempotencyKey(key),
+                ActorContext(_ACTOR, ("scheduling.replace",)), CorrelationId(key),
+            )
+            receipt, replayed = workflow.apply(command)
+            assert not replayed and workflow.apply(command) == (receipt, True)
+        else:
+            with pytest.raises(ServiceBeforeRematchSchedulingConflict, match="service_before_rematch_waiting_lock_day_drift"):
+                workflow.preview(case)
+
+    with closing(pymysql.connect(**configured_database)) as readback, readback.cursor() as cursor:
+        success = mode in {"original_sparse", "legacy_full"}
+        cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+        assert cursor.fetchone() == ({"status": "released", "is_active": None} if success else {"status": "active", "is_active": 1})
+        cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
+        assert cursor.fetchone()["active_count"] == (0 if success else expected_active)
+        cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+        assert cursor.fetchone() == ({"status": "superseded", "is_active": None} if success else {"status": "accepted", "is_active": 1})
+        cursor.execute("SELECT interaction_status FROM matching_line_interactions WHERE id=%s", (card,))
+        assert cursor.fetchone()["interaction_status"] == ("revoked" if success else "active")
+        assert _rematch_finance_snapshot(cursor, case) == finance_before
+        cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_availability_lock_events WHERE lock_id=%s AND event_type='lock_released'", (lock,))
+        assert cursor.fetchone()["event_count"] == int(success)
+        cursor.execute("SELECT COUNT(*) AS event_count FROM order_lifecycle_state_events WHERE case_no=%s AND trigger_event='service_before_rematch_started'", (case,))
+        assert cursor.fetchone()["event_count"] == int(success)

@@ -203,6 +203,7 @@ def _acquired_lock_snapshot(
     snapshot: dict[str, Any],
     lock_row: dict[str, Any],
     lock_days: list[dict[str, Any]],
+    *, lock: bool = True,
 ) -> dict[str, Any]:
     """Use immutable acquisition facts rather than inferring reserved workdays."""
     lock_id = lock_row["id"]
@@ -211,10 +212,12 @@ def _acquired_lock_snapshot(
         "lock_header.created_by AS lock_created_by "
         "FROM caregiver_availability_lock_events event "
         "JOIN caregiver_availability_locks lock_header ON lock_header.id=event.lock_id "
-        "WHERE event.lock_id=%s AND event.event_type='lock_acquired' ORDER BY event.id FOR UPDATE",
+        "WHERE event.lock_id=%s AND event.event_type='lock_acquired' ORDER BY event.id" + (" FOR UPDATE" if lock else ""),
         (lock_id,),
     )
-    events = _assert_row_list(cursor.fetchall(), "acquired lock events")
+    event_rows = cursor.fetchall()
+    # PyMySQL DictCursor returns an empty tuple for zero rows.
+    events = _assert_row_list([] if event_rows == () else event_rows, "acquired lock events")
     if not events:
         # Preserve exact full-calendar legacy locks; a sparse or out-of-range
         # lock without its acquired receipt is not sufficient evidence.
@@ -393,17 +396,18 @@ def _assert_plan_row(plan_row: Any, case_no: str, plan_id: int) -> dict[str, Any
     return plan_row
 
 
-def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int, *, lock: bool = True) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id, case_no, status, is_active, start_date, end_date "
-        "FROM caregiver_matching_plans WHERE id = %s AND case_no = %s FOR UPDATE",
+        "FROM caregiver_matching_plans WHERE id = %s AND case_no = %s" + suffix,
         (plan_id, case_no),
     )
     plan_row = _assert_plan_row(cursor.fetchone(), case_no, plan_id)
 
     cursor.execute(
         "SELECT id, plan_id, segment_order, staff_id, assigned_start_date, assigned_end_date "
-        "FROM caregiver_matching_plan_segments WHERE plan_id = %s ORDER BY segment_order FOR UPDATE",
+        "FROM caregiver_matching_plan_segments WHERE plan_id = %s ORDER BY segment_order" + suffix,
         (plan_id,),
     )
     segment_rows = _assert_row_list(cursor.fetchall(), "plan_segment_rows")
@@ -443,10 +447,11 @@ def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int) -> tuple[dict[s
     return plan_row, segment_rows, snapshot
 
 
-def _load_lock_rows_for_update(cursor: Any, lock_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _load_lock_rows_for_update(cursor: Any, lock_id: int, *, lock: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id, plan_id, status, is_active, released_by, released_at "
-        "FROM caregiver_availability_locks WHERE id = %s FOR UPDATE",
+        "FROM caregiver_availability_locks WHERE id = %s" + suffix,
         (lock_id,),
     )
     lock_row = _exact_row(cursor.fetchone(), frozenset({"id", "plan_id", "status", "is_active", "released_by", "released_at"}), "lock_row")
@@ -455,7 +460,7 @@ def _load_lock_rows_for_update(cursor: Any, lock_id: int) -> tuple[dict[str, Any
     _positive_int(lock_row["plan_id"], "lock_row.plan_id")
     cursor.execute(
         "SELECT id, segment_id, staff_id, lock_date, active_marker, released_by, released_at "
-        "FROM caregiver_availability_lock_days WHERE lock_id = %s ORDER BY lock_date, segment_id, staff_id FOR UPDATE",
+        "FROM caregiver_availability_lock_days WHERE lock_id = %s ORDER BY lock_date, segment_id, staff_id" + suffix,
         (lock_id,),
     )
     lock_days = _assert_row_list(cursor.fetchall(), "lock_days")

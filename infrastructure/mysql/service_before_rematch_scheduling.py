@@ -85,7 +85,7 @@ def load_service_before_rematch_scheduling_state(
         (case_no,),
     )
     waiting_locks = tuple((int(row["id"]), int(row["plan_id"])) for row in cursor.fetchall())
-    waiting_days = _waiting_lock_day_scope(cursor, waiting_locks, plans, suffix)
+    waiting_days = _waiting_lock_day_scope(cursor, case_no, waiting_locks, plans, lock=lock)
     cursor.execute(
         "SELECT e.id,e.pool_id,e.status,e.coverage_fingerprint,COALESCE((SELECT event.id "
         "FROM caregiver_candidate_contact_events event WHERE event.candidate_id=e.id "
@@ -128,8 +128,12 @@ def load_service_before_rematch_scheduling_state(
     )
 
 
-def _waiting_lock_day_scope(cursor, waiting_locks, plans, suffix):
-    """Fingerprint the old occupancy, independently of newly requested dates."""
+def _waiting_lock_day_scope(cursor, case_no, waiting_locks, plans, *, lock):
+    """Fingerprint and validate the original occupancy through the common acquisition owner."""
+    from subsystems.scheduling.availability_lock_release_workflow import (
+        _acquired_lock_snapshot, _assert_lock_days_active, _load_lock_rows_for_update, _load_plan_snapshot,
+    )
+
     active_plans = {
         int(row["id"]) for row in plans if row["is_active"] == 1 and row["status"] == "accepted"
     }
@@ -137,23 +141,20 @@ def _waiting_lock_day_scope(cursor, waiting_locks, plans, suffix):
     for lock_id, plan_id in waiting_locks:
         if plan_id not in active_plans:
             raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_plan_drift")
-        cursor.execute(
-            "SELECT d.id,d.segment_id,d.staff_id,d.lock_date,s.plan_id AS segment_plan_id,"
-            "s.staff_id AS segment_staff_id,s.assigned_start_date,s.assigned_end_date "
-            "FROM caregiver_availability_lock_days d "
-            "LEFT JOIN caregiver_matching_plan_segments s ON s.id=d.segment_id "
-            "WHERE d.lock_id=%s AND d.active_marker=1 ORDER BY d.id" + suffix, (lock_id,),
-        )
-        days = tuple(cursor.fetchall())
-        if not days or any(
-            row["segment_plan_id"] != plan_id or row["segment_staff_id"] != row["staff_id"]
-            or not row["assigned_start_date"] <= row["lock_date"] <= row["assigned_end_date"]
-            for row in days
-        ):
-            raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_day_drift")
+        try:
+            lock_row, days = _load_lock_rows_for_update(cursor, lock_id, lock=lock)
+            if lock_row["plan_id"] != plan_id or lock_row["status"] != "active" or lock_row["is_active"] != 1:
+                raise ValueError("active waiting lock identity mismatch")
+            _assert_lock_days_active(days)
+            plan, _, snapshot = _load_plan_snapshot(cursor, case_no, plan_id, lock=lock)
+            if plan["status"] != "accepted" or plan["is_active"] != 1:
+                raise ValueError("active waiting plan identity mismatch")
+            _acquired_lock_snapshot(cursor, snapshot, lock_row, days, lock=lock)
+        except ValueError as error:
+            raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_day_drift") from error
         values.extend(
-            (lock_id, int(row["id"]), int(row["segment_id"]), int(row["staff_id"]), row["lock_date"].isoformat())
-            for row in days
+            (lock_id, row["id"], row["segment_id"], row["staff_id"], row["lock_date"].isoformat())
+            for row in sorted(days, key=lambda row: row["id"])
         )
     return tuple(values)
 
