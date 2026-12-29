@@ -281,3 +281,22 @@ def test_original_floor_fee_replay_matches_existing_payroll_owner(override):
     assert original == tuple((row.assignment_identity, row.floor_fee_allocated) for row in before.assignments)
     assert sum(amount.amount for _, amount in original) == before.earned_floor_fee.amount
     assert before.earned_floor_fee.amount == (87 if override else 101)
+
+
+def test_terms_changed_floor_fee_allocates_once_to_retained_source_day_counts():
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from domains.payroll.calculation import allocate_original_floor_fee, allocate_financial_slice_floor_fee
+
+    a, b, c, d = (date(2027, 1, 4) + timedelta(days=i) for i in range(4))
+    parts = (
+        FinancialServiceSlice("assignment:1", a, D(13), D(0), D(13), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
+        FinancialServiceSlice("assignment:3", d, D(8), D(0), D(8), d, 3, "assignment:3", 3, False, 3),
+    )
+    originals = allocate_original_floor_fee(MoneyNTD(1001), parts)
+    assert originals == (("assignment:1", MoneyNTD(667)), ("assignment:3", MoneyNTD(334)))
+    assert allocate_financial_slice_floor_fee(MoneyNTD(1001), parts,
+        original_assignment_floor_fees=dict(originals)) == {
+        "assignment:1": MoneyNTD(500), "assignment:2": MoneyNTD(167), "assignment:3": MoneyNTD(334),
+    }

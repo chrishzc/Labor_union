@@ -479,6 +479,31 @@ def original_assignment_floor_fee_allocations(
     return tuple(sorted(allocations.items()))
 
 
+def allocate_original_floor_fee(
+    earned_floor_fee: MoneyNTD,
+    retained_slices: tuple[FinancialServiceSlice, ...],
+) -> tuple[tuple[str, MoneyNTD], ...]:
+    """Allocate an explicitly changed terms fee to retained whole source days.
+
+    Only the authoritative Terms mutation path, after validating source-day
+    retention and accounting protections, establishes a new earned fee.
+    Leave/transfer and rebuild must instead use the durable prior allocation.
+    """
+    from domains.orders.financial_service_slices import validate_financial_service_slices
+
+    _require_nonnegative_money(earned_floor_fee, "earned floor fee")
+    source_days = validate_financial_service_slices(retained_slices)
+    counts: dict[str, int] = {}
+    for parts in source_days.values():
+        owner = parts[0].source_assignment_identity
+        counts[owner] = counts.get(owner, 0) + 1
+    ordered = sorted(counts, key=assignment_floor_fee_order)
+    width = len(str(len(ordered)))
+    indexed = tuple((str(index).zfill(width), owner) for index, owner in enumerate(ordered))
+    allocated = allocate_largest_remainder(earned_floor_fee, {key: counts[owner] for key, owner in indexed})
+    return tuple(sorted((owner, allocated[key]) for key, owner in indexed))
+
+
 def allocate_financial_slice_floor_fee(
     earned_floor_fee: MoneyNTD,
     slices: tuple[FinancialServiceSlice, ...],
