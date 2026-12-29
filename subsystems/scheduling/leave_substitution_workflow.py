@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from enum import Enum
 from typing import Callable, Mapping, Protocol
 
+from domains.orders.financial_service_slices import FinancialServiceSlice
 from domains.scheduling.leave_substitution import LeaveSubstitutionBatchIntent, LeaveSubstitutionCandidate, LeaveSubstitutionDomainError, LeaveSubstitutionFacts, LeaveSubstitutionIssue, build_leave_substitution_candidate
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
@@ -36,6 +37,7 @@ class LeaveSubstitutionWorkflowFacts:
     fixed_rest_weekdays: tuple[int, ...] = ()
     approved_holiday_work_dates: tuple[date, ...] = ()
     ordered_adjustments_require_restore: bool = False
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
 
     @property
     def leave_facts(self) -> LeaveSubstitutionFacts:
@@ -50,6 +52,8 @@ class LeaveSubstitutionWorkflowFacts:
             self.fixed_rest_weekdays,
             self.approved_holiday_work_dates,
             ordered_adjustments_require_restore=self.ordered_adjustments_require_restore,
+            financial_service_slices=self.financial_service_slices,
+            preserve_financial_payee=bool(self.financial_service_slices and self.impact_facts.accounting_frozen),
         )
 
 
@@ -389,6 +393,18 @@ class LeaveSubstitutionWorkflow:
             holiday_facts,
             handover=intent.handover_date is not None,
         )
+        # Financial slices carry the original pricing date/cap. Only the
+        # lawful owner-changing candidate, never a new physical day count,
+        # determines which unprotected payee receives a source slice.
+        if candidate.financial_service_slices and facts.impact_facts is not None:
+            enabled = set(facts.impact_facts.payroll.double_pay_dates)
+            slices = tuple(replace(row, double_pay=row.effective_date in enabled)
+                           for row in candidate.financial_service_slices)
+            candidate = replace(candidate, financial_service_slices=slices,
+                                fingerprint=fingerprint_payload({
+                                    "leave": candidate.fingerprint.value,
+                                    "financial_service_slices": [row.canonical_payload() for row in slices],
+                                }))
         client_finance, payroll, orders = self._build_impacts(facts, candidate, correlation_id, intent)
         result = _preview_result(facts.leave_facts, candidate, client_finance, payroll, orders, calendar_candidate, linked_request)
         if intent.handover_date is not None and facts.impact_facts is not None:
@@ -396,6 +412,7 @@ class LeaveSubstitutionWorkflow:
             result = replace(result, accounting=build_handover_accounting(
                 facts.impact_facts, candidate.scheduling, payroll, client_finance,
                 official_schedules=facts.leave_facts.official_schedules,
+                financial_service_slices=facts.leave_facts.financial_service_slices,
             ))
         return result
 
@@ -403,22 +420,30 @@ class LeaveSubstitutionWorkflow:
         if facts.impact_facts is None:
             blocked = tuple(_blocked_impact(code) for code in facts.preview_blockers)
             return blocked[0], blocked[0], blocked[0]
+        impact_facts = facts.impact_facts
+        if candidate.financial_service_slices:
+            slices = candidate.financial_service_slices
+            impact_facts = replace(impact_facts,
+                client_finance=replace(impact_facts.client_finance,
+                                       financial_service_slices=slices, allocate_by_hours=False),
+                payroll=replace(impact_facts.payroll,
+                                financial_service_slices=slices, allocate_by_hours=False))
         client_finance = _preview_impact(
             lambda: self._client_finance_port.preview_leave_substitution(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
             )
         )
         payroll = _preview_impact(
             lambda: (self._payroll_port.preview_handover if intent.handover_date is not None
                      else self._payroll_port.preview_leave_substitution)(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
             )
         )
         orders = _preview_impact(
             lambda: self._orders_port.preview_leave_substitution(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
                 client_finance,
             )
@@ -443,9 +468,22 @@ class LeaveSubstitutionWorkflow:
         )
         scheduling_result = self._repository.replace_scheduling_generation(preview.candidate.scheduling, context)
         event_ids = self._repository.append_batch_outcomes(request, preview, command_fingerprint, scheduling_result)
+        # Receipt and monetary writers share one unit of work. A slice-backed
+        # write must make its canonical lineage available to the government
+        # and payroll readback they invoke before commit. Any later failure
+        # rolls back the claim, schedule, outcome and receipt together.
+        if preview.candidate.financial_service_slices:
+            linked_result = _resolve_and_enqueue_linked(self._linked_request_resolver, request, linked)
+            receipt = _build_receipt(request, preview, event_ids, linked_result)
+            self._repository.save_receipt(
+                StoredLeaveSubstitutionReceipt(command_fingerprint, receipt, _receipt_snapshot(receipt)),
+                scheduling_result, context,
+            )
         self._client_finance_port.persist_leave_substitution(preview.client_finance_impact, context, scheduling_result)
         self._payroll_port.persist_leave_substitution(preview.payroll_impact, context, scheduling_result)
         self._orders_port.persist_leave_substitution(preview.orders_impact, context, scheduling_result)
+        if preview.candidate.financial_service_slices:
+            return receipt
         linked_result = _resolve_and_enqueue_linked(
             self._linked_request_resolver,
             request,

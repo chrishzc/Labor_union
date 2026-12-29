@@ -1,6 +1,6 @@
 """Typed, read-only handover money view from the owning finance candidates."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 
@@ -44,7 +44,8 @@ class HandoverAccounting:
     client: HandoverClientAccounting
 
 
-def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact, *, official_schedules=()):
+def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact, *, official_schedules=(),
+                              financial_service_slices=()):
     if payroll_impact.blockers or finance_impact.blockers:
         return None
     assignments = facts.assignment_plan.effective_assignments
@@ -69,7 +70,16 @@ def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact,
             nominal_service_hours_by_date=tuple((day, nominal[day]) for day in item.official_service_dates if day in nominal),
         ) for item in assignments), (),
     )
-    before = calculate_assignment_payroll(facts.payroll, before_generation, facts.order_terms)
+    before_source = facts.payroll
+    if financial_service_slices:
+        before_owners = {day: row for row in before_generation.assignments for day in row.service_dates}
+        before_slices = tuple(replace(row,
+            payee_assignment_identity=before_owners[row.effective_date].candidate_key,
+            payee_staff_id=before_owners[row.effective_date].staff_id,
+        ) for row in financial_service_slices)
+        before_source = replace(before_source, financial_service_slices=before_slices,
+                                allocate_by_hours=False)
+    before = calculate_assignment_payroll(before_source, before_generation, facts.order_terms)
     after = payroll_impact.payload.payroll
     people = sorted({item.staff_id for item in before.assignments + after.assignments}
                     | {item.staff_id for item in facts.payroll.existing_obligations})
