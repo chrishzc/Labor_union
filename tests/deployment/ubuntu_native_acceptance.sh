@@ -233,6 +233,38 @@ test "$(readlink /opt/union/current)" = releases/v1.0.1
 test "$(readlink /opt/union/previous)" = releases/v1.0.0
 PROBE
 bash verify-runtime
+# Exercise the installed opt-in hook on a real systemd/MySQL VM. This is a
+# current-schema no-op, not an artificial DDL against the running app.
+sudo bash -s <<'SCHEMA_MIGRATE_ACCEPTANCE'
+set -euo pipefail
+hook=/usr/local/libexec/union-hooks/schema-migrate
+release="$(readlink -f /opt/union/current)"
+test "$(stat -c '%U:%G %a' "$hook")" = 'root:root 755'
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+assert "schema_migrate" not in json.loads(Path("/etc/union/updater.conf").read_text())
+PYTHON
+test ! -e /etc/union/migration.env
+test ! -L /etc/union/migration.env
+trap 'rm -f /etc/union/migration.env' EXIT
+run_hook() {
+  UNION_OLD_RELEASE="$release" UNION_CANDIDATE_RELEASE="$release" "$hook"
+}
+# Existing app credentials can read an already-current schema without DDL.
+run_hook | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="noop" and r["schema"]=="current"'
+# An existing, invalid dedicated credential must fail closed, not silently fall back.
+install -o root -g root -m 0644 /etc/union/union.env /etc/union/migration.env
+if run_hook >/dev/null 2>&1; then
+  echo "schema-migrate accepted an unsafe migration.env" >&2
+  exit 1
+fi
+chmod 0600 /etc/union/migration.env
+run_hook | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="noop" and r["schema"]=="current"'
+UNION_OLD_RELEASE="$release" UNION_CANDIDATE_RELEASE="$release" /usr/local/libexec/union-hooks/schema-gate | \
+  python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="passed"'
+echo 'Native optional schema-migrate no-op, credential policy and read-only final schema gate passed.'
+SCHEMA_MIGRATE_ACCEPTANCE
 sudo bash ubuntu_remote_backup_acceptance.sh
 bash verify-runtime
 sudo bash ubuntu_tunnel_acceptance.sh before-reboot
