@@ -755,3 +755,31 @@ def test_bound_ordered_payroll_reads_actual_sql_columns_and_remains_read_only():
         connection.execute("UPDATE case_pricing_events SET case_no='WRONG-CASE' WHERE id=91")
         with pytest.raises(ValueError, match="case_pricing_override_missing"):
             reconcile_assignment_payroll_with_cursor(SqlCursor(), "CASE-1")
+
+
+@pytest.mark.parametrize("row_container", [list, tuple])
+def test_dict_cursor_fetchall_sequence_and_empty_tuple_are_supported(row_container):
+    # PyMySQL's MySQLResult.rows is a tuple; DictCursorMixin converts a
+    # non-empty result into a list of dictionaries, leaving () unchanged.
+    # Exercise the actual reconcile read path, not only a private helper.
+    cursor = Cursor(
+        _order(1),
+        row_container([_assignment(actual_hours=Decimal(8))]),
+        row_container([_schedule(date(2026, 7, 1))]),
+        (), (), (),
+    )
+    result = reconcile_assignment_payroll_with_cursor(cursor, "CASE-1")
+    assert result["can_create_staff_payments"]
+    assert result["target_hours"] == result["actual_hours_total"] == Decimal(8)
+
+
+@pytest.mark.parametrize("bad_rows", [
+    "", b"", bytearray(), {}, ((1, "CASE-1", 7),), [(1, "CASE-1", 7)], ("not a mapping",),
+])
+def test_dict_cursor_fetchall_rejects_non_mapping_row_shapes(bad_rows):
+    cursor = Cursor(
+        _order(1), [_assignment(actual_hours=Decimal(8))],
+        [_schedule(date(2026, 7, 1))], bad_rows, (), (),
+    )
+    with pytest.raises(ValueError, match="schedule reviews must be a DictCursor mapping|schedule reviews must be DictCursor mappings"):
+        reconcile_assignment_payroll_with_cursor(cursor, "CASE-1")

@@ -75,7 +75,9 @@ def _row(value: Any, label: str) -> Mapping[str, Any]:
 def _rows(value: Any, label: str) -> list[Mapping[str, Any]]:
     if value is None:
         return []
-    if not isinstance(value, list):
+    # PyMySQL DictCursor converts populated rows to a list of mappings,
+    # but leaves an empty MySQLResult.rows as the native tuple ().
+    if not isinstance(value, (list, tuple)):
         raise ValueError(f"{label} must be DictCursor mappings")
     return [_row(item, label) for item in value]
 
