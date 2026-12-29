@@ -1083,17 +1083,22 @@ def _materialize_terms_facts(source_facts, order_terms, scheduling):
     return _terms_facts_from_service_dates(source_facts, order_terms, service_dates, overrides=overrides)
 
 
+def financial_slice_charge_days(slices: tuple[FinancialServiceSlice, ...]) -> tuple[ClientChargeDay, ...]:
+    """Use each original financial date once; holiday premiums retain slice offsets."""
+    source_days = validate_financial_service_slices(slices)
+    return tuple(ClientChargeDay(
+        day, False,
+        holiday_hours=sum((part.hours for part in parts if part.double_pay), Decimal(0)),
+        holiday_hour_segments=tuple((part.offset, part.hours) for part in parts if part.double_pay),
+        service_hours=parts[0].source_day_hours,
+    ) for day, parts in source_days.items())
+
+
 def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *, overrides=None):
     if source_facts.financial_service_slices:
         if not source_facts.ordered_pricing_plans:
             raise ValueError("pricing_financial_slice_ordered_plans_required")
-        source_days = validate_financial_service_slices(source_facts.financial_service_slices)
-        charge_days = tuple(ClientChargeDay(
-            day, False,
-            holiday_hours=sum((part.hours for part in parts if part.double_pay), Decimal(0)),
-            holiday_hour_segments=tuple((part.offset, part.hours) for part in parts if part.double_pay),
-            service_hours=parts[0].source_day_hours,
-        ) for day, parts in source_days.items())
+        charge_days = financial_slice_charge_days(source_facts.financial_service_slices)
     else:
         charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
                                     service_hours=(overrides or {}).get(day.service_date))
