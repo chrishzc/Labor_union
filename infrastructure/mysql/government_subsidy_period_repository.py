@@ -78,7 +78,7 @@ class MySqlGovernmentSubsidyPeriodRepository:
         with self.connection.cursor() as cursor:
             cursor.execute(
                 f"SELECT {effective_end_date_sql('o')} AS service_end_date,o.case_no,o.status AS order_status,"
-                "o.pricing_override_event_id,o.pricing_policy_id FROM orders o "
+                "o.pricing_override_event_id,o.pricing_policy_id,o.service_days FROM orders o "
                 f"WHERE status IN ({placeholders}) AND ({effective_end_date_sql('o')}<=%s "
                 "OR o.pricing_override_event_id IS NOT NULL) "
                 "ORDER BY case_no" + (" FOR UPDATE" if lock else ""),
@@ -242,7 +242,7 @@ class MySqlGovernmentSubsidyPeriodRepository:
     def case_coverage(self, case_no: str) -> CasePeriodCoverage:
         with self.connection.cursor() as cursor:
             cursor.execute(f"SELECT {effective_end_date_sql('o')} service_end_date,o.case_no,o.status AS order_status,"
-                           "o.pricing_override_event_id,o.pricing_policy_id FROM orders o WHERE case_no=%s",(case_no,))
+                           "o.pricing_override_event_id,o.pricing_policy_id,o.service_days FROM orders o WHERE case_no=%s",(case_no,))
             row = cursor.fetchone()
             if row is None:
                 raise PeriodReconciliationConflict('subsidy_case_not_found')

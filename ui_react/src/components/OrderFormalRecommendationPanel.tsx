@@ -12,7 +12,7 @@ import { matchingPlanCommunicationClient, type CustomerConfirmationPreview, type
 import { waitingDepositLockClient, type ActiveWaitingDepositPlan } from '../api/scheduling/waiting_deposit_lock_client';
 import { ordersQueryClient } from '../api/orders/order_query_client';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
-import { sessionClient } from '../api/auth/session_client';
+import { sessionClient, subscribeAdminSessionScope } from '../api/auth/session_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { OrderMultiCaregiverPlanPanel } from './OrderMultiCaregiverPlanPanel';
 import { CANDIDATE_INFORMATION_LABELS, OrderPreviewPages, OrderPreviewSections } from './OrderCandidateInformationPanel';
@@ -60,7 +60,11 @@ const staleInquiryPeriodMessage = '原期間（與案件最新期間不符，請
 
 const subscribeFormalManualResponse = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
 const subscribeFormalPlanCreation = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
-const subscribeReplacement = (listener: () => void) => orderMutationFlowStore.subscribe(listener);
+const subscribeReplacement = (listener: () => void) => {
+  const unsubscribeFlow = orderMutationFlowStore.subscribe(listener);
+  const unsubscribeSession = subscribeAdminSessionScope(listener);
+  return () => { unsubscribeFlow(); unsubscribeSession(); };
+};
 
 function hasExactPlanSegments(
   actual: CurrentPlan['plan']['segments'],
@@ -875,7 +879,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
         {onOpenCandidates && <button type="button" disabled={protectedOperation} onClick={onOpenCandidates}>返回尋找人選</button>}
       </section>}
       {current !== null && <div className="formal-recommendation-plan">
-        <header className="formal-recommendation-summary"><div><h3>{replacementVisible ? '原推薦方案' : currentSegments.length > 1 ? '推薦方案・多月嫂分段' : '推薦方案'}</h3><p>接案同意沿用前一步紀錄；月嫂通知變更時另行記錄。</p></div><div className="formal-recommendation-actions"><span className="formal-recommendation-status" role="status">{visibleStatus}</span><button type="button" disabled={protectedOperation} onClick={() => setReplacementOpen(value => !value)}>{replacementVisible ? '收合換人' : '更換月嫂'}</button></div></header>
+        <header className="formal-recommendation-summary"><div><h3>{replacementVisible ? '原推薦方案' : currentSegments.length > 1 ? '推薦方案・多月嫂分段' : '推薦方案'}</h3><p>同一詢問期間的接案同意沿用前一步紀錄；本次方案尚待同意或意願變更時，於本頁記錄。</p></div><div className="formal-recommendation-actions"><span className="formal-recommendation-status" role="status">{visibleStatus}</span><button type="button" disabled={protectedOperation} onClick={() => setReplacementOpen(value => !value)}>{replacementVisible ? '收合換人' : '更換月嫂'}</button></div></header>
         {current.contact.prior_matching_confirmation && <p role="status">已對齊媒合日期。原方案接案意願及客戶決定仍保留在歷史紀錄；新日期如需重確認，請依本次方案的狀態操作。</p>}
         <div className="formal-recommendation-people">{currentSegments.map(segment => {
           const willingness = current.contact.segments.find(item => item.segment_id === segment.segmentId)?.willingness ?? 'pending';
@@ -893,13 +897,13 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
             <button type="button" disabled={protectedOperation} onClick={() => { setChangingSegmentId(null); setWillingnessChoice(''); setWillingnessReason(''); }}>取消</button>
           </div>
         </section>}
-        {replacementVisible ? <OrderRecommendationReplacementPanel caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => setReplacementOpen(false)} onReplacementStarted={async () => {
+        {replacementVisible ? <OrderRecommendationReplacementPanel allowCancellation={!actualServiceRecorded && !assignmentExists} caseNo={caseNo} plan={current.plan} contact={current.contact} onOpenCandidates={onOpenCandidates} onEditStateChange={setReplacementState} onClose={() => { setReplacementOpen(false); void reload(); }} onReplacementStarted={async () => {
           const fresh = await readCurrentPlan(caseNo);
           if (fresh !== null) throw new Error('換人已登記，但原推薦仍為有效方案；請重新讀取，不重送換人。');
           setActive({ status: 'ready', data: null }); setCandidates({ status: 'idle' }); setReplacementOpen(false);
           setNotice('換人已啟動，請選定新月嫂並重新交由客戶確認。'); onObserved?.();
         }} onObserved={() => { setReplacementOpen(false); setNotice('新推薦已建立並完成正式回讀，請重新交由客戶確認。'); void reload(); onObserved?.(); }} /> : <>
-          {!current.contact.all_willing && <div className="formal-recommendation-blockers" role="alert">{current.contact.segments.some(segment => segment.willingness === 'unwilling') ? <><strong>推薦月嫂已通知不承接</strong><p>請更換推薦人選，再重新交由客戶確認。</p></> : <><strong>仍有月嫂尚未同意本次服務</strong><p>請先在「尋找月嫂與詢問意願」記錄接案同意，或更換推薦人選。</p>{onOpenCandidates && <button type="button" disabled={protectedOperation} onClick={onOpenCandidates}>前往詢問人選</button>}</>}</div>}
+          {!current.contact.all_willing && <div className="formal-recommendation-blockers" role="alert">{current.contact.segments.some(segment => segment.willingness === 'unwilling') ? <><strong>推薦月嫂已通知不承接</strong><p>請更換推薦人選，再重新交由客戶確認。</p></> : <><strong>仍有月嫂尚未同意本次服務</strong><p>請點擊上方該月嫂右側的「手動修改月嫂意願」記錄本次方案的接案同意，或更換推薦人選。</p></>}</div>}
           {current.contact.customer_decision === 'declined' && <div role="alert"><strong>客戶未接受本次推薦</strong><p>請確認客戶需求後，在上方「更換月嫂」選擇新的人選。</p></div>}
           {current.contact.customer_decision === 'contact_requested' && <div role="status"><strong>客戶希望進一步聯絡</strong><p>請查看客戶留言並回覆；客戶仍可由原 LINE 卡片接受配對，也可由人員記錄決定。</p></div>}
           {current.contact.customer_decision !== 'accepted' && <section className="formal-recommendation-customer-info" aria-label="客戶確認資訊"><div className="formal-recommendation-summary"><div><h4>客戶確認資訊</h4><p>本次推薦方案的確認內容與寄送狀態。</p></div><span>{confirmationStatusLabel}</span></div>

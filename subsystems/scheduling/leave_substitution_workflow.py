@@ -9,11 +9,13 @@ from datetime import date, timedelta
 from enum import Enum
 from typing import Callable, Mapping, Protocol
 
+from domains.orders.financial_service_slices import FinancialServiceSlice
 from domains.scheduling.leave_substitution import LeaveSubstitutionBatchIntent, LeaveSubstitutionCandidate, LeaveSubstitutionDomainError, LeaveSubstitutionFacts, LeaveSubstitutionIssue, build_leave_substitution_candidate
 from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from shared_kernel.ports import UnitOfWork
+from shared_kernel.money import MoneyNTD
 from shared_kernel.clock import BusinessClock, SystemBusinessClock
 from shared_kernel.validation import require_canonical_text
 from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanPersistenceContext, AssignmentPlanWorkflowFacts, VersionedImpactCandidate
@@ -35,6 +37,10 @@ class LeaveSubstitutionWorkflowFacts:
     scheduling_facts: LeaveSubstitutionFacts | None = None
     fixed_rest_weekdays: tuple[int, ...] = ()
     approved_holiday_work_dates: tuple[date, ...] = ()
+    ordered_adjustments_require_restore: bool = False
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    financial_protection_blocker: str | None = None
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
     @property
     def leave_facts(self) -> LeaveSubstitutionFacts:
@@ -48,6 +54,9 @@ class LeaveSubstitutionWorkflowFacts:
             self.impact_facts.lifecycle.service_data_locked,
             self.fixed_rest_weekdays,
             self.approved_holiday_work_dates,
+            ordered_adjustments_require_restore=self.ordered_adjustments_require_restore,
+            financial_service_slices=self.financial_service_slices,
+            preserve_financial_payee=bool(self.financial_service_slices and self.impact_facts.accounting_frozen),
         )
 
 
@@ -145,6 +154,7 @@ class LeaveSubstitutionApplyRequest:
 class LeaveSubstitutionPersistenceContext(AssignmentPlanPersistenceContext):
     handover_date: date | None = None
     expected_scheduling_version: int = field(kw_only=True)
+    service_day_quotas: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,7 +363,8 @@ class LeaveSubstitutionWorkflow:
         _validate_locked_staff_set(request, facts, preflight); _validate_expected_versions(request, facts.leave_facts)
         preview = self._build_preview(facts, request.intent, request.correlation_id, linked, lock_holidays=True); _validate_preview_fingerprint(request, preview)
         _raise_if_impacts_blocked(request.correlation_id, preview.client_finance_impact, preview.payroll_impact, preview.orders_impact)
-        return self._persist(request, preview, command_fingerprint, linked)
+        return self._persist(request, preview, command_fingerprint, linked,
+                             service_day_quotas=facts.leave_facts.assignment_plan.service_day_quotas)
 
     def _build_preview(self, facts, intent, correlation_id, linked_request, *, lock_holidays):
         facts = replace(facts, scheduling_facts=replace(
@@ -385,42 +396,83 @@ class LeaveSubstitutionWorkflow:
             holiday_facts,
             handover=intent.handover_date is not None,
         )
+        # Financial slices carry the original pricing date/cap. Only the
+        # lawful owner-changing candidate, never a new physical day count,
+        # determines which unprotected payee receives a source slice.
+        if candidate.financial_service_slices and facts.impact_facts is not None:
+            enabled = {row.holiday_date for row in holiday_facts.holidays if row.is_double_pay_default}
+            slices = tuple(replace(row, double_pay=row.effective_date in enabled)
+                           for row in candidate.financial_service_slices)
+            fees = facts.original_assignment_floor_fees
+            if not fees and facts.impact_facts.order_terms.floor_fee.is_zero:
+                fees = tuple((identity, MoneyNTD(0)) for identity in
+                             sorted({row.source_assignment_identity for row in slices}))
+            ids = {row.source_assignment_identity for row in slices}
+            if (len(dict(fees)) != len(fees) or set(dict(fees)) != ids
+                    or tuple(sorted(fees, key=lambda row: row[0])) != fees
+                    or any(value.amount < 0 for _, value in fees)
+                    or sum(value.amount for _, value in fees) > facts.impact_facts.order_terms.floor_fee.amount):
+                raise _workflow_error(correlation_id, ErrorCategory.CONFLICT,
+                                      "leave_financial_floor_fee_lineage_invalid",
+                                      "原服務日樓層費分配缺乏有效依據，請重新核對帳務資料。")
+            candidate = replace(candidate, financial_service_slices=slices,
+                                original_assignment_floor_fees=fees,
+                                fingerprint=fingerprint_payload({
+                                    "leave": candidate.fingerprint.value,
+                                    "financial_service_slices": [row.canonical_payload() for row in slices],
+                                    "original_assignment_floor_fees": [(identity, value.amount) for identity, value in fees],
+                                }))
         client_finance, payroll, orders = self._build_impacts(facts, candidate, correlation_id, intent)
         result = _preview_result(facts.leave_facts, candidate, client_finance, payroll, orders, calendar_candidate, linked_request)
         if intent.handover_date is not None and facts.impact_facts is not None:
             from subsystems.scheduling.service_handover_accounting import build_handover_accounting
             result = replace(result, accounting=build_handover_accounting(
                 facts.impact_facts, candidate.scheduling, payroll, client_finance,
+                official_schedules=facts.leave_facts.official_schedules,
+                financial_service_slices=facts.leave_facts.financial_service_slices,
+                original_assignment_floor_fees=candidate.original_assignment_floor_fees,
             ))
         return result
 
     def _build_impacts(self, facts, candidate, correlation_id, intent):
+        if facts.financial_protection_blocker is not None:
+            blocked = _blocked_impact(facts.financial_protection_blocker)
+            return blocked, blocked, blocked
         if facts.impact_facts is None:
             blocked = tuple(_blocked_impact(code) for code in facts.preview_blockers)
             return blocked[0], blocked[0], blocked[0]
+        impact_facts = facts.impact_facts
+        if candidate.financial_service_slices:
+            slices = candidate.financial_service_slices
+            impact_facts = replace(impact_facts,
+                client_finance=replace(impact_facts.client_finance,
+                                       financial_service_slices=slices, allocate_by_hours=False),
+                payroll=replace(impact_facts.payroll,
+                                financial_service_slices=slices, allocate_by_hours=False,
+                                original_assignment_floor_fees=candidate.original_assignment_floor_fees))
         client_finance = _preview_impact(
             lambda: self._client_finance_port.preview_leave_substitution(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
             )
         )
         payroll = _preview_impact(
             lambda: (self._payroll_port.preview_handover if intent.handover_date is not None
                      else self._payroll_port.preview_leave_substitution)(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
             )
         )
         orders = _preview_impact(
             lambda: self._orders_port.preview_leave_substitution(
-                facts.impact_facts,
+                impact_facts,
                 candidate.scheduling,
                 client_finance,
             )
         )
         return client_finance, payroll, orders
 
-    def _persist(self, request, preview, command_fingerprint, linked):
+    def _persist(self, request, preview, command_fingerprint, linked, *, service_day_quotas=()):
         context = LeaveSubstitutionPersistenceContext(
             idempotency_key=request.idempotency_key,
             actor=request.actor,
@@ -434,12 +486,26 @@ class LeaveSubstitutionWorkflow:
             expected_payroll_version=preview.payroll_version,
             handover_date=request.intent.handover_date,
             expected_scheduling_version=preview.scheduling_version,
+            service_day_quotas=service_day_quotas,
         )
         scheduling_result = self._repository.replace_scheduling_generation(preview.candidate.scheduling, context)
         event_ids = self._repository.append_batch_outcomes(request, preview, command_fingerprint, scheduling_result)
+        # Receipt and monetary writers share one unit of work. A slice-backed
+        # write must make its canonical lineage available to the government
+        # and payroll readback they invoke before commit. Any later failure
+        # rolls back the claim, schedule, outcome and receipt together.
+        if preview.candidate.financial_service_slices:
+            linked_result = _resolve_and_enqueue_linked(self._linked_request_resolver, request, linked)
+            receipt = _build_receipt(request, preview, event_ids, linked_result)
+            self._repository.save_receipt(
+                StoredLeaveSubstitutionReceipt(command_fingerprint, receipt, _receipt_snapshot(receipt)),
+                scheduling_result, context,
+            )
         self._client_finance_port.persist_leave_substitution(preview.client_finance_impact, context, scheduling_result)
         self._payroll_port.persist_leave_substitution(preview.payroll_impact, context, scheduling_result)
         self._orders_port.persist_leave_substitution(preview.orders_impact, context, scheduling_result)
+        if preview.candidate.financial_service_slices:
+            return receipt
         linked_result = _resolve_and_enqueue_linked(
             self._linked_request_resolver,
             request,
@@ -658,6 +724,9 @@ def _domain_workflow_error(correlation_id, exception):
         "handover_requires_one_successor": "請指定同一位接任月嫂承接這次剩餘服務。",
         "handover_must_preserve_service_terms": "換人必須保留原服務日期與時數。",
     }
+    if code == "leave_ordered_date_adjustment_requires_restore":
+        return _workflow_error(correlation_id, ErrorCategory.DOMAIN_BLOCKED, code,
+            "本案分段服務仍有未復原或無法核對的服務日期合併／分裂紀錄。請先由服務日期確認處使用原配對還原正常班表，再重新預覽換人或延期；原班表與帳務未變更。")
     if code in handover_messages:
         return _workflow_error(correlation_id,
             ErrorCategory.CONFLICT if code == "handover_remaining_service_changed" else ErrorCategory.VALIDATION,

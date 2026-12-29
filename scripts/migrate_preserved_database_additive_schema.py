@@ -142,6 +142,12 @@ def _post_schema_verification_validators(
                 evidence["approved_twins_policy"] = (
                     _verify_twins_payroll_policy_seed(config, candidate)
                 )
+            if contract_id == "matching-lifecycle-guards-exact":
+                if config is None or candidate is None:
+                    raise UpgradeBlocked(
+                        "matching lifecycle post-schema verification requires candidate access"
+                    )
+                evidence["matching_lifecycle"] = _verify_matching_lifecycle(config, candidate)
             return evidence
 
         validators[verification_id] = validate
@@ -405,6 +411,7 @@ DEFAULT_RELEASE_MANIFESTS = (
     "labor_union_2026_12_10_assignment_plan_receipt_versions_v1.json",
     "labor_union_2026_12_11_leave_substitution_receipt_versions_v1.json",
     "labor_union_2026_12_17_contract_signing_date_v1.json",
+    "labor_union_2026_12_29_matching_lifecycle_guards_v1.json",
 )
 _STAFF_WEB_PROFILE_ARTIFACT = "1083_staff_web_profile.sql"
 _STAFF_WEB_FILE_MANAGEMENT_ARTIFACT = "1085_staff_web_file_management.sql"
@@ -423,9 +430,14 @@ _CONTRACT_SIGNBACK_EXISTING_SOURCES_ARTIFACT = "1090_contract_signback_existing_
 _CONTRACT_SIGNBACK_EXISTING_SOURCES_DESCRIPTORS = (
     ROOT / "db/migration_releases/labor_union_2026_12_01_contract_signback_existing_sources_v1.descriptors.json"
 )
+_MATCHING_LIFECYCLE_GUARD_ARTIFACT = "1096_matching_lifecycle_guards.sql"
+_MATCHING_LIFECYCLE_GUARD_DESCRIPTORS = (
+    ROOT / "db/migration_releases/labor_union_2026_12_29_matching_lifecycle_guards_v1.descriptors.json"
+)
 _SIGNBACK_GUARDED_ARTIFACTS = {
     _CONTRACT_SIGNBACK_REMATCH_ARTIFACT: _CONTRACT_SIGNBACK_REMATCH_DESCRIPTORS,
     _CONTRACT_SIGNBACK_EXISTING_SOURCES_ARTIFACT: _CONTRACT_SIGNBACK_EXISTING_SOURCES_DESCRIPTORS,
+    _MATCHING_LIFECYCLE_GUARD_ARTIFACT: _MATCHING_LIFECYCLE_GUARD_DESCRIPTORS,
 }
 SHARED_LINE_FAQ_BACKFILL_ID = "shared-line-faq-cutover-v1"
 SHARED_LINE_FAQ_BACKFILL_CONTRACT = "shared-line-faq-cutover-backfill/v1"
@@ -1905,6 +1917,12 @@ def _owned_classification(
     legacy_knowledge_state = _legacy_knowledge_schema_state(snapshot)
     result: dict[str, str] = {}
     for part, expected in OWNED_OBJECTS.items():
+        if part == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            result[part] = _metadata_state_for_artifact(
+                snapshot, _canonical_artifact_descriptor(part), part,
+                defer_missing_triggers=defer_missing_triggers,
+            )
+            continue
         described = set(expected.get("tables", {})) | set(expected.get("parent_columns", {}))
         if described & retired and part != "186_line_identity_management.sql":
             # Preserve-data and readiness share the same approved retirement
@@ -2912,7 +2930,7 @@ def _contract_signback_rematch_state(snapshot, descriptor, *, defer_missing_trig
         snapshot, new_tables_descriptor, artifact,
         defer_missing_triggers=False,
     )
-    states = {table_state}
+    states = {table_state} if artifact != _MATCHING_LIFECYCLE_GUARD_ARTIFACT else set()
     for name, expected in current.items():
         if expected["event_object_table"] in table_names:
             continue
@@ -4925,7 +4943,18 @@ def local_additive_plan(
         )
     if not database_exists(config, source):
         raise LocalAdditiveBlocked("source database is absent; recovery is required", code="recovery_required")
-    snapshot = local_additive_source_snapshot(config, source)["snapshot"]
+    source_readback = local_additive_source_snapshot(config, source)
+    snapshot = source_readback["snapshot"]
+    # Reuse the canonical classification already computed from this exact
+    # snapshot. Only a selected, pending matching release can require the
+    # legacy-row admission check; a genuinely older schema may lack its tables.
+    if source_readback["owned_states"].get(_MATCHING_LIFECYCLE_GUARD_ARTIFACT) == "absent":
+        violations = _matching_lifecycle_migration_violations(config, source, snapshot)
+        if violations:
+            raise LocalAdditiveBlocked(
+                "matching lifecycle violations must be resolved before schema upgrade",
+                code="matching_lifecycle_violations", details={"violations": violations},
+            )
     chain = _local_ordered_chain_plan(
         config,
         source,
@@ -5295,6 +5324,9 @@ def local_additive_apply(
                 raise LocalAdditiveBlocked("source changed after plan or lock", code="source_changed")
         with preparation.step("locked_row_verification"):
             _local_verify_backup_rows(preparation, source, local_backup)
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            with preparation.step("matching_lifecycle"):
+                _verify_matching_lifecycle(preparation, source, local=True)
         preparation.finish()
         previous = _local_append_event(receipt_root, source, qualification["release_id"], "preparation_verified", previous,
             source_database=source, source_schema_sha256=baseline, timing=preparation.summary())
@@ -5348,6 +5380,10 @@ def local_additive_apply(
                 raise LocalAdditiveBlocked("post-apply descriptor is not exact", code="descriptor_drift")
         with verification.step("preserved_rows"):
             _local_verify_backup_rows(verification, source, local_backup, altered_tables=_local_altered_tables(statements))
+        matching_lifecycle = {}
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            with verification.step("matching_lifecycle"):
+                matching_lifecycle = {"matching_lifecycle": _verify_matching_lifecycle(verification, source, local=True)}
         verification.finish()
     elapsed = int((time_module.monotonic() - started) * 1000)
     result = {
@@ -5360,8 +5396,9 @@ def local_additive_apply(
         "post_schema_sha256": after["sha256"],
         "backup_receipt": local_backup["receipt_path"],
         "backup_dump_sha256": local_backup["sha256"],
+        **matching_lifecycle,
     }
-    previous = _local_append_event(receipt_root, source, qualification["release_id"], "completed", previous, source_database=source, source_schema_sha256=baseline, post_schema_sha256=after["sha256"], elapsed_ms=elapsed, phase_timings=result["phase_timings"], backup_receipt=local_backup["receipt_path"], backup_dump_sha256=local_backup["sha256"])
+    previous = _local_append_event(receipt_root, source, qualification["release_id"], "completed", previous, source_database=source, source_schema_sha256=baseline, post_schema_sha256=after["sha256"], elapsed_ms=elapsed, phase_timings=result["phase_timings"], backup_receipt=local_backup["receipt_path"], backup_dump_sha256=local_backup["sha256"], **matching_lifecycle)
     _local_write_receipt(receipt_root, source, result)
     return result
 
@@ -5422,8 +5459,12 @@ def local_additive_recover_verified_ddl(
         )["schema_artifacts"][0]["descriptor"]
         if local_additive_descriptor_state(after, descriptor, artifact["name"]) != "exact":
             raise LocalAdditiveBlocked("post-apply descriptor is not exact", code="descriptor_drift")
+        matching_lifecycle = {}
+        if artifact["name"] == _MATCHING_LIFECYCLE_GUARD_ARTIFACT:
+            matching_lifecycle = {"matching_lifecycle": _verify_matching_lifecycle(config, source, local=True)}
         result = {
             **preview, "status": "completed", "recovered": True,
+            **matching_lifecycle,
             "post_schema_sha256": after["sha256"],
             "backup_receipt": str(Path(backup_receipt_path).resolve()),
             "backup_dump_sha256": dump["sha256"],
@@ -5436,6 +5477,7 @@ def local_additive_recover_verified_ddl(
             backup_receipt=result["backup_receipt"],
             backup_dump_sha256=dump["sha256"],
             recovery_reference_database=reference_database,
+            **matching_lifecycle,
         )
         _local_write_receipt(receipt_root, source, result)
         return result
@@ -5659,6 +5701,32 @@ def qualify_registry_signing_source_recovery(
     }
 
 
+def _verify_matching_lifecycle(config, database, *, local=False):
+    """Use the same complete committed-state audit at every schema verification."""
+    from scripts.matching_lifecycle_audit import read_matching_lifecycle_violations
+
+    violations = read_matching_lifecycle_violations(config, database)
+    if violations:
+        message = "matching lifecycle violations must be resolved before schema upgrade verification"
+        if local:
+            raise LocalAdditiveBlocked(message, code="matching_lifecycle_violations",
+                                       details={"violations": violations})
+        raise UpgradeBlocked(message + ": " + json.dumps(violations, ensure_ascii=False))
+    return {"status": "passed", "violation_count": 0}
+
+
+def _matching_lifecycle_migration_violations(config, source, snapshot):
+    from scripts.matching_lifecycle_audit import (
+        MATCHING_LIFECYCLE_TABLES, read_matching_lifecycle_violations,
+    )
+    tables = {row["table_name"] for row in snapshot["columns"]}
+    if not MATCHING_LIFECYCLE_TABLES <= tables:
+        # Older source without all matching tables: post-schema readback checks
+        # will run against the candidate; no source data is rewritten here.
+        return []
+    return read_matching_lifecycle_violations(config, source)
+
+
 def build_plan(
     config: DatabaseConfig,
     source: str,
@@ -5670,6 +5738,10 @@ def build_plan(
     source_identity = server_identity(config, source)
     source_snapshot = _schema_snapshot(config, source)
     source_objects = _upgrade_admission_states(source_snapshot)
+    if source_objects.get(_MATCHING_LIFECYCLE_GUARD_ARTIFACT) == "absent":
+        violations = _matching_lifecycle_migration_violations(config, source, source_snapshot)
+        if violations:
+            raise UpgradeBlocked("matching lifecycle violations must be resolved before schema upgrade: " + json.dumps(violations, ensure_ascii=False))
     blocking_states = _blocking_schema_states(
         source_objects, allowed_partial_artifacts
     )
@@ -11712,6 +11784,10 @@ def verify_candidate(
     )
     source_data = _table_evidence(config, source)
     candidate_snapshot = _schema_snapshot(config, candidate)
+    if _MATCHING_LIFECYCLE_GUARD_ARTIFACT in OWNED_OBJECTS:
+        violations = _matching_lifecycle_migration_violations(config, candidate, candidate_snapshot)
+        if violations:
+            raise UpgradeBlocked("matching lifecycle violations remain in candidate: " + json.dumps(violations, ensure_ascii=False))
     candidate_data = _table_evidence(config, candidate)
     legacy_rebuild = receipt.get("legacy_knowledge_empty_rebuild") or {}
     rebuilt_empty_knowledge = legacy_rebuild.get("status") in {

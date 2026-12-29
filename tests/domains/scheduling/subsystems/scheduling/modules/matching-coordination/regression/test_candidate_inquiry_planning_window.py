@@ -12,22 +12,26 @@ from subsystems.scheduling import segmented_availability_query as query
 
 
 def _repository_facts(monkeypatch, *, start_date="2026-09-01", end_date="2026-09-03", service_days=3,
-                      service_type=None, rest_dates=None, candidate_inquiry=False):
+                      service_type=None, rest_dates=None, candidate_inquiry=False,
+                      confirmed_dates=("2026-08-01",), read_trace=None):
     repository = MySqlSegmentedAvailabilityFactsRepository(lambda: None, candidate_inquiry=candidate_inquiry)
     loaded_windows = []
     monkeypatch.setattr(
         repository,
         "_load_confirmed_service_dates",
-        lambda _cursor, _case_no: [{"service_date": "2026-08-01"}],
+        lambda _cursor, _case_no: [{"service_date": day} for day in confirmed_dates],
     )
     monkeypatch.setattr(
         repository,
         "_load_active_staff",
-        lambda _cursor: [{"id": 12, "name": "月嫂甲"}],
+        lambda _cursor: (read_trace.append("staff") if read_trace is not None else None)
+        or [{"id": 12, "name": "月嫂甲"}],
     )
 
     def load_window(_cursor, window_start, window_end):
         loaded_windows.append((window_start, window_end))
+        if read_trace is not None:
+            read_trace.append("occupancy")
         return []
 
     for name in (
@@ -95,7 +99,7 @@ def test_missing_planned_end_uses_the_same_rest_rules_as_contract_dates(monkeypa
     ("0000-00-00", "2026-09-03", "candidate_inquiry_dates_invalid"),
     ("2026-09-01", "2026-02-29", "candidate_inquiry_dates_invalid"),
     ("2026-09-01", "2026-08-31", "candidate_inquiry_dates_invalid"),
-    ("2026-09-01", "2026-10-31", "candidate_inquiry_dates_too_long"),
+    ("2026-09-01", "2026-10-13", "candidate_inquiry_dates_too_long"),
 ])
 def test_candidate_inquiry_rejects_unusable_orders_planning_dates(monkeypatch, start, end, code):
     with pytest.raises(CandidateMatchingError, match=code):
@@ -346,3 +350,141 @@ def test_database_advisory_readers_filter_case_status_period_and_active_lock():
         )] == ["CONTACT"]
     finally:
         data.close()
+
+
+def test_long_inquiry_search_and_refresh_use_orders_service_days(monkeypatch):
+    """A 41-workday case spans 65 calendar days, including spring holidays."""
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.dependencies.admin_auth import require_line_matching_sender, require_system_admin
+    from api.exception_handlers.typed_errors import install_typed_error_handlers
+    from api.routes import candidate_contact_pool, caregiver_segment_availability
+    from subsystems.access.authentication_session import AdminPrincipal
+    from subsystems.scheduling import candidate_contact_pool_workflow as workflow
+
+    start = date(2027, 1, 18)
+    end = start + timedelta(days=64)
+    dates = [start + timedelta(days=i) for i in range(65)]
+    # Synthetic spring holidays and weekly rest: 41 actual days including both bounds.
+    workable = [day for day in dates if day.weekday() != 6 and not date(2027, 2, 1) <= day <= date(2027, 2, 14)]
+    confirmed = workable[:40] + [end]
+    assert len(set(confirmed)) == 41 and min(confirmed) == start and max(confirmed) == end
+
+    # Run the production repository's initial period preflight, then supply
+    # its owner facts to both actual HTTP routes.
+    facts, _ = _repository_facts(monkeypatch, start_date=start.isoformat(), end_date=end.isoformat(),
+                                 service_days=41, candidate_inquiry=True, confirmed_dates=confirmed)
+
+    class Facts:
+        def load_case_facts(self, case_no):
+            assert case_no == "CASE-RECONTACT"
+            return facts
+
+    class Cursor:
+        def __init__(self):
+            self.reads = iter([
+                {"status": "洽談中"},
+                {"id": 1},
+                {"id": 2, "status": "active", "service_start_date": start,
+                 "service_end_date": start + timedelta(days=29)},
+                None,
+            ])
+            self.writes = []
+
+        def execute(self, sql, params):
+            if not sql.startswith("SELECT "):
+                self.writes.append((sql, params))
+
+        def fetchone(self):
+            return next(self.reads)
+
+    cursor = Cursor()
+    monkeypatch.setattr(caregiver_segment_availability, "MySqlSegmentedAvailabilityFactsRepository",
+                        lambda *_args, **_kwargs: Facts())
+    monkeypatch.setattr(workflow, "segmented_facts_port", Facts())
+    monkeypatch.setattr(workflow, "require_candidate_matching_open", lambda *_: None)
+    monkeypatch.setattr(workflow, "lock_active_candidate_staff", lambda *_: None)
+    monkeypatch.setattr(workflow, "_run_in_application_uow", lambda operation: operation(object(), cursor))
+
+    app = FastAPI()
+    install_typed_error_handlers(app)
+    app.include_router(candidate_contact_pool.router)
+    app.include_router(caregiver_segment_availability.router)
+    principal = AdminPrincipal(None, "operator-1", "Synthetic operator", "system_admin")
+    app.dependency_overrides[require_system_admin] = lambda: principal
+    app.dependency_overrides[require_line_matching_sender] = lambda: principal
+    client = TestClient(app)
+    base = "/api/v1/orders/CASE-RECONTACT/candidate-contact-pool"
+
+    response = client.post(base + "/availability/search", json={
+        "as_of": "2027-01-01", "segment_drafts": [],
+    })
+    assert response.status_code == 200, response.text
+    match = response.json()["data"]
+    assert match["planned_start_date"] == start.isoformat()
+    assert match["planned_end_date"] == end.isoformat()
+    assert match["candidate_options"][0]["full_case_coverage"] is True
+
+    response = client.post(base + "/candidates", json={
+        "actor": "operator-1", "event_key": "candidate-long-period-refresh",
+        "candidates": [{"staff_id": 12, "start_date": start.isoformat(), "end_date": end.isoformat()}],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["candidate_ids"] == [2]
+    updated = next(params for sql, params in cursor.writes if sql.startswith("UPDATE caregiver_candidate_contact_entries"))
+    assert tuple(map(str, updated[:2])) == (start.isoformat(), end.isoformat())
+    event = next(params for sql, params in cursor.writes if "'willingness_changed'" in sql)
+    assert json.loads(event[-1])["willingness"] == "pending"
+    assert json.loads(event[-1])["after_end_date"] == end.isoformat()
+
+
+@pytest.mark.parametrize(("service_days", "last_allowed"), [(41, 194), (None, 180)])
+def test_inquiry_planning_window_cap_and_first_rejected_day(monkeypatch, service_days, last_allowed):
+    start = date(2027, 1, 1)
+    facts, _ = _repository_facts(
+        monkeypatch, start_date=start.isoformat(),
+        end_date=(start + timedelta(days=last_allowed - 1)).isoformat(),
+        service_days=service_days, candidate_inquiry=True,
+    )
+    assert facts["order"]["end_date"] == (start + timedelta(days=last_allowed - 1)).isoformat()
+    with pytest.raises(CandidateMatchingError, match="candidate_inquiry_dates_too_long"):
+        _repository_facts(
+            monkeypatch, start_date=start.isoformat(),
+            end_date=(start + timedelta(days=last_allowed)).isoformat(),
+            service_days=service_days, candidate_inquiry=True,
+        )
+
+
+@pytest.mark.parametrize(("dates", "error"), [
+    (("2027-01-01", "2027-02-09"), "candidate_inquiry_dates_too_long"),
+    ((date.min, date.min + timedelta(days=1)), "candidate_inquiry_dates_invalid"),
+    ((date.max - timedelta(days=1), date.max), "candidate_inquiry_dates_invalid"),
+])
+def test_confirmed_inquiry_preflight_rejects_before_roster_or_occupancy(monkeypatch, dates, error):
+    trace = []
+    with pytest.raises(CandidateMatchingError, match=error):
+        _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                          confirmed_dates=dates, read_trace=trace)
+    assert trace == []
+
+
+@pytest.mark.parametrize("dates", [
+    ("2037-01-01",),
+    ("2037-01-01", "2037-01-01"),
+    ("2037-01-01", "not-a-date"),
+    ("2037-01-01", None),
+])
+def test_partial_or_invalid_confirmed_inquiry_never_expands_occupancy_window(monkeypatch, dates):
+    facts, windows = _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                                       confirmed_dates=dates)
+    assert set(windows) == {("2026-09-01", "2026-09-03"), ("2026-08-31", "2026-09-04")}
+    assert facts["confirmed_service_dates"] == [{"service_date": day} for day in dates]
+
+
+def test_complete_shifted_confirmed_inquiry_loads_effective_dates_only(monkeypatch):
+    facts, windows = _repository_facts(monkeypatch, service_days=2, candidate_inquiry=True,
+                                       confirmed_dates=("2027-01-01", "2027-02-07"))
+    assert set(windows) == {("2027-01-01", "2027-02-07"), ("2026-12-31", "2027-02-08")}
+    assert facts["order"]["start_date"] == "2026-09-01"

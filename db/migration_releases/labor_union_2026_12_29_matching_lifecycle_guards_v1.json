@@ -1,0 +1,79 @@
+{
+  "contract": "migration-release-manifest/v1",
+  "release_id": "labor-union-matching-lifecycle-guards-2026-12-29-v1",
+  "release_metadata": {
+    "release_name": "Matching availability lifecycle guards",
+    "application_version": "matching-lifecycle-guards-v1",
+    "published_at": "2026-12-29",
+    "description": "Replace guards for matching plans, locks and lock days; preserve every existing row."
+  },
+  "source_baseline": {
+    "minimum_mysql_version": "8.0",
+    "required_character_set": "utf8mb4",
+    "allowed_owned_object_states": [
+      "absent",
+      "exact"
+    ],
+    "forbidden_owned_object_states": [
+      "partial",
+      "drift"
+    ],
+    "source_must_be_read_only": true,
+    "maintenance_token_required": true,
+    "baseline_id": "labor-union-contract-signing-date-2026-12-17-v1"
+  },
+  "artifacts": [
+    {
+      "name": "1096_matching_lifecycle_guards.sql",
+      "relative_path": "db/schema_parts/1096_matching_lifecycle_guards.sql",
+      "sha256": "565d426459788a679cc963f272cddbd3f8cb49e09e48b0094dc6da8d36a5718d",
+      "dependencies": [],
+      "data_effect": "schema_only",
+      "rollback_policy": "discard-isolated-candidate-before-switch; keep-protected-source-backup",
+      "resumable_boundary_policy": "statement-sha256-with-durable-receipt"
+    }
+  ],
+  "backfills": [],
+  "verification_contracts": [
+    {
+      "verification_id": "matching-lifecycle-guards-exact",
+      "phase": "post-schema",
+      "policy": "Verify exact matching guards and zero active orphan lock, ghost lock day or superseded interaction. Preserve all rows.",
+      "read_only": true,
+      "blocking": true
+    }
+  ],
+  "application_compatibility": {
+    "minimum_api_contract": "typed-api-v1",
+    "compatible_contracts": [
+      "matching-lifecycle-guards-v1"
+    ],
+    "required_restart_targets": [
+      "api"
+    ],
+    "watcher_worker_compatibility": "same-release-required",
+    "post_cutover_smoke_ids": [
+      "matching-lifecycle-guards-exact"
+    ]
+  },
+  "descriptor_artifact": {
+    "name": "labor_union_2026_12_29_matching_lifecycle_guards_v1.descriptors.json",
+    "relative_path": "db/migration_releases/labor_union_2026_12_29_matching_lifecycle_guards_v1.descriptors.json",
+    "sha256": "48e26aec9407183ccefc19de1cb3702141db25fb72b0ae99791e2424cc611776",
+    "dependencies": []
+  },
+  "tool_archive_policy": {
+    "artifact_hash_algorithm": "sha256",
+    "backup_archive_policy": "permanent-release-archive",
+    "journal_archive_policy": "append-only-per-operation",
+    "mysqldump_required_options": [
+      "--single-transaction",
+      "--routines",
+      "--events",
+      "--triggers",
+      "--hex-blob"
+    ],
+    "receipt_archive_policy": "permanent-release-archive",
+    "restore_required_mode": "new-absent-candidate-only"
+  }
+}

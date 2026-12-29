@@ -19,7 +19,8 @@ from domains.client_finance.pricing_policy import CasePricingTerms, calculate_ho
 from domains.client_finance.ordered_service_pricing import (
     EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days, ordered_subsidy_return_amount,
 )
-from domains.orders.service_day_quota import assign_service_day_quotas
+from domains.orders.service_day_quota import resolve_service_day_quotas
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
@@ -156,6 +157,7 @@ class ClientFinanceTermsFacts:
     formal_correction_net: MoneyNTD | None = None
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
 
     @property
     def ordered_allocations(self):
@@ -163,10 +165,12 @@ class ClientFinanceTermsFacts:
             return ()
         if self.pricing is None:
             raise ValueError("pricing_service_plan_entitlement_mismatch")
-        membership = assign_service_day_quotas(
+        membership = resolve_service_day_quotas(
             tuple(plan.quota for plan in self.ordered_pricing_plans),
             tuple(day.service_date for day in self.charge_days),
             confirmed_shortening=self.confirmed_plan_shortening,
+            day_hours={day.service_date: day.service_hours for day in self.charge_days if day.service_hours is not None},
+            allocate_by_hours=self.allocate_by_hours,
         )
         effective = tuple(EffectivePricingDay(
             day.service_date, day.hours(row.nominal_hours), day.is_double_pay
@@ -174,6 +178,7 @@ class ClientFinanceTermsFacts:
         return allocate_ordered_pricing_days(
             self.ordered_pricing_plans, effective, self.pricing,
             confirmed_shortening=self.confirmed_plan_shortening,
+            allocate_by_hours=self.allocate_by_hours,
         )
 
     @property
@@ -234,6 +239,8 @@ class ClientFinanceTermsSourceFacts:
     unestablished_split_funding_deferred: bool = False
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -1076,10 +1083,26 @@ def _materialize_terms_facts(source_facts, order_terms, scheduling):
     return _terms_facts_from_service_dates(source_facts, order_terms, service_dates, overrides=overrides)
 
 
+def financial_slice_charge_days(slices: tuple[FinancialServiceSlice, ...]) -> tuple[ClientChargeDay, ...]:
+    """Use each original financial date once; holiday premiums retain slice offsets."""
+    source_days = validate_financial_service_slices(slices)
+    return tuple(ClientChargeDay(
+        day, False,
+        holiday_hours=sum((part.hours for part in parts if part.double_pay), Decimal(0)),
+        holiday_hour_segments=tuple((part.offset, part.hours) for part in parts if part.double_pay),
+        service_hours=parts[0].source_day_hours,
+    ) for day, parts in source_days.items())
+
+
 def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *, overrides=None):
-    charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
-                                service_hours=(overrides or {}).get(day.service_date))
-                        for day in _charge_days(service_dates))
+    if source_facts.financial_service_slices:
+        if not source_facts.ordered_pricing_plans:
+            raise ValueError("pricing_financial_slice_ordered_plans_required")
+        charge_days = financial_slice_charge_days(source_facts.financial_service_slices)
+    else:
+        charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
+                                    service_hours=(overrides or {}).get(day.service_date))
+                            for day in _charge_days(service_dates))
     client_service_charge_waived = False
     if source_facts.identity_status is not None and source_facts.pricing is None:
         coverage = derive_subsidy_coverage(
@@ -1106,6 +1129,7 @@ def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *,
         actual_end_date=source_facts.actual_end_date,
         ordered_pricing_plans=source_facts.ordered_pricing_plans,
         confirmed_plan_shortening=source_facts.confirmed_plan_shortening,
+        allocate_by_hours=source_facts.allocate_by_hours,
     )
 
 

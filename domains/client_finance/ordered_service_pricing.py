@@ -12,7 +12,8 @@ from itertools import groupby
 
 from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule, PricingPolicy
 from domains.client_finance.subsidy_coverage import AgreedVolume, DailyScheduleVolume, ServiceVolumeBasis, allocate_subsidy_hours
-from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
+from domains.orders.service_day_quota import ServiceDayQuota, resolve_service_day_quotas, quota_daily_hours
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +142,7 @@ def allocate_ordered_pricing_days(
     *,
     confirmed_shortening: bool = False,
     consumed: Decimal = Decimal(0),
+    allocate_by_hours: bool | None = None,
 ) -> tuple[AllocatedPricingDay, ...]:
     """Use chronological effective dates/volumes supplied by Scheduling.
 
@@ -148,9 +150,11 @@ def allocate_ordered_pricing_days(
     the surviving prefix; callers must establish the existing shortening
     authorization and preserve protected facts before invoking that path.
     """
-    membership = assign_service_day_quotas(
+    membership = resolve_service_day_quotas(
         tuple(plan.quota for plan in plans), tuple(day.occurred_on for day in days),
         confirmed_shortening=confirmed_shortening,
+        day_hours={day.occurred_on: day.hours for day in days},
+        allocate_by_hours=allocate_by_hours,
     )
     by_date = {day.occurred_on: day for day in days}
 
@@ -186,6 +190,32 @@ def allocate_ordered_pricing_days(
     return tuple(result)
 
 
+def allocate_financial_service_slices(
+    plans: tuple[ServicePricingPlan, ...],
+    slices: tuple[FinancialServiceSlice, ...],
+    entitlement: CasePricingTerms,
+    *,
+    confirmed_shortening: bool = False,
+    allocate_by_hours: bool | None = None,
+) -> tuple[tuple[AllocatedPricingDay, ...], tuple[tuple[FinancialServiceSlice, AllocatedPricingDay], ...]]:
+    """Price each verified source day once; clip its same cap/plan by financial offset."""
+    source_days = validate_financial_service_slices(slices)
+    allocated = allocate_ordered_pricing_days(
+        plans, tuple(EffectivePricingDay(day, parts[0].source_day_hours) for day, parts in source_days.items()),
+        entitlement, confirmed_shortening=confirmed_shortening, allocate_by_hours=allocate_by_hours,
+    )
+    by_day = {row.occurred_on: row for row in allocated}
+    pieces = []
+    for part in slices:
+        source = by_day[part.source_date]
+        covered = max(Decimal(0), min(part.hours, source.covered_hours - part.offset))
+        pieces.append((part, replace(
+            source, hours=part.hours, covered_hours=covered, excess_hours=part.hours - covered,
+            double_pay=part.double_pay,
+        )))
+    return allocated, tuple(pieces)
+
+
 def ordered_subsidy_return_amount(days: tuple[AllocatedPricingDay, ...]) -> int:
     """Use the earned covered hours and bound client rates, not government pay."""
     amount = 0
@@ -194,17 +224,32 @@ def ordered_subsidy_return_amount(days: tuple[AllocatedPricingDay, ...]) -> int:
         amount += group[0].terms.subsidy_return(sum((row.covered_hours for row in group), Decimal(0)))
     return amount
 
-def ordered_agreed_subsidy_return_amount(
-    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms,
-) -> int:
-    """Before actual service exists, estimate from agreed volume, not invented dates."""
+def _ordered_agreed_coverage(plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms):
     allocate_ordered_pricing_days(plans, (), entitlement, confirmed_shortening=True)
-    amount = 0
     consumed = Decimal(0)
     for plan in plans:
         allocation = _allocate_plan_coverage(
             plan, AgreedVolume(plan.service_days, plan.daily_hours), consumed,
         )
-        amount += plan.terms.subsidy_return(allocation.covered_hours)
+        yield plan, allocation
         consumed = allocation.consumed_after
-    return amount
+
+
+def ordered_agreed_subsidy_return_amount(
+    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms,
+) -> int:
+    """Before actual service exists, estimate from agreed volume, not invented dates."""
+    return sum(plan.terms.subsidy_return(allocation.covered_hours)
+               for plan, allocation in _ordered_agreed_coverage(plans, entitlement))
+
+
+def ordered_agreed_fully_subsidized(
+    plans: tuple[ServicePricingPlan, ...], entitlement: CasePricingTerms, *, floor_fee: int,
+) -> bool:
+    """Classify planned funding from the same capped coverage as the actual days."""
+    allocations = tuple(allocation for _, allocation in _ordered_agreed_coverage(plans, entitlement))
+    covered = sum((row.covered_hours for row in allocations), Decimal(0))
+    excess = sum((row.excess_hours for row in allocations), Decimal(0))
+    return entitlement.is_full_subsidy(
+        covered + excess, floor_fee=floor_fee, customer_self_pay_ntd=int(excess > 0),
+    ) is True

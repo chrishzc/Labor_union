@@ -23,6 +23,7 @@ class RematchOrdersState:
     scheduling_scope: tuple[object, ...]
     signing_scope: tuple[object, ...]
     signed_document_count: int
+    require_unsigned: bool = False
 
     def fingerprint(self) -> PreviewFingerprint:
         return fingerprint_payload({
@@ -33,6 +34,7 @@ class RematchOrdersState:
             "scheduling_version": self.scheduling_version,
             "scheduling_scope": self.scheduling_scope,
             "signing_scope": self.signing_scope,
+            **({"require_unsigned": True} if self.require_unsigned else {}),
         })
 
 
@@ -44,6 +46,7 @@ class RematchApply:
     idempotency_key: IdempotencyKey
     actor: ActorContext
     correlation_id: CorrelationId
+    require_unsigned: bool = False
 
     def fingerprint(self) -> PreviewFingerprint:
         return fingerprint_payload({
@@ -51,6 +54,7 @@ class RematchApply:
             "expected_order_version": self.expected_order_version,
             "preview_fingerprint": self.preview_fingerprint.value,
             "actor": self.actor.actor_id,
+            **({"require_unsigned": True} if self.require_unsigned else {}),
         })
 
 
@@ -72,7 +76,7 @@ class ServiceBeforeRematchError(ValueError):
 class ServiceBeforeRematchRepository(Protocol):
     def lock_case(self, case_no: str) -> None: ...
 
-    def load(self, case_no: str, *, lock: bool) -> RematchOrdersState | None: ...
+    def load(self, case_no: str, *, lock: bool, require_unsigned: bool = False) -> RematchOrdersState | None: ...
 
     def find_receipt(
         self, case_no: str, key: IdempotencyKey, *, lock: bool
@@ -98,8 +102,17 @@ class ServiceBeforeRematch:
         self._unit_of_work = unit_of_work
         self._today = today
 
-    def preview(self, case_no: str) -> RematchOrdersState:
-        return _eligible(self._repository.load(case_no, lock=False))
+    def preview(self, case_no: str, *, require_unsigned: bool = False) -> RematchOrdersState:
+        return self._load_eligible(case_no, lock=False, require_unsigned=require_unsigned)
+
+    def _load_eligible(self, case_no: str, *, lock: bool, require_unsigned: bool) -> RematchOrdersState:
+        state = _eligible(
+            self._repository.load(case_no, lock=lock, require_unsigned=True)
+            if require_unsigned else self._repository.load(case_no, lock=lock)
+        )
+        if state.require_unsigned != require_unsigned:
+            raise ServiceBeforeRematchError("service_before_rematch_stale")
+        return state
 
     def apply(self, command: RematchApply) -> tuple[RematchReceipt, bool]:
         fingerprint = command.fingerprint()
@@ -110,7 +123,7 @@ class ServiceBeforeRematch:
                 if existing.command_fingerprint != fingerprint:
                     raise ServiceBeforeRematchError("service_before_rematch_idempotency_conflict")
                 return existing, True
-            eligible = _eligible(self._repository.load(command.case_no, lock=True))
+            eligible = self._load_eligible(command.case_no, lock=True, require_unsigned=command.require_unsigned)
             if (
                 eligible.order_version != command.expected_order_version
                 or eligible.fingerprint() != command.preview_fingerprint

@@ -20,6 +20,7 @@ class AssignmentScheduleDayView(BaseModel):
     is_double_pay: bool
     notes: str | None
     is_historical: bool
+    service_hours: Decimal | None = None
 
 
 class AssignmentScheduleAssignmentView(BaseModel):
@@ -33,7 +34,7 @@ class AssignmentScheduleAssignmentView(BaseModel):
     assigned_end_date: date
     planned_hours: Decimal | None
     actual_hours: Decimal | None
-    service_hours_per_day: Decimal
+    service_hours_per_day: Decimal | None
     staff_name: str = Field(min_length=1, max_length=200)
     client_name: str = Field(min_length=1, max_length=200)
 
@@ -70,7 +71,7 @@ class CaseAssignmentView(BaseModel):
     planned_hours: Decimal
     actual_hours: Decimal
     service_days: int = Field(ge=0)
-    service_hours_per_day: Decimal
+    service_hours_per_day: Decimal | None
     staff_name: str = Field(min_length=1, max_length=200)
     actual_service_days: int = Field(ge=0)
     rest_days: int = Field(ge=0)

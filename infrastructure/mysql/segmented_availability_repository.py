@@ -10,7 +10,9 @@ import json
 from typing import Any, Callable, Protocol
 
 from domains.orders.actual_start import calculate_service_dates
-from domains.scheduling.matching_communication import CandidateMatchingError, candidate_inquiry_period
+from domains.scheduling.matching_communication import (
+    CandidateMatchingError, candidate_inquiry_period, matching_max_span_days,
+)
 from infrastructure.mysql.order_terms_read_model import read_service_time_terms
 from infrastructure.mysql.replacement_matching_query import require_candidate_matching_open
 from infrastructure.mysql.scheduling_occupancy_facts import (
@@ -20,6 +22,7 @@ from infrastructure.mysql.scheduling_occupancy_facts import (
     resolve_waiting_lock_row_times,
 )
 from domains.orders.terms import canonical_service_mode
+from subsystems.scheduling.proposed_weekly_service_projection import inquiry_confirmed_service_date_bounds
 
 
 _ACTIVE_STAFF_SQL = (
@@ -121,17 +124,24 @@ class MySqlSegmentedAvailabilityFactsRepository:
             try:
                 self._derive_planned_end(order)
                 start, end = _as_date(order["start_date"]), _as_date(order["end_date"])
-                if start == date.min or end == date.max:
-                    raise ValueError("inquiry period must allow buffer days")
             except (TypeError, ValueError, IndexError, OverflowError) as error:
                 if str(error) == "matching_preference_source_not_ready":
                     raise
                 raise CandidateMatchingError("candidate_inquiry_dates_invalid") from error
-            candidate_inquiry_period(start, end)
+            max_span_days = matching_max_span_days(order.get("service_days"))
+            candidate_inquiry_period(start, end, max_span_days=max_span_days)
         else:
             self._derive_planned_end(order)
         confirmed_service_dates = self._load_confirmed_service_dates(cursor, order["case_no"])
-        window_start, window_end = _availability_window(order, confirmed_service_dates)
+        if self._candidate_inquiry:
+            confirmed_bounds = inquiry_confirmed_service_date_bounds(
+                confirmed_service_dates, order.get("service_days"),
+            )
+            if confirmed_bounds is not None:
+                start, end = candidate_inquiry_period(*confirmed_bounds, max_span_days=max_span_days)
+            window_start, window_end = start.isoformat(), end.isoformat()
+        else:
+            window_start, window_end = _availability_window(order, confirmed_service_dates)
         shift_start = (_as_date(window_start) - timedelta(days=1)).isoformat()
         shift_end = (_as_date(window_end) + timedelta(days=1)).isoformat()
         return {

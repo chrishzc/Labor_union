@@ -1,3 +1,4 @@
+import {financeQueryError} from '../../../../../../fixtures/finance/typed_query_error';
 import {ClientReceiptReconciliationPanel} from '../../../../../../../components/ClientReceiptReconciliationPanel';
 import {AccountingDifferencePanel} from '../../../../../../../components/AccountingDifferencePanel';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -91,6 +92,19 @@ describe('案件帳務及成功明細', () => {
     vi.mocked(financeAccountingClient.query).mockRejectedValue(new ApiHttpError(Number(status), 'query_failed', 'synthetic'));
     render(<FinanceCaseAccounting initialCase="115000701" />);
     expect(await screen.findByRole('alert')).toHaveTextContent(String(message));
+  });
+  it('shows a typed case accounting rejection',async()=>{
+    vi.mocked(financeAccountingClient.query).mockRejectedValueOnce(financeQueryError(422,'invalid_accounting_range','請選擇有效的起訖月份。'));
+    render(<FinanceCaseAccounting initialCase="115000701"/>);
+    const alert=await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('請選擇有效的起訖月份。');
+    expect(alert).toHaveTextContent('invalid_accounting_range');
+    expect(alert).not.toHaveTextContent('未公開的診斷資訊');
+  });
+  it('shows a typed shared warning query rejection',async()=>{
+    vi.mocked(financeAccountingClient.warnings).mockRejectedValueOnce(financeQueryError(409,'accounting_warning_stale','請重新核對原始款項。'));
+    render(<FinanceAccountingWarnings onCase={vi.fn()}/>);
+    expect(await screen.findByRole('alert')).toHaveTextContent('請重新核對原始款項。');
   });
   it('preserves warning dismissal and server history in its owning tool',async()=>{const dismissed=detail();dismissed.pending_warning_count=0;dismissed.warnings[0]={...dismissed.warnings[0],dismissed:true,dismissed_by:'operator',dismissed_at:'2026-10-29'};vi.mocked(financeAccountingClient.dismiss).mockResolvedValue(dismissed);const onChange=vi.fn();const {rerender}=render(<AccountingWarningList data={detail()} onChange={onChange}/>);fireEvent.click(screen.getByRole('button',{name:'解除警示'}));await waitFor(()=>expect(onChange).toHaveBeenCalledWith(dismissed));rerender(<AccountingWarningList data={dismissed} onChange={onChange}/>);expect(screen.getByText('帳務警示 · 待檢查 0')).toBeInTheDocument();fireEvent.click(screen.getByRole('checkbox',{name:'顯示已解除'}));expect(screen.getByText(/已解除 · operator/)).toBeInTheDocument();});
   it('keeps the warning visible after failed dismissal',async()=>{vi.mocked(financeAccountingClient.dismiss).mockRejectedValue(Error('conflict'));render(<AccountingWarningList data={detail()} onChange={vi.fn()}/>);fireEvent.click(screen.getByRole('button',{name:'解除警示'}));expect(await screen.findByRole('alert')).toHaveTextContent('解除失敗');expect(screen.getByText('帳務警示 · 待檢查 1')).toBeInTheDocument();});

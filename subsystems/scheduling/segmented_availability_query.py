@@ -15,7 +15,9 @@ from domains.scheduling.assignment_plan import (
     service_shift_may_overlap,
     shift_occupancy_conflict,
 )
-from domains.scheduling.matching_communication import CandidateMatchingError, candidate_inquiry_period
+from domains.scheduling.matching_communication import (
+    CandidateMatchingError, candidate_inquiry_period, matching_max_span_days,
+)
 
 from domains.scheduling.staff_matching_preferences import (
     region_condition,
@@ -29,7 +31,9 @@ from domains.scheduling.waiting_deposit_lock import (
 from subsystems.scheduling.segmented_availability import (
     derive_segment_availability,
 )
-from subsystems.scheduling.proposed_weekly_service_projection import matching_service_date_bounds
+from subsystems.scheduling.proposed_weekly_service_projection import (
+    inquiry_confirmed_service_date_bounds, matching_service_date_bounds,
+)
 from subsystems.scheduling.ports import (
     SegmentedAvailabilityFactsPort,
     unconfigured_connection_factory,
@@ -115,25 +119,6 @@ def search_segmented_caregiver_availability(
     )
 
 
-def _inquiry_confirmed_service_date_bounds(
-    loaded_facts: dict[str, Any],
-    order_row: dict[str, Any],
-) -> tuple[date, date] | None:
-    """Return min/max confirmed service dates only when they match order service_days."""
-    raw_dates = loaded_facts.get("confirmed_service_dates") or ()
-    service_days = order_row.get("service_days")
-    if not raw_dates or isinstance(service_days, bool) or not isinstance(service_days, int) or service_days <= 0:
-        return None
-    try:
-        parsed_dates = tuple(
-            _as_optional_date(row["service_date"], "confirmed_service_date")
-            for row in raw_dates
-        )
-        return matching_service_date_bounds(parsed_dates, service_days)
-    except ValueError:
-        return None
-
-
 def search_candidate_inquiry_availability(
     case_no: str,
     segment_drafts: List[dict],
@@ -207,15 +192,18 @@ def _search_availability(
         if inquiry:
             raise CandidateMatchingError("candidate_inquiry_dates_invalid") from error
         raise
+    max_span_days = matching_max_span_days(order_row.get("service_days"))
     if inquiry:
-        candidate_inquiry_period(planned_start, planned_end)
+        candidate_inquiry_period(planned_start, planned_end, max_span_days=max_span_days)
     if planned_start > planned_end:
         raise ValueError("planned_start_date cannot be after planned_end_date")
     official_dates: tuple[date, ...] = ()
     if inquiry:
-        confirmed_bounds = _inquiry_confirmed_service_date_bounds(loaded_facts, order_row)
+        confirmed_bounds = inquiry_confirmed_service_date_bounds(
+            loaded_facts.get("confirmed_service_dates") or (), order_row.get("service_days"),
+        )
         if confirmed_bounds is not None:
-            planned_start, planned_end = candidate_inquiry_period(*confirmed_bounds)
+            planned_start, planned_end = candidate_inquiry_period(*confirmed_bounds, max_span_days=max_span_days)
     elif loaded_facts.get("confirmed_service_dates"):
         official_dates = tuple(
             _as_optional_date(row["service_date"], "confirmed_service_date")
@@ -224,8 +212,12 @@ def _search_availability(
         planned_start, planned_end = matching_service_date_bounds(
             official_dates, int(order_row["service_days"]),
         )
-    if not inquiry and (planned_end - planned_start).days + 1 > int(order_row["service_days"]) * 4 + 30:
-        raise ValueError("service period exceeds the Orders selectable range")
+    if not inquiry:
+        service_days = int(order_row["service_days"])
+        if service_days <= 0:
+            raise ValueError("service_days must be positive")
+        if (planned_end - planned_start).days + 1 > matching_max_span_days(service_days):
+            raise ValueError("service period exceeds the Orders selectable range")
 
     candidate_rows = loaded_facts["staff_rows"]
     matching_conditions = {
@@ -248,7 +240,7 @@ def _search_availability(
             draft_end = planned_end if draft_end_value is None else _as_optional_date(draft_end_value, "end_date")
         except ValueError as error:
             raise CandidateMatchingError("candidate_inquiry_dates_invalid") from error
-        candidate_inquiry_period(draft_start, draft_end)
+        candidate_inquiry_period(draft_start, draft_end, max_span_days=max_span_days)
     assignments = loaded_facts["assignments"]
     occupancy_periods: dict[tuple[int, str, str], set[tuple[str, str]]] = {}
 

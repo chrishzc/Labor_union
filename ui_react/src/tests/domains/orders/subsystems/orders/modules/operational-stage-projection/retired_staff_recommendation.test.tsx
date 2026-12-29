@@ -30,7 +30,8 @@ describe('Retired staff in saved candidate history', () => {
       case_no: CASE, planned_start_date: '2026-11-16', planned_end_date: '2026-11-20',
       feasibility: 'complete', complete_combinations: [], segment_candidates: [], candidate_options: [], conflicts: [],
     });
-    vi.spyOn(ordersQueryClient, 'getAssignmentPlan').mockResolvedValue({ case_no: CASE, assignments: [], service_started: false } as never);
+    vi.spyOn(ordersQueryClient, 'getAssignmentPlan').mockResolvedValue({ case_no: CASE, assignments: [], service_started: false, scheduling_generation: 1 } as never);
+    vi.spyOn(ordersQueryClient, 'getOrderTerms').mockResolvedValue({ case_no: CASE, scheduling_generation: 1, matching_plan_sync: { expected_service_dates: ['2026-11-16', '2026-11-20'], matching_service_dates: ['2026-11-16', '2026-11-20'] } } as never);
     vi.spyOn(sessionClient, 'getUser').mockReturnValue({ username: 'test-operator' } as never);
   });
   afterEach(() => vi.restoreAllMocks());

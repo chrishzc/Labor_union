@@ -16,7 +16,7 @@ def requires_precontract_date_reconfirmation(cursor, order, *, lock=False) -> bo
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id,confirmed_at_utc FROM confirmed_service_date_versions "
-        "WHERE case_no=%s AND is_current=1" + suffix,
+        "WHERE case_no=%s AND is_current=1 AND invalidated_at_utc IS NULL" + suffix,
         (order["case_no"],),
     )
     current = cursor.fetchone()

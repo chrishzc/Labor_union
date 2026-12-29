@@ -10,7 +10,7 @@ import { decodePayload } from '../shared/runtime_decoder';
 import { transport, type RequestOptions } from '../shared/transport';
 import { ApiHttpError } from '../shared/typed_errors';
 import { decodeMutationError } from './order_mutation_errors';
-import { OrderServiceModeSchema } from './order_query_schemas';
+import { AdjustedServiceSourceDaySchema, OrderServiceModeSchema } from './order_query_schemas';
 import { MatchingPlanSyncSchema, MatchingPlanSyncPayloadSchema, type MatchingPlanSync, type MatchingPlanSyncPayload } from './matching_plan_sync_schemas';
 import { OrderedPricingChoiceSchema, OrderedPricingOptionSchema, ServiceDayQuotaSchema } from './ordered_pricing_schemas';
 
@@ -69,6 +69,8 @@ export const OrderTermsQuerySchema = z.strictObject({
   terms: OrderTermsViewSchema,
   ordered_pricing_options: z.array(OrderedPricingOptionSchema).optional(),
   matching_plan_sync: MatchingPlanSyncSchema.nullish(),
+  adjusted_service_source_days: z.array(AdjustedServiceSourceDaySchema).nullish(),
+  adjusted_service_source_days_required: z.boolean().optional(),
   confirmed_service_dates: z.array(DateSchema).optional(),
   confirmed_service_date_version: VersionSchema.nullable().optional(),
   assignments: z.array(z.strictObject({

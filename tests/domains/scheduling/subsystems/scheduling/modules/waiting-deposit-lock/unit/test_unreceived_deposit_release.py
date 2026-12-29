@@ -17,10 +17,17 @@ REQUEST = dict(case_no='CASE', plan_id=10, lock_id=20, event_key='release-1', ac
 
 class _Cursor:
     rowcount = 1
-    def __init__(self): self.writes = []; self.projection = None
+    def __init__(self): self.writes = []; self.projection = None; self.protected = None; self.last_sql = ''
     def execute(self, sql, params):
+        self.last_sql = sql
         if not sql.startswith('SELECT '): self.writes.append((sql, params))
-    def fetchone(self): return self.projection
+    def fetchone(self):
+        if 'FROM client_deposit_settlement_projection' in self.last_sql:
+            return self.projection
+        if self.protected and self.protected in self.last_sql:
+            return {'id': 1}
+        return None
+    def fetchall(self): return []
     def close(self): pass
 
 
@@ -113,7 +120,7 @@ def test_exact_replay_keeps_original_finance_proof_and_does_not_write_again(setu
     workflow.release_caregiver_availability_lock(**REQUEST, expected_preview_fingerprint=preview['preview_fingerprint'])
     payload = connection._cursor.writes[-1][1][-1]
     state['event'] = dict(id=60, lock_id=20, event_type='lock_released', event_key='release-1', actor='operator', reason=REQUEST['reason'], payload=payload)
-    state['confirmation'] = UnreceivedDepositConfirmation('CASE', 1, (), (), ())
+    state['confirmation'] = UnreceivedDepositConfirmation('CASE', 2, ('deposit:1',), (7,), (9,))
     plan.update(status='proposed')
     lock.update(status='released', is_active=None, released_by='operator', released_at=datetime(2026, 10, 14))
     for row in days: row.update(active_marker=None, released_by='operator', released_at=datetime(2026, 10, 14))
@@ -121,3 +128,22 @@ def test_exact_replay_keeps_original_finance_proof_and_does_not_write_again(setu
     result = workflow.release_caregiver_availability_lock(**REQUEST, expected_preview_fingerprint=PreviewFingerprint(preview['preview_fingerprint']).value)
     assert result['result'] == 'existing'
     assert not connection._cursor.writes and connection.commits == 1 and connection.rollbacks == 1
+
+
+@pytest.mark.parametrize('protected,code', [
+    ('contract_signing_events', 'recommendation_signing_or_commitment_locked'),
+    ('contract_external_signing_sessions', 'recommendation_signing_or_commitment_locked'),
+    ('precontract_service_commitments', 'recommendation_signing_or_commitment_locked'),
+    ('actual_start_date', 'recommendation_service_started'),
+    ('case_staff_assignments', 'recommendation_has_assignment'),
+])
+def test_protection_is_visible_in_preview_and_rechecked_before_release(setup, protected, code):
+    connection, *_ = setup
+    initial = _preview()
+    connection._cursor.protected = protected
+    preview = _preview()
+    assert preview['apply_allowed'] is False
+    assert code in preview['blockers']
+    with pytest.raises(ValueError, match=code):
+        workflow.release_caregiver_availability_lock(**REQUEST, expected_preview_fingerprint=initial['preview_fingerprint'])
+    assert not connection._cursor.writes and connection.commits == 0 and connection.rollbacks == 1

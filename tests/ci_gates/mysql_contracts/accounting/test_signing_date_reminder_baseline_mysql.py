@@ -18,7 +18,6 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from scripts.bootstrap_disposable_mysql_schema import bootstrap
 from shared_kernel.identities import ActorContext, CorrelationId
 from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
-from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
 from subsystems.line.deposit_notifications import DepositNotificationApplication
 from subsystems.line.payment_reminder_notifications import INITIAL, FOLLOWUP, PaymentReminderNotificationWorker
 
@@ -186,7 +185,7 @@ def test_signing_date_save_requeues_initial_then_replaces_only_never_attempted_f
     card_has_date(replacement, "2026-12-26")
     assert tasks(INITIAL)[1]["processing_status"] == "sent"
 
-def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signing_database):
+def test_signing_date_recording_preserves_committed_finance_and_line_on_mysql(signing_database):
     conn, owned = signing_database
     case_no = "126000124"
     identity = case_no + ":deposit"
@@ -227,17 +226,15 @@ def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signin
 
     workflow = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(conn), lambda: MySqlUnitOfWork(conn))
 
-    def save(value):
-        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=True,
+    def save(value, *, sync_due_date=False):
+        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=sync_due_date,
                                actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-date"))
 
     before = durable_rows()
-    with pytest.raises(ExternalSigningTypedError) as rejected:
-        save(date(2026, 12, 25))
-    assert rejected.value.category == "conflict"
-    assert rejected.value.code == "contract_signing_matching_plan_stale"
-    assert durable_rows() == before
-    cleared = save(None)
+    recorded = save(date(2026, 12, 25))
+    assert recorded.state.contract_signing_date == date(2026, 12, 25)
+    assert durable_rows()[1:] == before[1:]
+    cleared = save(None, sync_due_date=True)
     assert cleared.state.contract_signing_date is None
     assert not cleared.deposit_due_date_updated
     assert cleared.cancelled_line_reminder_count == 0
@@ -245,9 +242,9 @@ def test_signing_date_guard_preserves_committed_finance_and_line_on_mysql(signin
     assert after[0][0]["contract_signing_date"] is None
     assert after[1:] == before[1:]
     # Clearing the historical signing date does not itself align a stale plan.
-    with pytest.raises(ExternalSigningTypedError, match="請先對齊媒合方案"):
-        save(date(2026, 12, 25))
-    assert durable_rows() == after
+    recorded = save(date(2026, 12, 25))
+    assert recorded.state.contract_signing_date == date(2026, 12, 25)
+    assert durable_rows()[1:] == after[1:]
 
 
 @pytest.mark.parametrize("mode", ["receipt_reversed", "manual", "noncash"])

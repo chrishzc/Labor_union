@@ -71,3 +71,52 @@ def test_query_preserves_legacy_order_with_unknown_identity_status() -> None:
 def test_query_rejects_blank_case_number_before_repository_call() -> None:
     with pytest.raises(ValueError):
         _service(_row()).query(" ")
+
+
+def test_order_detail_projects_only_ordered_service_volume_not_finance_rates() -> None:
+    from api.schemas.order_detail import OrderDetailView
+    from domains.orders.service_day_quota import ServiceDayQuota
+
+    row = _row() | {"service_days": 44, "service_hours_per_day": 13,
+                   "service_day_quotas": (ServiceDayQuota(24, Decimal(13)), ServiceDayQuota(20, Decimal(8)))}
+    result = _service(row).query("CASE-1")
+    response = OrderDetailView.model_validate(result, from_attributes=True).model_dump(mode="json")
+    assert response["service_day_quotas"] == [
+        {"service_days": 24, "daily_hours": "13"},
+        {"service_days": 20, "daily_hours": "8"},
+    ]
+
+
+def test_legacy_order_detail_omits_optional_service_quotas() -> None:
+    from api.schemas.order_detail import OrderDetailView
+
+    response = OrderDetailView.model_validate(_service(_row()).query("CASE-1"), from_attributes=True).model_dump(mode="json")
+    assert "service_day_quotas" not in response
+
+
+@pytest.mark.parametrize("quotas", [None, ((24, 13), (20, 8)), ((20, 8), (24, 13))])
+def test_selected_order_get_returns_legacy_or_ordered_volume_contract(quotas) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.dependencies.order_detail import OrderDetailApplication
+    from api.routes import orders
+    from domains.orders.service_day_quota import ServiceDayQuota
+
+    row = _row()
+    if quotas:
+        row.update(service_days=44, service_hours_per_day=quotas[0][1],
+                   service_day_quotas=tuple(ServiceDayQuota(days, Decimal(hours)) for days, hours in quotas))
+    app = FastAPI()
+    app.include_router(orders.router)
+    app.dependency_overrides[orders.require_system_admin] = lambda: object()
+    app.dependency_overrides[orders.get_order_detail_application] = lambda: OrderDetailApplication(_service(row))
+    with TestClient(app) as client:
+        response = client.get("/api/v1/orders/CASE-1")
+    assert response.status_code == 200
+    body = response.json()["data"]
+    if quotas:
+        assert body["service_day_quotas"] == [
+            {"service_days": days, "daily_hours": str(hours)} for days, hours in quotas
+        ]
+    else:
+        assert "service_day_quotas" not in body

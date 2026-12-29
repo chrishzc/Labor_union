@@ -33,6 +33,13 @@ from infrastructure.mysql.order_terms_read_model import (
     select_order,
     select_scheduling_aggregate,
 )
+from infrastructure.mysql.service_date_adjustment_repository import ordered_leave_transition_requires_restore
+from infrastructure.mysql.leave_financial_slices import (
+    resolve_slice_payees, slice_snapshot,
+)
+from infrastructure.mysql.leave_financial_floor_fees import (
+    floor_fee_snapshot, load_initial_ordered_leave_financial_basis,
+)
 from infrastructure.mysql.scheduling_replacement_writer import (
     persist_scheduling_replacement,
 )
@@ -182,9 +189,13 @@ class MySqlLeaveSubstitutionRepository:
                         approved_holiday_work_dates,
                     ),
                 )
+            blocked, slices, floor_fees = _ordered_adjustment_state(cursor, source.order, schedules, lock=False)
+            protection = _financial_slice_protection(cursor, source, slices, lock=False)
             return _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
+                ordered_adjustments_require_restore=blocked, financial_service_slices=slices,
+                financial_protection_blocker=protection, original_assignment_floor_fees=floor_fees,
             )
 
     def list_effective_assignments(self, case_no):
@@ -290,9 +301,13 @@ class MySqlLeaveSubstitutionRepository:
                 schedules,
                 lock=True,
             )
+            blocked, slices, floor_fees = _ordered_adjustment_state(cursor, source.order, schedules, lock=True)
+            protection = _financial_slice_protection(cursor, source, slices, lock=True)
             facts = _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
+                ordered_adjustments_require_restore=blocked, financial_service_slices=slices,
+                financial_protection_blocker=protection, original_assignment_floor_fees=floor_fees,
             )
         return _apply_evidence(facts, claim_state, evidence_rows), linked_request
 
@@ -308,6 +323,7 @@ class MySqlLeaveSubstitutionRepository:
             reason=context.reason,
             correlation_id=context.correlation_id,
             preserve_leave_occupancy=getattr(context, "handover_date", None) is not None,
+            service_day_quotas=getattr(context, "service_day_quotas", ()),
         )
         with self._connection.cursor() as cursor:
             return persist_scheduling_replacement(cursor, command)
@@ -328,6 +344,12 @@ class MySqlLeaveSubstitutionRepository:
                     request,
                     outcome,
                     scheduling_result,
+                    financial_service_slices=(
+                        resolve_slice_payees(preview.candidate.financial_service_slices,
+                                             scheduling_result.assignment_resolution)
+                        if outcome.item_index == 0 and preview.candidate.financial_service_slices else ()
+                    ),
+                    original_assignment_floor_fees=preview.candidate.original_assignment_floor_fees,
                 )
                 for outcome in preview.candidate.outcomes
             )
@@ -353,6 +375,8 @@ def _workflow_facts(
     schedules,
     fixed_rest_weekdays,
     approved_holiday_work_dates,
+    *, ordered_adjustments_require_restore=False, financial_service_slices=(),
+    financial_protection_blocker=None, original_assignment_floor_fees=(),
 ):
     impact_facts = build_assignment_plan_workflow_facts(
         source,
@@ -364,6 +388,58 @@ def _workflow_facts(
         schedules,
         fixed_rest_weekdays=fixed_rest_weekdays,
         approved_holiday_work_dates=approved_holiday_work_dates,
+        ordered_adjustments_require_restore=ordered_adjustments_require_restore,
+        financial_service_slices=financial_service_slices,
+        financial_protection_blocker=financial_protection_blocker,
+        original_assignment_floor_fees=original_assignment_floor_fees,
+    )
+
+
+def _financial_slice_protection(cursor, source, slices, *, lock):
+    if not slices or source.accounting_frozen:
+        return None
+    # Formal handover intentionally loads payroll despite customer receipts.
+    # Paid roots go through the existing immutable difference settlement;
+    # manually controlled amounts and explicit case closure never become
+    # mutable solely because their schedule has a valid hour-token chain.
+    from infrastructure.mysql.accounting_freeze import has_client_manual_override, has_root_accounting_marker
+    if has_root_accounting_marker(cursor, source.order.case_no, lock=lock):
+        return "handover_historical_payment_review_required"
+    if (has_client_manual_override(cursor, source.order.case_no, lock=lock)
+            or any(item.amount_manually_controlled for item in source.payroll.existing_obligations)):
+        return "handover_adjustment_review_required"
+    return None
+
+
+def _ordered_adjustment_state(cursor, order, schedules, *, lock):
+    if not order.terms.service_day_quotas:
+        return False, (), ()
+    aggregate = select_scheduling_aggregate(cursor, order.case_no, lock=lock)
+    generation_id = aggregate.get("effective_generation_id")
+    if generation_id is None:
+        return True, (), ()
+    try:
+        slices, floor_fees = load_initial_ordered_leave_financial_basis(
+            cursor, order, int(generation_id), schedules, lock=lock,
+        )
+    except ValueError:
+        return True, (), ()
+    if slices:
+        return False, slices, floor_fees
+    return _ordered_adjustment_blocker(cursor, order, schedules, lock=lock), (), ()
+
+
+def _ordered_adjustment_blocker(cursor, order, schedules, *, lock):
+    quotas = order.terms.service_day_quotas
+    if not quotas:
+        return False
+    aggregate = select_scheduling_aggregate(cursor, order.case_no, lock=lock)
+    generation_id = aggregate.get("effective_generation_id")
+    if generation_id is None or len(schedules) != order.terms.service_days:
+        return True
+    return ordered_leave_transition_requires_restore(
+        cursor, order.case_no, int(generation_id), order.terms.service_days,
+        order.terms.service_hours_per_day, quotas, schedules, lock=lock,
     )
 
 
@@ -406,6 +482,7 @@ def _scheduling_only_leave_facts(
         contracted_service_days=order.terms.service_days,
         service_hours_per_day=order.terms.service_hours_per_day,
         service_time=order.terms.service_time,
+        service_day_quotas=order.terms.service_day_quotas,
         service_started=order_row["actual_start_date"] is not None,
         effective_assignments=tuple(
             EffectiveAssignmentFact(
@@ -427,6 +504,7 @@ def _scheduling_only_leave_facts(
         order.service_data_locked,
         fixed_rest_weekdays,
         approved_holiday_work_dates,
+        ordered_adjustments_require_restore=_ordered_adjustment_blocker(cursor, order, schedules, lock=False),
     )
 
 
@@ -750,12 +828,21 @@ def _request_snapshot(request):
 
 
 # Assignment resolution and immutable outcome lineage are one persisted fact.
-def _insert_outcome(cursor, request, outcome, scheduling_result):
+def _insert_outcome(cursor, request, outcome, scheduling_result, *, financial_service_slices=(),
+                    original_assignment_floor_fees=()):
     assignment_id = _resolved_assignment_id(
         scheduling_result,
         outcome.resulting_assignment_key,
     )
     snapshot = _outcome_snapshot(outcome, assignment_id)
+    if financial_service_slices:
+        snapshot["financial_service_slices"] = {
+            **slice_snapshot(financial_service_slices),
+            "version": 2,
+            "original_assignment_floor_fees": floor_fee_snapshot(
+                financial_service_slices, original_assignment_floor_fees,
+            ),
+        }
     result_fingerprint = fingerprint_payload(snapshot)
     cursor.execute(
         _OUTCOME_INSERT_SQL,

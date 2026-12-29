@@ -728,6 +728,37 @@ describe('Client registry owner editing', () => {
     expect(screen.getByRole('textbox', { name: '服務方式（排班參考）' })).toHaveValue(requested);
   });
 
+  it.each([
+    ['confirmed_dates_mismatch', '測試後端原因', '前往確認服務日期', 'service'],
+    ['order_dates_incomplete', '測試後端原因', '前往核對服務需求', 'intake'],
+    ['signing_or_commitment_locked', '測試後端原因', '前往查看契約與簽署', 'contracts'],
+    ['multi_caregiver_or_missing_segments', '測試後端原因', '前往調整媒合方案', 'recommendation'],
+    [undefined, '已確認的服務日期與新日期不同，請先重新確認服務日期。', '前往確認服務日期', 'service'],
+  ] as const)('links a cross-case profile receipt with reason %s to the actual work area', async (reason_code, reason, label, work) => {
+    const original = ClientRegistryDetailSchema.parse({...detail, client:{...detail.client,
+      values:{...detail.client.values, service_type:'週休1日'},
+      field_capabilities:{...detail.client.field_capabilities, service_type:{owner:'client_profile', editable:true, reason:null, options:null}},
+    }});
+    const updated = ClientRegistryDetailSchema.parse({...original, client:{...original.client,version:3,
+      values:{...original.client.values,service_type:'週休2日'}}});
+    mocks.preview.mockResolvedValue({owner:'client_profile', aggregate_identity:'CASE-001', current_version:2,
+      before:{service_type:'週休1日'},after:{service_type:'週休2日'},preview_fingerprint:'a'.repeat(64)});
+    mocks.apply.mockResolvedValue({matching_plan_synces:[{
+      case_no:'CASE-OTHER', status:'manual_required', reason, reason_code,
+      expected_service_dates:['2026-11-01','2026-11-02'],matching_service_dates:['2026-11-03','2026-11-04'],
+      can_align:false,plan_id:7,plan_version:1,matching_segment_id:8,
+    }]});
+    render(<ClientRegistryDetailEditor detail={original} onRefresh={async()=>updated} onStateChange={()=>undefined} />);
+    const input = screen.getByRole('textbox',{name:'服務方式（排班參考）'});
+    fireEvent.change(input,{target:{value:'週休2日'}});
+    fireEvent.click(within(input.closest('section') as HTMLElement).getByRole('button',{name:'儲存'}));
+    const link = await screen.findByRole('link',{name:label});
+    expect(link).toHaveAttribute('href',`#order-workbench-v2?case=CASE-OTHER&work=${work}`);
+    expect(link.closest('p')).toHaveTextContent('案件 CASE-OTHER');
+    expect(link.closest('p')).toHaveTextContent(reason);
+    expect(mocks.apply).toHaveBeenCalledOnce();
+  });
+
   it.each(['週休2日', '每週依需求排班，含週末服務', null])('shows saved service type even when order terms are unavailable (%s)', async (serviceType) => {
     mocks.query.mockResolvedValue({ ...detail, service_type: serviceType });
     render(<ClientRegistryPage />);
@@ -1487,6 +1518,34 @@ describe('Client registry owner editing', () => {
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
     expect(mocks.apply).toHaveBeenCalledWith('CASE-001', 'profile', { identity_status: '補助市民' }, 2,
       'a'.repeat(64), '管理員已確認補助市民資格', expect.any(String));
+  });
+
+  it('pauses identity conversion with active candidate contacts until the recontact warning is reviewed', async () => {
+    const base = ClientRegistryDetailSchema.parse(detail);
+    const social = {
+      ...base,
+      client: { ...base.client, values: { ...base.client.values, identity_status: '補助市民' },
+        field_capabilities: { ...base.client.field_capabilities, identity_status: {
+          owner: 'client_profile', editable: true, reason: null, options: ['一般市民'],
+        } } },
+    } satisfies typeof base;
+    mocks.preview.mockResolvedValue({
+      owner: 'client_profile', aggregate_identity: 'CASE-001', current_version: 2,
+      before: { identity_status: '補助市民' }, after: { identity_status: '一般市民' },
+      preview_fingerprint: 'a'.repeat(64), candidate_recontact_required: true,
+    });
+    mocks.apply.mockResolvedValue({ readback: { identity_status: '一般市民' } });
+    const onRefresh = vi.fn().mockResolvedValue({
+      ...social, client: { ...social.client, version: 3, values: { ...social.client.values, identity_status: '一般市民' } },
+    });
+    render(<ClientRegistryDetailEditor detail={social} onRefresh={onRefresh} onStateChange={() => undefined} />);
+    fireEvent.change(screen.getByLabelText(/補助身分/), { target: { value: '一般市民' } });
+    fireEvent.click(within(screen.getByRole('region', { name: '客戶主檔' })).getByRole('button', { name: '儲存' }));
+    expect(await screen.findByText(/身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間/)).toBeInTheDocument();
+    expect(mocks.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '確認身分轉換並儲存' }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
   });
 
   it('shows disabled district field for read-only citizen detail and hides it for non-citizen', () => {

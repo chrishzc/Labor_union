@@ -269,6 +269,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   const [syncDepositChecked, setSyncDepositChecked] = useState(true);
   const [savingSigningDate, setSavingSigningDate] = useState(false);
   const [signingDateError, setSigningDateError] = useState<string | null>(null);
+  const [signingDateNotice, setSigningDateNotice] = useState<{ caseNo: string; message: string } | null>(null);
   const [signingDateRevision, setSigningDateRevision] = useState(0);
   const [versionListTarget, setVersionListTarget] = useState<string | null>(null);
   const [uploadVersionTarget, setUploadVersionTarget] = useState<string | null>(null);
@@ -283,6 +284,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   );
   useEffect(() => { onArchiveCommitted.current = onCommitted; }, [onCommitted]);
   useEffect(() => { archiveRevision.current = revision; }, [revision]);
+  useEffect(() => { setSigningDateNotice(null); }, [caseNo]);
 
   const completeSignedArchive = useCallback(async (files: SignedArchiveFile[], signal: AbortSignal) => {
     setFileReturns({});
@@ -398,40 +400,57 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
     if (Object.keys(metadata).length > 0) setContractMetadata(metadata);
   }, [caseNo, query, preparation, preparationSegments]);
 
-  const saveSigningDate = async () => {
-    if ((!draftSigningDate && !signingDateState?.contract_signing_date) || savingSigningDate) return;
-    if (typeof contractExternalSigningClient.updateSigningDate !== 'function') return;
+  const updateSigningDate = async (date: string | null, syncDeposit: boolean) => {
+    if (savingSigningDate || typeof contractExternalSigningClient.updateSigningDate !== 'function') return;
     setSavingSigningDate(true);
     setSigningDateError(null);
     setNotice(null);
+    setSigningDateNotice(null);
     try {
       const updated = await contractExternalSigningClient.updateSigningDate(caseNo, {
-        contract_signing_date: draftSigningDate || null,
-        sync_deposit_due_date: Boolean(draftSigningDate) && !signingDateState?.deposit_due_date_frozen && syncDepositChecked,
+        contract_signing_date: date,
+        sync_deposit_due_date: syncDeposit,
       });
       setSigningDateState(updated);
       setDraftSigningDate(updated.contract_signing_date ?? '');
       setSigningDateRevision(prev => prev + 1);
-      await reloadMetadataPreview();
       if (!updated.contract_signing_date) {
-        setNotice('已清除簽約日期，訂金應繳日維持原設定。');
-        await onCommitted?.();
+        setSigningDateNotice({ caseNo, message: '已清除簽約日期（既有訂金應繳日維持不變）。' });
       } else if (updated.deposit_due_date_updated) {
         const cancelNote = updated.cancelled_line_reminder_count > 0
           ? `（已取消 ${updated.cancelled_line_reminder_count} 筆待發 LINE 提醒）`
           : '';
-        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}，訂金應繳日更新為 ${updated.deposit_due_date}${cancelNote}。`);
-        await onCommitted?.();
+        setSigningDateNotice({ caseNo, message: `已儲存簽約日期 ${updated.contract_signing_date}，訂金應繳日更新為 ${updated.deposit_due_date}${cancelNote}。` });
       } else if (updated.deposit_due_date_frozen) {
-        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}；訂金應繳日受保護維持 ${updated.deposit_due_date ?? '原設定'}。`);
+        setSigningDateNotice({ caseNo, message: `已儲存簽約日期 ${updated.contract_signing_date}；訂金應繳日受保護維持 ${updated.deposit_due_date ?? '原設定'}。` });
       } else {
-        setNotice(`已儲存簽約日期 ${updated.contract_signing_date}（B7／B185 已同步）。`);
+        setSigningDateNotice({ caseNo, message: `已儲存簽約日期 ${updated.contract_signing_date}；訂金應繳日維持 ${updated.deposit_due_date ?? '原設定'}。` });
+      }
+      try {
+        // Refresh the case even if the document preview is blocked or fails.
+        try {
+          await reloadMetadataPreview();
+        } finally {
+          await onCommitted?.();
+        }
+      } catch (error) {
+        setSigningDateError(`簽約日期已更新，但重新讀取資料失敗，請重新整理後核對。${safeErrorMessage(error)}`);
       }
     } catch (error) {
       setSigningDateError(safeErrorMessage(error));
     } finally {
       setSavingSigningDate(false);
     }
+  };
+
+  const saveSigningDate = async () => {
+    if (!draftSigningDate) return;
+    await updateSigningDate(draftSigningDate, !signingDateState?.deposit_due_date_frozen && syncDepositChecked);
+  };
+
+  const clearSigningDate = async () => {
+    if (!canClearSigningDate) return;
+    await updateSigningDate(null, false);
   };
 
   const refreshArchiveStatus = useCallback(async (signal?: AbortSignal) => {
@@ -1148,7 +1167,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
   const signingDateUnsaved = signingDateState !== null && !signingDateState.contract_signing_date;
   const signingDateDirty = signingDateState !== null
     && draftSigningDate !== (signingDateState.contract_signing_date ?? '');
-  const clearingSigningDate = Boolean(signingDateState?.contract_signing_date) && !draftSigningDate;
+  const canClearSigningDate = Boolean(signingDateState?.contract_signing_date) && !archiveCompleted;
 
   return (
     <section aria-label="外部平台簽約與最終 PDF" data-control-id="orders.contract-external-signing.actions" className="contract-signing-workflow">
@@ -1186,20 +1205,26 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
                 aria-label="簽約日期"
                 value={draftSigningDate}
                 disabled={savingSigningDate}
-                onChange={event => setDraftSigningDate(event.target.value)}
+                onChange={event => { setDraftSigningDate(event.target.value); setSigningDateNotice(null); }}
               />
               <button
                 type="button"
                 className="formal-recommendation-primary"
-                disabled={savingSigningDate || (!draftSigningDate && !clearingSigningDate)}
+                disabled={savingSigningDate || !draftSigningDate}
                 onClick={() => void saveSigningDate()}
-              >{savingSigningDate ? '儲存中…' : clearingSigningDate ? '清除簽約日期' : '儲存簽約日期'}</button>
+              >{savingSigningDate ? '儲存中…' : '儲存簽約日期'}</button>
+              {canClearSigningDate && <button
+                type="button"
+                className="contract-signing-date-clear"
+                disabled={savingSigningDate}
+                onClick={() => void clearSigningDate()}
+              >清除簽約日期</button>}
             </div>
             <label className="contract-sync-deposit-toggle">
               <input
                 type="checkbox"
-                checked={!clearingSigningDate && !signingDateFrozen && syncDepositChecked}
-                disabled={savingSigningDate || signingDateFrozen || clearingSigningDate}
+                checked={!signingDateFrozen && syncDepositChecked}
+                disabled={savingSigningDate || signingDateFrozen}
                 onChange={event => setSyncDepositChecked(event.target.checked)}
               />
               <span>
@@ -1219,6 +1244,7 @@ export function ContractExternalSigningActions({ caseNo, revision = 0, onCommitt
                       : '公式：min(簽約日 + 2 天, 預計服務開始日)'}
               </small>
             )}
+            {signingDateNotice?.caseNo === caseNo && <p role="status">{signingDateNotice.message}</p>}
             {signingDateError && <p role="alert" className="contract-signing-date-error">{signingDateError}</p>}
           </div>
         </header>

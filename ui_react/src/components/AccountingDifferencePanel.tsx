@@ -3,6 +3,7 @@ import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import {useEffect,useRef,useState} from 'react';
 import {differenceResolutionClient,type ClientDifferenceView,type PayrollAmountView,type StaffRecoveryView,type DifferenceCommand} from '../api/client_finance/difference_resolution_client';
 import {ApiHttpError} from '../api/shared/typed_errors';
+import {formatAccountingQueryError} from './case_accounting_presentation';
 import {useUnsavedChanges,useUnsavedNavigation} from './UnsavedChanges';
 import {ClientOverRefundRecoveryWorkbench} from './ClientOverRefundRecoveryWorkbench';
 import {StaffOverpaymentRecoveryActions} from './StaffOverpaymentRecoveryActions';
@@ -29,7 +30,7 @@ export function AccountingDifferencePanel({caseNo,onChanged,refreshVersion=0,ini
   const {requestLeave}=useUnsavedNavigation();
   useUnsavedChanges('帳務差額與金額更正',[identity,action,amount,reason].map((after,i)=>({label:['款項','方式','金額','原因'][i],before:'',after})).filter(x=>!!x.after),{busy:busy||unknown,discard:clear});
   const operationPending=useRef(false);operationPending.current=busy||unknown;
-  useEffect(()=>{if(operationPending.current)return;const controller=new AbortController();setError('');setConfirmed(false);queueMicrotask(()=>{if(controller.signal.aborted)return;void Promise.all([differenceResolutionClient.client(caseNo,controller.signal),differenceResolutionClient.payroll(caseNo,controller.signal),differenceResolutionClient.staff(caseNo,controller.signal)]).then(([c,p,s])=>{if(!controller.signal.aborted){setClient(c);setPayroll(p);setStaff(s);}}).catch(()=>{if(!controller.signal.aborted)setError('差額資料暫時無法取得，請重新查詢。');});});return()=>controller.abort();},[caseNo,revision,refreshVersion]);
+  useEffect(()=>{if(operationPending.current)return;const controller=new AbortController();setError('');setConfirmed(false);queueMicrotask(()=>{if(controller.signal.aborted)return;void Promise.all([differenceResolutionClient.client(caseNo,controller.signal),differenceResolutionClient.payroll(caseNo,controller.signal),differenceResolutionClient.staff(caseNo,controller.signal)]).then(([c,p,s])=>{if(!controller.signal.aborted){setClient(c);setPayroll(p);setStaff(s);}}).catch(error=>{if(!controller.signal.aborted)setError(formatAccountingQueryError(error,'差額資料暫時無法取得，請重新查詢。'));});});return()=>controller.abort();},[caseNo,revision,refreshVersion]);
   const targets:Target[]=owner==='client'?(client?.items??[]).map(i=>({identity:i.identity,label:i.label,options:i.options,version:client!.version,remaining:i.remaining_ntd,mode:i.mode,effective:i.effective_ntd,computed:i.computed_ntd})):
     owner==='payroll'?(payroll?.items??[]).map(i=>({identity:i.identity,label:`${staffIdentity.label(i.staff_id, i.party, i.staff_union_no)} · 月嫂薪資`,options:['manual_amount','adopt_calculation'],version:payroll!.version,remaining:i.remaining_ntd,mode:i.mode,effective:i.effective_ntd,computed:i.computed_ntd})):
     (staff?.items??[]).filter(i=>i.remaining_ntd>0).map(i=>({identity:i.identity,label:`${staffIdentity.label(i.staff_id, i.party, i.staff_union_no)} · 超付追償`,options:['loss','absorb_overpayment'],version:i.version,remaining:i.remaining_ntd}));

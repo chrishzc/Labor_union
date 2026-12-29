@@ -9,6 +9,7 @@ import { matchingPlanNeedsAttention, MatchingPlanSyncSchema } from '../../../../
 import { OrderTermsQuerySchema, orderTermsMutationClient } from '../../../../../../../api/orders/order_terms_mutation_client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiHttpError, ApiTimeoutError } from '../../../../../../../api/shared/typed_errors';
+import { OrderMutationConflictError } from '../../../../../../../api/orders/order_mutation_errors';
 import { ContractExternalSigningActions } from '../../../../../../../components/ContractExternalSigningActions';
 import { contractExternalSigningClient, type ContractPreparationQuery } from '../../../../../../../api/orders/contract_external_signing_client';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
@@ -439,7 +440,7 @@ describe('ContractExternalSigningActions', () => {
     expect(within(banner).getByRole('button',{name:'前往調整媒合方案'})).toHaveClass('order-secondary-action');
     fireEvent.click(within(banner).getByRole('button',{name:'一鍵對齊媒合方案區段'}));
     await waitFor(()=>expect(submit).toHaveBeenCalledWith('CASE-001',
-      {expected_order_version:4,expected_plan_id:8,expected_plan_version:2},expect.objectContaining({idempotencyKey:'matching-plan-sync:CASE-001:4:8:2'})));
+      {expected_order_version:4,expected_plan_id:8,expected_plan_version:2},expect.objectContaining({idempotencyKey:expect.stringMatching(/^[a-f0-9-]{36}$/i)})));
     await screen.findByText(/已同步更新媒合方案區段至/);
     await waitFor(()=>expect(previewContractFields).toHaveBeenCalledWith('CASE-001','staff',42,expect.any(AbortSignal)));
     expect(previewContractFields).not.toHaveBeenCalledWith('CASE-001','staff',41,expect.any(AbortSignal));
@@ -448,6 +449,134 @@ describe('ContractExternalSigningActions', () => {
     fireEvent.click(staffPrint);
     await waitFor(()=>expect(openContractPrintView).toHaveBeenCalledWith('CASE-001','staff',42,expect.any(AbortSignal)));
     expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  const actionableSync = MatchingPlanSyncSchema.parse({status:'stale', reason:'舊媒合服務日期需要對齊',
+    expected_service_dates:['2026-11-01'],matching_service_dates:['2026-11-02'],can_align:true,
+    plan_id:8,plan_version:2,matching_segment_id:41});
+  const actionableTerms = OrderTermsQuerySchema.parse({case_no:'CASE-001',order_version:4,
+    scheduling_version:1,scheduling_generation:0,client_finance_version:null,payroll_version:null,service_data_locked:false,
+    terms:{planned_start_date:'2026-11-01',service_days:1,service_hours_per_day:8,requires_cooking:null,
+      floor_fee_ntd:0,service_time:{start_time:'08:00:00',end_time:'16:00:00',end_day_offset:0}},
+    matching_plan_sync:actionableSync});
+  const alignButton = () => screen.getByRole('button',{name:'一鍵對齊媒合方案區段'});
+
+  it.each(['manual_required','conflict','unchanged'] as const)('uses a new operation key after a definite %s result', async status => {
+    const result = {...actionableSync,status,can_align:false,reason:'本輪未寫入'};
+    const submit = vi.spyOn(orderTermsMutationClient,'syncMatchingPlan').mockResolvedValue(result);
+    const read = vi.spyOn(orderTermsMutationClient,'query').mockResolvedValue(actionableTerms);
+    const observed = vi.fn();
+    try {
+      render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+        onOpenMatching={vi.fn()} onRefreshed={observed}/>);
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(observed).toHaveBeenCalledTimes(1));
+      await waitFor(()=>expect(alignButton()).toBeEnabled());
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(observed).toHaveBeenCalledTimes(2));
+      const [first,second] = submit.mock.calls.map(call=>call[2].idempotencyKey);
+      expect(first).toMatch(/^[a-f0-9-]{36}$/i);
+      expect(second).toMatch(/^[a-f0-9-]{36}$/i);
+      expect(second).not.toBe(first);
+    } finally { submit.mockRestore(); read.mockRestore(); }
+  });
+
+  it('does not permit another alignment from stale pre-apply facts when the current result blocks it', () => {
+    render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+      applyResult={{...actionableSync,status:'manual_required',requires_date_reconfirmation:true,can_align:false}}
+      onOpenMatching={vi.fn()} onRefreshed={vi.fn()}/>);
+    expect(screen.queryByRole('button',{name:'一鍵對齊媒合方案區段'})).not.toBeInTheDocument();
+    expect(screen.getByText('服務日期需要重新確認')).toBeInTheDocument();
+  });
+
+  it('reuses an unconfirmed operation key until a definite rejection, then begins a new operation', async () => {
+    const submit = vi.spyOn(orderTermsMutationClient,'syncMatchingPlan')
+      .mockRejectedValueOnce(new ApiTimeoutError(1000))
+      .mockRejectedValueOnce(new OrderMutationConflictError({code:'transient_claim',message:'暫未確認',retryable:true}))
+      .mockRejectedValueOnce(new OrderMutationConflictError({code:'matching_plan_sync_idempotency_conflict',message:'已拒絕'}))
+      .mockRejectedValueOnce(new ApiTimeoutError(1000));
+    try {
+      render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+        onOpenMatching={vi.fn()} onRefreshed={vi.fn()}/>);
+      for (let round=1; round<=4; round++) {
+        fireEvent.click(alignButton());
+        await waitFor(()=>expect(submit).toHaveBeenCalledTimes(round));
+        await waitFor(()=>expect(alignButton()).toBeEnabled());
+      }
+      const [first,second,third,fourth] = submit.mock.calls.map(call=>call[2].idempotencyKey);
+      expect(first).toMatch(/^[a-f0-9-]{36}$/i);
+      expect(second).toBe(first);
+      expect(third).toBe(first);
+      expect(fourth).not.toBe(first);
+    } finally { submit.mockRestore(); }
+  });
+
+  it('discards an old-scope request without blocking or overwriting a new-scope retry', async () => {
+    const previous = deferred<typeof actionableSync>();
+    const pending = deferred<typeof actionableSync>();
+    const submit = vi.spyOn(orderTermsMutationClient,'syncMatchingPlan')
+      .mockReturnValueOnce(previous.promise).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new ApiTimeoutError(1000));
+    const read = vi.spyOn(orderTermsMutationClient,'query');
+    const onBusyChange = vi.fn(), observed = vi.fn(), open = vi.fn();
+    try {
+      const {rerender} = render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+        onOpenMatching={open} onRefreshed={observed} onBusyChange={onBusyChange}/>);
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(submit).toHaveBeenCalledTimes(1));
+      rerender(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={5} sync={actionableSync}
+        onOpenMatching={open} onRefreshed={observed} onBusyChange={onBusyChange}/>);
+      await waitFor(()=>expect(alignButton()).toBeEnabled());
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(submit).toHaveBeenCalledTimes(2));
+      expect(submit.mock.calls[0][2].signal?.aborted).toBe(true);
+      expect(submit.mock.calls[1][2].idempotencyKey).not.toBe(submit.mock.calls[0][2].idempotencyKey);
+      const before = onBusyChange.mock.calls.length;
+      await act(async()=>{previous.resolve({...actionableSync,status:'synced'});});
+      expect(observed).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(onBusyChange.mock.calls.length).toBe(before);
+      expect(screen.getByRole('button',{name:'正在對齊媒合方案…'})).toBeDisabled();
+      await act(async()=>{pending.reject(new ApiTimeoutError(1000));});
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(submit).toHaveBeenCalledTimes(3));
+      expect(submit.mock.calls[2][2].idempotencyKey).toBe(submit.mock.calls[1][2].idempotencyKey);
+    } finally { submit.mockRestore(); read.mockRestore(); }
+  });
+
+  it('reads back a known successful result without resubmitting when the query times out', async () => {
+    const synced = {...actionableSync,status:'synced' as const,reason:null,can_align:false,
+      matching_service_dates:actionableSync.expected_service_dates,plan_id:9,plan_version:3,matching_segment_id:42};
+    const submit=vi.spyOn(orderTermsMutationClient,'syncMatchingPlan').mockResolvedValue(synced);
+    const read=vi.spyOn(orderTermsMutationClient,'query').mockRejectedValueOnce(new ApiTimeoutError(1000))
+      .mockResolvedValueOnce({...actionableTerms,matching_plan_sync:{...synced,status:'unchanged'}});
+    const observed = vi.fn();
+    try {
+      render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+        onOpenMatching={vi.fn()} onRefreshed={observed}/>);
+      fireEvent.click(alignButton());
+      const retry = await screen.findByRole('button',{name:'重新讀取媒合方案'});
+      expect(screen.queryByRole('button',{name:'一鍵對齊媒合方案區段'})).not.toBeInTheDocument();
+      fireEvent.click(retry);
+      await waitFor(()=>expect(observed).toHaveBeenCalledTimes(1));
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {submit.mockRestore();read.mockRestore();}
+  });
+
+  it('never carries an unconfirmed operation identity into a new authenticated session', async () => {
+    const submit=vi.spyOn(orderTermsMutationClient,'syncMatchingPlan').mockRejectedValue(new ApiTimeoutError(1000));
+    try {
+      render(<MatchingPlanSyncNotice caseNo="CASE-001" orderVersion={4} sync={actionableSync}
+        onOpenMatching={vi.fn()} onRefreshed={vi.fn()}/>);
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(submit).toHaveBeenCalledTimes(1));
+      await waitFor(()=>expect(alignButton()).toBeEnabled());
+      act(()=>sessionClient.setSession('another-actor-token',{...sessionClient.getUser()!,id:2,username:'another-actor'}));
+      fireEvent.click(alignButton());
+      await waitFor(()=>expect(submit).toHaveBeenCalledTimes(2));
+      expect(submit.mock.calls[1][2].idempotencyKey).not.toBe(submit.mock.calls[0][2].idempotencyKey);
+    } finally { submit.mockRestore(); }
   });
 
   it.each(['manual_required','conflict'] as const)('shows the %s reason and navigates without invoking automatic alignment', status=>{
@@ -1078,6 +1207,7 @@ describe('ContractExternalSigningActions', () => {
 
     expect(await screen.findByText('尚未儲存簽約日期（不封鎖列印與送交）')).toBeVisible();
     expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '清除簽約日期' })).not.toBeInTheDocument();
     expect(contractExternalSigningClient.updateSigningDate).not.toHaveBeenCalled();
     const printButton = screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ });
     expect(printButton).toBeEnabled();
@@ -1135,7 +1265,47 @@ describe('ContractExternalSigningActions', () => {
     expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeEnabled();
   });
 
-  it('allows clearing a saved signing date even when matching dates block printing', async () => {
+  it.each([false, true])('refreshes the parent after recording a signing date without updating the deposit (frozen=%s), even if matching dates block documents', async frozen => {
+    const state = {
+      case_no: 'CASE-001', order_status: '洽談中',
+      planned_start_date: '2027-01-18', planned_end_date: '2027-02-05',
+      service_days: 15, contract_signing_date: null,
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2027-01-18',
+      deposit_due_date_frozen: frozen,
+      deposit_freeze_reason: frozen ? 'deposit_payment_history_exists' : null,
+      deposit_settled: frozen, is_archived: false, deposit_line_reminder_sent: false,
+      default_sync_deposit_due_date: !frozen,
+    };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue(state);
+    vi.mocked(contractExternalSigningClient.updateSigningDate).mockResolvedValue({
+      ...state, contract_signing_date: '2026-12-15', deposit_due_date_updated: false,
+      cancelled_line_reminder_count: 0,
+    });
+    const onCommitted = vi.fn();
+    render(<ContractExternalSigningActions caseNo="CASE-001" matchingPlanBlocked onCommitted={onCommitted} />);
+    await screen.findByText('尚未儲存簽約日期（不封鎖列印與送交）');
+    const sync = screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ });
+    if (!frozen) fireEvent.click(sync);
+    expect(sync).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '2026-12-15' } });
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '儲存簽約日期' }));
+    await waitFor(() => expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledWith(
+      'CASE-001', { contract_signing_date: '2026-12-15', sync_deposit_due_date: false },
+    ));
+    expect(await screen.findByText(/已儲存簽約日期 2026-12-15/)).toBeVisible();
+    expect(onCommitted).toHaveBeenCalledOnce();
+    expect(screen.getByText('2026-12-20')).toBeVisible();
+    expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: '核對資料' })[0]).toBeDisabled();
+    expect(screen.getByRole('button', { name: '記錄已送交簽署平台' })).toBeDisabled();
+    expect(contractExternalSigningClient.recordHandoff).not.toHaveBeenCalled();
+    expect(previewContractFields).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('allows explicitly clearing a saved signing date even when matching dates block printing (blank draft=%s)', async blankDraft => {
     const state = {
       case_no: 'CASE-001', order_status: '洽談中',
       planned_start_date: '2027-01-18', planned_end_date: '2027-02-05',
@@ -1155,18 +1325,82 @@ describe('ContractExternalSigningActions', () => {
     render(<ContractExternalSigningActions caseNo="CASE-001" matchingPlanBlocked onCommitted={onCommitted} />);
     await waitFor(() => expect(screen.getByLabelText('簽約日期')).toHaveValue('2026-12-15'));
     expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '' } });
     expect(screen.getByRole('button', { name: '清除簽約日期' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '清除簽約日期' })).toHaveClass('contract-signing-date-clear');
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ })).toBeChecked();
+    if (blankDraft) {
+      fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '' } });
+      expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: '清除簽約日期' })).toBeEnabled();
+    }
     expect(contractExternalSigningClient.updateSigningDate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '清除簽約日期' }));
     await waitFor(() => expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledWith(
       'CASE-001', { contract_signing_date: null, sync_deposit_due_date: false },
     ));
-    expect(await screen.findByText('已清除簽約日期，訂金應繳日維持原設定。')).toBeVisible();
+    expect(await screen.findByText('已清除簽約日期（既有訂金應繳日維持不變）。')).toBeVisible();
+    expect(screen.getByLabelText('簽約日期')).toHaveValue('');
+    expect(screen.getByText('2026-12-20')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '清除簽約日期' })).not.toBeInTheDocument();
     expect(screen.getByText('未設定（B7／B185 留白）')).toBeVisible();
     expect(onCommitted).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
     expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeDisabled();
+  });
+
+  it('keeps the successful clear receipt visible through the parent revision and reads the saved blank date back', async () => {
+    const state = {
+      case_no: 'CASE-001', order_status: '洽談中', planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05', service_days: 15, contract_signing_date: '2026-12-15',
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2027-01-18',
+      deposit_due_date_frozen: false, deposit_freeze_reason: null, deposit_settled: false,
+      is_archived: false, deposit_line_reminder_sent: false, default_sync_deposit_due_date: true,
+    };
+    const cleared = { ...state, contract_signing_date: null };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValueOnce(state).mockResolvedValue(cleared);
+    vi.mocked(contractExternalSigningClient.updateSigningDate).mockResolvedValue({
+      ...cleared, deposit_due_date_updated: false, cancelled_line_reminder_count: 0,
+    });
+    function Harness() {
+      const [revision, setRevision] = useState(0);
+      return <ContractExternalSigningActions caseNo="CASE-001" revision={revision} onCommitted={() => setRevision(value => value + 1)} />;
+    }
+    render(<Harness />);
+    const clear = await screen.findByRole('button', { name: '清除簽約日期' });
+    fireEvent.click(clear);
+    await waitFor(() => expect(contractExternalSigningClient.getSigningDate).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('未設定（B7／B185 留白）')).toBeVisible();
+    expect(screen.getByLabelText('簽約日期')).toHaveValue('');
+    expect(screen.getByText('2026-12-20')).toBeVisible();
+    expect(screen.getByText('已清除簽約日期（既有訂金應繳日維持不變）。')).toBeVisible();
+    expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports refresh failure after a committed clear without declaring that the mutation failed', async () => {
+    const state = {
+      case_no: 'CASE-001', order_status: '洽談中', planned_start_date: '2027-01-18',
+      planned_end_date: '2027-02-05', service_days: 15, contract_signing_date: '2026-12-15',
+      deposit_due_date: '2026-12-20', first_payment_due_date: '2027-01-18',
+      deposit_due_date_frozen: false, deposit_freeze_reason: null, deposit_settled: false,
+      is_archived: false, deposit_line_reminder_sent: false, default_sync_deposit_due_date: true,
+    };
+    vi.mocked(contractExternalSigningClient.query).mockResolvedValue(preparing);
+    vi.mocked(contractExternalSigningClient.querySignedArchive).mockResolvedValue({ staff_segments: [], files: null });
+    vi.mocked(contractExternalSigningClient.getSigningDate).mockResolvedValue(state);
+    vi.mocked(contractExternalSigningClient.updateSigningDate).mockResolvedValue({
+      ...state, contract_signing_date: null, deposit_due_date_updated: false, cancelled_line_reminder_count: 0,
+    });
+    const onCommitted = vi.fn().mockRejectedValue(new Error('更新畫面失敗'));
+    render(<ContractExternalSigningActions caseNo="CASE-001" onCommitted={onCommitted} />);
+    fireEvent.click(await screen.findByRole('button', { name: '清除簽約日期' }));
+    expect(await screen.findByText(/簽約日期已更新，但重新讀取資料失敗/)).toBeVisible();
+    expect(screen.getByText('已清除簽約日期（既有訂金應繳日維持不變）。')).toBeVisible();
+    expect(screen.getByLabelText('簽約日期')).toHaveValue('');
+    expect(onCommitted).toHaveBeenCalledOnce();
+    expect(contractExternalSigningClient.updateSigningDate).toHaveBeenCalledTimes(1);
   });
 
   it('keeps archived contracts unlocked, unchecks sync by default, protects settled deposit, and supports multi-version list & upload', async () => {
@@ -1248,6 +1482,12 @@ describe('ContractExternalSigningActions', () => {
 
     expect(await screen.findByText('✓ 已歸檔完約（可重簽／更新版本）')).toBeVisible();
     expect(screen.getByLabelText('簽約日期')).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '清除簽約日期' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: '儲存簽約日期' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '清除簽約日期' })).not.toBeInTheDocument();
+    expect(contractExternalSigningClient.updateSigningDate).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('簽約日期'), { target: { value: '2026-12-14' } });
     expect(screen.getByRole('button', { name: /瀏覽器列印 · 客戶服務契約/ })).toBeEnabled();
     const syncCheckbox = screen.getByRole('checkbox', { name: /同步更新訂金應繳日/ });
     expect(syncCheckbox).not.toBeChecked();

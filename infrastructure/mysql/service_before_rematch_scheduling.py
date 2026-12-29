@@ -35,10 +35,12 @@ class ServiceBeforeRematchSchedulingState:
     schedule_snapshot_id: int | None = None
     legacy_assignment_ids: tuple[int, ...] = ()
     legacy_schedule_ids: tuple[int, ...] = ()
+    waiting_lock_day_scope: tuple[tuple[int, int, int, int, str], ...] = ()
 
     @property
     def fingerprint_scope(self) -> tuple[object, ...]:
-        return astuple(self)
+        scope = astuple(self)
+        return scope if self.waiting_lock_day_scope else scope[:-1]
 
 
 def lock_service_before_rematch_staff(cursor: Any, case_no: str) -> tuple[int, ...]:
@@ -84,6 +86,7 @@ def load_service_before_rematch_scheduling_state(
         (case_no,),
     )
     waiting_locks = tuple((int(row["id"]), int(row["plan_id"])) for row in cursor.fetchall())
+    waiting_days = _waiting_lock_day_scope(cursor, case_no, waiting_locks, plans, lock=lock)
     cursor.execute(
         "SELECT e.id,e.pool_id,e.status,e.coverage_fingerprint,COALESCE((SELECT event.id "
         "FROM caregiver_candidate_contact_events event WHERE event.candidate_id=e.id "
@@ -122,7 +125,42 @@ def load_service_before_rematch_scheduling_state(
         schedule_snapshot_id=int(snapshot["id"]) if snapshot else None,
         legacy_assignment_ids=legacy_assignments,
         legacy_schedule_ids=legacy_schedule,
+        waiting_lock_day_scope=waiting_days,
     )
+
+
+def _waiting_lock_day_scope(cursor, case_no, waiting_locks, plans, *, lock):
+    """Fingerprint and validate the original occupancy through the common acquisition owner."""
+    from subsystems.scheduling.availability_lock_release_workflow import (
+        _acquired_lock_snapshot, _assert_lock_days_active, _load_lock_rows_for_update, _load_plan_snapshot,
+    )
+
+    active_plans = {
+        int(row["id"]) for row in plans if row["is_active"] == 1 and row["status"] == "accepted"
+    }
+    values = []
+    for lock_id, plan_id in waiting_locks:
+        if plan_id not in active_plans:
+            raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_plan_drift")
+        try:
+            lock_row, days = _load_lock_rows_for_update(cursor, lock_id, lock=lock)
+            if (
+                lock_row["plan_id"] != plan_id or lock_row["status"] != "active" or lock_row["is_active"] != 1
+                or lock_row["released_by"] is not None or lock_row["released_at"] is not None
+            ):
+                raise ValueError("active waiting lock identity mismatch")
+            _assert_lock_days_active(days)
+            plan, _, snapshot = _load_plan_snapshot(cursor, case_no, plan_id, lock=lock)
+            if plan["status"] != "accepted" or plan["is_active"] != 1:
+                raise ValueError("active waiting plan identity mismatch")
+            _acquired_lock_snapshot(cursor, snapshot, lock_row, days, lock=lock)
+        except ValueError as error:
+            raise ServiceBeforeRematchSchedulingConflict("service_before_rematch_waiting_lock_day_drift") from error
+        values.extend(
+            (lock_id, row["id"], row["segment_id"], row["staff_id"], row["lock_date"].isoformat())
+            for row in sorted(days, key=lambda row: row["id"])
+        )
+    return tuple(values)
 
 
 def _load_legacy_schedule(cursor: Any, case_no: str, suffix: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -229,15 +267,14 @@ def _release_waiting_locks(
     cursor: Any, state: ServiceBeforeRematchSchedulingState, actor_id: str, event_ref: str,
 ) -> None:
     for lock_id, plan_id in state.waiting_locks:
-        cursor.execute(
-            "UPDATE caregiver_availability_lock_days SET active_marker=NULL,released_by=%s,"
-            "released_at=CURRENT_TIMESTAMP WHERE lock_id=%s AND active_marker=1", (actor_id, lock_id),
-        )
-        cursor.execute(
-            "UPDATE caregiver_availability_locks SET status='released',is_active=NULL,released_by=%s,"
-            "released_at=CURRENT_TIMESTAMP WHERE id=%s AND status='active' AND is_active=1", (actor_id, lock_id),
-        )
-        _require_current_row(cursor)
+        from subsystems.scheduling.availability_lock_release_workflow import _persist_released_lock_rows
+        expected_days = sum(item[0] == lock_id for item in state.waiting_lock_day_scope)
+        try:
+            _persist_released_lock_rows(cursor, lock_id, plan_id, actor_id, expected_days)
+        except ValueError as error:
+            raise ServiceBeforeRematchSchedulingConflict(
+                "service_before_rematch_waiting_lock_day_drift"
+            ) from error
         cursor.execute(
             "INSERT INTO caregiver_availability_lock_events (lock_id,event_type,event_key,actor,reason,payload) "
             "VALUES (%s,'lock_released',%s,%s,%s,%s)",

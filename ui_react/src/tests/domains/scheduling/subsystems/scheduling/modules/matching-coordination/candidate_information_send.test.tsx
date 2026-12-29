@@ -1,10 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OrderCandidateContactStatusPanel } from '../../../../../../../components/OrderCandidateContactStatusPanel';
 import { OrderInformationSheets } from '../../../../../../../components/OrderInformationSheets';
 import { candidateContactPoolClient as client } from '../../../../../../../api/scheduling/candidate_contact_pool_client';
 import { matchingCandidateWorkflowClient, type MatchingAvailability } from '../../../../../../../api/scheduling/matching_candidate_workflow_client';
 import { publishStaffAvailabilityChange } from '../../../../../../../api/staff_availability/staff_availability_changes';
+import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
+import { ordersQueryClient } from '../../../../../../../api/orders/order_query_client';
 import { queryOrderInformation } from '../../../../../../../api/orders/order_information_client';
 import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
@@ -25,6 +27,7 @@ vi.mock('../../../../../../../api/orders/order_information_client', () => ({
   queryOrderInformation: vi.fn(),
 }));
 vi.mock('../../../../../../../api/orders/order_query_client', () => ({ ordersQueryClient: {
+  getOrderDetail: vi.fn(),
   getOrderTerms: vi.fn(async () => ({ case_no: 'CASE-1', order_version: 1, scheduling_version: 0, scheduling_generation: 0, assignments: [] })),
   getOrderCalendarDetail: vi.fn(async () => ({ case_no: 'CASE-1', service_mode: null, original_service_type: '休五、日' })),
 } }));
@@ -159,6 +162,180 @@ it('shows current reservations before LINE inquiry or manual willingness and ref
   expect(card.getByText(/案件 CASE-2，.*重疊日 2026-10-02，排班期間 2026-09-25 ～ 2026-10-10/)).toBeInTheDocument();
   expect(card.getByText(/案件 CASE-3，2026-10-01 20:00 至 2026-10-02 04:00，重疊日 2026-10-02/)).toBeInTheDocument();
   expect(card.queryByText('其他案件等待訂金保留，僅提醒。')).not.toBeInTheDocument();
+});
+
+it.each([
+  ['candidate_inquiry_dates_missing', '預計服務日期尚未完整'],
+  ['candidate_inquiry_dates_invalid', '預計服務日期不合法'],
+  ['candidate_inquiry_dates_too_long', '預計服務期間超過本案可選範圍'],
+])('Step 2 檔期查詢遇到 %s 時顯示具體日期錯誤', async (code, message) => {
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates).mockRejectedValue(new ApiHttpError(409, code, '錯誤'));
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  expect(await screen.findByText(message, { exact: false })).toBeVisible();
+  expect(screen.getByRole('button', { name: '重新查詢檔期' })).toBeEnabled();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+});
+
+it('檔期查詢失敗仍顯示已保存的新期間，重查成功前不得更新舊詢問', async () => {
+  sessionClient.setSession('synthetic-token', { id: 1, username: 'operator-1', display_name: 'Fixture', role: 'system_admin' });
+  const original = await client.query('CASE-1');
+  const prior = { ...original.candidates[0], willingness: 'willing' as const, latest_willingness_event_id: 20,
+    service_start_date: '2026-09-30' };
+  const latest = { ...prior, service_start_date: '2026-10-01', willingness: 'pending' as const,
+    latest_willingness_event_id: 21 };
+  vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [prior] });
+  const saved = await ordersMutationClient.getServiceDates('CASE-1');
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue({ ...saved, current_dates: inquiryDates, current_version: 2 });
+  let resolveRetry!: (value: MatchingAvailability) => void;
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+    .mockRejectedValueOnce(new ApiHttpError(409, 'candidate_inquiry_dates_too_long', '錯誤'))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }))
+    .mockResolvedValue(inquiryAvailability);
+  vi.mocked(client.addCandidates).mockImplementation(async () => {
+    vi.mocked(client.query).mockResolvedValue({ ...original, candidates: [latest] });
+    return { status: 'recorded', candidate_ids: [3], pool_id: 1 };
+  });
+  const openConfirmation = vi.fn();
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" onOpenCustomerConfirmation={openConfirmation} />);
+  const card = within(await screen.findByRole('article'));
+  expect(await card.findByText(/期間變更：2026-09-30–2026-10-02 → 2026-10-01–2026-10-02/)).toBeVisible();
+  expect(card.getByText(/案件期間已變更/)).toBeVisible();
+  expect(card.getByRole('button', { name: '更新詢問期間' })).toBeDisabled();
+  expect(card.queryByRole('button', { name: /前往客戶確認準備/ })).not.toBeInTheDocument();
+  expect(card.queryByRole('button', { name: /手動記錄接案意願/ })).not.toBeInTheDocument();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '重新查詢檔期' }));
+  await waitFor(() => expect(resolveRetry).toBeDefined());
+  expect(card.getByRole('button', { name: '更新詢問期間' })).toBeDisabled();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+  await act(async () => { resolveRetry(inquiryAvailability); });
+  await waitFor(() => expect(card.getByRole('button', { name: '更新詢問期間' })).toBeEnabled());
+  fireEvent.click(card.getByRole('button', { name: '更新詢問期間' }));
+  expect(await card.findByText(/詢問期間已更新，請重新記錄接案意願/)).toBeVisible();
+  expect(client.addCandidates).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    caseNo: 'CASE-1', actor: 'operator-1', eventKey: expect.any(String),
+    candidates: [{ staff_id: 2, start_date: '2026-10-01', end_date: '2026-10-02' }],
+  }));
+  expect(openConfirmation).not.toHaveBeenCalled();
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue(saved);
+});
+
+it('無確認日期時從案件讀回期間，但不直接用該期間更新', async () => {
+  vi.mocked(ordersQueryClient.getOrderDetail).mockResolvedValue({ case_no: 'CASE-1', start_date: '2026-10-02', end_date: '2026-10-03' } as never);
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates).mockRejectedValue(new ApiHttpError(409, 'candidate_inquiry_dates_invalid', '錯誤'));
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  expect(await card.findByText(/期間變更：2026-10-01–2026-10-02 → 2026-10-02–2026-10-03/)).toBeVisible();
+  expect(card.getByRole('button', { name: '更新詢問期間' })).toBeDisabled();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+  vi.mocked(ordersQueryClient.getOrderDetail).mockReset();
+});
+
+it('重查成功後忽略前一次失敗的延遲案件期間讀回', async () => {
+  const saved = await ordersMutationClient.getServiceDates('CASE-1');
+  let resolveOldDetail!: (value: Awaited<ReturnType<typeof ordersQueryClient.getOrderDetail>>) => void;
+  vi.mocked(ordersQueryClient.getOrderDetail).mockImplementationOnce(() => new Promise(resolve => { resolveOldDetail = resolve; }));
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+    .mockRejectedValueOnce(new ApiHttpError(409, 'candidate_inquiry_dates_invalid', '錯誤'))
+    .mockResolvedValue(inquiryAvailability);
+  // A suggestion is not a saved confirmation and must not be used as an updated period.
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue({ ...saved, current_dates: [], current_version: null,
+    suggested_dates: ['2026-12-01', '2026-12-02'] });
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  const retry = await screen.findByRole('button', { name: '重新查詢檔期' });
+  await waitFor(() => expect(resolveOldDetail).toBeDefined());
+  const oldSignal = vi.mocked(ordersQueryClient.getOrderDetail).mock.calls.at(-1)?.[1]?.signal;
+  expect(card.queryByText(/2026-12-01/)).not.toBeInTheDocument();
+  expect(card.getByRole('button', { name: /手動記錄接案意願/ })).toBeDisabled();
+  fireEvent.click(retry);
+  expect(await card.findByText('預計服務期間：2026-10-01 ～ 2026-10-02')).toBeVisible();
+  expect(oldSignal?.aborted).toBe(true);
+  await act(async () => { resolveOldDetail({ case_no: 'CASE-1', start_date: '2026-12-01', end_date: '2026-12-02' } as never); });
+  await waitFor(() => expect(card.getByRole('button', { name: /手動記錄接案意願/ })).toBeEnabled());
+  expect(card.queryByText(/2026-12-01/)).not.toBeInTheDocument();
+  expect(card.queryByRole('button', { name: '更新詢問期間' })).not.toBeInTheDocument();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue(saved);
+});
+
+it('切換案件中止先前檔期錯誤的日期讀回，不顯示另一案的期間', async () => {
+  const original = await client.query('CASE-1');
+  let resolveOldDetail!: (value: Awaited<ReturnType<typeof ordersQueryClient.getOrderDetail>>) => void;
+  vi.mocked(ordersQueryClient.getOrderDetail).mockImplementationOnce(() => new Promise(resolve => { resolveOldDetail = resolve; }));
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+    .mockRejectedValueOnce(new ApiHttpError(409, 'candidate_inquiry_dates_invalid', '錯誤'))
+    .mockResolvedValue({ ...inquiryAvailability, case_no: 'CASE-2' });
+  const { rerender } = render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  await screen.findByRole('button', { name: '重新查詢檔期' });
+  await waitFor(() => expect(resolveOldDetail).toBeDefined());
+  const oldSignal = vi.mocked(ordersQueryClient.getOrderDetail).mock.calls.at(-1)?.[1]?.signal;
+  vi.mocked(client.query).mockResolvedValue({ ...original, case_no: 'CASE-2' });
+  rerender(<OrderCandidateContactStatusPanel caseNo="CASE-2" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  expect(await card.findByText('預計服務期間：2026-10-01 ～ 2026-10-02')).toBeVisible();
+  expect(oldSignal?.aborted).toBe(true);
+  await act(async () => { resolveOldDetail({ case_no: 'CASE-1', start_date: '2026-12-01', end_date: '2026-12-02' } as never); });
+  await waitFor(() => expect(card.getByRole('button', { name: /手動記錄接案意願/ })).toBeEnabled());
+  expect(card.queryByText(/2026-12-01/)).not.toBeInTheDocument();
+  expect(card.queryByRole('button', { name: '更新詢問期間' })).not.toBeInTheDocument();
+  expect(client.addCandidates).not.toHaveBeenCalled();
+});
+
+it.each([
+  { lastFailed: false, knownChanged: true },
+  { lastFailed: true, knownChanged: false },
+])('檔期錯誤期間 $lastFailed/$knownChanged 不可新寄送或重送，成功重查後恢復', async ({ lastFailed, knownChanged }) => {
+  const original = await client.query('CASE-1');
+  const candidate = original.candidates[0];
+  vi.mocked(client.query).mockResolvedValueOnce({ ...original, candidates: [{
+    ...candidate, information: { ...candidate.information, package: lastFailed ? {
+      status: 'failed', sent_at: '2026-10-01T00:00:00Z', event_id: null, line_task_id: 4,
+    } : null },
+  }] });
+  const saved = await ordersMutationClient.getServiceDates('CASE-1');
+  if (knownChanged) vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue({
+    ...saved, current_dates: ['2026-10-02', '2026-10-03'], current_version: 2,
+  });
+  let resolveRetry!: (value: MatchingAvailability) => void;
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+    .mockRejectedValueOnce(new ApiHttpError(409, 'candidate_inquiry_dates_too_long', '錯誤'))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }));
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  const sendName = lastFailed ? '重送通知（測試月嫂）' : '寄送通知（測試月嫂）';
+  await screen.findByText(/預計服務期間超過本案可選範圍/);
+  if (knownChanged) await card.findByText(/案件期間已變更/);
+  expect(card.getByText(/請先重新查詢檔期，成功後再寄送通知/)).toBeVisible();
+  expect(card.getByRole('button', { name: sendName })).toBeDisabled();
+  fireEvent.click(card.getByRole('button', { name: sendName }));
+  expect(client.sendInformation).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '重新查詢檔期' }));
+  await waitFor(() => expect(resolveRetry).toBeDefined());
+  expect(card.getByRole('button', { name: sendName })).toBeDisabled();
+  fireEvent.click(card.getByRole('button', { name: sendName }));
+  expect(client.sendInformation).not.toHaveBeenCalled();
+  await act(async () => { resolveRetry(inquiryAvailability); });
+  await waitFor(() => expect(card.getByRole('button', { name: sendName })).toBeEnabled());
+  fireEvent.click(card.getByRole('button', { name: sendName }));
+  await waitFor(() => expect(client.sendInformation).toHaveBeenCalledTimes(1));
+  expect(card.queryByText(/請先重新查詢檔期，成功後再寄送通知/)).not.toBeInTheDocument();
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue(saved);
+});
+
+it('檔期錯誤但已保存的期間與原詢問相同時保留寄送功能', async () => {
+  const saved = await ordersMutationClient.getServiceDates('CASE-1');
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue({
+    ...saved, current_dates: inquiryDates, current_version: 2,
+  });
+  vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+    .mockRejectedValue(new ApiHttpError(409, 'candidate_inquiry_dates_invalid', '錯誤'));
+  render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
+  const card = within(await screen.findByRole('article'));
+  expect(await card.findByText(/案件已保存期間：2026-10-01 ～ 2026-10-02/)).toBeVisible();
+  expect(card.getByRole('button', { name: '寄送通知（測試月嫂）' })).toBeEnabled();
+  expect(card.queryByText(/請先重新查詢檔期，成功後再寄送通知/)).not.toBeInTheDocument();
+  vi.mocked(ordersMutationClient.getServiceDates).mockResolvedValue(saved);
 });
 
 it('無 LINE 綁定的舊期間同意須先更新，回讀待回覆後才可線下重記', async () => {
@@ -419,7 +596,7 @@ it('shows the send failure for caregiver_has_no_line_delivery_identity without r
   expect(client.sendInformation).toHaveBeenCalledTimes(1);
 });
 
-it('recovers an unknown candidate send with the same key before accepting a fresh send', async () => {
+it.each([false, true])('recovers an unknown candidate send with the same key before accepting a fresh send (檔期錯誤=%s)', async availabilityFailed => {
   sessionClient.setSession('synthetic-token', { id: 1, username: 'operator-1', display_name: 'Fixture', role: 'system_admin' });
   vi.mocked(client.sendInformation).mockRejectedValueOnce(new Error('connection lost'));
   try {
@@ -428,10 +605,19 @@ it('recovers an unknown candidate send with the same key before accepting a fres
     await screen.findByRole('button', { name: '確認寄送結果' });
     first.unmount();
     orderMutationFlowStore.clearAll();
+    if (availabilityFailed) vi.mocked(matchingCandidateWorkflowClient.searchInquiryCandidates)
+      .mockRejectedValueOnce(new ApiHttpError(409, 'candidate_inquiry_dates_invalid', '錯誤'))
+      .mockResolvedValue(inquiryAvailability);
     render(<OrderCandidateContactStatusPanel caseNo="CASE-1" presentation="workbench" />);
     const send = await screen.findByRole('button', { name: '寄送通知（測試月嫂）' });
     expect(send).toBeDisabled();
+    if (availabilityFailed) await screen.findByText(/預計服務日期不合法/);
     fireEvent.click(await screen.findByRole('button', { name: '確認寄送結果' }));
+    await waitFor(() => expect(client.sendInformation).toHaveBeenCalledTimes(2));
+    if (availabilityFailed) {
+      expect(send).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '重新查詢檔期' }));
+    }
     await waitFor(() => expect(send).toBeEnabled());
     expect(createInformationCommand).toHaveBeenCalledTimes(1);
     expect(client.sendInformation).toHaveBeenNthCalledWith(2, vi.mocked(client.sendInformation).mock.calls[0][0]);

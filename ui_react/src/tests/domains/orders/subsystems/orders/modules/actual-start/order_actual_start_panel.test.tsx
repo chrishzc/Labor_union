@@ -105,11 +105,11 @@ async function startSave() {
   fireEvent.click(screen.getByRole('button', { name: '儲存實際開始日' }));
 }
 
-it('requires explicit date-only reset confirmation and waits for canonical dates before reporting success', async () => {
+it.each([{ nominalHours: undefined }, { nominalHours: [4, 8] }])('requires explicit date-only reset confirmation and waits for canonical dates before reporting success (%j)', async ({ nominalHours }) => {
   const caseNo = 'DATE-ONLY-RESET';
   const { facts, query, apply } = setupDateOnly(caseNo);
   const dates = ['2026-09-15', '2026-09-16'];
-  const reset = { service_dates: dates, contracted_daily_hours: 4 };
+  const reset = { service_dates: dates, contracted_daily_hours: 4, ...(nominalHours ? { nominal_daily_hours: nominalHours } : {}) };
   vi.mocked(orderActualStartClient.preview).mockResolvedValue({
     operation: 'date_only', case_no: caseNo, before_actual_start_date: null,
     after_actual_start_date: '2026-09-15', order_version: 1, scheduling_version: null,
@@ -123,11 +123,11 @@ it('requires explicit date-only reset confirmation and waits for canonical dates
     service_date_adjustment_reset: { ...reset, confirmed_version: 11 },
   });
   query.mockResolvedValueOnce(facts).mockResolvedValue({ ...facts, current_actual_start_date: dates[0], order_version: 2 });
-  const normalDays = dates.map(service_date => ({ service_date, staff_id: 5, hours_override: null, service_hours: 4 }));
+  const normalDays = dates.map((service_date, index) => ({ service_date, staff_id: 5, hours_override: null, service_hours: nominalHours?.[index] ?? 4 }));
   const normal = {
     case_no: caseNo, order_version: 2, scheduling_version: 0, current_version: 11, contracted_service_days: 2,
     suggested_dates: dates, selectable_dates: dates, current_dates: dates, arrangement_pending: false, bound_staff: [],
-    date_adjustment: { contracted_daily_hours: 4, total_hours: 8, days: normalDays, pairs: [], staff: [], first_schedule_days: [] },
+    date_adjustment: { contracted_daily_hours: 4, total_hours: nominalHours ? 12 : 8, days: normalDays, pairs: [], staff: [], first_schedule_days: [], ...(nominalHours ? { nominal_daily_hours: nominalHours } : {}) },
   };
   vi.spyOn(ordersMutationClient, 'getServiceDates')
     .mockResolvedValueOnce({ ...normal, current_version: 10 })
@@ -136,7 +136,8 @@ it('requires explicit date-only reset confirmation and waits for canonical dates
   render(<OrderActualStartPanel caseNo={caseNo} onObserved={onObserved} />);
   await startSave();
   const confirmReset = await screen.findByRole('button', { name: '取消合併／分裂結果並重新排班' });
-  expect(screen.getByText('重排後為 2 天，每天 4 小時。')).toBeInTheDocument();
+  expect(screen.getByText(nominalHours ? '重排後為 2 天，共 12 小時。' : '重排後為 2 天，每天 4 小時。')).toBeInTheDocument();
+  if (nominalHours) expect(screen.getByRole('button', { name: '服務日期 ' + dates[1] })).toHaveTextContent('8h');
   expect(apply).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: '儲存實際開始日' })).not.toBeInTheDocument();
   fireEvent.click(confirmReset);

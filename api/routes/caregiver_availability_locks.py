@@ -307,7 +307,21 @@ def _call_waiting_lock(command, message, correlation):
 
 
 def _waiting_lock_value_error(error, correlation):
+    from subsystems.scheduling.matching_plan_protection import ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES
+
     message = str(error)
+    if message in ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES:
+        return _typed_waiting_lock_error(
+            ErrorCategory.DOMAIN_BLOCKED, message,
+            ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES[message], correlation,
+            blockers=(message,),
+        )
+    if message.startswith(("acquired lock ", "lock_row_rows[")) or message == "lock rows must match plan snapshot":
+        return _typed_waiting_lock_error(
+            ErrorCategory.DOMAIN_BLOCKED, "waiting_lock_acquisition_evidence_mismatch",
+            "原檔期鎖的取得紀錄與實際保留日期不一致，請核對檔期紀錄後再釋放。",
+            correlation, blockers=("waiting_lock_acquisition_evidence_mismatch",),
+        )
     if message == "stale_preview":
         return _typed_waiting_lock_error(
             ErrorCategory.CONFLICT,

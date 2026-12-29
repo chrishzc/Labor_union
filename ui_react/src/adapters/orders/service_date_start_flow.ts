@@ -44,6 +44,25 @@ export function actualStartPreviewInputDate(preview: ActualStartPreview): string
     : preview.after_actual_start_date;
 }
 
+function sameNominalHours(left: readonly number[] | undefined, right: readonly number[] | undefined): boolean {
+  return left === undefined || right === undefined ? left === right
+    : left.length === right.length && left.every((hours, index) => hours === right[index]);
+}
+
+export function nominalServiceHoursByDate(dates: readonly string[], nominalHours: readonly number[]): Record<string, number> {
+  return Object.fromEntries([...dates].sort().slice(0, nominalHours.length).map((date, index) => [date, nominalHours[index]]));
+}
+
+export function resetServiceDateHours(reset: NonNullable<ActualStartPreview['service_date_adjustment_reset']>) {
+  return reset.nominal_daily_hours ? nominalServiceHoursByDate(reset.service_dates, reset.nominal_daily_hours) : undefined;
+}
+
+export function resetServiceDateSummary(reset: NonNullable<ActualStartPreview['service_date_adjustment_reset']>): string {
+  return reset.nominal_daily_hours
+    ? `重排後為 ${reset.service_dates.length} 天，共 ${reset.nominal_daily_hours.reduce((sum, hours) => sum + hours, 0)} 小時。`
+    : `重排後為 ${reset.service_dates.length} 天，每天 ${reset.contracted_daily_hours} 小時。`;
+}
+
 function commandFor(preview: ActualStartPreview, reason = ''): ActualStartCommand {
   const reset = preview.service_date_adjustment_reset ? { reset_service_date_adjustments: true as const } : {};
   const fingerprint = preview.preview_fingerprint;
@@ -83,6 +102,7 @@ async function observeStartReset(
     || !appliedReset || appliedReset.confirmed_version === null
     || appliedReset.confirmed_version <= (reset.confirmed_version ?? 0)
     || appliedReset.contracted_daily_hours !== reset.contracted_daily_hours
+    || !sameNominalHours(appliedReset.nominal_daily_hours, reset.nominal_daily_hours)
     || !sameServiceDates(appliedReset.service_dates, reset.service_dates))) {
     throw new Error('重排收據與確認的內容不一致，請重新讀取結果。');
   }
@@ -103,6 +123,8 @@ async function observeStartReset(
   const schedulingGeneration = receipt?.scheduling_generation ?? (preview.operation === 'reschedule'
     ? preview.scheduling.generation_number : preview.scheduling_generation);
   const adjustment = dates.date_adjustment;
+  const nominal = reset.nominal_daily_hours;
+  const resetHours = resetServiceDateHours(reset);
   if (start.current_actual_start_date !== preview.after_actual_start_date
     || start.order_version !== (receipt?.order_version ?? preview.order_version + 1)
     || start.scheduling_version !== schedulingVersion || start.scheduling_generation !== schedulingGeneration
@@ -114,7 +136,10 @@ async function observeStartReset(
     || (dates.effective_service_dates?.length && !sameServiceDates(dates.effective_service_dates, reset.service_dates))
     || !adjustment || adjustment.contracted_daily_hours !== reset.contracted_daily_hours || adjustment.pairs.length > 0
     || !sameServiceDates(adjustment.days.map(day => day.service_date), reset.service_dates)
-    || adjustment.days.some(day => day.hours_override !== null || day.service_hours !== reset.contracted_daily_hours)) {
+    || !sameNominalHours(adjustment.nominal_daily_hours, nominal)
+    || (nominal && (nominal.length !== reset.service_dates.length
+      || adjustment.total_hours !== nominal.reduce((sum, hours) => sum + hours, 0)))
+    || adjustment.days.some(day => day.hours_override !== null || day.service_hours !== (resetHours?.[day.service_date] ?? reset.contracted_daily_hours))) {
     throw new Error('尚未讀到此次重排的開始日、服務日期與時數，請重新讀取結果。');
   }
   return { start, dates };

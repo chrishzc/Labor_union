@@ -36,7 +36,7 @@ export function createServiceBeforeRematchCommand(): ServiceBeforeRematchCommand
 }
 
 export function isServiceBeforeRematchRejected(error: unknown): boolean {
-  return error instanceof ApiHttpError && error.status >= 400 && error.status < 500
+  return error instanceof ApiHttpError && !error.retryable && error.status >= 400 && error.status < 500
     && error.status !== 408 && error.status !== 429;
 }
 
@@ -67,17 +67,19 @@ function verifyReceipt(raw: unknown, caseNo: string, command: ServiceBeforeRemat
 }
 
 export const serviceBeforeRematchClient = {
-  async preview(caseNo: string, signal?: AbortSignal): Promise<ServiceBeforeRematchPreview> {
-    const raw = await transport.get(`${basePath(caseNo)}/preview`, requestOptions(undefined, signal));
+  async preview(caseNo: string, signal?: AbortSignal, requireUnsigned = false): Promise<ServiceBeforeRematchPreview> {
+    const options = requestOptions(undefined, signal);
+    const raw = await transport.get(`${basePath(caseNo)}/preview`, requireUnsigned ? { ...options, params: { require_unsigned: true } } : options);
     const preview = decodePayload(PreviewSchema, raw);
     if (preview.case_no !== caseNo) throw new ApiDecodeError('預覽與案件不符。');
     return preview;
   },
 
-  async apply(preview: ServiceBeforeRematchPreview, command: ServiceBeforeRematchCommand): Promise<ServiceBeforeRematchReceipt> {
+  async apply(preview: ServiceBeforeRematchPreview, command: ServiceBeforeRematchCommand, requireUnsigned = false): Promise<ServiceBeforeRematchReceipt> {
     const raw = await transport.post(`${basePath(preview.case_no)}/apply`, {
       expected_order_version: preview.order_version,
       preview_fingerprint: preview.fingerprint,
+      ...(requireUnsigned ? { require_unsigned: true } : {}),
     }, requestOptions(command));
     return verifyReceipt(raw, preview.case_no, command);
   },

@@ -320,10 +320,19 @@ class MySqlServiceDateConfirmationRepository:
                 "(case_no,version,order_version,scheduling_version,service_day_count,service_date_fingerprint,"
                 "is_current,confirmed_by_actor_id,reason) VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s)",
                 (candidate.case_no, version, candidate.order_version, candidate.scheduling_version,
-                 candidate.contracted_service_days, candidate.fingerprint.value, actor, reason or None),
+                 len(candidate.service_dates), candidate.fingerprint.value, actor, reason or None),
             )
             version_id = int(cursor.lastrowid)
-            if staff_ids:
+            adjusted = getattr(candidate, "effective_staff_hours", ())
+            if adjusted:
+                if staff_ids:
+                    raise ValueError("service_date_confirmation_staff_count_mismatch")
+                cursor.executemany(
+                    "INSERT INTO confirmed_service_date_days (confirmed_version_id,ordinal,service_date,staff_id,service_hours_override) "
+                    "VALUES (%s,%s,%s,%s,%s)",
+                    [(version_id, index, day, owner, hours) for index, (day, owner, hours) in enumerate(adjusted, start=1)],
+                )
+            elif staff_ids:
                 cursor.executemany(
                     "INSERT INTO confirmed_service_date_days (confirmed_version_id,ordinal,service_date,staff_id) "
                     "VALUES (%s,%s,%s,%s)",

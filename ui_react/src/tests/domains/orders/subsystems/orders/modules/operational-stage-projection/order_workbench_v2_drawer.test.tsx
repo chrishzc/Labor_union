@@ -1,3 +1,4 @@
+import { ordersMutationClient } from '../../../../../../../api/orders/order_mutation_client';
 import { orderTermsMutationClient } from '../../../../../../../api/orders/order_terms_mutation_client';
 import { OrderWorkbenchV2Drawer } from '../../../../../../../components/OrderWorkbenchV2Drawer';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -280,6 +281,93 @@ describe('待辦看板 唯讀工作 Drawer', () => {
     }));
   });
 
+  it.each([
+    { quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '8' }],
+      expected: '44 日 · 分段合計 472 小時（24日×13h＋20日×8h）' },
+    { quotas: [{ service_days: 20, daily_hours: '8' }, { service_days: 24, daily_hours: '13' }],
+      expected: '44 日 · 分段合計 472 小時（20日×8h＋24日×13h）' },
+    { quotas: [{ service_days: 44, daily_hours: '13' }], expected: '44 日 · 每日 13 小時' },
+    { quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '13' }],
+      expected: '44 日 · 每日 13 小時' },
+    { quotas: undefined, expected: '44 日 · 每日 13 小時' },
+  ])('顯示案件分段服務量，並保留單一時數摘要：$expected', async ({ quotas, expected }) => {
+    const caseNo = 'CASE-SEGMENTED-SUMMARY';
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'intake_validation', { lifecycle: '洽談中' })]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶'), service_days: 44, service_hours_per_day: Number(quotas?.[0]?.daily_hours ?? 13),
+      ...(quotas ? { service_day_quotas: quotas } : {}),
+    });
+    // The selected order detail is independently readable even if terms need repair.
+    clientMocks.getOrderTerms.mockRejectedValue(new Error('測試條件待補件'));
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} />);
+    const region = await screen.findByRole('region', { name: '案件 CASE-SEGMENTED-SUMMARY' });
+    await waitFor(() => expect(region.querySelector('.order-case-context')).toHaveTextContent(expected));
+  });
+
+  it.each([
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 6, daily_hours: '8' }],
+      expected: '30 日 · 分段合計 360 小時（24日×13h＋6日×8h）' },
+    { days: 30, quotas: [{ service_days: 20, daily_hours: '8' }, { service_days: 10, daily_hours: '13' }],
+      expected: '30 日 · 分段合計 290 小時（20日×8h＋10日×13h）' },
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '8' }],
+      expected: '目前 30 日 · 原約定分段 44 日／472 小時（現行分段待核對）' },
+    { days: 30, quotas: [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '13' }],
+      expected: '目前 30 日 · 原約定分段 44 日／572 小時（現行分段待核對）' },
+  ])('提前結束只能以正式縮短回讀顯示現行量，否則標明原約定：$expected', async ({ days, quotas, expected }) => {
+    const caseNo = 'CASE-SHORTENED-SUMMARY';
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_service')]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶'), service_days: days, service_hours_per_day: Number(quotas[0].daily_hours),
+      service_day_quotas: quotas,
+    });
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} />);
+    const region = await screen.findByRole('region', { name: '案件 CASE-SHORTENED-SUMMARY' });
+    await waitFor(() => expect(region.querySelector('.order-case-context')).toHaveTextContent(expected));
+  });
+
+  it.each([
+    { readback: false, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }] },
+    { readback: true, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 1, daily_hours: '8' }] },
+    { readback: false, quotas: [{ service_days: 1, daily_hours: '13' }, { service_days: 2, daily_hours: '13' }] },
+  ])('多段案件逐日工時以正式回讀為準；缺逐日工時及待核對不套第一段 (readback=$readback)', async ({ readback, quotas }) => {
+    const caseNo = 'CASE-SEGMENTED-ATTRIBUTION';
+    const dates = ['2099-11-25', '2099-11-26'];
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'formal_service', { lifecycle: '訂單成立' })]));
+    setOwnerFacts(caseNo, '測試客戶');
+    clientMocks.getOrderDetail.mockResolvedValue({
+      ...detail(caseNo, '測試客戶', dates[0]), order_status: '訂單成立', service_days: 2, service_hours_per_day: 13,
+      service_day_quotas: quotas,
+    });
+    const assigned = assignment(caseNo);
+    clientMocks.getAssignmentPlan.mockResolvedValue({
+      ...assigned, service_started: false, contracted_service_days: 2,
+      assignments: [{ ...assigned.assignments[0], official_service_dates: dates, assigned_start_date: dates[0], assigned_end_date: dates[1] }],
+    });
+    const query = vi.spyOn(ordersMutationClient, 'getServiceDates').mockResolvedValue({
+      case_no: caseNo, order_version: 12, scheduling_version: 13, contracted_service_days: 2,
+      suggested_dates: [], selectable_dates: dates, current_version: null, current_dates: [],
+      effective_service_dates: dates, bound_staff: [], arrangement_pending: false,
+      ...(readback ? { date_adjustment: {
+        days: dates.map((service_date, index) => ({ service_date, staff_id: 42, hours_override: null, service_hours: [13, 8][index] })),
+        staff: [{ staff_id: 42, staff_name: '測試月嫂' }], pairs: [], total_hours: 21, contracted_daily_hours: 13, first_schedule_days: [],
+      } } : {}),
+    });
+    try {
+      render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" openUpcomingStaffing onClose={vi.fn()} />);
+      const panel = await screen.findByRole('region', { name: '多月嫂排班' });
+      expect(await within(panel).findByText(/已分配 2／2 日/)).toBeVisible();
+      await waitFor(() => expect(query).toHaveBeenCalled());
+      if (readback) {
+        expect(await within(panel).findByText(/已分配 2／2 日 · 總計 21 小時/)).toBeVisible();
+      } else {
+        await act(async () => { await Promise.resolve(); });
+        expect(within(panel).queryByText(/總計 26 小時/)).not.toBeInTheDocument();
+      }
+    } finally { query.mockRestore(); }
+  });
+
   it('shows one case-level sync warning and refreshes facts after one-click safe alignment', async () => {
     const caseNo = 'CASE-STALE-MATCH';
     const observed = vi.fn();
@@ -298,11 +386,32 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       await waitFor(()=>expect(button).toBeEnabled());
       fireEvent.click(button);
       await waitFor(()=>expect(observed).toHaveBeenCalledTimes(1));
-      expect(align).toHaveBeenCalledWith(caseNo,{expected_order_version:12,expected_plan_id:7,expected_plan_version:1},expect.objectContaining({idempotencyKey:`matching-plan-sync:${caseNo}:12:7:1`}));
+      expect(align).toHaveBeenCalledWith(caseNo,{expected_order_version:12,expected_plan_id:7,expected_plan_version:1},expect.objectContaining({idempotencyKey:expect.stringMatching(/^[a-f0-9-]{36}$/i)}));
       await screen.findByText(/已同步更新媒合方案區段至/);
       expect(screen.queryByRole('alert',{name:'媒合方案日期同步'})).not.toBeInTheDocument();
       await waitFor(()=>expect(clientMocks.getOrderTerms).toHaveBeenCalledTimes(2));
     } finally {align.mockRestore();read.mockRestore();}
+  });
+
+  it.each([
+    ['confirmed_dates_mismatch', '前往確認服務日期', /確認服務日期與排班/],
+    ['order_dates_incomplete', '前往核對服務需求', /確認客戶與服務需求/],
+    ['signing_or_commitment_locked', '前往查看契約與簽署', /辦理契約與簽署/],
+  ] as const)('opens the correct work group for %s', async (reason_code, label, groupName) => {
+    const caseNo = 'CASE-ROUTE-' + reason_code;
+    clientMocks.getCoreStageTimelines.mockResolvedValue(page([timeline(caseNo, 'matching_pool', {lifecycle:'洽談中'})]));
+    setOwnerFacts(caseNo);
+    clientMocks.getOrderTerms.mockResolvedValue({...terms(caseNo), matching_plan_sync: {
+      status:'manual_required', reason:'測試後端阻擋原因', reason_code,
+      expected_service_dates:['2026-10-01','2026-10-02'], matching_service_dates:['2026-10-03','2026-10-04'],
+      can_align:false, plan_id:7, plan_version:1, matching_segment_id:8,
+    }});
+    render(<OrderWorkbenchV2Drawer caseNo={caseNo} branchType="normal" onClose={vi.fn()} onObserved={vi.fn()}/>);
+    const banner = await screen.findByRole('alert',{name:'媒合方案日期同步'});
+    const button = within(banner).getByRole('button',{name:label});
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getByRole('button',{name:groupName})).toHaveAttribute('aria-current','page'));
   });
 
   it('通知回讀不刷新案件核心、契約與正式排班', async () => {

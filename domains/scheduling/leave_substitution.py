@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
+from decimal import Decimal
 from enum import StrEnum
 
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
+from domains.orders.service_day_quota import resolve_service_day_quotas, quota_daily_hours
 from domains.scheduling.assignment_plan import (
     AssignmentPlanFacts,
     first_shift_conflict,
@@ -17,6 +20,7 @@ from domains.scheduling.generation import (
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.validation import require_positive_integer
+from shared_kernel.money import MoneyNTD
 
 
 _BUFFER_DAY_COUNT = 7
@@ -103,6 +107,9 @@ class LeaveSubstitutionFacts:
     fixed_rest_weekdays: tuple[int, ...] = ()
     approved_holiday_work_dates: tuple[date, ...] = ()
     business_date: date | None = None
+    ordered_adjustments_require_restore: bool = False
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    preserve_financial_payee: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.official_schedules, tuple):
@@ -141,6 +148,8 @@ class LeaveSubstitutionCandidate:
     outcomes: tuple[LeaveOutcomeCandidate, ...]
     impacted_staff_ids: tuple[int, ...]
     fingerprint: PreviewFingerprint
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +160,7 @@ class _ServiceOwner:
     source_schedule_id: int
     is_double_pay: bool
     service_hours_override: int | None
+    nominal_hours: Decimal | None = None
 
 
 # The invariant order is visible here so validation cannot drift between callers.
@@ -164,6 +174,7 @@ def build_leave_substitution_candidate(
             LeaveSubstitutionIssue.SERVICE_DATA_LOCKED,
             "service data is permanently locked",
         )
+    _validate_ordered_transition_source(facts)
     selected = _selected_schedule_facts(facts, intent)
     _validate_handover(facts, intent)
     transformed = _transform_service_ownership(
@@ -179,20 +190,72 @@ def build_leave_substitution_candidate(
         facts.assignment_plan.service_time,
         assignments,
         facts.assignment_plan.external_occupancy,
+        service_day_quotas=facts.assignment_plan.service_day_quotas,
     )
     if conflict is not None:
         _raise_occupancy(f"staff {conflict.staff_id}: {conflict.source_case_no} on {conflict.occupancy_date}")
     scheduling = _build_generation(facts.assignment_plan, assignments, buffers)
     outcomes = _build_outcomes(intent, selected, transformed, assignments)
-    fingerprint = fingerprint_payload(
-        _candidate_payload(facts, intent, scheduling, outcomes)
-    )
+    slices = _transformed_financial_slices(facts, assignments, transformed)
+    fingerprint = fingerprint_payload({
+        **_candidate_payload(facts, intent, scheduling, outcomes),
+        **({"financial_service_slices": [item.canonical_payload() for item in slices]}
+           if slices else {}),
+    })
     return LeaveSubstitutionCandidate(
         scheduling=scheduling,
         outcomes=outcomes,
         impacted_staff_ids=_impacted_staff_ids(facts, intent),
         fingerprint=fingerprint,
+        financial_service_slices=slices,
     )
+
+
+def _transformed_financial_slices(facts, assignments, transformed):
+    if not facts.financial_service_slices:
+        return ()
+    validate_financial_service_slices(facts.financial_service_slices)
+    before = {row.work_date: row for row in facts.official_schedules}
+    after_by_source = {row.source_schedule_id: row for row in transformed}
+    target = {day: assignment for assignment in assignments for day in assignment.service_dates}
+    actual_before = {}
+    result = []
+    for item in facts.financial_service_slices:
+        original = before.get(item.effective_date)
+        if original is None or original.staff_id != item.effective_staff_id:
+            _raise_coverage("leave_financial_slice_lineage_invalid")
+        actual_before[item.effective_date] = actual_before.get(item.effective_date, Decimal(0)) + item.hours
+        if not facts.preserve_financial_payee and item.payee_staff_id != item.effective_staff_id:
+            # A prior frozen ordinary leave can deliberately retain a different
+            # financial payee. A later financial transition needs its historical
+            # obligation owner before it may transfer that protected balance.
+            _raise_coverage("leave_financial_slice_lineage_invalid")
+        changed = after_by_source[original.schedule_id]
+        owner = target[changed.service_date]
+        if owner.staff_id != changed.staff_id:
+            _raise_coverage("leave_financial_slice_lineage_invalid")
+        result.append(replace(
+            item, effective_date=changed.service_date, effective_staff_id=changed.staff_id,
+            payee_assignment_identity=(item.payee_assignment_identity if facts.preserve_financial_payee
+                                       else owner.candidate_key),
+            payee_staff_id=(item.payee_staff_id if facts.preserve_financial_payee else owner.staff_id),
+            double_pay=item.double_pay if changed.service_date == item.effective_date else False,
+        ))
+    expected = {item.work_date: _source_day_hours(facts, item) for item in facts.official_schedules}
+    if actual_before != expected:
+        _raise_coverage("leave_financial_slice_lineage_invalid")
+    rows = tuple(sorted(result, key=lambda item: (item.effective_date, item.source_date, item.offset)))
+    validate_financial_service_slices(rows)
+    return rows
+
+
+def _source_day_hours(facts, row):
+    if row.service_hours_override is not None:
+        return Decimal(row.service_hours_override)
+    if facts.assignment_plan.service_day_quotas:
+        return next(item.nominal_hours for item in _source_quota_membership(facts)
+                    if item.occurred_on == row.work_date)
+    return Decimal(str(facts.assignment_plan.service_hours_per_day))
 
 
 def _validate_handover(facts, intent):
@@ -266,9 +329,52 @@ def _validate_schedule_facts(facts: LeaveSubstitutionFacts) -> None:
         _raise_ownership("one service date has multiple official owners")
     expected_days = facts.assignment_plan.contracted_service_days
     daily_hours = facts.assignment_plan.service_hours_per_day
-    if sum(item.service_hours_override or daily_hours for item in schedules) != expected_days * daily_hours:
+    if (not facts.assignment_plan.service_day_quotas
+            and sum(item.service_hours_override or daily_hours for item in schedules) != expected_days * daily_hours):
         _raise_coverage("official service days do not conserve the contract")
     _validate_schedule_assignment_ownership(facts)
+
+
+def _validate_ordered_transition_source(facts: LeaveSubstitutionFacts) -> None:
+    quotas = facts.assignment_plan.service_day_quotas
+    if not quotas:
+        return
+    if facts.ordered_adjustments_require_restore:
+        _raise_coverage("leave_ordered_date_adjustment_requires_restore")
+    nominal = {row.occurred_on: row.nominal_hours for row in _source_quota_membership(facts)}
+    if sum((item.service_hours_override or nominal[item.work_date] for item in facts.official_schedules),
+           Decimal(0)) != sum(quota_daily_hours(quotas), Decimal(0)):
+        _raise_coverage("official service days do not conserve the contract")
+
+
+def _source_quota_membership(facts: LeaveSubstitutionFacts):
+    quotas = facts.assignment_plan.service_day_quotas
+    days = tuple(sorted(item.work_date for item in facts.official_schedules))
+    overrides = {
+        item.work_date: Decimal(item.service_hours_override)
+        for item in facts.official_schedules if item.service_hours_override is not None
+    }
+    try:
+        if facts.financial_service_slices:
+            hours = {}
+            for item in facts.financial_service_slices:
+                hours[item.effective_date] = hours.get(item.effective_date, Decimal(0)) + item.hours
+            if set(hours) != set(days) or any(hours[day] != value for day, value in overrides.items()):
+                _raise_coverage("leave_financial_slice_lineage_invalid")
+            resolved = resolve_service_day_quotas(quotas, days, day_hours=hours, allocate_by_hours=True)
+            origin = validate_financial_service_slices(facts.financial_service_slices)
+            source = {row.occurred_on: row.quota_index for row in resolve_service_day_quotas(
+                quotas, tuple(origin), day_hours={day: pieces[0].source_day_hours for day, pieces in origin.items()},
+                allocate_by_hours=False,
+            )}
+            physical = {row.occurred_on: row.quota_index for row in resolved}
+            if any(source[item.source_date] != physical[item.effective_date]
+                   for item in facts.financial_service_slices):
+                _raise_coverage("pricing_service_plan_boundary_split_not_allowed")
+            return resolved
+        return resolve_service_day_quotas(quotas, days, day_hours=overrides)
+    except ValueError as error:
+        _raise_coverage(str(error))
 
 
 def _validate_schedule_assignment_ownership(facts: LeaveSubstitutionFacts) -> None:
@@ -359,6 +465,38 @@ def _transform_service_ownership(
         ):
             previous_service_date = service_date
     transformed = tuple(sorted(transformed, key=lambda value: (value.service_date, value.source_schedule_id)))
+    quotas = facts.assignment_plan.service_day_quotas
+    if quotas:
+        dates = tuple(item.service_date for item in transformed)
+        if dates != tuple(sorted(set(dates))):
+            _raise_ownership("leave transition creates duplicate service ownership")
+        source = {row.occurred_on: row for row in _source_quota_membership(facts)}
+        source_date_by_schedule = {row.schedule_id: row.work_date for row in facts.official_schedules}
+        source_by_target = {
+            row.service_date: source[source_date_by_schedule[row.source_schedule_id]]
+            for row in transformed
+        }
+        overrides = {row.service_date: Decimal(row.service_hours_override)
+                     for row in transformed if row.service_hours_override is not None}
+        try:
+            if facts.financial_service_slices:
+                target = resolve_service_day_quotas(
+                    quotas, dates,
+                    day_hours={day: item.nominal_hours for day, item in source_by_target.items()},
+                    allocate_by_hours=True,
+                )
+            else:
+                target = resolve_service_day_quotas(quotas, dates, day_hours=overrides)
+        except ValueError as error:
+            _raise_coverage(str(error))
+        # Do not let a leave move reclassify the financial plan of existing
+        # service, including an adjusted date whose real duration is 4 hours.
+        if any(source_by_target[row.occurred_on].quota_index != row.quota_index
+               or source_by_target[row.occurred_on].nominal_hours != row.nominal_hours
+               for row in target):
+            _raise_coverage("pricing_service_plan_boundary_split_not_allowed")
+        transformed = tuple(replace(item, nominal_hours=source_by_target[item.service_date].nominal_hours)
+                            for item in transformed)
     _validate_transformed_service_rows(facts, transformed, selected)
     return transformed
 
@@ -426,8 +564,11 @@ def _validate_transformed_service_rows(
     if dates != tuple(sorted(set(dates))):
         _raise_ownership("leave transition creates duplicate service ownership")
     daily_hours = facts.assignment_plan.service_hours_per_day
-    if (sum(item.service_hours_override or daily_hours for item in transformed)
-            != facts.assignment_plan.contracted_service_days * daily_hours):
+    quotas = facts.assignment_plan.service_day_quotas
+    expected_hours = sum(quota_daily_hours(quotas), Decimal(0)) if quotas else (
+        facts.assignment_plan.contracted_service_days * daily_hours
+    )
+    if sum(_row_hours(item, daily_hours) for item in transformed) != expected_hours:
         _raise_coverage("leave transition changes contracted service quantity")
 
 
@@ -490,12 +631,13 @@ def _build_source_assignment(
         assigned_start_date=min(row.service_date for row in rows),
         assigned_end_date=max(row.service_date for row in rows),
         service_dates=tuple(row.service_date for row in rows),
-        actual_hours=sum(row.service_hours_override or facts.assignment_plan.service_hours_per_day for row in rows),
+        actual_hours=sum(_row_hours(row, facts.assignment_plan.service_hours_per_day) for row in rows),
         lineage_source_assignment_ids=(assignment.assignment_id,),
         double_pay_dates=tuple(
             row.service_date for row in rows if row.is_double_pay
         ),
         service_hours_overrides=_service_hour_overrides(rows),
+        nominal_service_hours_by_date=_nominal_hours(rows),
     )
 
 
@@ -516,10 +658,11 @@ def _substitute_assignment_candidates(
             assigned_start_date=selected[0].service_date,
             assigned_end_date=selected[-1].service_date,
             service_dates=tuple(row.service_date for row in selected),
-            actual_hours=sum(row.service_hours_override or facts.assignment_plan.service_hours_per_day for row in selected),
+            actual_hours=sum(_row_hours(row, facts.assignment_plan.service_hours_per_day) for row in selected),
             lineage_source_assignment_ids=(intent.original_assignment_id,),
             double_pay_dates=tuple(row.service_date for row in selected if row.is_double_pay),
             service_hours_overrides=_service_hour_overrides(selected),
+            nominal_service_hours_by_date=_nominal_hours(selected),
         ),)
     selected_ids={item.original_schedule_id for item in intent.items
                   if item.resolution_type is LeaveResolutionType.SUBSTITUTE}
@@ -541,11 +684,20 @@ def _substitute_assignment_candidates(
         assigned_start_date=run[0].service_date,
         assigned_end_date=run[-1].service_date,
         service_dates=tuple(row.service_date for row in run),
-        actual_hours=sum(row.service_hours_override or facts.assignment_plan.service_hours_per_day for row in run),
+        actual_hours=sum(_row_hours(row, facts.assignment_plan.service_hours_per_day) for row in run),
         lineage_source_assignment_ids=(run[0].source_assignment_id,),
         double_pay_dates=tuple(row.service_date for row in run if row.is_double_pay),
         service_hours_overrides=_service_hour_overrides(run),
+        nominal_service_hours_by_date=_nominal_hours(run),
     ) for run in runs)
+
+
+def _row_hours(row, default_hours):
+    return row.service_hours_override or row.nominal_hours or default_hours
+
+
+def _nominal_hours(rows):
+    return tuple((row.service_date, row.nominal_hours) for row in rows if row.nominal_hours is not None)
 
 
 def _service_hour_overrides(rows):
@@ -578,6 +730,7 @@ def _resequence_assignment(
         lineage_source_assignment_ids=assignment.lineage_source_assignment_ids,
         double_pay_dates=assignment.double_pay_dates,
         service_hours_overrides=assignment.service_hours_overrides,
+        nominal_service_hours_by_date=assignment.nominal_service_hours_by_date,
     )
 
 
@@ -775,6 +928,8 @@ def _generation_payload(candidate: SchedulingGenerationCandidate):
                 ),
                 **({"daily_hours": tuple((day.isoformat(), hours) for day, hours in item.service_hours_overrides)}
                    if item.service_hours_overrides else {}),
+                **({"nominal_hours": tuple((day.isoformat(), hours) for day, hours in item.nominal_service_hours_by_date)}
+                   if item.nominal_service_hours_by_date else {}),
             }
             for item in candidate.assignments
         ),

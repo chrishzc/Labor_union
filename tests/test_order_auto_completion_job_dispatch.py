@@ -158,3 +158,28 @@ def test_dispatcher_bounds_discovery_pages(page_size):
             datetime(2026, 8, 4, 17, tzinfo=TAIPEI_TIME_ZONE),
             page_size=page_size,
         )
+
+
+def test_priced_discovery_advances_past_not_due_candidates_and_uses_exact_instant(monkeypatch):
+    from infrastructure.mysql import order_auto_completion_job_repository as repo
+    evaluation = datetime(2026, 8, 4, 17)
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    # Two coarse pages, only B is truly due. Pricing-bound legacy cases are
+    # checked by the same exact volume and time owner before dispatch.
+    row = lambda case_no: {"case_no": case_no, "lifecycle_version": 2,
+                          "completion_instant": evaluation.replace(hour=0),
+                          "pricing_override_event_id": 1}
+    cursor.fetchall.side_effect = [[row("CASE-A")], [row("CASE-B")]]
+    exact = {"CASE-A": evaluation.replace(hour=21), "CASE-B": evaluation.replace(hour=16)}
+    checked = []
+    def read(_cursor, order, *, lock, ordered_volume_reader):
+        checked.append((order["case_no"], lock, ordered_volume_reader))
+        return 8, (), exact[order["case_no"]].replace(tzinfo=TAIPEI_TIME_ZONE), [], []
+    monkeypatch.setattr(repo, "load_effective_completion_facts", read, raising=False)
+    result = repo.MySqlDueOrderAutoCompletionRepository(conn).find_due_orders(
+        evaluation.replace(tzinfo=TAIPEI_TIME_ZONE), None, 1,
+    )
+    assert result == (DueOrderAutoCompletion("CASE-B", 2, exact["CASE-B"].replace(tzinfo=TAIPEI_TIME_ZONE)),)
+    assert [call.args[1] for call in cursor.execute.call_args_list] == [(evaluation, "", 1), (evaluation, "CASE-A", 1)]
+    assert [entry[:2] for entry in checked] == [("CASE-A", False), ("CASE-B", False)]

@@ -24,6 +24,7 @@ from .contracts import (
 
 
 class ClientProfileRepository(Protocol):
+    def has_active_candidate_contacts(self, case_no: str) -> bool: ...
     def prepare_identity_change(self, case_no: str, client_id: int, *, target: str, lock: bool): ...
     def apply_identity_pricing(self, prepared, *, actor_id: str, reason: str, key: str) -> None: ...
     def load_email_fill_target(self, case_no: str, *, for_update: bool = False) -> Mapping[str, Any] | None: ...
@@ -114,11 +115,13 @@ class ClientProfileApplication:
             row = repository.load_profile_by_case_no(case_identity)
             profile = _require_profile(row)
             prepared_pricing = None
+            candidate_recontact_required = False
             if "identity_status" in normalized:
                 _require_identity_change(row, normalized["identity_status"])
                 prepared_pricing = repository.prepare_identity_change(case_identity, profile.client_id, target=normalized["identity_status"], lock=False)
+                candidate_recontact_required = repository.has_active_candidate_contacts(case_identity)
             effective_changes = _with_derived_district(profile, normalized)
-        return _preview(profile, effective_changes, expected_version, prepared_pricing)
+        return _preview(profile, effective_changes, expected_version, prepared_pricing, candidate_recontact_required)
 
     def apply_admin(
         self,
@@ -182,7 +185,10 @@ class ClientProfileApplication:
             if normalized.get("identity_status") == "補助市民":
                 _require_identity_change(row, normalized["identity_status"])
                 prepared_pricing = repository.prepare_identity_change(case_identity, profile.client_id, target=normalized["identity_status"], lock=True)
-            preview = _preview(profile, effective_changes, expected_version, prepared_pricing)
+            candidate_recontact_required = (
+                "identity_status" in normalized and repository.has_active_candidate_contacts(case_identity)
+            )
+            preview = _preview(profile, effective_changes, expected_version, prepared_pricing, candidate_recontact_required)
             _require_preview(preview.preview_fingerprint, preview_fingerprint)
             if "identity_status" in normalized and normalized["identity_status"] != "補助市民":
                 _require_identity_change(row, normalized["identity_status"])
@@ -270,7 +276,7 @@ def _with_derived_district(profile: ClientProfileView, changes: Mapping[str, str
     return {key: effective[key] for key in sorted(effective)}
 
 
-def _preview(profile: ClientProfileView, changes: Mapping[str, str], expected_version: ExpectedVersion, prepared_pricing=None) -> ClientProfilePreview:
+def _preview(profile: ClientProfileView, changes: Mapping[str, str], expected_version: ExpectedVersion, prepared_pricing=None, candidate_recontact_required=False) -> ClientProfilePreview:
     if profile.version != expected_version.value:
         raise ClientProfileStaleError("client_profile_version_stale")
     before = requested_before_values(profile.values, changes)
@@ -290,8 +296,11 @@ def _preview(profile: ClientProfileView, changes: Mapping[str, str], expected_ve
                     "after": {field: getattr(target_impact, field) for field in fields},
                 }
                 payload["pricing"]["impact"] = impact
+    if candidate_recontact_required:
+        payload["candidate_recontact_required"] = True
     fingerprint = fingerprint_payload(payload)
-    return ClientProfilePreview(profile.client_id, profile.version, before, dict(changes), fingerprint, identity_pricing_impact=impact)
+    return ClientProfilePreview(profile.client_id, profile.version, before, dict(changes), fingerprint,
+                                identity_pricing_impact=impact, candidate_recontact_required=candidate_recontact_required)
 
 
 def _require_preview(actual: PreviewFingerprint, supplied: PreviewFingerprint) -> None:

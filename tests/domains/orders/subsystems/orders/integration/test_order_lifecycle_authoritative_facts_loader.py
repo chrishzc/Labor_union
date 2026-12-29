@@ -215,3 +215,91 @@ def test_cancelled_order_without_active_control_row_passes_schema_validation():
 
     assert validated.cancellation is True
     assert validated.cancellation_reason == "客戶取消"
+
+
+@pytest.mark.parametrize("reverse,split,coordinated_last,start_hour", [
+    (False, False, False, 8), (True, False, False, 8), (False, True, False, 8),
+    (True, True, False, 8), (False, True, True, 8), (True, False, False, 20),
+])
+def test_bound_quota_completion_fact_uses_exact_daily_volume_and_last_shift(
+    monkeypatch, reverse, split, coordinated_last, start_hour,
+):
+    from datetime import time, timedelta
+    from decimal import Decimal
+    from unittest.mock import MagicMock
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from infrastructure.mysql import order_auto_completion_repository as repository
+    from infrastructure.mysql import pricing_configuration_repository as pricing
+    from infrastructure.mysql import service_date_adjustment_repository as adjustment
+    from subsystems.orders.auto_completion_workflow import AutoCompletionPreviewRequest
+    from shared_kernel.identities import CorrelationId
+
+    quotas = (ServiceDayQuota(24, 13), ServiceDayQuota(20, 8))
+    if reverse:
+        quotas = quotas[::-1]
+    start = date(2026, 8, 4)
+    sequence = [quota.daily_hours for quota in quotas for _ in range(quota.service_days)]
+    daily = {start + timedelta(days=i): hours for i, hours in enumerate(sequence)}
+    overrides = {}
+    if split:
+        source = next(day for day, hours in daily.items() if hours == 8)
+        # Exercise a receipt-owned 8 -> 4+4 split, not a chronological
+        # reassignment of the quota membership after inserting the extra day.
+        target = max(daily) + timedelta(days=1) if coordinated_last else start - timedelta(days=1)
+        daily[source] = daily[target] = Decimal(4)
+        overrides = {source: 4, target: 4}
+    last = max(daily)
+    first_hours = int(sequence[0])
+    order = _order(service_days=44, actual_end_date=last)
+    order.update(pricing_override_event_id=51, service_hours_per_day=first_hours,
+                 service_start_time=time(start_hour), service_end_time=time((start_hour + first_hours) % 24),
+                 service_end_day_offset=(start_hour + first_hours) // 24)
+    schedules = tuple({"id": index + 21, "assignment_id": 11, "work_date": day,
+                       "service_hours_override": overrides.get(day)}
+                      for index, day in enumerate(sorted(daily)))
+    cursor = _Cursor(({"lifecycle_version": 3}, *_rows(order=order, schedules=schedules)))
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cursor
+    monkeypatch.setattr(repository, "lock_order_lifecycle_command_envelope", lambda *_: _envelope(cursor))
+    monkeypatch.setattr(pricing, "load_case_ordered_service_plans", lambda *_args, **_kwargs: tuple(
+        SimpleNamespace(quota=quota) for quota in quotas))
+    reads = []
+    def effective(_cursor, case_no, generation, service_days, _daily_hours, loaded_quotas, *, lock, confirmed_plan_shortening):
+        reads.append((case_no, generation, service_days, loaded_quotas, lock, confirmed_plan_shortening))
+        return daily
+    monkeypatch.setattr(adjustment, "load_ordered_effective_service_hours", effective)
+
+    facts = repository.MySqlOrderAutoCompletionRepository(conn).load_preview_facts(
+        AutoCompletionPreviewRequest("G05-FACTS", datetime.fromisoformat("2026-10-01T17:00:00+08:00"), CorrelationId("quota-preview"))
+    )["authoritative_facts"]
+    expected = (datetime.combine(last, time.max) if coordinated_last else
+                datetime.combine(last, time(start_hour)) + timedelta(hours=13 if reverse else 8))
+    expected = expected.isoformat() + "+08:00"
+    assert facts["completion_instant"] == expected
+    assert facts["completion_facts_consistent"] is True
+    assert reads == [("G05-FACTS", 8, 44, quotas, True, False)]
+
+
+def test_ordered_completion_rejects_wrong_volume_and_retains_single_plan_clock():
+    from decimal import Decimal
+    from datetime import time
+    from subsystems.orders.lifecycle_authoritative_facts_loader import OrderedCompletionVolume
+
+    order = _order()
+    day = order["actual_end_date"]
+    order.update(pricing_override_event_id=22, service_start_time=time(8, 30), service_end_time=time(17))
+    def read(hours, mixed):
+        cursor = _Cursor(_rows(order=order))
+        return load_order_lifecycle_authoritative_facts(
+            cursor, _envelope(cursor), "evaluation_time_reached",
+            datetime.fromisoformat("2026-08-04T17:00:00+08:00"),
+            ordered_volume_reader=lambda *_args, **_kwargs: OrderedCompletionVolume(
+                Decimal(8), {day: Decimal(hours)}, mixed),
+        )["authoritative_facts"]
+
+    valid = read(8, False)
+    assert valid["completion_instant"] == "2026-08-04T17:00:00+08:00"
+    assert valid["completion_facts_consistent"]
+    invalid = read(4, True)
+    assert not invalid["completion_facts_consistent"]
+    assert invalid["transition_blockers"]["auto_complete"] == ("auto_complete.official_service_hours_mismatch",)

@@ -401,3 +401,57 @@ def test_historical_cancellation_preserves_issued_or_settled_subsidy_return(stat
     assert statement.endswith("FOR UPDATE")
     assert "allocation.obligation_identity=o.obligation_identity" in statement
     assert parameters == ("CASE-1",)
+
+
+@pytest.mark.parametrize("lock", [False, True])
+@pytest.mark.parametrize("shortened", [False, True])
+def test_ordered_cancellation_reads_whole_case_receipt_owned_hours(monkeypatch, lock, shortened):
+    from datetime import date, time, timedelta
+    from decimal import Decimal
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from infrastructure.mysql import pricing_configuration_repository as pricing
+    from infrastructure.mysql import service_date_adjustment_repository as adjustment
+
+    start = date(2027, 1, 1)
+    days = tuple(start + timedelta(days=i) for i in range(4))
+    terms = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                            HourlyRates(0, 250), HourlyRates(0, 200))
+    plans = (ServicePricingPlan(2, Decimal(13), terms), ServicePricingPlan(2, Decimal(8), terms))
+    service_days = 3 if shortened else 4
+    row = {
+        "case_no": "SYNTH-CANCEL", "ordered_service_plans": plans, "start_date": start,
+        "service_days": service_days, "service_hours_per_day": 13, "floor_fee": 0,
+        "service_start_time": time(8), "service_end_time": time(21), "service_end_day_offset": 0,
+        "lifecycle_version": 1, "service_data_locked": False, "client_identity_status": "非市民",
+        "status": "服務中",
+    }
+    source = [
+        {"assignment_id": 1, "staff_id": 11, "assignment_sequence": 1, "work_date": days[0],
+         "service_hours_override": 4},
+        *({"assignment_id": 2, "staff_id": 12, "assignment_sequence": 2, "work_date": day,
+           "service_hours_override": None} for day in days[1:service_days]),
+    ]
+    assignments = read_model._cancellation_assignments(source)
+    # A receipt can move a B day before an A day or split the original token.
+    # The adapter must preserve the supplied owner map, never count from each caregiver.
+    effective = dict(zip(days[:service_days], (Decimal(4), Decimal(13), Decimal(8), Decimal(13))))
+    calls = []
+    def load(cursor, case_no, generation, count, hourly, quotas, *, lock, confirmed_plan_shortening):
+        calls.append((cursor, case_no, generation, count, hourly, quotas, lock, confirmed_plan_shortening))
+        return effective
+    monkeypatch.setattr(adjustment, "load_ordered_effective_service_hours", load)
+    monkeypatch.setattr(pricing, "find_service_shortening_pricing_basis",
+                        lambda *_args, **_kwargs: object() if shortened else None)
+    order, loaded = read_model._cancellation_service_volume("cursor", row, {"id": 7}, assignments, lock=lock)
+    assert calls == [
+        ("cursor", row["case_no"], 7, service_days, Decimal(13), tuple(plan.quota for plan in plans),
+         lock, shortened)
+    ]
+    assert sum(quota.service_days for quota in order.terms.service_day_quotas) == service_days
+    assert dict(loaded[0].service_hours_overrides) == {days[0]: 4}
+    assert {day: hours for item in loaded for day, hours in item.service_hours_by_date} == effective
+    # A missing owner day cannot silently fall back to the scalar daily rate.
+    effective.pop(days[0])
+    with pytest.raises(ValueError, match="cancellation_scheduling_facts_inconsistent"):
+        read_model._cancellation_service_volume("cursor", row, {"id": 7}, assignments, lock=lock)

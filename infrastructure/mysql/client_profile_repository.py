@@ -56,6 +56,11 @@ class MySqlClientProfileRepository:
             if len(cursor.fetchall()) != 1:
                 raise ValueError("profile_identity_shared_client_conflict")
             order = select_order(cursor, case_no, lock=lock)
+            if order.get("ordered_service_plans"):
+                # The scalar identity pricing writer cannot preserve an explicitly
+                # selected plan snapshot (even when it contains only one segment).
+                from subsystems.client_profile.contracts import ClientProfileRequestConflictError
+                raise ClientProfileRequestConflictError("profile_identity_segmented_plans_require_update")
             if target == "補助市民":
                 from infrastructure.mysql.payroll_rebuild_repository import _load_obligations
                 require_unsettled_case_subsidy(cursor, case_no, lock=lock)
@@ -90,6 +95,16 @@ class MySqlClientProfileRepository:
                 terms = identity_reclassification_terms(cursor, order, target, lock=lock)
         pricing = MySqlPricingConfigurationRepository(self._connection)
         return pricing.case(case_no, lock=lock), terms
+
+    def has_active_candidate_contacts(self, case_no: str) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT e.id FROM caregiver_candidate_contact_pools p "
+                "JOIN caregiver_candidate_contact_entries e ON e.pool_id=p.id "
+                "WHERE p.case_no=%s AND e.active_marker=1 AND e.status IN ('active','selected') LIMIT 1",
+                (case_no,),
+            )
+            return cursor.fetchone() is not None
 
     def apply_identity_pricing(self, prepared, *, actor_id: str, reason: str, key: str):
         from infrastructure.mysql.pricing_configuration_repository import MySqlPricingConfigurationRepository

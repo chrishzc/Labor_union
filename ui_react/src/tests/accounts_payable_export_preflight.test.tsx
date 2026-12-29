@@ -1,4 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {financeQueryError} from './fixtures/finance/typed_query_error';
+import {ApiNetworkError} from '../api/shared/typed_errors';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { accountsPayableQueryClient } from '../api/accounts_payable/accounts_payable_query_client';
 import type { AccountsPayablePreview } from '../api/accounts_payable/accounts_payable_query_schemas';
@@ -28,6 +30,37 @@ const planPreview: SubsidyPlanPreview = {
 };
 
 describe('accounts payable export preflight', () => {
+  it('shows typed preflight error and keeps retry available',async()=>{
+    const read=vi.spyOn(accountsPayableQueryClient,'query')
+      .mockRejectedValueOnce(financeQueryError(422,'accounts_payable_query_invalid','應付帳款查詢條件無效。'))
+      .mockResolvedValueOnce(result('2026-11'));
+    render(<AccountsPayableExportPreflight month="2026-11" onOpenCase={vi.fn()}/>);
+    const alert=await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('應付帳款查詢條件無效。');
+    expect(alert).toHaveTextContent('accounts_payable_query_invalid');
+    expect(alert).not.toHaveTextContent('未公開的診斷資訊');
+    fireEvent.click(screen.getByRole('button',{name:'重新查詢預檢'}));
+    await screen.findByText('預計匯出總額');
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+  it('uses original fallback for a network error',async()=>{
+    vi.spyOn(accountsPayableQueryClient,'query').mockRejectedValueOnce(new ApiNetworkError('private diagnostic'));
+    render(<AccountsPayableExportPreflight month="2026-11" onOpenCase={vi.fn()}/>);
+    expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取匯出預檢。');
+    expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
+  });
+  it('ignores an old month rejection when the user switches month',async()=>{
+    let reject:(error:unknown)=>void=()=>{};
+    const read=vi.spyOn(accountsPayableQueryClient,'query').mockImplementationOnce(()=>new Promise((_,r)=>{reject=r;}))
+      .mockResolvedValueOnce(result('2026-12',{needs_refresh_count:1,refresh_breakdown:'新的月份'}));
+    const rendered=render(<AccountsPayableExportPreflight month="2026-11" onOpenCase={vi.fn()}/>);
+    await waitFor(()=>expect(read).toHaveBeenCalledTimes(1));
+    rendered.rerender(<AccountsPayableExportPreflight month="2026-12" onOpenCase={vi.fn()}/>);
+    await screen.findByText('新的月份');
+    await act(async()=>reject(financeQueryError(409,'old_month','舊月份錯誤')));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
   it('loads each selected month, runs one refresh, and shows settlement blockers', async () => {
     const read = vi.spyOn(accountsPayableQueryClient, 'query')
       .mockResolvedValueOnce(result('2026-11', { needs_refresh_count: 2, refresh_breakdown: '待補日期 2 筆' }))

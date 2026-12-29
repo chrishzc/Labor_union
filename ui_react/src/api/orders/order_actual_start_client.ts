@@ -144,6 +144,7 @@ export const ActualStartPreviewPayloadSchema = z.strictObject({
 const ServiceDateAdjustmentResetSchema = z.strictObject({
   service_dates: z.array(IsoDateSchema).min(1),
   contracted_daily_hours: z.number().positive(),
+  nominal_daily_hours: z.array(z.number().positive()).optional(),
   confirmed_version: PositiveIntegerSchema.nullable(),
 });
 

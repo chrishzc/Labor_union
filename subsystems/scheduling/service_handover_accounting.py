@@ -1,7 +1,10 @@
 """Typed, read-only handover money view from the owning finance candidates."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal
+
+from domains.orders.service_day_quota import resolve_service_day_quotas
 
 from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
 from subsystems.payroll.terms_impact import PayrollTermsActionKind, calculate_assignment_payroll
@@ -41,19 +44,48 @@ class HandoverAccounting:
     client: HandoverClientAccounting
 
 
-def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact):
+def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact, *, official_schedules=(),
+                              financial_service_slices=(), original_assignment_floor_fees=()):
     if payroll_impact.blockers or finance_impact.blockers:
         return None
+    assignments = facts.assignment_plan.effective_assignments
+    nominal = {}
+    overrides = {row.work_date: row.service_hours_override for row in official_schedules
+                 if row.service_hours_override is not None}
+    if facts.assignment_plan.service_day_quotas:
+        dates = tuple(sorted(day for item in assignments for day in item.official_service_dates))
+        day_hours = {day: Decimal(hours) for day, hours in overrides.items()}
+        if financial_service_slices:
+            day_hours = {}
+            for row in financial_service_slices:
+                day_hours[row.effective_date] = day_hours.get(row.effective_date, Decimal(0)) + row.hours
+        nominal = {row.occurred_on: row.nominal_hours for row in resolve_service_day_quotas(
+            facts.assignment_plan.service_day_quotas, dates, day_hours=day_hours,
+            allocate_by_hours=True if financial_service_slices else None,
+        )}
     before_generation = SchedulingGenerationCandidate(
         scheduling.case_no, scheduling.generation_number, scheduling.expected_aggregate_version,
         scheduling.resulting_aggregate_version, (), tuple(AssignmentCandidate(
             f"before:{item.assignment_id}", item.assignment_id, item.staff_id, item.sequence,
             item.assigned_start_date, item.assigned_end_date, item.official_service_dates,
-            len(item.official_service_dates) * facts.assignment_plan.service_hours_per_day,
+            sum((Decimal(str(overrides.get(day, nominal.get(day, facts.assignment_plan.service_hours_per_day))))
+                 for day in item.official_service_dates), Decimal(0)),
             (item.assignment_id,),
-        ) for item in facts.assignment_plan.effective_assignments), (),
+            service_hours_overrides=tuple((day, overrides[day]) for day in item.official_service_dates if day in overrides),
+            nominal_service_hours_by_date=tuple((day, nominal[day]) for day in item.official_service_dates if day in nominal),
+        ) for item in assignments), (),
     )
-    before = calculate_assignment_payroll(facts.payroll, before_generation, facts.order_terms)
+    before_source = facts.payroll
+    if financial_service_slices:
+        before_owners = {day: row for row in before_generation.assignments for day in row.service_dates}
+        before_slices = tuple(replace(row,
+            payee_assignment_identity=before_owners[row.effective_date].candidate_key,
+            payee_staff_id=before_owners[row.effective_date].staff_id,
+        ) for row in financial_service_slices)
+        before_source = replace(before_source, financial_service_slices=before_slices,
+                                allocate_by_hours=False,
+                                original_assignment_floor_fees=original_assignment_floor_fees)
+    before = calculate_assignment_payroll(before_source, before_generation, facts.order_terms)
     after = payroll_impact.payload.payroll
     people = sorted({item.staff_id for item in before.assignments + after.assignments}
                     | {item.staff_id for item in facts.payroll.existing_obligations})

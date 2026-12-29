@@ -1,17 +1,17 @@
 {
   "contract": "labor-union-compact-fresh-schema/v1",
   "profile_id": "labor-union-compact-fresh-2026-10-15-v1",
-  "release_id": "labor-union-validation-schema-contract-signback-existing-sources-v1",
+  "release_id": "labor-union-validation-schema-matching-lifecycle-guards-v1",
   "source_bindings": {
-    "assembly_sha256": "5e74b5adeb9b7ea9548e1c54adb648d12e8b8b7893cfccdc821344497f65db71",
-    "validation_manifest_sha256": "7cd525ca278c1fd8776369fa8540ab4539c8fac3773149e84ec0d2a2c9009f0c",
+    "assembly_sha256": "3b4253fe5477b0e8d8f55258fff2710d0e4ab3d96bf929211a9b9976abf0e31b",
+    "validation_manifest_sha256": "758716e49262bc87df6c5cec1c6e4bcc69553038bcebc7e6d78a85e1aaaf315f",
     "retirement_policy_sha256": "7c4bb6a731bdac3e08b028fa09dad016dffff33668c375ef8f38a506a8836e14"
   },
-  "sql_sha256": "1b4217056157d348f9905738726d4ad9a34ee120214cd71bfe0711e786e3203a",
+  "sql_sha256": "2ae17738d2c77b00a80877ef8f3b8f9ec5ccd5b8294d5be3ed92c53f94cb5751",
   "objects": {
     "tables": 409,
     "views": 2,
-    "triggers": 403
+    "triggers": 405
   },
   "omitted_tables": [
     "access_control_apply_receipts",
@@ -55,6 +55,6 @@
     "staff_leave_requests",
     "staff_matching_preference_migration_reviews"
   ],
-  "statement_count": 827,
+  "statement_count": 829,
   "system_seed_policy": "canonical_synthetic_source_only"
 }

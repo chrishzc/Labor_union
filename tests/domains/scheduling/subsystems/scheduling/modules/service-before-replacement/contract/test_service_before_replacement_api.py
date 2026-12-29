@@ -52,6 +52,9 @@ def test_routes_are_case_scoped_and_exact_qpa_paths():
         "/api/v1/orders/{case_no}/service-before-replacement",
         "/api/v1/orders/{case_no}/service-before-replacement/preview",
         "/api/v1/orders/{case_no}/service-before-replacement/apply",
+        "/api/v1/orders/{case_no}/service-before-replacement/rematch/preview",
+        "/api/v1/orders/{case_no}/service-before-replacement/rematch/apply",
+        "/api/v1/orders/{case_no}/service-before-replacement/rematch/result",
     }
 
 
@@ -415,3 +418,34 @@ def test_preview_request_carries_canonical_reason_and_evidence_to_loader():
     )
     assert request.reason == "replace"
     assert request.evidence == ("evidence:1",)
+
+
+def test_unsigned_rematch_openapi_mode_is_optional_and_guards_are_typed():
+    from api.routes.service_before_replacement import ServiceBeforeRematchApplyBody, _rematch_call
+    from subsystems.orders.service_before_rematch import ServiceBeforeRematchError
+
+    app = FastAPI()
+    app.include_router(router)
+    spec = app.openapi()
+    route = spec["paths"]["/api/v1/orders/{case_no}/service-before-replacement/rematch/preview"]["get"]
+    mode = next(item for item in route["parameters"] if item["name"] == "require_unsigned")
+    assert mode["in"] == "query" and not mode["required"] and mode["schema"]["default"] is False
+    body = spec["components"]["schemas"]["ServiceBeforeRematchApplyBody"]
+    assert body["properties"]["require_unsigned"]["type"] == "boolean"
+    assert body["properties"]["require_unsigned"]["default"] is False
+    assert "require_unsigned" not in body["required"]
+    legacy = ServiceBeforeRematchApplyBody(expected_order_version=3, preview_fingerprint="a" * 64)
+    assert legacy.require_unsigned is False
+    strict = ServiceBeforeRematchApplyBody(expected_order_version=3, preview_fingerprint="a" * 64, require_unsigned=True)
+    assert strict.require_unsigned is True
+    for code in (
+        "service_before_rematch_signing_protected",
+        "service_before_rematch_assignment_present",
+        "service_before_rematch_recommendation_unavailable",
+    ):
+        def blocked():
+            raise ServiceBeforeRematchError(code)
+        with pytest.raises(HTTPException) as info:
+            _rematch_call(blocked, CorrelationId("synthetic:mode"))
+        assert info.value.status_code == 409
+        assert info.value.detail["error"]["code"] == code

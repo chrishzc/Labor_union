@@ -72,6 +72,11 @@ class MySqlMatchingNotificationRepository:
                 plan_id = int(plan["id"])
                 prior_version = int(plan["communication_version"])
                 cursor.execute(
+                    "UPDATE matching_line_interactions SET interaction_status='revoked' "
+                    "WHERE plan_id=%s AND interaction_status='active'",
+                    (plan_id,),
+                )
+                cursor.execute(
                     "UPDATE caregiver_matching_plans "
                     "SET status='superseded', is_active=NULL, communication_version=communication_version+1 "
                     "WHERE id=%s AND case_no=%s AND is_active=1 AND communication_version=%s",
@@ -447,6 +452,7 @@ class MySqlMatchingNotificationRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
             segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
+            quotas = _weekly_service_quotas(cursor, segments[0]) if segments else ()
             cursor.execute(_CUSTOMER_PROFILE_FACTS_SQL, (plan_id,))
             profiles = tuple(_profile_row(row) for row in (cursor.fetchall() or ()))
         if not segments:
@@ -455,7 +461,7 @@ class MySqlMatchingNotificationRepository:
         info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=True)
         info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=True)
         weekly = _attach_special_leave_text(
-            _customer_confirmation_weekly_rows(segments),
+            _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas),
             _special_leave_reminders(self._connection, segments),
         )
         return {
@@ -474,9 +480,8 @@ class MySqlMatchingNotificationRepository:
 
     def case_weekly_service_preview(self, case_no: str, service_dates: tuple[date, ...] | None = None) -> dict[str, object]:
         from subsystems.scheduling.proposed_weekly_service_projection import project_order_weekly_service
-
         with self._connection.cursor() as cursor:
-            cursor.execute("SELECT service_days,service_hours_per_day,custom_rest_dates,COALESCE(actual_start_date,start_date) AS service_start_date FROM orders WHERE case_no=%s", (case_no,))
+            cursor.execute("SELECT case_no,pricing_override_event_id,service_days,service_hours_per_day,custom_rest_dates,COALESCE(actual_start_date,start_date) AS service_start_date FROM orders WHERE case_no=%s", (case_no,))
             order = cursor.fetchone()
             cursor.execute(
                 "SELECT d.service_date FROM confirmed_service_date_versions v "
@@ -484,14 +489,18 @@ class MySqlMatchingNotificationRepository:
                 "WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal", (case_no,),
             )
             saved = frozenset(_date(item["service_date"]) for item in cursor.fetchall())
-        if not isinstance(order, Mapping):
-            raise ValueError("order_information_target_not_found")
+            if not isinstance(order, Mapping):
+                raise ValueError("order_information_target_not_found")
+            quotas = _weekly_service_quotas(cursor, order)
         dates = frozenset(service_dates) if service_dates is not None else saved
         hours = order.get("service_hours_per_day")
         if hours is None or float(hours) <= 0:
             raise ValueError("order_service_hours_invalid")
         service_start_date = _date(order["service_start_date"]) if order.get("service_start_date") else None
-        rows = project_order_weekly_service(dates, float(hours), service_start_date=service_start_date)
+        rows = project_order_weekly_service(
+            dates, float(hours), service_start_date=service_start_date,
+            service_day_quotas=quotas,
+        )
         if dates:
             rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, ({
                 "assigned_start_date": min(service_start_date, min(dates)) if service_start_date else min(dates),
@@ -519,8 +528,9 @@ class MySqlMatchingNotificationRepository:
                 "WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal", (case_no,),
             )
             confirmed_dates = frozenset(_date(item["service_date"]) for item in cursor.fetchall())
-        if not isinstance(row, Mapping):
-            raise LookupError("candidate contact not found")
+            if not isinstance(row, Mapping):
+                raise LookupError("candidate contact not found")
+            quotas = _weekly_service_quotas(cursor, row)
         segment = dict(row)
         selected_dates = confirmed_dates
         if service_dates is not None:
@@ -528,7 +538,7 @@ class MySqlMatchingNotificationRepository:
         if selected_dates:
             segment.update(assigned_start_date=min(_date(segment["assigned_start_date"]), min(selected_dates)),
                            assigned_end_date=max(selected_dates), service_dates=selected_dates)
-        rows = _proposed_weekly_rows((segment,))
+        rows = _proposed_weekly_rows((segment,), service_day_quotas=quotas)
         if rows:
             rows = _attach_special_leave_text(rows, _special_leave_reminders(self._connection, (segment,)))
         return {
@@ -545,6 +555,7 @@ class MySqlMatchingNotificationRepository:
         with self._connection.cursor() as cursor:
             cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
             segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
+            quotas = _weekly_service_quotas(cursor, segments[0]) if segments else ()
             cursor.execute(_CUSTOMER_PROFILE_FACTS_SQL, (plan_id,))
             profiles = tuple(_profile_row(row) for row in (cursor.fetchall() or ()))
         if not segments:
@@ -578,7 +589,7 @@ class MySqlMatchingNotificationRepository:
         service_period_start = service_period_end = None
         special_leave_reminders: tuple[str, ...] = ()
         try:
-            weekly = _customer_confirmation_weekly_rows(segments)
+            weekly = _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas)
             weekly_row_count = len(weekly)
             if weekly_row_count == 0:
                 raise ValueError("weekly service projection is empty")
@@ -961,7 +972,12 @@ def _attach_special_leave_text(rows, reminders):
     } for row in rows)
 
 
-def _customer_confirmation_weekly_rows(segments):
+def _weekly_service_quotas(cursor, order_row):
+    from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+    return tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order_row))
+
+
+def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=()):
     """Use saved Orders dates; only multi-caregiver plans allocate by segment."""
     dates = _json_dates(segments[0].get("service_dates"))
     if not dates:
@@ -986,20 +1002,21 @@ def _customer_confirmation_weekly_rows(segments):
         })
     if allocated != dates:
         raise MatchingDecisionNotReadyError("推薦月嫂服務區段未完整且唯一涵蓋已保存日期，請重新確認分段。")
-    return _proposed_weekly_rows(projected, include_staff_identity=True)
+    return _proposed_weekly_rows(projected, include_staff_identity=True, service_day_quotas=service_day_quotas)
 
 
-def _proposed_weekly_rows(segments, *, include_staff_identity=False):
+def _proposed_weekly_rows(segments, *, include_staff_identity=False, service_day_quotas=()):
     special_dates = _json_dates(segments[0].get("custom_rest_dates"))
     projection = project_proposed_weekly_service(
-        ProposedServiceSegment(
+        (ProposedServiceSegment(
             segment_id=int(item["segment_id"]), staff_id=int(item["staff_id"]),
             start_date=_date(item["assigned_start_date"]), end_date=_date(item["assigned_end_date"]),
             weekly_rest_days=frozenset(_json_ints(item.get("weekly_rest_days"))),
             service_hours_per_day=float(item["service_hours_per_day"]),
             special_rest_dates=special_dates,
             service_dates=_json_dates(item["service_dates"]) if item.get("service_dates") is not None else None,
-        ) for item in segments
+        ) for item in segments),
+        service_day_quotas=service_day_quotas,
     )
     source = {int(item["segment_id"]): item for item in segments}
     return tuple({
@@ -1011,7 +1028,7 @@ def _proposed_weekly_rows(segments, *, include_staff_identity=False):
         "staff_name": str(source[row.segment_id]["staff_name"]),
         "week_start_date": row.week_start_date.isoformat(),
         "week_end_date": row.week_end_date.isoformat(),
-        "service_hours_per_day": float(source[row.segment_id]["service_hours_per_day"]),
+        "service_hours_per_day": float(row.service_hours_per_day),
         "weekly_work_days": row.weekly_work_days,
         "weekly_hours": row.weekly_hours,
     } for index, row in enumerate(projection, start=1))
@@ -1168,7 +1185,7 @@ FROM caregiver_matching_plan_segments s JOIN staff st ON st.id=s.staff_id
 WHERE s.plan_id=%s ORDER BY s.segment_order"""
 _CONFIRMATION_SCHEDULE_FACTS_SQL = """SELECT segment.id AS segment_id,segment.staff_id,
 segment.assigned_start_date,segment.assigned_end_date,plan.case_no,client.name AS client_name,
-staff.name AS staff_name,staff.weekly_rest_days,orders.custom_rest_dates,orders.service_hours_per_day,orders.service_days,
+staff.name AS staff_name,staff.weekly_rest_days,orders.custom_rest_dates,orders.service_hours_per_day,orders.service_days,orders.pricing_override_event_id,
 (SELECT JSON_ARRAYAGG(d.service_date) FROM confirmed_service_date_versions v
  JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id
  WHERE v.case_no=plan.case_no AND v.is_current=1) AS service_dates
@@ -1179,7 +1196,7 @@ ORDER BY segment.segment_order,segment.id"""
 _CANDIDATE_WEEKLY_FACTS_SQL = """SELECT entry.id AS segment_id,entry.staff_id,
 entry.service_start_date AS assigned_start_date,entry.service_end_date AS assigned_end_date,
 pool.case_no,client.name AS client_name,staff.name AS staff_name,staff.weekly_rest_days,
-orders.custom_rest_dates,orders.service_hours_per_day,orders.service_days
+orders.custom_rest_dates,orders.service_hours_per_day,orders.service_days,orders.pricing_override_event_id
 FROM caregiver_candidate_contact_entries entry
 JOIN caregiver_candidate_contact_pools pool ON pool.id=entry.pool_id
 JOIN orders ON orders.case_no=pool.case_no JOIN clients client ON client.id=orders.client_id

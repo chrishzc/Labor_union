@@ -176,7 +176,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     const onOpenActualStart = vi.fn();
     render(<OrderServiceDatesPanel caseNo={CASE} onObserved={onObserved} onOpenActualStart={onOpenActualStart} />);
     await ready();
-    expect(mocks.calculate).toHaveBeenCalledWith({ case_no: CASE, actual_start_date: '2026-10-01', target_service_days: 3, service_mode: '休周六' });
+    expect(mocks.calculate).toHaveBeenCalledWith({ case_no: CASE, actual_start_date: '2026-10-01', target_service_days: 3, service_mode: '休周六', custom_holiday_rest_dates: [] }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(mocks.previewServiceDates).not.toHaveBeenCalled();
     expect(mocks.applyServiceDates).not.toHaveBeenCalled();
     const calendar = screen.getByRole('group', { name: '服務日期月曆' });
@@ -303,7 +303,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     render(<OrderServiceDatesPanel caseNo={CASE} coordinatedStart />);
     const saveSchedule = await screen.findByRole('button', { name: '儲存班表' });
     await waitFor(() => expect(saveSchedule).toBeEnabled());
-    expect(mocks.calculate).toHaveBeenCalledWith(expect.objectContaining({ service_mode: '休周日' }));
+    expect(mocks.calculate).toHaveBeenCalledWith(expect.objectContaining({ service_mode: '休周日' }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(screen.queryByRole('button', { name: '儲存實際開始日' })).not.toBeInTheDocument();
     fireEvent.click(saveSchedule);
     const retry = await screen.findByRole('button', { name: '重新讀取班表' });
@@ -565,7 +565,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     expect(mocks.applyServiceDates).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '採用新建議' }));
     await ready();
-    expect(mocks.calculate).toHaveBeenLastCalledWith({ case_no: CASE, actual_start_date: '2026-09-28', target_service_days: 3, service_mode: '休周六' });
+    expect(mocks.calculate).toHaveBeenLastCalledWith({ case_no: CASE, actual_start_date: '2026-09-28', target_service_days: 3, service_mode: '休周六', custom_holiday_rest_dates: [] }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(orderMutationFlowStore.getServiceDatesDraft(CASE)?.selectedDates).toEqual(['2026-09-28', '2026-09-29', '2026-09-30']);
   });
 
@@ -582,7 +582,7 @@ describe('服務日期自動讀取與單次儲存流程', () => {
     rerender(<OrderServiceDatesPanel caseNo={CASE} calculationRevision={1} onObserved={onObserved} />);
     expect(await screen.findByText('日期基準已變更；待目前操作結果確認後，會接續更新。')).toBeInTheDocument();
     await act(async () => resolveLatePreview(oldPreview));
-    await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: '2026-09-28' })));
+    await waitFor(() => expect(mocks.calculate).toHaveBeenLastCalledWith(expect.objectContaining({ actual_start_date: '2026-09-28' }), expect.objectContaining({ signal: expect.any(AbortSignal) })));
     await screen.findByRole('button', { name: '採用新建議' });
     expect(screen.getByRole('button', { name: '儲存服務日期' })).toBeDisabled();
     expect(mocks.applyServiceDates).toHaveBeenCalledTimes(1);

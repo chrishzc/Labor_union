@@ -367,6 +367,7 @@ def preview_client_profile(
             after=dict(preview.requested),
             preview_fingerprint=preview.preview_fingerprint.value,
             identity_pricing_impact=preview.identity_pricing_impact,
+            candidate_recontact_required=preview.candidate_recontact_required,
         ), message="成功產生客戶主檔變更預覽")
     except Exception as error:
         _raise_owner_error(error, correlation, "客戶主檔變更無法預覽。")
@@ -559,6 +560,8 @@ def _raise_owner_error(error: Exception, correlation: str, message: str) -> None
     code = str(error) or "registry_mutation_failed"
     if code == "profile_identity_change_unavailable":
         message = "只有尚未開始服務且符合身分轉換規則的案件可修改補助身分。"
+    elif code == "profile_identity_segmented_plans_require_update":
+        message = "本案已設定分段計價服務方案，目前不可直接轉換身分。請先至 Step 1「確認客戶與服務需求」核對服務方案，確認適用的計價調整方式。"
     elif code == "profile_identity_bound_subsidy_policy_required":
         message = "本案缺少適用的補助市民計價政策，無法變更身分。"
     elif code in {"case_pricing_settled_subsidy_correction_required", "profile_identity_settled_financial_history"}:

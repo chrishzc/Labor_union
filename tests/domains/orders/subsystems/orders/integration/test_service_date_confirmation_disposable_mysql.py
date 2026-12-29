@@ -649,12 +649,13 @@ def test_accepted_matching_date_confirmation_preserves_or_rebuilds_real_locks(co
         connection.close()
 
 
-@pytest.mark.parametrize("month_day,rest_day,explicit_alignment", [
-    ("2027-05-29", "2027-06-09", True),
-    ("2027-01-28", "2027-02-01", False),
+@pytest.mark.parametrize("month_day,rest_day,explicit_alignment,already_aligned", [
+    ("2027-05-29", "2027-06-09", True, False),
+    ("2027-01-28", "2027-02-01", False, False),
+    ("2027-05-03", "2027-06-09", True, True),
 ])
 def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
-    month_day, rest_day, explicit_alignment,
+    month_day, rest_day, explicit_alignment, already_aligned,
 ):
     from datetime import timedelta
     from domains.orders.actual_start import calculate_service_dates
@@ -668,7 +669,7 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
         sync_precontract_matching_plan_on_order_dates_change,
     )
 
-    database = f"{DATABASE}_mc_{int(explicit_alignment)}"
+    database = f"{DATABASE}_mc_44" if already_aligned else f"{DATABASE}_mc_{int(explicit_alignment)}"
     bootstrap(_arguments(database))
     connection = _connect(database)
     case_no = "SYN-CALENDAR-ALIGN"
@@ -676,14 +677,18 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
     holiday = date.fromisoformat(rest_day)
     # Fixture dates are explicit Orders confirmation; do not reuse the new
     # resolver to derive expected values for its own acceptance test.
+    service_days = 44 if already_aligned else 20
     confirmed_dates = tuple(
-        day for i in range(40)
+        day for i in range(70)
         if (day := start + timedelta(days=i)).weekday() != 6 and day != holiday
-    )[:20]
-    formula_dates = calculate_service_dates(start, 20, "休周日", ())
+    )[:service_days]
+    formula_dates = calculate_service_dates(start, service_days, "休周日", ())
+    plan_dates = confirmed_dates if already_aligned else formula_dates
     assert confirmed_dates != formula_dates
     assert holiday in formula_dates and holiday not in confirmed_dates
-    if explicit_alignment:
+    if already_aligned:
+        assert confirmed_dates[-1] == date(2027,6,23)
+    elif explicit_alignment:
         assert (formula_dates[-1], confirmed_dates[-1]) == (
             date(2027,6,21), date(2027,6,22),
         )
@@ -694,14 +699,14 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
                 "UPDATE clients SET service_type='休周日' WHERE case_no=%s", (case_no,),
             )
             cursor.execute(
-                "UPDATE orders SET start_date=%s,end_date=%s,service_days=20,custom_rest_dates=NULL "
-                "WHERE case_no=%s", (start,formula_dates[-1],case_no),
+                "UPDATE orders SET start_date=%s,end_date=%s,service_days=%s,custom_rest_dates=NULL "
+                "WHERE case_no=%s", (start,plan_dates[-1],service_days,case_no),
             )
             cursor.execute(
                 "INSERT INTO confirmed_service_date_versions(case_no,version,order_version,scheduling_version,"
                 "service_day_count,service_date_fingerprint,is_current,confirmed_by_actor_id,reason) "
-                "VALUES (%s,3,1,0,20,%s,1,'fixture','holiday confirmation')",
-                (case_no, "2"*64),
+                "VALUES (%s,3,1,0,%s,%s,1,'fixture','holiday confirmation')",
+                (case_no, service_days, "2"*64),
             )
             confirmation_id = cursor.lastrowid
             cursor.executemany(
@@ -714,12 +719,12 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
             cursor.execute(
                 "INSERT INTO caregiver_matching_plans(case_no,version,status,is_active,start_date,end_date,created_by) "
                 "VALUES (%s,1,'accepted',1,%s,%s,'fixture')",
-                (case_no,start,formula_dates[-1]),
+                (case_no,start,plan_dates[-1]),
             )
             predecessor_id = cursor.lastrowid
             cursor.execute(
                 "INSERT INTO caregiver_matching_plan_segments(plan_id,segment_order,staff_id,assigned_start_date,assigned_end_date) "
-                "VALUES (%s,1,%s,%s,%s)", (predecessor_id,staff_id,start,formula_dates[-1]),
+                "VALUES (%s,1,%s,%s,%s)", (predecessor_id,staff_id,start,plan_dates[-1]),
             )
             segment_id = cursor.lastrowid
             cursor.execute(
@@ -736,7 +741,7 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
             cursor.executemany(
                 "INSERT INTO caregiver_availability_lock_days(lock_id,segment_id,staff_id,lock_date,active_marker) "
                 "VALUES (%s,%s,%s,%s,1)",
-                [(old_lock,segment_id,staff_id,day) for day in formula_dates],
+                [(old_lock,segment_id,staff_id,day) for day in plan_dates],
             )
             cursor.execute(
                 "INSERT INTO matching_line_interactions(token_hash,plan_id,segment_id,action_scope,"
@@ -748,6 +753,26 @@ def test_precontract_sync_real_confirmed_holiday_calendar_and_lineage(
 
         with connection.cursor() as cursor:
             stale = query_precontract_matching_plan(cursor,case_no)
+        if already_aligned:
+            assert stale.status == "unchanged" and not stale.can_align
+            assert stale.expected_service_dates == tuple(map(str,confirmed_dates))
+            result = sync_precontract_matching_plan_on_order_dates_change(
+                connection,case_no,actor="fixture",
+                expected_order_version=1,expected_plan_id=predecessor_id,expected_plan_version=1,
+            )
+            assert result.status == "unchanged" and result.plan_id == predecessor_id
+            connection.commit()
+            projected = _load_precontract_plan(
+                connection,case_no,MySqlContractContextRepository(connection).load_case_facts(case_no),
+            )
+            assert tuple(day for _,day in projected["allocations"]) == confirmed_dates
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT COUNT(*) AS n FROM caregiver_matching_plans WHERE case_no=%s",(case_no,))
+                assert cursor.fetchone()["n"] == 1
+                cursor.execute("SELECT lock_date FROM caregiver_availability_lock_days "
+                               "WHERE lock_id=%s AND active_marker=1 ORDER BY lock_date",(old_lock,))
+                assert tuple(row["lock_date"] for row in cursor.fetchall()) == confirmed_dates
+            return
         assert stale.status == "stale" and stale.can_align
         assert stale.expected_service_dates == tuple(map(str,confirmed_dates))
         with pytest.raises(FullContractPreviewError) as error:
@@ -821,7 +846,6 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
     from subsystems.client_profile.application import ClientProfileApplication
     from subsystems.client_profile.mysql_unit_of_work import ClientProfileUnitOfWork
     from subsystems.contract_signing.signing_date_workflow import ContractSigningDateWorkflow
-    from subsystems.contract_signing.external_signing_contracts import ExternalSigningTypedError
 
     database = f"{DATABASE}_mr_{int(accepted)}_{int(retain_old)}"
     bootstrap(_arguments(database))
@@ -867,7 +891,7 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
         connection.close()
 
     # Verify the pending state is derived from committed history, not a transient
-    # profile response, and that manual signing cannot bypass it.
+    # profile response. Recording a date alone neither resolves nor locks it.
     connection = _connect(database)
     try:
         assert _owner_snapshot(connection,case_no) == plan_before
@@ -881,11 +905,10 @@ def test_rest_mode_change_requires_explicit_confirmation_across_connections(acce
         assert error.value.code == "contract_preview_service_dates_stale"
         signing = ContractSigningDateWorkflow(MySqlContractSigningDateRepository(connection),
                                                lambda:MySqlUnitOfWork(connection))
-        with pytest.raises(ExternalSigningTypedError) as error:
-            signing.update(case_no,contract_signing_date=date(2026,9,1),sync_deposit_due_date=False,
-                           actor=ActorContext("fixture"),correlation_id=CorrelationId(case_no))
-        assert error.value.code == "contract_signing_matching_plan_stale"
-        assert signing.query(case_no).contract_signing_date is None
+        recorded = signing.update(case_no,contract_signing_date=date(2026,9,1),sync_deposit_due_date=False,
+                                  actor=ActorContext("fixture"),correlation_id=CorrelationId(case_no))
+        assert recorded.state.contract_signing_date == date(2026,9,1)
+        assert signing.query(case_no).contract_signing_date == date(2026,9,1)
         pending = sync_precontract_matching_plan_on_order_dates_change(connection,case_no,actor="fixture")
         assert pending.status == "manual_required" and pending.requires_date_reconfirmation
         connection.commit()
@@ -1129,3 +1152,240 @@ def test_confirmed_service_dates_sync_only_open_unfrozen_due_dates_and_replay():
             assert finance_snapshot(case_no) == after
     finally:
         conn.close()
+
+
+def _seed_sync_deposit(cursor, case_no, deposit_due, *, projected):
+    identity = f"{case_no}-deposit"
+    cursor.execute(
+        "INSERT INTO client_obligation_events (obligation_identity,case_no,obligation_type,direction,event_type,"
+        "before_amount_ntd,after_amount_ntd,before_due_date,after_due_date,source_event_identity,"
+        "expected_account_version,idempotency_key,actor,reason) VALUES (%s,%s,'deposit',"
+        "'receivable_from_client','established',0,2400,NULL,%s,%s,0,%s,'test','fixture')",
+        (identity, case_no, deposit_due, f"{identity}-source", f"{identity}-idem"),
+    )
+    event_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO client_obligations (obligation_identity,case_no,obligation_type,direction,amount_due_ntd,"
+        "due_date,status,current_event_id,projection_version) VALUES (%s,%s,'deposit',"
+        "'receivable_from_client',0,%s,'settled',%s,1)",
+        (identity, case_no, deposit_due, event_id),
+    )
+    cursor.execute(
+        "INSERT INTO client_ledger_entries (case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,"
+        "idempotency_key,actor,reason) VALUES (%s,'receipt',2400,%s,%s,%s,'test','fixture')",
+        (case_no, date(2026, 9, 1), f"{identity}-receipt", f"{identity}-ledger-idem"),
+    )
+    ledger_id = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO client_ledger_obligation_allocations (ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal) "
+        "VALUES (%s,%s,2400,1)",
+        (ledger_id, identity),
+    )
+    if not projected:
+        return
+    cursor.execute(
+        "INSERT INTO client_deposit_settlement_projection (case_no,deposit_obligation_identity,settlement_state,"
+        "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,"
+        "projection_version,latest_ledger_entry_id) VALUES (%s,%s,'settled',2400,2400,%s,%s,1,%s)",
+        (case_no, identity, "b" * 64, "c" * 64, ledger_id),
+    )
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_same_caregiver_atomic_date_alignment_preserves_paid_deposit(projected, monkeypatch):
+    """Actual MySQL ledger, immutable successor, same-staff reservation and standalone release."""
+    import json
+    from infrastructure.mysql.precontract_matching_plan_sync import (
+        query_precontract_matching_plan, sync_precontract_matching_plan_on_order_dates_change,
+    )
+    from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
+    from subsystems.scheduling import availability_lock_release_workflow as release
+
+    database = f"{DATABASE}_paid_sync_{int(projected)}"
+    bootstrap(_arguments(database))
+    case_no = "SYN-PAID-SYNC"
+    connection = _connect(database)
+
+    def finance_snapshot(conn):
+        with conn.cursor() as cursor:
+            rows = []
+            for table in ("client_finance_accounts", "client_obligation_events",
+                          "client_obligations", "client_ledger_entries",
+                          "client_ledger_obligation_allocations", "client_deposit_settlement_projection"):
+                # Isolated database contains only this synthetic case.
+                cursor.execute(f"SELECT * FROM {table}")
+                rows.append(tuple(cursor.fetchall()))
+            return tuple(rows)
+
+    try:
+        _seed_order(connection, case_no, "洽談中")
+        _seed_confirmed_dates(connection, case_no)
+        old_plan, _, staff = _seed_unsigned_matching_plan(
+            connection, case_no, accepted=True, work_dates=(date(2026, 9, 3),),
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET contract_signing_date='2026-09-01' WHERE case_no=%s", (case_no,))
+            cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (case_no,))
+            _seed_sync_deposit(cursor, case_no, date(2026, 9, 2), projected=projected)
+            cursor.execute("SELECT id FROM caregiver_availability_locks WHERE plan_id=%s", (old_plan,))
+            old_lock = cursor.fetchone()["id"]
+        connection.commit()
+        before = finance_snapshot(connection)
+        with connection.cursor() as cursor:
+            stale = query_precontract_matching_plan(cursor, case_no)
+        assert stale.status == "stale" and stale.can_align and stale.reason_code == "dates_out_of_sync"
+        result = sync_precontract_matching_plan_on_order_dates_change(
+            connection, case_no, actor="fixture", expected_order_version=1,
+            expected_plan_id=old_plan, expected_plan_version=1,
+        )
+        assert result.status == "synced" and result.plan_version == 2
+        connection.commit()
+    finally:
+        connection.close()
+
+    reader = _connect(database)
+    try:
+        assert finance_snapshot(reader) == before
+        with reader.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (old_lock,))
+            assert cursor.fetchone() == {"status": "released", "is_active": None}
+            cursor.execute("SELECT payload FROM caregiver_availability_lock_events "
+                           "WHERE lock_id=%s AND event_type='lock_released'", (old_lock,))
+            payload = json.loads(cursor.fetchone()["payload"])
+            assert payload["deposit_preserved_on_date_sync"] is True
+            assert "finance_confirmation" not in payload
+            cursor.execute("SELECT l.id,d.staff_id,d.lock_date FROM caregiver_availability_locks l "
+                           "JOIN caregiver_availability_lock_days d ON d.lock_id=l.id "
+                           "WHERE l.plan_id=%s AND l.is_active=1 AND d.active_marker=1 ORDER BY d.lock_date",
+                           (result.plan_id,))
+            new_locks = cursor.fetchall()
+            assert [(row["staff_id"], row["lock_date"]) for row in new_locks] == [
+                (staff, date(2026, 9, 3)), (staff, date(2026, 9, 4))]
+            assert len({row["id"] for row in new_locks}) == 1
+            new_lock = new_locks[0]["id"]
+            assert query_precontract_matching_plan(cursor, case_no).status == "unchanged"
+        reader.commit()
+    finally:
+        reader.close()
+
+    monkeypatch.setattr(release, "get_connection", lambda: _connect(database))
+    monkeypatch.setattr(release, "get_unreceived_deposit_confirmation",
+        lambda conn, case: MySqlClientReceiptReconciliationRepository(conn).query_unreceived_deposit(case))
+    if projected:
+        blocked = release.preview_caregiver_availability_lock_release(case_no, result.plan_id, new_lock)
+        assert not blocked["apply_allowed"] and blocked["blockers"] == ["deposit_not_zero"]
+    else:
+        with pytest.raises(ValueError, match="unreceived deposit not confirmed"):
+            release.preview_caregiver_availability_lock_release(case_no, result.plan_id, new_lock)
+
+
+@pytest.mark.parametrize(("blocked_status", "retry_actor"), [
+    ("manual_required", "first-admin"),
+    ("conflict", "other-admin"),
+])
+def test_matching_alignment_receipts_only_persist_after_synced(blocked_status, retry_actor):
+    """Real endpoint application, independent transactions, claim/receipt readback."""
+    import json
+    from api.dependencies.order_terms import OrderTermsApplication
+
+    database = f"{DATABASE}_align_{'manual' if blocked_status == 'manual_required' else 'conflict'}"
+    bootstrap(_arguments(database))
+    case = "SYN-ALIGN-RECEIPT"
+    key = f"{case}:key"
+    setup = _connect(database)
+    try:
+        _seed_order(setup, case, "洽談中")
+        # An accepted predecessor only covers 9/3, while the order expects
+        # both days. Manual scenario lacks confirmation; conflict scenario has
+        # confirmed dates alongside a new 9/4 hard occupancy conflict.
+        plan, _, staff = _seed_unsigned_matching_plan(
+            setup, case, accepted=True, work_dates=(date(2026, 9, 3),),
+        )
+        if blocked_status == "conflict":
+            _seed_confirmed_dates(setup, case)
+            with setup.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO scheduling_staff_unavailability_blocks(staff_id,block_kind,start_date,end_date,reason,created_by) "
+                    "VALUES (%s,'long_leave','2026-09-04','2026-09-04','synthetic conflict','fixture')", (staff,),
+                )
+                block = cursor.lastrowid
+            setup.commit()
+    finally:
+        setup.close()
+
+    expected = dict(expected_order_version=1, expected_plan_id=plan, expected_plan_version=1)
+
+    def align(actor, operation_key=key, versions=expected):
+        connection = _connect(database)
+        try:
+            return OrderTermsApplication(connection, repository=None, workflow=None).align_matching_plan(
+                case, actor=actor, key=operation_key, **versions,
+            )
+        finally:
+            connection.close()
+
+    def readback(operation_key=key):
+        connection = _connect(database)
+        try:
+            with connection.cursor() as cursor:
+                result = []
+                for table in ("application_command_claims", "admin_command_receipts"):
+                    cursor.execute(f"SELECT * FROM {table} WHERE idempotency_key=%s", (operation_key,))
+                    result.append(tuple(cursor.fetchall()))
+                cursor.execute(
+                    "SELECT id,version,status,is_active FROM caregiver_matching_plans WHERE case_no=%s ORDER BY id", (case,),
+                )
+                return (*result, tuple(cursor.fetchall()))
+        finally:
+            connection.close()
+
+    before = readback()
+    assert before[:2] == ((), ())
+    result = align("first-admin")
+    assert result["status"] == blocked_status
+    assert readback() == before  # Includes the underlying claim, not only receipts.
+
+    correction = _connect(database)
+    try:
+        if blocked_status == "manual_required":
+            _seed_confirmed_dates(correction, case)
+        else:
+            with correction.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE scheduling_staff_unavailability_blocks SET status='cancelled',cancelled_by='fixture',"
+                    "cancelled_at=UTC_TIMESTAMP(6) WHERE id=%s", (block,),
+                )
+            correction.commit()
+    finally:
+        correction.close()
+
+    result = align(retry_actor)
+    assert result["status"] == "synced" and result["plan_version"] == 2
+    after = readback()
+    assert len(after[0]) == len(after[1]) == 1 and len(after[2]) == 2
+    assert after[1][0]["actor"] == retry_actor
+    assert after[2][0] == {"id": plan, "version": 1, "status": "superseded", "is_active": None}
+    assert after[2][1] == {
+        "id": result["plan_id"], "version": 2, "status": "accepted", "is_active": 1,
+    }
+    assert align(retry_actor) == json.loads(json.dumps(result))
+    with pytest.raises(ValueError, match="matching_plan_sync_idempotency_conflict"):
+        align("third-admin")
+    assert readback() == after
+
+    # Even a known-aligned fresh request reports unchanged but owns no receipt.
+    no_change_key = f"{key}:unchanged"
+    current = _connect(database)
+    try:
+        with current.cursor() as cursor:
+            cursor.execute("SELECT lifecycle_version FROM orders WHERE case_no=%s", (case,))
+            order_version = cursor.fetchone()["lifecycle_version"]
+    finally:
+        current.close()
+    no_change = align(
+        "third-admin", no_change_key,
+        dict(expected_order_version=order_version, expected_plan_id=result["plan_id"], expected_plan_version=2),
+    )
+    assert no_change["status"] == "unchanged"
+    assert readback(no_change_key)[:2] == ((), ())
+    assert readback() == after

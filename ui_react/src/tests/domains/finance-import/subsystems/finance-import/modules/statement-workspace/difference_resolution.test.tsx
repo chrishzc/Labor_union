@@ -1,4 +1,6 @@
-import {fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {financeQueryError} from '../../../../../../fixtures/finance/typed_query_error';
+import {ApiNetworkError,ApiHttpError} from '../../../../../../../api/shared/typed_errors';
+import {act,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {AccountingDifferencePanel} from '../../../../../../../components/AccountingDifferencePanel';
 import {differenceResolutionClient,type ClientDifferenceView} from '../../../../../../../api/client_finance/difference_resolution_client';
@@ -52,4 +54,33 @@ describe('explicit accounting difference choices',()=>{
  it('requires amount and confirmation before reducing customer service fee and allows an empty reason',async()=>{const changed=vi.fn();render(<AccountingDifferencePanel caseNo="CASE" onChanged={changed}/>);await target();select('reduce_service_fee');expect(screen.getByText(/只減少客戶應收/)).toHaveTextContent('月嫂薪資不變');const button=screen.getByRole('button',{name:'同意減收服務費'});expect(button).toBeDisabled();fireEvent.change(screen.getByLabelText('本次處理差額'),{target:{value:'100'}});expect(button).toBeDisabled();confirm();expect(button).toBeEnabled();fireEvent.click(button);await waitFor(()=>expect(changed).toHaveBeenCalledOnce());expect(vi.mocked(differenceResolutionClient.apply).mock.calls[0][2]).toMatchObject({action:'reduce_service_fee',amount_ntd:100,reason:''});});
  it('preserves the exact original command after an unknown result',async()=>{vi.mocked(differenceResolutionClient.apply).mockRejectedValueOnce(new Error('timeout'));const changed=vi.fn();const rendered=render(<AccountingDifferencePanel caseNo="CASE" onChanged={changed} refreshVersion={0}/>);await target();select('loss');fireEvent.change(screen.getByLabelText('本次處理差額'),{target:{value:'100'}});fireEvent.change(screen.getByLabelText('更正原因／處理依據（選填）'),{target:{value:'確認收不回'}});confirm();fireEvent.click(screen.getByRole('button',{name:'確認收不回，記錄損失'}));const retry=await screen.findByRole('button',{name:'查回原次處理結果'});expect(screen.getByLabelText('處理方式')).toBeDisabled();rendered.rerender(<AccountingDifferencePanel caseNo="CASE" onChanged={changed} refreshVersion={1}/>);fireEvent.click(retry);await waitFor(()=>expect(differenceResolutionClient.apply).toHaveBeenCalledTimes(2));expect(vi.mocked(differenceResolutionClient.apply).mock.calls[0]).toEqual(vi.mocked(differenceResolutionClient.apply).mock.calls[1]);});
  it('closes only the selected customer refund and asks for no extra consent or waived amount record',async()=>{const refund=view();refund.items=[{...refund.items[0],kind:'refund',direction:'payable_to_client',label:'客戶退款',options:['close_refund']}];vi.mocked(differenceResolutionClient.client).mockResolvedValue(refund);render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);await target();select('close_refund');expect(screen.queryByLabelText('本次處理差額')).toBeNull();expect(screen.queryByLabelText('更正原因／處理依據（選填）')).toBeNull();confirm();fireEvent.click(screen.getByRole('button',{name:'確認不用再補付／退款'}));await waitFor(()=>expect(differenceResolutionClient.apply).toHaveBeenCalledOnce());expect(vi.mocked(differenceResolutionClient.apply).mock.calls[0][2]).toMatchObject({identity:'first',action:'close_refund',amount_ntd:null,reason:''});});
+});
+
+describe('difference query errors',()=>{
+ it('shows a typed conflict without leaking raw error text and can retry',async()=>{
+   vi.mocked(differenceResolutionClient.client).mockRejectedValueOnce(financeQueryError(409,'accounting_difference_write_conflict','資料已由其他操作更新，請重新查詢。'));
+   render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);
+   expect(await screen.findByRole('alert')).toHaveTextContent('資料已由其他操作更新，請重新查詢。');
+   expect(screen.getByRole('alert')).toHaveTextContent('accounting_difference_write_conflict');
+   expect(screen.queryByText('未公開的診斷資訊')).not.toBeInTheDocument();
+   fireEvent.click(screen.getByRole('button',{name:'重新查詢差額'}));
+   expect(await screen.findByText('NT$ 9,900')).toBeVisible();
+   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+ });
+ it.each([new ApiNetworkError('private diagnostic'),new ApiHttpError(422,'HTTP_422','private diagnostic')])('keeps a safe fallback for unknown response %s',async error=>{
+   vi.mocked(differenceResolutionClient.staff).mockRejectedValueOnce(error);
+   render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);
+   expect(await screen.findByRole('alert')).toHaveTextContent('差額資料暫時無法取得，請重新查詢。');
+   expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
+ });
+ it('ignores an aborted older case read error',async()=>{
+   let reject:(error:unknown)=>void=()=>{};
+   vi.mocked(differenceResolutionClient.client).mockImplementationOnce(()=>new Promise((_,r)=>{reject=r;}));
+   const rendered=render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);
+   await waitFor(()=>expect(differenceResolutionClient.client).toHaveBeenCalled());
+   rendered.rerender(<AccountingDifferencePanel caseNo="CASE-B" onChanged={vi.fn()}/>);
+   await screen.findByText('NT$ 9,900');
+   await act(async()=>reject(financeQueryError(409,'old_case_error','舊案件錯誤')));
+   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+ });
 });

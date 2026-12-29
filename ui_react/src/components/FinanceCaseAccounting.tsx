@@ -40,7 +40,7 @@ import { AccountingParametersCard } from './AccountingParametersCard';
 import { UnsettledAccountingAdjustment, type AdjustmentStatus } from './UnsettledAccountingAdjustment';
 import { AccountingParametersDrawer } from './AccountingParametersDrawer';
 import { accountingPricingClient, casePricingReadError, type CasePricing } from '../api/client_finance/accounting_pricing_client';
-import {formatAccountingReasonForUser,isStaffSettlementReason,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
+import {formatAccountingQueryError,formatAccountingReasonForUser,isStaffSettlementReason,isChineseUserMessage,fullSubsidyPlanLabels,fullSubsidyDirectTarget,isDirectSubsidyArrangement,noSubsidyRequired,unallocatedPaymentLabel} from './case_accounting_presentation';
 import './FinanceCaseAccounting.css';
 import { OrderAttributionFundingReview } from './OrderAttributionFundingReview';
 import './FinanceCompactCase.css';
@@ -65,8 +65,8 @@ function SubsidyPayablesPending({caseNo, version, scheme}: {caseNo: string; vers
        : '已符合條件，可到補助方案重新確認並補建退款。')
      : scheme === 'split' ? '請確認本案補助金額及現有月嫂應付明細。'
      : '請確認本案補助金額及現有退款明細。'));
-  }).catch(() => {
-   if (!controller.signal.aborted) setReason('暫時無法取得未建立原因，請重新讀取案件。');
+  }).catch(error => {
+   if (!controller.signal.aborted) setReason(formatAccountingQueryError(error,'暫時無法取得未建立原因，請重新讀取案件。'));
   });
   return () => controller.abort();
  }, [caseNo, version, scheme]);
@@ -659,13 +659,13 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const[state,setState]=useState<{caseNo:string;data?:CaseAccounting;order?:OrderDetail;registry?:ClientRegistryDetail;accountView?:CaseVirtualAccountView;pricing?:CasePricing;pricingError?:string;error?:string;loading?:boolean}>({caseNo:initialCase,loading:true});
  const[recoveryRevision,setRecoveryRevision]=useState(0);
  const[recoveries,setRecoveries]=useState<StaffRecoveryView|null>(null);
- const[recoveryError,setRecoveryError]=useState(false);
+ const[recoveryError,setRecoveryError]=useState('');
  const[recoveryTarget,setRecoveryTarget]=useState<{staffId:number;identity:string}|null>(null);
 
  const [showFullCase, setShowFullCase] = useState(false);
  const isSubsidyRefundReview = bankReconciliation?.row.classification_type === 'client_subsidy_return' && !showFullCase;
  const[revision,setRevision]=useState(0),[view,setView]=useState<'plan'|null>(null);
- useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError(false);setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(()=>{if(!controller.signal.aborted)setRecoveryError(true);});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision,recoveryRevision]);
+ useEffect(()=>{const controller=new AbortController();setRecoveries(null);setRecoveryError('');setRecoveryTarget(null);if(initialCase&&!isSubsidyRefundReview)void differenceResolutionClient.staff(initialCase,controller.signal).then(value=>{if(!controller.signal.aborted&&value.case_no===initialCase)setRecoveries(value);}).catch(error=>{if(!controller.signal.aborted)setRecoveryError(formatAccountingQueryError(error,'差額待查'));});return()=>controller.abort();},[initialCase,isSubsidyRefundReview,revision,recoveryRevision]);
  const[showSupplement,setShowSupplement]=useState(false);
  const[showAdvancedTools,setShowAdvancedTools]=useState(false);
  const[reconciliationBusy,setReconciliationBusy]=useState(false);
@@ -727,7 +727,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
      const row=page.items.find(item=>item.row_id===bankReconciliation.row.row_id);
      if(!row){setBankRefreshError('查無原銀行流水，請重新查詢。');return;}
      setFreshBankRow(row);
-   }).catch(()=>{if(!controller.signal.aborted)setBankRefreshError('原流水的最新核銷款項讀取失敗，請重新查詢。');});
+   }).catch(error=>{if(!controller.signal.aborted)setBankRefreshError(formatAccountingQueryError(error,'原流水的最新核銷款項讀取失敗，請重新查詢。'));});
    return()=>controller.abort();
  },[initialCase,bankReconciliation?.row.row_id,revision]);
  const[copied,setCopied]=useState(false);
@@ -747,7 +747,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    if (controller.signal.aborted || readGeneration !== caseReadGeneration.current) return;
    if (accounting.status === 'rejected') {
     const status = accounting.reason instanceof ApiHttpError ? accounting.reason.status : 0;
-    setState({ caseNo: initialCase, error: status===404?'找不到此案件，請確認案件編號。':status===401?'登入已失效，請重新登入後查詢。':status===403?'目前沒有查閱帳務的權限。':'帳務資料暫時無法取得，請稍後重新查詢。' });
+    setState({ caseNo: initialCase, error: status===404?'找不到此案件，請確認案件編號。':status===401?'登入已失效，請重新登入後查詢。':status===403?'目前沒有查閱帳務的權限。':formatAccountingQueryError(accounting.reason,'帳務資料暫時無法取得，請稍後重新查詢。') });
     return;
    }
    setState({
@@ -1473,7 +1473,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
   {recoveries?.case_no===initialCase?recoveries.items.filter(item=>item.remaining_ntd>0).map(recovery=>{
     const located=recovery.has_source_cash_evidence&&recovery.source_obligation_identities?.some(identity=>staffItems.some(item=>item.identity===identity));
     return <div key={recovery.identity}><span>{staffLabel(recovery)} · 正式未解除追償 {money(recovery.remaining_ntd)}</span>{located?<button type="button" className="finance-btn-secondary" onClick={()=>setRecoveryTarget({staffId:recovery.staff_id,identity:recovery.identity})}>核對追償</button>:<span>差額待查</span>}</div>;
-  }):recoveryError?<p>差額待查</p>:null}
+  }):recoveryError?<p role="alert">{recoveryError}</p>:null}
   {recoveryTarget&&<StaffOverpaymentRecoveryActions key={`${recoveryTarget.staffId}:${recoveryTarget.identity}`} staffId={recoveryTarget.staffId} recoveryIdentity={recoveryTarget.identity} onCommitted={refreshAfterAccountingChange}/>}
  </div></details>
 
@@ -1484,8 +1484,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
 }
 export function FinanceAccountingWarnings({ onCase }: { onCase: (caseNo: string) => void }) {
   const [data, setData] = useState<CaseAccounting[] | null>(null);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
-  useEffect(() => { const controller = new AbortController(); setData(null); setError(false); void financeAccountingClient.warnings(controller.signal).then(value => { if (!controller.signal.aborted) setData(value); }).catch(() => { if (!controller.signal.aborted) setError(true); }); return () => controller.abort(); }, [revision]);
-  return <section><h2>共用帳務警示</h2>{error ? <p role="alert">帳務警示暫時無法取得，請重新整理。</p> : !data ? <p role="status">正在載入帳務警示…</p> : !data.length ? <p className="finance-state">目前沒有帳務警示。</p> : data.map(row => <div key={row.case_no}><button className="finance-btn-secondary" type="button" onClick={() => onCase(row.case_no)}>{row.case_no} · {row.client_name} · 查看案件</button><AccountingWarningList data={row} onChange={() => setRevision(value => value + 1)} /></div>)}</section>;
+  useEffect(() => { const controller = new AbortController(); setData(null); setError(''); void financeAccountingClient.warnings(controller.signal).then(value => { if (!controller.signal.aborted) setData(value); }).catch(error => { if (!controller.signal.aborted) setError(formatAccountingQueryError(error,'帳務警示暫時無法取得，請重新整理。')); }); return () => controller.abort(); }, [revision]);
+  return <section><h2>共用帳務警示</h2>{error ? <p role="alert">{error}</p> : !data ? <p role="status">正在載入帳務警示…</p> : !data.length ? <p className="finance-state">目前沒有帳務警示。</p> : data.map(row => <div key={row.case_no}><button className="finance-btn-secondary" type="button" onClick={() => onCase(row.case_no)}>{row.case_no} · {row.client_name} · 查看案件</button><AccountingWarningList data={row} onChange={() => setRevision(value => value + 1)} /></div>)}</section>;
 }

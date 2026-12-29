@@ -14,6 +14,7 @@ from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is
 from domains.client_finance.ordered_service_pricing import ServicePricingPlan
 from domains.client_finance.pricing_policy import CasePricingTerms
 from domains.orders.terms import OrderTerms
+from domains.orders.financial_service_slices import FinancialServiceSlice
 from domains.payroll.calculation import (
     AssignmentRateSnapshot,
     CasePayrollCandidate,
@@ -134,6 +135,9 @@ class PayrollTermsSourceFacts:
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     pricing_entitlement: CasePricingTerms | None = None
     confirmed_plan_shortening: bool = False
+    allocate_by_hours: bool | None = None
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
     def __post_init__(self) -> None:
         require_canonical_text(self.case_no, "case number", _IDENTITY_MAXIMUM_LENGTH)
@@ -704,6 +708,9 @@ def _payroll_terms(order_terms: OrderTerms, source: PayrollTermsSourceFacts | No
         ordered_pricing_plans=plans,
         pricing_entitlement=source.pricing_entitlement if plans else None,
         confirmed_plan_shortening=bool(plans and source.confirmed_plan_shortening),
+        allocate_by_hours=source.allocate_by_hours if source else None,
+        financial_service_slices=source.financial_service_slices if source else (),
+        original_assignment_floor_fees=source.original_assignment_floor_fees if source else (),
     )
 
 

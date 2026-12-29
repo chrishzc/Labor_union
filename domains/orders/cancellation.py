@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas, quota_daily_hours
 from domains.scheduling.generation import (
     AssignmentCandidate,
     SchedulingGenerationCandidate,
@@ -55,6 +57,7 @@ class CancellationOrderFacts:
     actual_start_date: date | None
     service_started: bool
     service_data_locked: bool
+    service_day_quotas: tuple[ServiceDayQuota, ...] = ()
 
     def __post_init__(self) -> None:
         require_canonical_text(
@@ -74,6 +77,18 @@ class CancellationOrderFacts:
             raise ValueError("service start requires an actual start date")
         if not isinstance(self.service_data_locked, bool):
             raise TypeError("service data locked must be bool")
+        if not isinstance(self.service_day_quotas, tuple) or any(
+            not isinstance(item, ServiceDayQuota) for item in self.service_day_quotas
+        ):
+            raise ValueError("order_service_day_quotas_invalid")
+        if self.service_day_quotas and sum(item.service_days for item in self.service_day_quotas) != self.contracted_service_days:
+            raise ValueError("pricing_service_plan_days_mismatch")
+
+    @property
+    def contracted_service_hours(self) -> Decimal:
+        if self.service_day_quotas:
+            return sum(quota_daily_hours(self.service_day_quotas), Decimal(0))
+        return Decimal(str(self.service_hours_per_day)) * self.contracted_service_days
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +97,24 @@ class CancellationAssignmentFacts:
     staff_id: int
     sequence: int
     service_dates: tuple[date, ...]
+    service_hours_overrides: tuple[tuple[date, int], ...] = ()
+    service_hours_by_date: tuple[tuple[date, Decimal], ...] = ()
 
     def __post_init__(self) -> None:
         require_positive_integer(self.assignment_id, "assignment id")
         require_positive_integer(self.staff_id, "staff id")
         require_positive_integer(self.sequence, "assignment sequence")
         _validate_dates(self.service_dates, "assignment service dates")
+        if (len(dict(self.service_hours_overrides)) != len(self.service_hours_overrides)
+                or any(day not in self.service_dates or type(hours) is not int or hours not in (4, 8)
+                       for day, hours in self.service_hours_overrides)):
+            raise ValueError("invalid assignment daily service hours")
+        if self.service_hours_by_date:
+            if tuple(day for day, _ in self.service_hours_by_date) != self.service_dates:
+                raise ValueError("invalid assignment daily service hours")
+            for _, hours in self.service_hours_by_date:
+                if require_positive_half_hour(hours, "actual service hours") > 24:
+                    raise ValueError("invalid assignment daily service hours")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,12 +183,14 @@ def build_cancellation_candidate(
     confirmed = _validate_confirmed_days(
         order, scheduling, cancellation_date, confirmed_service_days
     )
-    assignments = _build_assignments(order, scheduling, confirmed)
+    hours = _confirmed_hours_by_date(order, scheduling, confirmed)
+    _validate_service_volume(order, sum(hours.values(), Decimal(0)))
+    assignments = _build_assignments(order, scheduling, confirmed, hours)
     generation = (
         _generation_candidate(scheduling, assignments)
         if scheduling.aggregate_version is not None else None
     )
-    return _candidate(order, generation, cancellation_date, confirmed)
+    return _candidate(order, generation, cancellation_date, confirmed, hours)
 
 
 def _validate_roots(order, scheduling, cancellation_date) -> None:
@@ -180,7 +209,6 @@ def _validate_confirmed_days(order, scheduling, cancellation_date, values):
         raise CancellationCandidateError(
             CancellationBlocker.SERVICE_OWNERSHIP_CONFLICT
         )
-    _validate_service_day_count(order, len(values))
     if values and scheduling.aggregate_version is None:
         raise ValueError("cancellation_scheduling_facts_inconsistent")
     if not order.service_started and values:
@@ -197,17 +225,17 @@ def _validate_confirmed_days(order, scheduling, cancellation_date, values):
     return values
 
 
-def _validate_service_day_count(order, confirmed_count) -> None:
-    contracted = order.contracted_service_days
-    if order.service_data_locked and confirmed_count < contracted:
+def _validate_service_volume(order, confirmed_hours: Decimal) -> None:
+    contracted = order.contracted_service_hours
+    if order.service_data_locked and confirmed_hours < contracted:
         raise CancellationCandidateError(
             CancellationBlocker.SERVICE_DATA_LOCKED_INCONSISTENT
         )
-    if confirmed_count > contracted:
+    if confirmed_hours > contracted:
         raise CancellationCandidateError(
             CancellationBlocker.SERVICE_DAYS_EXCEED_CONTRACT
         )
-    if confirmed_count == contracted:
+    if confirmed_hours == contracted:
         raise CancellationCandidateError(CancellationBlocker.AFTER_FULL_SERVICE)
 
 
@@ -246,10 +274,56 @@ def _existing_owner_by_date(assignments):
     return owners
 
 
-def _build_assignments(order, scheduling, confirmed):
+def _confirmed_hours_by_date(order, scheduling, confirmed):
+    """Select service quantity from the complete source schedule, once per date.
+
+    The adapter owns the verified physical date map after a date adjustment.
+    For a normal unadjusted ordered schedule the complete chronological source
+    is sufficient, but the selected (possibly partial) cancellation dates
+    must never be used to restart plan quotas or guess a new service date.
+    """
+    if not confirmed:
+        return {}
+    source_dates = tuple(sorted(day for item in scheduling.assignments for day in item.service_dates))
+    mapped = {day: Decimal(str(hours)) for item in scheduling.assignments
+              for day, hours in item.service_hours_by_date}
+    overrides = {day: Decimal(hours) for item in scheduling.assignments
+                 for day, hours in item.service_hours_overrides}
+    if order.service_day_quotas:
+        if not mapped:
+            if overrides:
+                raise CancellationCandidateError(CancellationBlocker.ACTUAL_SERVICE_FACTS_REQUIRED)
+            try:
+                mapped = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(
+                    order.service_day_quotas, source_dates,
+                )}
+            except ValueError as error:
+                raise CancellationCandidateError(CancellationBlocker.ACTUAL_SERVICE_FACTS_REQUIRED) from error
+        if set(mapped) != set(source_dates):
+            raise CancellationCandidateError(CancellationBlocker.ACTUAL_SERVICE_FACTS_REQUIRED)
+    result = {}
+    for item in confirmed:
+        day = item.service_date
+        if order.service_day_quotas and day not in mapped:
+            raise CancellationCandidateError(CancellationBlocker.ACTUAL_SERVICE_FACTS_REQUIRED)
+        result[day] = overrides.get(day, mapped.get(day, Decimal(str(order.service_hours_per_day))))
+    return result
+
+
+def confirmed_cancellation_service_hours(order, scheduling, confirmed):
+    """Quantity used by the workflow's existing full-service exclusion."""
+    _validate_existing_assignments(scheduling.assignments)
+    return sum(_confirmed_hours_by_date(order, scheduling, confirmed).values(), Decimal(0))
+
+
+def _quantity_number(hours):
+    return int(hours) if hours == hours.to_integral_value() else float(hours)
+
+
+def _build_assignments(order, scheduling, confirmed, hours):
     owner_groups = _owner_groups(confirmed)
     return tuple(
-        _assignment_candidate(order, scheduling, group, sequence)
+        _assignment_candidate(order, scheduling, group, sequence, hours)
         for sequence, group in enumerate(owner_groups, start=1)
     )
 
@@ -264,13 +338,17 @@ def _owner_groups(confirmed):
     )
 
 
-def _assignment_candidate(order, scheduling, run, sequence):
+def _assignment_candidate(order, scheduling, run, sequence, hours):
     service_dates = tuple(item.service_date for item in run)
     source_ids = _source_assignment_ids(scheduling.assignments, service_dates)
     primary_source = _primary_source_id(
         scheduling.assignments, run[0].staff_id, source_ids
     )
     lineage_ids = _lineage_ids(source_ids, primary_source)
+    overrides = {day: value for item in scheduling.assignments for day, value in item.service_hours_overrides}
+    # A verified effective map carries the original physical volume through
+    # both candidate occupancy validation and the generation writer.
+    explicit_hours = bool(order.service_day_quotas or any(item.service_hours_by_date for item in scheduling.assignments))
     return AssignmentCandidate(
         candidate_key=f"{order.case_no}:g{scheduling.generation_number + 1}:a{sequence}",
         source_assignment_id=primary_source,
@@ -279,8 +357,10 @@ def _assignment_candidate(order, scheduling, run, sequence):
         assigned_start_date=service_dates[0],
         assigned_end_date=service_dates[-1],
         service_dates=service_dates,
-        actual_hours=len(service_dates) * order.service_hours_per_day,
+        actual_hours=_quantity_number(sum((hours[day] for day in service_dates), Decimal(0))),
         lineage_source_assignment_ids=lineage_ids,
+        service_hours_overrides=tuple((day, overrides[day]) for day in service_dates if day in overrides),
+        nominal_service_hours_by_date=tuple((day, hours[day]) for day in service_dates) if explicit_hours else (),
     )
 
 
@@ -329,10 +409,10 @@ def _generation_candidate(scheduling, assignments):
     )
 
 
-def _candidate(order, generation, cancellation_date, confirmed):
+def _candidate(order, generation, cancellation_date, confirmed, hours):
     service_dates = tuple(item.service_date for item in confirmed)
     fingerprint = fingerprint_payload(
-        _fingerprint_payload(order, generation, cancellation_date, confirmed)
+        _fingerprint_payload(order, generation, cancellation_date, confirmed, hours)
     )
     return CancellationCandidate(
         order.case_no,
@@ -343,12 +423,12 @@ def _candidate(order, generation, cancellation_date, confirmed):
         service_dates[-1] if service_dates else None,
         confirmed,
         len(service_dates),
-        len(service_dates) * order.service_hours_per_day,
+        _quantity_number(sum(hours.values(), Decimal(0))),
         fingerprint,
     )
 
 
-def _fingerprint_payload(order, generation, cancellation_date, confirmed):
+def _fingerprint_payload(order, generation, cancellation_date, confirmed, hours):
     return {
         "case_no": order.case_no,
         "order_version": order.order_version,
@@ -358,6 +438,11 @@ def _fingerprint_payload(order, generation, cancellation_date, confirmed):
         "scheduling_version": generation.expected_aggregate_version if generation else None,
         "source_generation": generation.generation_number - 1 if generation else None,
         "cancellation_date": cancellation_date.isoformat(),
+        **({"confirmed_service_hours_by_date": tuple(
+            (day.isoformat(), _quantity_number(value)) for day, value in hours.items()
+        )} if order.service_day_quotas or any(
+            value != Decimal(str(order.service_hours_per_day)) for value in hours.values()
+        ) else {}),
         "confirmed_service_days": tuple(
             {
                 "service_date": item.service_date.isoformat(),
@@ -405,4 +490,5 @@ __all__ = [
     "CancellationSchedulingFacts",
     "ConfirmedServiceDay",
     "build_cancellation_candidate",
+    "confirmed_cancellation_service_hours",
 ]

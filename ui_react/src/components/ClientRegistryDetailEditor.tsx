@@ -1,4 +1,4 @@
-import { matchingPlanSyncResultText, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
+import { matchingPlanSyncResultText, matchingPlanSyncNextStep, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { useUnsavedChanges } from './UnsavedChanges';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { clientRegistryClient } from '../api/client_registry/client_registry_client';
@@ -235,7 +235,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           setActions(current => ({ ...current, [section]: { ...idle(), message: '案件的更正資格已更新，請重新讀取案件資料。' } }));
           return;
         }
-        if (result.historical_impact || (submitted as Draft).identity_status === '補助市民') {
+        if (result.historical_impact || result.candidate_recontact_required || (submitted as Draft).identity_status === '補助市民') {
           setActions((current) => ({ ...current, [section]: approved }));
           return;
         }
@@ -272,7 +272,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       }
       const uncertain = applyStarted && (!(error instanceof ApiHttpError) || error.status >= 500 || error.status === 408);
       setActions((current) => ({ ...current, [section]: {
-        ...(approved.preview?.historical_impact && !uncertain ? idle() : approved),
+        ...((approved.preview?.historical_impact && !uncertain) || (error instanceof ApiHttpError && error.code === 'profile_identity_segmented_plans_require_update') ? idle() : approved),
         loading: false, unknown: uncertain,
         message: uncertain ? `${errorText(error)} 請核對結果；重試使用同一筆操作識別。` : errorText(error),
       } }));
@@ -338,6 +338,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           <button type="button" disabled={pending || termsState.busy || (section === 'profile' && profileReadbackRequired)} onClick={() => void (section === 'profile' ? saveProfile() : apply(section, Boolean(action.preview?.historical_impact)))}>
             {action.preview?.historical_impact ? '確認歷史胎數更正'
               : section === 'profile' && action.preview?.after.identity_status === '補助市民' ? '確認補助資格並儲存'
+              : section === 'profile' && action.preview?.candidate_recontact_required ? '確認身分轉換並儲存'
               : section === 'profile' && changes.profile.identity_status === '補助市民' ? '預覽身分轉換'
               : section === 'beclass' && historicalBirthChanged ? '預覽歷史胎數更正' : '儲存'}
           </button>
@@ -360,12 +361,16 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
             <div><dt>政府補助</dt><dd>{display(action.preview.identity_pricing_impact.before.subsidy_amount)} → {display(action.preview.identity_pricing_impact.after.subsidy_amount)}</dd></div>
           </dl> : <p>尚未有可計價的服務資料，後續將依補助市民政策計價。</p>}
         </div>}
+        {section === 'profile' && action.preview?.candidate_recontact_required && <p role="alert">本案已有候選月嫂。身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間；原聯絡紀錄保留。</p>}
         {action.preview?.historical_impact && <HistoricalCorrectionAccounting impact={action.preview.historical_impact} />}
         {action.message && <p role="status">{action.message}</p>}
-        {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=><p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
-          案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
-          {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=recommendation`}>前往調整媒合方案</a>}
-        </p>)}
+        {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=>{
+          const nextStep = matchingPlanSyncNextStep(sync);
+          return <p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
+            案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
+            {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=${nextStep.work}`}>{nextStep.label}</a>}
+          </p>;
+        })}
         {!action.preview?.historical_impact && <HistoricalAccountingPending pending={action.accountingPending} />}
         {section === 'profile' && <>
           {actions.identity.message && <p role="status">{actions.identity.message}</p>}

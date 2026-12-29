@@ -7,10 +7,12 @@ from datetime import datetime
 from typing import Any, cast
 
 from infrastructure.mysql.background_job_repository import BackgroundJobRepository
+from infrastructure.mysql.order_auto_completion_repository import load_ordered_completion_volume
 from shared_kernel.clock import TAIPEI_TIME_ZONE
 from shared_kernel.errors import ErrorCategory
 from subsystems.jobs.contracts import TERMINAL_OUTCOME_SCHEMA_VERSION
 from subsystems.orders.auto_completion_job_dispatch import DueOrderAutoCompletion
+from subsystems.orders.lifecycle_authoritative_facts_loader import load_effective_completion_facts
 from subsystems.payroll.rebuild_workflow import PayrollRebuildWorkflow
 
 
@@ -33,13 +35,43 @@ class MySqlDueOrderAutoCompletionRepository:
         if limit < 1 or limit > 200:
             raise ValueError("limit must be between 1 and 200")
         evaluation = _naive_taipei_instant(evaluation_at)
+        # A bound pricing event may carry ordered service-day quotas. SQL
+        # selects a bounded coarse page for those cases, then the same exact
+        # service-volume and final-day owner used by the canonical command
+        # determines due time. Continue past rejected rows, never truncate the
+        # due page at a false-positive coarse candidate.
+        result = []
+        after = after_case_no or ""
         with self._connection.cursor() as cursor:
-            cursor.execute(
-                _DUE_ORDER_SQL,
-                (evaluation, after_case_no or "", limit),
-            )
-            rows = cursor.fetchall()
-        return tuple(_due_order(row) for row in rows)
+            while len(result) < limit:
+                remaining = limit - len(result)
+                cursor.execute(_DUE_ORDER_SQL, (evaluation, after, remaining))
+                rows = cursor.fetchall()
+                for row in rows:
+                    if row.get("pricing_override_event_id") is not None:
+                        try:
+                            _, _, completion, blockers, time_blockers = load_effective_completion_facts(
+                                cursor, row, lock=False, ordered_volume_reader=load_ordered_completion_volume,
+                            )
+                        except (TypeError, ValueError):
+                            # Corrupt bound quota/receipt facts are not eligible.
+                            # The canonical query reports the typed integrity error.
+                            continue
+                        if blockers or time_blockers or completion is None or completion > evaluation_at:
+                            continue
+                        result.append(DueOrderAutoCompletion(
+                            str(row["case_no"]), int(row["lifecycle_version"]), completion,
+                        ))
+                    else:
+                        result.append(_due_order(row))
+                if len(rows) < remaining:
+                    break
+                next_after = str(rows[-1]["case_no"])
+                if next_after <= after:
+                    raise ValueError("due order SQL cursor did not advance")
+                after = next_after
+        return tuple(result)
+
 
 
 class MySqlAutoCompletionPayrollRecovery:
@@ -91,12 +123,22 @@ def _due_order(row: dict[str, Any]) -> DueOrderAutoCompletion:
 
 
 _DUE_ORDER_SQL = """
-SELECT due.case_no,due.lifecycle_version,due.completion_instant
+SELECT due.*
 FROM (
     SELECT
         orders.case_no,
         orders.lifecycle_version,
+        orders.status,
+        orders.service_days,
+        orders.service_hours_per_day,
+        orders.actual_end_date,
+        orders.service_start_time,
+        orders.service_end_time,
+        orders.service_end_day_offset,
+        orders.pricing_override_event_id,
         CASE
+            WHEN orders.pricing_override_event_id IS NOT NULL
+            THEN TIMESTAMP(orders.actual_end_date, '00:00:00')
             WHEN MAX(CASE WHEN schedule.work_date = orders.actual_end_date
                            AND schedule.service_hours_override IS NOT NULL THEN 1 ELSE 0 END) = 1
               OR (orders.service_start_time IS NULL AND orders.service_end_time IS NULL
@@ -147,11 +189,14 @@ FROM (
         orders.actual_end_date,
         orders.service_start_time,
         orders.service_end_time,
-        orders.service_end_day_offset
+        orders.service_end_day_offset,
+        orders.status,
+        orders.pricing_override_event_id
     HAVING COUNT(assignment.id) = COUNT(*)
        AND COUNT(DISTINCT schedule.work_date) = COUNT(*)
        AND (
-           (SUM(schedule.service_hours_override IS NOT NULL) = 0
+           orders.pricing_override_event_id IS NOT NULL
+           OR (SUM(schedule.service_hours_override IS NOT NULL) = 0
             AND COUNT(*) = orders.service_days)
            OR (SUM(schedule.service_hours_override IS NOT NULL) > 0
                AND orders.service_hours_per_day > 0
@@ -162,7 +207,8 @@ FROM (
        )
        AND MAX(schedule.work_date) = orders.actual_end_date
        AND (
-           MAX(CASE WHEN schedule.work_date = orders.actual_end_date
+           orders.pricing_override_event_id IS NOT NULL
+           OR MAX(CASE WHEN schedule.work_date = orders.actual_end_date
                      AND schedule.service_hours_override IS NOT NULL THEN 1 ELSE 0 END) = 1
            OR (orders.service_start_time IS NULL AND orders.service_end_time IS NULL
                AND orders.service_end_day_offset IS NULL)

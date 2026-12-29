@@ -1292,6 +1292,8 @@ def phased_additive_apply(monkeypatch, tmp_path):
     artifact = {"name": "1001_line_rich_menu_publication_step_saga.sql",
                 "relative_path": "db/schema_parts/1001_line_rich_menu_publication_step_saga.sql"}
     qualification = {"release_id": "phase-budget-fixture", "_canonical_artifact": artifact}
+    state.artifact = artifact
+    state.lock_held = False
     monkeypatch.setattr(migration, "local_additive_plan", lambda *_a, **_k: {
         "status": "ready", "source_schema_sha256": baseline,
         "release_id": qualification["release_id"], "artifact": artifact})
@@ -1319,8 +1321,11 @@ def phased_additive_apply(monkeypatch, tmp_path):
                 if state.fail_ddl: raise OSError("synthetic unknown DDL outcome")
                 state.now += state.ddl_seconds
     class Lock:
-        def __enter__(self): pass
-        def __exit__(self, *_a): return False
+        def __enter__(self):
+            state.lock_held = True
+        def __exit__(self, *_a):
+            state.lock_held = False
+            return False
     monkeypatch.setattr(migration, "_local_connect", lambda *_a: Connection())
     monkeypatch.setattr(migration, "_local_maintenance_lock", lambda *_a: Lock())
     def run():
@@ -1844,3 +1849,37 @@ def test_explicit_replacement_requires_allow_long_run(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(update, "resolve_mysql_container", lambda _value: "mysql_db")
     with pytest.raises(update.LocalDatabaseUpdateError, match="allow-long-run"):
         update.update_local_database(environment_file=tmp_path / ".env", strategy="replacement", apply=True, confirm_configured_database=True)
+
+
+@pytest.mark.parametrize("fail_at", [None, "before", "after"])
+def test_matching_lifecycle_apply_audits_under_named_lock_before_and_after_ddl(
+    phased_additive_apply, monkeypatch, fail_at,
+):
+    from scripts import matching_lifecycle_audit
+    h = phased_additive_apply
+    h.artifact["name"] = migration._MATCHING_LIFECYCLE_GUARD_ARTIFACT
+    audits = []
+
+    def audit(_config, database):
+        assert h.lock_held
+        assert database == "lu_test_phase_budget"
+        phase = "after" if h.ddl else "before"
+        audits.append(phase)
+        if phase == fail_at:
+            return [{"violation": "ghost_availability_lock_day", "case_no": "fixture", "lock_id": 4}]
+        return []
+
+    monkeypatch.setattr(matching_lifecycle_audit, "read_matching_lifecycle_violations", audit)
+    if fail_at:
+        with pytest.raises(migration.LocalAdditiveBlocked) as error:
+            h.run()
+        assert error.value.code == "matching_lifecycle_violations"
+        assert not h.receipt.exists()
+        assert all(event["state"] != "completed" for event in h.events())
+        assert len(h.ddl) == (0 if fail_at == "before" else 2)
+    else:
+        result = h.run()
+        assert result["matching_lifecycle"] == {"status": "passed", "violation_count": 0}
+        assert h.events()[-1]["matching_lifecycle"] == result["matching_lifecycle"]
+        assert json.loads(h.receipt.read_text())["matching_lifecycle"] == result["matching_lifecycle"]
+    assert audits == (["before"] if fail_at == "before" else ["before", "after"])

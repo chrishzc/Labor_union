@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 
 
@@ -58,3 +59,40 @@ def group_service_dates_by_calendar_week(
         }
         for index, (week_start, dates) in enumerate(sorted(grouped.items()), start=1)
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AdjustedConfirmedServiceDateCandidate(ConfirmedServiceDateCandidate):
+    """Internal Terms-only candidate with complete financially verified source days."""
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    effective_staff_hours: tuple[tuple[date, int, int | None], ...] = ()
+
+    def __post_init__(self):
+        if not self.case_no.strip() or self.contracted_service_days <= 0:
+            raise ValueError("invalid adjusted confirmed service dates")
+        grouped = validate_financial_service_slices(self.financial_service_slices)
+        if len(grouped) != self.contracted_service_days:
+            raise ValueError("invalid adjusted confirmed service dates")
+        if self.service_dates != tuple(sorted(set(self.service_dates))) or tuple(
+            day for day, _, _ in self.effective_staff_hours
+        ) != self.service_dates:
+            raise ValueError("invalid adjusted confirmed service dates")
+        totals = {}
+        staff = {}
+        for part in self.financial_service_slices:
+            totals[part.effective_date] = totals.get(part.effective_date, 0) + part.hours
+            staff[part.effective_date] = part.effective_staff_id
+        if set(totals) != set(self.service_dates) or any(
+            staff[day] != owner or (override is not None and (override not in (4, 8) or override != totals[day]))
+            for day, owner, override in self.effective_staff_hours
+        ):
+            raise ValueError("invalid adjusted confirmed service dates")
+
+    @property
+    def fingerprint(self):
+        return fingerprint_payload({
+            "dates": ConfirmedServiceDateCandidate.fingerprint.fget(self).value,
+            "contracted_service_days": self.contracted_service_days,
+            "financial_service_slices": tuple(part.canonical_payload() for part in self.financial_service_slices),
+            "effective_staff_hours": tuple((day.isoformat(), staff, hours) for day, staff, hours in self.effective_staff_hours),
+        })

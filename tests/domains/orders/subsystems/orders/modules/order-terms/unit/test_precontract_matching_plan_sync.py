@@ -28,8 +28,10 @@ class Database:
         self.accepted = accepted
         self.locks = [{"id":15,"plan_id":7,"status":"active","is_active":1}] if accepted else []
         self.events = []
+        self.release_events = []
         self.confirmed = tuple(date(2027, 1, d) for d in range(4,8)) if accepted else None
         self.confirmed_at = datetime(2026, 12, 1)
+        self.confirmation_invalidated = False
         self.profile_events = []
         self.lock_days = (date(2027, 1, 4),) if accepted else ()
         self.line_interactions = [{"plan_id":7, "interaction_status":"active"}]
@@ -56,11 +58,11 @@ class Database:
         elif sql.startswith(("SELECT id,staff_id,assigned_start_date", "SELECT segment.id,segment.staff_id")):
             self.current = [s.copy() for s in self.segments if s["plan_id"]==params[0]]
         elif sql.startswith(("SELECT id FROM precontract_service_commitments","SELECT id FROM contract_external_signing_sessions","SELECT id FROM contract_signing_events")):
-            self.current = [{"id":1}] if self.signing else []
+            self.current = [{"id":1}] if self.signing is True or (self.signing and self.signing in sql) else []
         elif sql.startswith("SELECT id FROM caregiver_availability_locks"):
             self.current = [row for row in self.locks if row["plan_id"]==params[0] and row["is_active"]==1]
         elif sql.startswith("SELECT id,confirmed_at_utc FROM confirmed_service_date_versions"):
-            self.current = [{"id":17, "confirmed_at_utc":self.confirmed_at}] if self.confirmed is not None else []
+            self.current = [{"id":17, "confirmed_at_utc":self.confirmed_at}] if self.confirmed is not None and not (self.confirmation_invalidated and "invalidated_at_utc IS NULL" in sql) else []
         elif sql.startswith("SELECT NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.before_values_json"):
             assert params[0] == self.order["case_no"]
             self.current = [
@@ -72,7 +74,7 @@ class Database:
                 and "service_type" in event["after_values_json"]
             ]
         elif sql.startswith("SELECT id,version FROM confirmed_service_date_versions"):
-            self.current = [{"id":17, "version":3}] if self.confirmed is not None else []
+            self.current = [{"id":17, "version":3}] if self.confirmed is not None and not (self.confirmation_invalidated and "invalidated_at_utc IS NULL" in sql) else []
         elif sql.startswith(("SELECT service_date FROM confirmed_service_date_days", "SELECT d.service_date")):
             self.current = [{"service_date":day} for day in self.confirmed or ()]
         elif sql.startswith("SELECT d.lock_date FROM caregiver_availability_lock_days"):
@@ -110,6 +112,8 @@ class Database:
             self.events.append(json.loads(params[-1]))
         elif sql.startswith("UPDATE caregiver_availability_lock"):
             pass
+        elif sql.startswith("INSERT INTO caregiver_availability_lock_events"):
+            self.release_events.append(json.loads(params[-1]))
         elif sql.startswith("INSERT INTO caregiver_availability_lock"):
             pass
         else:
@@ -135,24 +139,30 @@ def test_stale_plan_aligns_once_without_mutating_history_and_preview_resolves_ne
     assert len(db.plans) == 2
 
 
-@pytest.mark.parametrize("kwargs", [{"multi":True}, {"signing":True}])
+@pytest.mark.parametrize("kwargs", [{"multi":True}, {"signing":"precontract_service_commitments"},
+                                   {"signing":"contract_external_signing_sessions"}, {"signing":"contract_signing_events"}])
 def test_unsafe_plan_is_never_rewritten(kwargs):
     db = Database(**kwargs)
     before = deepcopy(db.plans)
     result = sync(db, db.order["case_no"], actor="合成管理員")
     assert result.status == "manual_required" and result.can_align is False
+    assert result.reason_code == ("multi_caregiver_or_missing_segments" if kwargs.get("multi") else "signing_or_commitment_locked")
     assert db.plans == before and not db.events
 
 
 @pytest.mark.parametrize("conflicted", [False,True])
-def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, conflicted):
+@pytest.mark.parametrize("deposit_amount", [0, 2400, None])
+def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, conflicted, deposit_amount):
     from subsystems.scheduling import availability_lock_acquisition_workflow as acquire
     from subsystems.scheduling import availability_lock_release_workflow as release
     db = Database(accepted=True)
     monkeypatch.setattr(release, "_load_lock_rows_for_update", lambda c,l: (
         db.locks[0], [{"id":16,"segment_id":11,"staff_id":3,"lock_date":date(2027,1,4),
                       "active_marker":1,"released_by":None,"released_at":None}]))
-    monkeypatch.setattr(release,"_load_deposit_settlement_projection",lambda *a,**kw: {"allocated_net_amount_ntd":0})
+    from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
+    deposit = ({"allocated_net_amount_ntd": deposit_amount} if deposit_amount is not None
+               else UnreceivedDepositConfirmation(db.order["case_no"], 1, ("synthetic-deposit",), (), ()))
+    monkeypatch.setattr(release,"_load_deposit_settlement_projection",lambda *a,**kw: deposit)
     monkeypatch.setattr(acquire,"_occupancy_conflicts",lambda c,s,*,ignored_lock_id:
                         [{"source_type":"schedule","lock_date":"2027-01-07"}] if conflicted else [])
     calls=[]
@@ -161,6 +171,7 @@ def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, con
     result = sync(db, db.order["case_no"], actor="合成管理員")
     if conflicted:
         assert result.status == "conflict" and not calls and len(db.plans)==1
+        assert result.reason_code == "caregiver_schedule_conflict"
     else:
         assert result.status == "synced" and db.plans[-1]["status"]=="accepted"
         assert calls[0] == ("release",15)
@@ -168,6 +179,11 @@ def test_accepted_plan_checks_conflicts_and_reuses_lock_writers(monkeypatch, con
         assert {r["segment_id"] for r in calls[1][2]} == {result.matching_segment_id}
         assert len(calls[1][2]) == 4
         assert db.events[0]["prior_response_ids"] == [31]
+        assert db.release_events[0].get("deposit_preserved_on_date_sync", False) is (deposit_amount != 0)
+        assert "finance_confirmation" not in db.release_events[0]
+        if deposit_amount != 0:
+            assert release._release_blockers(db.order, deposit, db.plans[-1], db.locks[0]) == [
+                "deposit_receipt_unconfirmed" if deposit_amount is None else "deposit_not_zero"]
 
 
 def test_version_conflict_prevents_mutation():
@@ -307,7 +323,8 @@ def test_rest_mode_conflict_persists_without_mutation_and_explicit_reconfirmatio
         query_precontract_matching_plan(db,db.order["case_no"],lock=True),
     ):
         assert result.status == "manual_required" and not result.can_align
-        assert result.requires_date_reconfirmation is (protected is None)
+        assert result.requires_date_reconfirmation is (protected != "commitment")
+        assert result.reason_code == ("signing_or_commitment_locked" if protected == "commitment" else "confirmed_dates_mismatch")
         assert result.expected_service_dates == tuple(map(str,suggested))
     with pytest.raises(FullContractPreviewError) as error:
         _load_precontract_plan(db,db.order["case_no"],db.order)
@@ -315,7 +332,7 @@ def test_rest_mode_conflict_persists_without_mutation_and_explicit_reconfirmatio
     assert (db.order,db.plans,db.segments,db.locks,db.confirmed,
             db.profile_events,db.line_interactions) == before
     assert not db.events and db.order_bounds_writes == 0
-    if protected is None:
+    if protected != "commitment":
         # The operator may intentionally retain the old exact dates; only a
         # genuinely later confirmed version, never merely querying, clears it.
         db.confirmed_at = datetime(2026,12,4)
@@ -325,3 +342,123 @@ def test_rest_mode_conflict_persists_without_mutation_and_explicit_reconfirmatio
         assert sync(db,db.order["case_no"],actor="fixture").status == "unchanged"
         assert tuple(day for _,day in _load_precontract_plan(db,db.order["case_no"],db.order)["allocations"]) == old
         assert len(db.plans) == 1 and db.order_bounds_writes == 0
+
+
+def test_recorded_signing_date_is_not_a_signed_contract_lock():
+    db = Database()
+    db.order["contract_signing_date"] = date(2026, 12, 4)
+    view = query_precontract_matching_plan(db, db.order["case_no"])
+    assert view.status == "stale" and view.can_align
+    assert view.reason_code == "dates_out_of_sync"
+    result = sync(db, db.order["case_no"], actor="合成管理員")
+    assert result.status == "synced" and result.plan_version == 2
+    assert db.order["contract_signing_date"] == date(2026, 12, 4)
+
+
+def test_unconfirmed_missing_projection_allowed_only_for_atomic_alignment():
+    from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
+    from subsystems.scheduling import availability_lock_release_workflow as release
+    confirmation = UnreceivedDepositConfirmation("FAKE-655", 1, ("synthetic-deposit",), (), ())
+
+    class NoProjection:
+        def execute(self, sql, params):
+            assert "client_deposit_settlement_projection" in sql
+
+        def fetchone(self):
+            return None
+
+    kwargs = {"confirmation_loader": lambda connection, case: confirmation}
+    with pytest.raises(ValueError, match="unreceived deposit not confirmed"):
+        release._load_deposit_settlement_projection(NoProjection(), "FAKE-655", None, **kwargs)
+    assert release._load_deposit_settlement_projection(
+        NoProjection(), "FAKE-655", None, allow_unconfirmed_missing=True, **kwargs,
+    ) == confirmation
+
+
+@pytest.mark.parametrize("guard,reason_code", [
+    ("wrong_staff", "lock_or_plan_inconsistent"),
+    ("missing_confirmation", "confirmed_dates_mismatch"),
+    ("missing_acceptance", "lock_or_plan_inconsistent"),
+    ("inactive_lock", "lock_or_plan_inconsistent"),
+])
+def test_paid_alignment_never_bypasses_non_deposit_guards(monkeypatch, guard, reason_code):
+    from subsystems.scheduling import availability_lock_acquisition_workflow as acquire
+    from subsystems.scheduling import availability_lock_release_workflow as release
+
+    db = Database(accepted=True)
+    if guard == "missing_confirmation":
+        db.confirmed = None
+    if guard == "missing_acceptance":
+        db.accepted = False
+    lock_header = {**db.locks[0], "status": "released" if guard == "inactive_lock" else "active"}
+    monkeypatch.setattr(release, "_load_lock_rows_for_update", lambda c, l: (
+        lock_header, [{"id": 16, "segment_id": 11, "staff_id": 99 if guard == "wrong_staff" else 3,
+                       "lock_date": date(2027, 1, 4), "active_marker": 1, "released_by": None,
+                       "released_at": None}]))
+    monkeypatch.setattr(release, "_load_deposit_settlement_projection",
+                        lambda *a, **kw: {"allocated_net_amount_ntd": 2400})
+    monkeypatch.setattr(acquire, "_occupancy_conflicts", lambda *a, **kw: [])
+    monkeypatch.setattr(release, "_persist_released_lock_rows", lambda *a: pytest.fail("must not release"))
+    monkeypatch.setattr(acquire, "_persist_acquired_lock", lambda *a, **kw: pytest.fail("must not acquire"))
+    before = deepcopy((db.plans, db.segments, db.locks))
+    result = sync(db, db.order["case_no"], actor="fixture")
+    assert result.status == "manual_required" and not result.can_align
+    assert result.reason_code == reason_code
+    assert (db.plans, db.segments, db.locks) == before
+    assert not db.events and not db.release_events
+
+
+def _long_holiday_calendar(accepted=True):
+    db = Database(accepted=accepted)
+    start, end, holiday = date(2027,5,3), date(2027,6,23), date(2027,6,9)
+    confirmed = tuple(day for i in range((end-start).days+1)
+                      if (day := start+timedelta(days=i)).weekday() != 6 and day != holiday)
+    assert len(confirmed) == 44
+    db.order.update(start_date=start,end_date=end,service_days=44,
+                    service_type="休周日",custom_rest_dates=None)
+    db.plans[0].update(start_date=start,end_date=end)
+    db.segments[0].update(assigned_start_date=start,assigned_end_date=end)
+    db.confirmed = confirmed
+    db.lock_days = confirmed if accepted else ()
+    return db, confirmed
+
+
+def test_already_aligned_44_day_holiday_calendar_is_unchanged_in_query_sync_and_preview():
+    db, expected = _long_holiday_calendar()
+    before = deepcopy((db.order,db.plans,db.segments,db.locks,db.lock_days))
+    query = query_precontract_matching_plan(db,db.order["case_no"])
+    assert query.status == "unchanged" and not query.can_align
+    assert query.expected_service_dates == tuple(map(str,expected))
+    result = sync(db,db.order["case_no"],actor="fixture")
+    assert result.status == "unchanged" and not result.can_align
+    projected = _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert tuple(day for _,day in projected["allocations"]) == expected
+    assert (db.order,db.plans,db.segments,db.locks,db.lock_days) == before
+    assert not db.events and not db.order_bounds_writes
+
+
+@pytest.mark.parametrize("invalid", ["invalidated", "duplicate", "out_of_order", "wrong_type", "wrong_count", "changed_start"])
+def test_invalid_confirmed_days_cannot_override_formula_or_authorize_accepted_plan(invalid):
+    from infrastructure.mysql.contract_full_preview_repository import (
+        _expected_service_dates, resolve_authoritative_precontract_service_dates,
+    )
+    db, confirmed = _long_holiday_calendar()
+    if invalid == "invalidated":
+        db.confirmation_invalidated = True
+    elif invalid == "duplicate":
+        db.confirmed = (*confirmed[:-1], confirmed[-2])
+    elif invalid == "out_of_order":
+        db.confirmed = (*confirmed[:-2], confirmed[-1], confirmed[-2])
+    elif invalid == "wrong_type":
+        db.confirmed = (*confirmed[:-1], str(confirmed[-1]))
+    elif invalid == "wrong_count":
+        db.confirmed = confirmed[:-1]
+    else:
+        db.order["start_date"] += timedelta(days=1)
+    assert resolve_authoritative_precontract_service_dates(db,db.order) == _expected_service_dates(db.order)
+    assert query_precontract_matching_plan(db,db.order["case_no"]).status == "manual_required"
+    assert sync(db,db.order["case_no"],actor="fixture").status == "manual_required"
+    with pytest.raises(FullContractPreviewError) as error:
+        _load_precontract_plan(db,db.order["case_no"],db.order)
+    assert error.value.code == "contract_preview_service_dates_stale"
+    assert not db.events and not db.order_bounds_writes

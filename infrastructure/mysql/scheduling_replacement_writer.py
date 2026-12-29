@@ -43,6 +43,13 @@ def persist_scheduling_replacement(
             },
         )
         quotas = getattr(command, "service_day_quotas", ())
+        if getattr(command, "financial_service_slices", ()):
+            # Receipt-proven original cap days have already been validated.
+            # Occupancy consumes their exact effective per-date volume, not a
+            # newly assigned chronological quota over physical split/merge days.
+            from infrastructure.mysql.terms_financial_slices import validate_terms_slice_command
+            validate_terms_slice_command(command)
+            quotas = ()
         validate_shift_occupancy(candidate.case_no, service_time, candidate.assignments, occupied,
             **({"service_day_quotas": quotas,
                 "confirmed_shortening": command.command_family == "orders_cancellation"}
@@ -733,11 +740,16 @@ def _insert_scheduling_receipt(
 
 def _scheduling_result_payload(command, assignment_ids) -> dict[str, object]:
     candidate = command.candidate
+    retained = None
+    if getattr(command, "financial_service_slices", ()):
+        from infrastructure.mysql.terms_financial_slices import terms_slice_snapshot
+        retained = terms_slice_snapshot(command, assignment_ids)
     return {
         "case_no": candidate.case_no,
         "generation_number": candidate.generation_number,
         "scheduling_version": candidate.resulting_aggregate_version,
         "assignment_ids": dict(sorted(assignment_ids.items())),
+        **({"terms_financial_slices": retained} if retained is not None else {}),
         **({"historical_schedule_period_start": command.actual_start_date.isoformat()}
            if command.command_family == HISTORICAL_COMPLETED_SCHEDULE_FAMILY and command.actual_start_date is not None
            else {}),

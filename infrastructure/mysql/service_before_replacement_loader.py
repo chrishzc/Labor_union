@@ -49,7 +49,25 @@ class MySqlServiceBeforeReplacementLoader:
     def load_facts(self, request: object, *, for_update: bool) -> ServiceBeforeReplacementFacts:
         try:
             case_no, scenario = _request_identity(request)
-            base, schedules = self._scheduling_base(case_no, for_update=for_update)
+            try:
+                base, schedules = self._scheduling_base(case_no, for_update=for_update)
+            except ServiceBeforeReplacementSourceUnavailable as error:
+                # Ordinary recommendation/waiting-lock owners need not have
+                # created a Scheduling generation or M3 package. The existing
+                # same-case rematch owns that route, not the M3 successor QPA.
+                if (
+                    scenario is ReplacementScenario.R04
+                    and error.code in {
+                        "replacement_scheduling_root_unavailable",
+                        "replacement_prior_event_unavailable",
+                        "replacement_rebuild_predecessor_binding_drift",
+                    }
+                    and self._waiting_only_rematch(case_no, for_update=for_update)
+                ):
+                    raise ServiceBeforeReplacementSourceUnavailable(
+                        "replacement_waiting_requires_rematch"
+                    ) from error
+                raise
             # A newer empty generation gives read-only access to the committed
             # R-04 result; it is not a predecessor for another replacement route.
             if base.get("advanced_r04_continuation") and scenario is not ReplacementScenario.R04:
@@ -476,6 +494,8 @@ class MySqlServiceBeforeReplacementLoader:
             )
         if scenario is ReplacementScenario.R04:
             if not schedules:
+                if self._waiting_only_rematch(case_no, for_update=for_update):
+                    raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_requires_rematch")
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_official_schedule_unavailable")
             assignments = tuple({int(row["assignment_id"]): (int(row["assignment_id"]), int(row["staff_id"]), int(row["assignment_sequence"]), row["assignment_status"]) for row in schedules}.values())
             official = tuple(row for row in schedules if row.get("effective_marker") == 1 and row.get("is_work_day") == 1)
@@ -490,6 +510,20 @@ class MySqlServiceBeforeReplacementLoader:
         if successor is None:
             return ()
         return (_root(ReplacementRootKind.SUCCESSOR_ROUND, case_no, "matching.successor-round", (successor.canonical_tuple,)),)
+
+    def _waiting_only_rematch(self, case_no, *, for_update):
+        """Recognize the ordinary recommendation owner without inventing M3 facts."""
+        return self._one(
+            "SELECT o.case_no FROM orders o "
+            "LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
+            "WHERE o.case_no=%s AND o.status IN ('洽談中','訂單成立') "
+            "AND EXISTS (SELECT 1 FROM caregiver_matching_plans p "
+            "WHERE p.case_no=o.case_no AND p.is_active=1 AND p.status IN ('proposed','accepted')) "
+            "AND NOT EXISTS (SELECT 1 FROM case_staff_assignments ass "
+            "WHERE ass.case_no=o.case_no AND ass.status IN ('planned','active','completed') "
+            "AND (ass.generation_id IS NULL OR ass.generation_id=a.effective_generation_id))",
+            (case_no,), for_update,
+        ) is not None
 
     def _matching_zero_candidate_proof(
         self, request: object, *, for_update: bool

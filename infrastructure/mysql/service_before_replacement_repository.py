@@ -450,6 +450,51 @@ class MySqlServiceBeforeReplacementRepository:
                     "WHERE pool.case_no=%s AND segment.plan_id=%s AND entry.active_marker=1",
                     (command.case_no, int(plan['id'])),
                 )
+                # An R-04 successor must not leave the retired recommendation's
+                # occupancy behind. R-03's exact waiting-lock cancellation is a
+                # separate scenario, so retire any remaining R-04 lock here.
+                cursor.execute(
+                    "SELECT id FROM caregiver_availability_locks "
+                    "WHERE plan_id=%s AND status='active' AND is_active=1 ORDER BY id FOR UPDATE",
+                    (int(plan['id']),),
+                )
+                active_locks = tuple(cursor.fetchall() or ())
+                for lock in active_locks:
+                    lock_id = int(lock['id'])
+                    cursor.execute(
+                        "SELECT id FROM caregiver_availability_lock_days "
+                        "WHERE lock_id=%s AND active_marker=1 ORDER BY id FOR UPDATE",
+                        (lock_id,),
+                    )
+                    active_days = tuple(cursor.fetchall() or ())
+                    from subsystems.scheduling.availability_lock_release_workflow import (
+                        _persist_released_lock_rows,
+                    )
+                    try:
+                        _persist_released_lock_rows(
+                            cursor, lock_id, int(plan['id']), command.actor.actor_id,
+                            len(active_days),
+                        )
+                    except ValueError as error:
+                        raise ServiceBeforeReplacementPersistenceError(
+                            "replacement lock transition conflicted"
+                        ) from error
+                    cursor.execute(
+                        "INSERT INTO caregiver_availability_lock_events "
+                        "(lock_id,event_type,event_key,actor,reason,payload) "
+                        "VALUES (%s,'lock_released',%s,%s,%s,%s)",
+                        (lock_id, f"r04-lock:{replacement_event_id}:{lock_id}",
+                         command.actor.actor_id, command.reason,
+                         _json({'source': 'R-04', 'plan_id': int(plan['id']),
+                                'lock_id': lock_id, 'replacement_event_id': replacement_event_id})),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ServiceBeforeReplacementPersistenceError("replacement lock event insert failed")
+                cursor.execute(
+                    "UPDATE matching_line_interactions SET interaction_status='revoked' "
+                    "WHERE plan_id=%s AND interaction_status='active'",
+                    (int(plan['id']),),
+                )
                 cursor.execute(
                     "UPDATE caregiver_matching_plans SET status='superseded',is_active=NULL,"
                     "communication_version=communication_version+1 "

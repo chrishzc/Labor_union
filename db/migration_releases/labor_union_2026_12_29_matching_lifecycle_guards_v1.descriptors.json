@@ -1,0 +1,72 @@
+{
+  "contract": "migration-owned-object-descriptors/v1",
+  "release_id": "labor-union-matching-lifecycle-guards-2026-12-29-v1",
+  "descriptors": {
+    "1096_matching_lifecycle_guards.sql": {
+      "tables": {},
+      "parent_columns": {},
+      "indexes": {},
+      "foreign_keys": {},
+      "checks": {},
+      "triggers": [
+        "trg_caregiver_matching_plans_before_update",
+        "trg_caregiver_availability_locks_before_update",
+        "trg_caregiver_availability_locks_before_insert",
+        "trg_caregiver_availability_lock_days_before_update",
+        "trg_caregiver_availability_lock_days_before_insert"
+      ]
+    }
+  },
+  "predecessor_triggers": {
+    "trg_caregiver_availability_locks_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_availability_locks",
+      "action_statement": "atom(setnew.created_by=if(old.id<=>new.idandold.plan_id<=>new.plan_idandold.created_by<=>new.created_byandold.created_at<=>new.created_at,new.created_by,null))"
+    },
+    "trg_caregiver_availability_lock_days_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_availability_lock_days",
+      "action_statement": "atom(setnew.lock_id=if(old.id<=>new.idandold.lock_id<=>new.lock_idandold.segment_id<=>new.segment_idandold.staff_id<=>new.staff_idandold.lock_date<=>new.lock_dateandold.created_at<=>new.created_at,new.lock_id,null))"
+    },
+    "trg_caregiver_matching_plans_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_matching_plans",
+      "action_statement": "atom(setnew.created_by=if(old.id<=>new.idandold.case_no<=>new.case_noandold.version<=>new.versionandold.start_date<=>new.start_dateandold.end_date<=>new.end_dateandold.created_by<=>new.created_byandold.created_at<=>new.created_at,new.created_by,null))"
+    }
+  },
+  "successor_triggers": {
+    "trg_caregiver_matching_plans_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_matching_plans",
+      "action_statement": "and(atom(beginsetnew.created_by=if(old.id<=>new.idandold.case_no<=>new.case_noandold.version<=>new.versionandold.start_date<=>new.start_dateandold.end_date<=>new.end_dateandold.created_by<=>new.created_byandold.created_at<=>new.created_at,new.created_by,null);if(new.statusnotin('proposed','accepted')ornew.is_activeisnull)),atom(exists(select1fromcaregiver_availability_lockswhereplan_id=old.idandstatus='active'andis_active=1forshare)thensignalsqlstate'45000'setmessage_text='cannot supersede matching plan with active availability lock';endif;end))"
+    },
+    "trg_caregiver_availability_locks_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_availability_locks",
+      "action_statement": "and(atom(beginsetnew.created_by=if(old.id<=>new.idandold.plan_id<=>new.plan_idandold.created_by<=>new.created_byandold.created_at<=>new.created_at,new.created_by,null);if(new.status<>'active'ornew.is_activeisnull)),atom(exists(select1fromcaregiver_availability_lock_dayswherelock_id=old.idandactive_marker=1forshare)thensignalsqlstate'45000'setmessage_text='cannot deactivate availability lock with active lock days';endif;ifnew.status='active'),atom(new.is_active=1),not(atom(exists(select1fromcaregiver_matching_planswhereid=new.plan_idandis_active=1andstatusin('proposed','accepted')forshare)thensignalsqlstate'45000'setmessage_text='cannot create active availability lock for inactive matching plan';endif;end)))"
+    },
+    "trg_caregiver_availability_locks_before_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "caregiver_availability_locks",
+      "action_statement": "and(atom(beginifnew.status='active'),atom(new.is_active=1),not(atom(exists(select1fromcaregiver_matching_planswhereid=new.plan_idandis_active=1andstatusin('proposed','accepted')forshare)thensignalsqlstate'45000'setmessage_text='cannot create active availability lock for inactive matching plan';endif;end)))"
+    },
+    "trg_caregiver_availability_lock_days_before_update": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "UPDATE",
+      "event_object_table": "caregiver_availability_lock_days",
+      "action_statement": "and(atom(beginsetnew.lock_id=if(old.id<=>new.idandold.lock_id<=>new.lock_idandold.segment_id<=>new.segment_idandold.staff_id<=>new.staff_idandold.lock_date<=>new.lock_dateandold.created_at<=>new.created_at,new.lock_id,null);ifnew.active_marker=1),not(atom(exists(select1fromcaregiver_availability_lockswhereid=new.lock_idandstatus='active'andis_active=1forshare)thensignalsqlstate'45000'setmessage_text='cannot activate availability lock day for inactive lock';endif;end)))"
+    },
+    "trg_caregiver_availability_lock_days_before_insert": {
+      "action_timing": "BEFORE",
+      "event_manipulation": "INSERT",
+      "event_object_table": "caregiver_availability_lock_days",
+      "action_statement": "and(atom(beginifnew.active_marker=1),not(atom(exists(select1fromcaregiver_availability_lockswhereid=new.lock_idandstatus='active'andis_active=1forshare)thensignalsqlstate'45000'setmessage_text='cannot activate availability lock day for inactive lock';endif;end)))"
+    }
+  }
+}

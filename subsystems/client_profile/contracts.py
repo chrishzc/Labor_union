@@ -41,6 +41,7 @@ class ClientProfilePreview:
     apply_ready: bool = True
     blockers: tuple[str, ...] = ()
     identity_pricing_impact: Mapping[str, Mapping[str, int | None]] | None = None
+    candidate_recontact_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)

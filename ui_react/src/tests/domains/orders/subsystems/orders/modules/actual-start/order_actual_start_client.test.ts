@@ -246,6 +246,18 @@ describe('orderActualStartClient', () => {
     await expect(orderActualStartClient.preview('CASE/1', request)).rejects.toBeInstanceOf(ApiDecodeError);
   });
 
+  it('decodes an owner-provided segmented reset schedule on preview and receipt', async () => {
+    const service_dates = [...previewFixture.actual_start.official_service_dates];
+    const reset = { service_dates, contracted_daily_hours: 13, confirmed_version: 5,
+      nominal_daily_hours: service_dates.map((_, index) => index === 0 ? 13 : 8) };
+    const preview = { ...previewFixture, service_date_adjustment_reset: reset };
+    const receipt = { ...receiptFixture, service_date_adjustment_reset: { ...reset, confirmed_version: 10 } };
+    vi.spyOn(transport, 'post').mockResolvedValueOnce(envelope(preview)).mockResolvedValueOnce(envelope(receipt));
+    await expect(orderActualStartClient.preview('CASE/1', { new_actual_start_date: '2026-09-01' })).resolves.toEqual(preview);
+    await expect(orderActualStartClient.apply('CASE/1', { ...applyPayload, reset_service_date_adjustments: true },
+      { idempotencyKey: 'reset-segmented' })).resolves.toEqual(receipt);
+  });
+
   it('applies all fresh versions with idempotency and correlation headers', async () => {
     const post = vi.spyOn(transport, 'post').mockResolvedValue(envelope(receiptFixture));
 

@@ -70,7 +70,7 @@ def test_information_errors_survive_global_boundary_without_exposing_unknown_det
     ("candidate_matching_service_started", "已有正式服務紀錄"),
     ("candidate_inquiry_dates_missing", "補存預計服務日期"),
     ("candidate_inquiry_dates_invalid", "保存正確日期"),
-    ("candidate_inquiry_dates_too_long", "超過 60 天"),
+    ("candidate_inquiry_dates_too_long", "超過本案可選範圍"),
     ("candidate_staff_not_active", "確認月嫂名冊"),
 ])
 def test_matching_blockers_reach_candidate_workbench(monkeypatch, operation, code, action):

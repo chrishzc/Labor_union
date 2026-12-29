@@ -2,6 +2,7 @@
  * File: order_mutation_flow_store.ts
  * Description: Orders 安全變更記憶體 Store，鎖定未決 payload，並區分 Apply 未明與 receipt 後觀察失敗。
  */
+import { getAdminSessionScopeRevision } from '../../api/auth/session_client';
 import type {
   ServiceDateConfirmationQueryView,
   ServiceDateConfirmationPreviewView,
@@ -37,7 +38,7 @@ import type {
   FormalPlanContactState,
   CustomerDecisionReceipt,
 } from '../../api/scheduling/matching_plan_communication_client';
-import type { ActiveWaitingDepositPlan } from '../../api/scheduling/waiting_deposit_lock_client';
+import type { ActiveWaitingDepositPlan, waitingDepositLockClient } from '../../api/scheduling/waiting_deposit_lock_client';
 import type { FormalMatchingPlan, MatchingPlanSegmentInput } from '../../api/scheduling/matching_candidate_workflow_client';
 import type {
   HistoricalClientPaymentIntent,
@@ -254,11 +255,14 @@ export interface RecommendationReplacementFlowState {
     caseNo: string; planId: number; expectedVersion: number; actor: string; reason: string;
     lockId: number | null; releaseFingerprint: string | null;
     releaseKey: string; cancelKey: string; createKey: string; asOf: string;
+    cancelOnly?: boolean; sessionScope?: number;
     segments: MatchingPlanSegmentInput[];
     originalPlan: ActiveWaitingDepositPlan;
     originalContact: FormalPlanContactState;
   };
-  stage: 'release' | 'cancel' | 'ready' | 'create' | 'observe' | 'reselect';
+  stage: 'release' | 'cancel' | 'ready' | 'create' | 'observe' | 'reselect' | 'deposit_protected';
+  protection?: string;
+  releaseReceipt?: Awaited<ReturnType<typeof waitingDepositLockClient.release>>;
   released: boolean;
   cancelled: boolean;
   cancellationEventId: number | null;
@@ -632,7 +636,11 @@ export class OrderMutationFlowStore {
     this.notify();
   }
 
-  public getRecommendationReplacement(caseNo: string) { return this.recommendationReplacements.get(caseNo); }
+  public getRecommendationReplacement(caseNo: string) {
+    const value = this.recommendationReplacements.get(caseNo);
+    return value?.command.sessionScope === undefined || value.command.sessionScope === getAdminSessionScopeRevision()
+      ? value : undefined;
+  }
   public setRecommendationReplacement(caseNo: string, state: RecommendationReplacementFlowState) {
     this.recommendationReplacements.set(caseNo, state); this.notify();
   }

@@ -14,6 +14,7 @@ from domains.client_finance.obligation_planning import (
 )
 from domains.client_finance.subsidy_coverage import default_subsidy_hour_cap, is_full_subsidy_case
 from domains.payroll.payment_due_date import calculate_staff_payment_due_date
+from domains.payroll.calculation import OfficialAssignmentServiceFacts, PayrollTerms, ordered_payroll_fully_subsidized
 from domains.payroll.tiered_rates import funding_due_date
 from domains.orders.lifecycle import build_terms_lifecycle_impact
 from domains.scheduling.generation import SchedulingGenerationCandidate
@@ -214,7 +215,24 @@ def _staff_payment_due_date(
     hours = sum((Decimal(str(item.actual_hours)) for item in scheduling.assignments), Decimal(0))
     pricing = facts.client_finance.pricing
     floor_fee = facts.order_terms.floor_fee.amount
-    if pricing is not None:
+    if facts.order_terms.service_day_quotas:
+        payroll_terms = PayrollTerms(
+            facts.order_terms.service_days, Decimal(str(facts.order_terms.service_hours_per_day)),
+            facts.order_terms.floor_fee, ordered_pricing_plans=facts.payroll.ordered_pricing_plans,
+            pricing_entitlement=facts.payroll.pricing_entitlement,
+            confirmed_plan_shortening=facts.payroll.confirmed_plan_shortening,
+            allocate_by_hours=facts.payroll.allocate_by_hours,
+            financial_service_slices=facts.payroll.financial_service_slices,
+            original_assignment_floor_fees=facts.payroll.original_assignment_floor_fees,
+        )
+        if tuple(plan.quota for plan in payroll_terms.ordered_pricing_plans) != facts.order_terms.service_day_quotas:
+            raise ValueError("payroll_ordered_plan_terms_conflict")
+        full_subsidy = ordered_payroll_fully_subsidized(payroll_terms, tuple(
+            OfficialAssignmentServiceFacts(item.candidate_key, item.staff_id, item.service_dates,
+                                           service_hours_overrides=item.service_hours_overrides)
+            for item in scheduling.assignments
+        ))
+    elif pricing is not None:
         full_subsidy = pricing.is_full_subsidy(hours, floor_fee=floor_fee) is True
     else:
         identity = facts.client_finance.identity_status

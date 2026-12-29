@@ -79,6 +79,14 @@ describe('G2 Orders contract challenger', () => {
     expect(() => OrderDetailSchema.parse(missing)).toThrow();
   });
 
+  it('decodes the bound ordered volume without permitting rates or invalid service quotas', () => {
+    const quotas = [{ service_days: 24, daily_hours: '13' }, { service_days: 20, daily_hours: '8' }];
+    const detail = { ...realisticOrderDetail, service_days: 44, service_day_quotas: quotas };
+    expect(OrderDetailSchema.parse(detail)).toEqual(detail);
+    expect(() => OrderDetailSchema.parse({ ...detail, service_day_quotas: [{ ...quotas[0], rate: 300 }] })).toThrow();
+    expect(() => OrderDetailSchema.parse({ ...detail, service_day_quotas: [{ service_days: 24, daily_hours: '13.3' }] })).toThrow();
+  });
+
   it('rejects dates and time strings outside the server serialization shape', () => {
     expect(() => OrderSummaryPageSchema.parse({
       ...realisticOrderSummaryPage,

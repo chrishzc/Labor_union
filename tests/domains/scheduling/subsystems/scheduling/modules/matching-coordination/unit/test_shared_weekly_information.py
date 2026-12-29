@@ -21,14 +21,15 @@ from infrastructure.mysql.matching_notification_repository import (
 
 def confirmation_repository(
     monkeypatch, saved, periods, required_days=None, *, holidays=(),
-    custom_rest_dates="[]", installments=None,
+    custom_rest_dates="[]", installments=None, ordered_pricing_payload=None, hours_per_day=8.5,
 ):
     segments = tuple(dict(
         segment_id=index, staff_id=index, case_no="CASE-1", client_name="測試客戶",
         staff_name=f"測試月嫂{index}", assigned_start_date=start, assigned_end_date=end,
-        service_hours_per_day=8.5, weekly_rest_days="[5,6]", custom_rest_dates=custom_rest_dates,
+        service_hours_per_day=hours_per_day, weekly_rest_days="[5,6]", custom_rest_dates=custom_rest_dates,
         service_days=len(saved) if required_days is None else required_days,
         service_dates=json.dumps(saved),
+        pricing_override_event_id=42 if ordered_pricing_payload is not None else None,
     ) for index, (start, end) in enumerate(periods, start=1))
 
     class Cursor:
@@ -44,6 +45,9 @@ def confirmation_repository(
                 assert "BETWEEN segment.assigned_start_date" not in sql
                 assert "orders.service_days" in sql
                 self.rows = segments
+            elif "FROM case_pricing_events" in sql:
+                assert params == (42, "CASE-1")
+                self.rows = ({"pricing_json": ordered_pricing_payload},)
             elif sql == _CUSTOMER_PROFILE_FACTS_SQL:
                 self.rows = tuple({"id": row["staff_id"], "name": row["staff_name"]} for row in segments)
             elif sql == _CURRENT_RESUMES_SQL:
@@ -55,6 +59,9 @@ def confirmation_repository(
 
         def fetchall(self):
             return self.rows
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
 
     class Connection:
         def cursor(self):
@@ -367,3 +374,78 @@ def test_candidate_package_rechecks_readiness_before_any_write(package_send, cha
     with pytest.raises(ValueError, match=error):
         package_send.send(preview.preview_fingerprint)
     assert package_send.queued == package_send.events == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("caregivers", [1, 2])
+def test_customer_weekly_projection_allocates_whole_case_before_caregiver_split(monkeypatch, reverse, caregivers):
+    from contextlib import nullcontext
+    from datetime import timedelta, timezone
+    from decimal import Decimal
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.routes import matches, staff_web_profile
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.line.identities import LineUserId
+    from domains.scheduling.matching_communication import CaregiverWillingness, CustomerMatchingDecision, MatchingPlanReference
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
+    from subsystems.scheduling.matching_notification_application import MatchingNotificationApplication
+    from subsystems.scheduling.matching_notification_contracts import MatchingContactState, MatchingSegmentContact
+
+    selfpay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                               HourlyRates(0, 350), HourlyRates(0, 320))
+    eligible = CasePricingTerms("補助市民", IdentityRule.CITIZEN, Decimal(120),
+                                HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    plans = (ServicePricingPlan(24, Decimal(13), selfpay), ServicePricingPlan(20, Decimal(8), eligible))
+    if reverse:
+        plans = plans[::-1]
+    start = date(2027, 5, 3)
+    dates = tuple(day for i in range(70) if (day := start + timedelta(days=i)).weekday() < 5 and day not in (
+        date(2027, 5, 12), date(2027, 5, 20),
+    ))[:44]
+    periods = [(dates[0].isoformat(), dates[-1].isoformat())] if caregivers == 1 else [
+        (dates[0].isoformat(), dates[9].isoformat()), (dates[10].isoformat(), dates[-1].isoformat()),
+    ]
+    repository = confirmation_repository(monkeypatch, [day.isoformat() for day in dates], periods,
+                                         ordered_pricing_payload=ordered_plans_payload(eligible, plans),
+                                         hours_per_day=float(plans[0].daily_hours))
+    # Keep unrelated contact/fresh availability guards as explicit test ports;
+    # the actual app, repo, service-date allocation and HTTP output are exercised.
+    reference = MatchingPlanReference("CASE-1", 1, 0)
+    state = MatchingContactState(reference, "proposed", True, "洽談中", LineUserId("U-synthetic-customer"),
+                                 CustomerMatchingDecision.PENDING, None, tuple(
+        MatchingSegmentContact(i, i, i, f"測試月嫂{i}", LineUserId(f"U-synthetic-caregiver{i}"),
+                               first, last, CaregiverWillingness.WILLING)
+        for i, (first, last) in enumerate(periods, start=1)
+    ))
+    monkeypatch.setattr(repository, "get_contact_state", lambda *args, **kwargs: state)
+    application = MatchingNotificationApplication(lambda: nullcontext(SimpleNamespace(matching_notifications=repository)),
+                                                    lambda: datetime.now(timezone.utc),
+                                                    availability_validator=lambda *_: None)
+    monkeypatch.setattr(matches, "matching_notifications", application)
+    app = FastAPI()
+    app.include_router(matches.router)
+    app.include_router(staff_web_profile.router)
+    app.dependency_overrides[matches.require_line_matching_reader] = lambda: SimpleNamespace(
+        id=1, username="operator", effective_capabilities=lambda: frozenset({"line.matching.read"}),
+    )
+    response = TestClient(app).get("/api/v1/orders/CASE-1/matching-plans/1/customer-confirmation/preview",
+                                   params={"expected_version": 0})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["weekly_service_ready"] and data["send_allowed"]
+    rows = data["weekly_service_rows"]
+    expected = [float(plan.daily_hours) for plan in plans for _ in range(plan.service_days)]
+    assert [row["service_hours_per_day"] for row in rows for _ in range(row["weekly_work_days"])] == expected
+    assert sum(row["weekly_work_days"] for row in rows) == 44
+    assert sum(row["weekly_hours"] for row in rows) == 472
+    assert {row["staff_id"] for row in rows} == set(range(1, caregivers + 1))
+    if caregivers == 2:
+        assert sum(row["weekly_work_days"] for row in rows if row["staff_id"] == 1) == 10
+        assert sum(row["weekly_hours"] for row in rows if row["staff_id"] == 2) == sum(expected[10:])
+    package = repository.customer_confirmation_package("CASE-1", 1)
+    assert [row["weekly_hours"] for row in package["weekly_service_rows"]] == [row["weekly_hours"] for row in rows]
+    section, = weekly_document("CASE-1", package["weekly_service_rows"]).sections
+    assert sum(float(row[4]) for row in section.rows) == 472
+    assert {float(row[2]) for row in section.rows} == {13, 8}

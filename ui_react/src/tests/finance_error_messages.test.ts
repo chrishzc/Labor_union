@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   accountingReason,
   formatAccountingReasonForUser,
+  formatAccountingQueryError,
   hasAccountingReason,
   isChineseUserMessage,
 } from '../components/case_accounting_presentation';
@@ -39,6 +40,24 @@ describe('finance and reconciliation Traditional Chinese error mappings (v2)', (
     expect(isChineseUserMessage('unmapped_backend_english_error')).toBe(false);
     expect(isChineseUserMessage('Invalid subsidy state')).toBe(false);
     expect(isChineseUserMessage('請先核對本案既有款項與補助流向。')).toBe(true);
+  });
+
+  it('uses the known accounting code instead of raw, unstructured query exception text', () => {
+    const error = new ApiHttpError(422, 'subsidy_plan_not_required', 'private diagnostic');
+    expect(formatAccountingQueryError(error, '重新查詢')).toBe('本案無政府補助，不需設定補助方案。');
+    expect(formatAccountingQueryError(new ApiHttpError(422,'unexpected_code','private diagnostic'), '重新查詢')).toBe('重新查詢');
+  });
+
+  it('shows explicitly structured unavailable causes but never internal diagnostic text', () => {
+    const payload = {
+      category: 'unavailable', code: 'accounting_scope_unavailable',
+      message: '部分銀行款跨統計範圍，請核對原始款項。',
+      field_errors: [], domain_blockers: [], retryable: true, correlation_id: 'synthetic', current_version: null,
+    };
+    expect(formatAccountingQueryError(new ApiHttpError(503,payload.code,'private diagnostic',true,
+      {detail:{error:payload}}), '重新查詢')).toContain('部分銀行款跨統計範圍，請核對原始款項。');
+    expect(formatAccountingQueryError(new ApiHttpError(500,'unexpected_error','private diagnostic',false,
+      {detail:{error:{...payload,category:'internal',code:'unexpected_error',message:'private diagnostic'}}}), '重新查詢')).toBe('重新查詢');
   });
 
   it('does not recommend scheme 2 for generic/full-subsidy subsidy_scheme_selection_required and tailors Taishin staff payout guidance', () => {

@@ -40,6 +40,7 @@ from subsystems.orders.order_lifecycle_control_commands import (
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, IdempotencyKey
 from subsystems.orders.actual_start_workflow import (
+    actual_start_reset_nominal_hours,
     ActualStartApplyRequest,
     ActualStartDateOnlyPersistenceCommand,
     ActualStartPersistenceCommand,
@@ -224,7 +225,7 @@ class MySqlOrderActualStartRepository:
         suffix = " FOR UPDATE" if lock else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT o.service_days,o.service_hours_per_day,c.service_type,v.version "
+                "SELECT o.case_no,o.pricing_override_event_id,o.service_days,o.service_hours_per_day,c.service_type,v.version "
                 "FROM orders o JOIN clients c ON c.id=o.client_id "
                 "JOIN confirmed_service_date_versions v ON v.case_no=o.case_no AND v.is_current=1 "
                 "WHERE o.case_no=%s" + suffix,
@@ -234,6 +235,8 @@ class MySqlOrderActualStartRepository:
             if row is None:
                 raise ValueError("actual_start_adjustment_reset_basis_invalid")
             original, _ = load_first_schedule_dates(cursor, facts.case_no, lock=lock)
+            from infrastructure.mysql.pricing_configuration_repository import load_case_ordered_service_plans
+            quotas = tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, row, lock=lock))
         total_days = int(row["service_days"])
         if total_days <= 0 or len(original) != total_days or any(day.hours_override is not None for day in original):
             raise ValueError("actual_start_adjustment_reset_basis_invalid")
@@ -250,6 +253,7 @@ class MySqlOrderActualStartRepository:
         return ActualStartServiceDateAdjustmentReset(
             dates, float(row["service_hours_per_day"]), int(row["version"]),
             tuple(day.staff_id for day in original),
+            nominal_daily_hours=actual_start_reset_nominal_hours(quotas, dates),
         )
 
     def load_formal_adjustment_reset_basis(
@@ -1283,22 +1287,30 @@ def _receipt_from_payload(payload: Mapping[str, Any]) -> OrderTermsReceipt:
         return receipt
     reset = _receipt_reset_from_payload(payload["service_date_adjustment_reset"])
     if (len(reset.service_dates) != receipt.official_service_day_count
-            or len(reset.service_dates) * reset.contracted_daily_hours != receipt.official_service_hours):
+            or reset.total_hours != receipt.official_service_hours):
         raise ValueError("actual_start_receipt_integrity_violation")
     return ActualStartRescheduleReceipt.with_adjustment_reset(receipt, reset)
 
 
 def _receipt_reset_from_payload(payload: object) -> ActualStartServiceDateAdjustmentReset:
-    if not isinstance(payload, dict) or set(payload) != {
-        "service_dates", "contracted_daily_hours", "confirmed_version",
-    }:
+    required = {"service_dates", "contracted_daily_hours", "confirmed_version"}
+    if not isinstance(payload, dict) or set(payload) not in (
+        required, required | {"nominal_daily_hours"},
+    ):
         raise ValueError("actual_start_receipt_integrity_violation")
     dates = tuple(date.fromisoformat(day) for day in _text_tuple(payload, "service_dates"))
     hours = float(_required_service_hours(payload, "contracted_daily_hours"))
     version = _required_integer(payload, "confirmed_version")
     if not dates or dates != tuple(sorted(set(dates))) or version <= 0 or hours <= 0:
         raise ValueError("actual_start_receipt_integrity_violation")
-    return ActualStartServiceDateAdjustmentReset(dates, hours, version)
+    nominal = payload.get("nominal_daily_hours")
+    if "nominal_daily_hours" in payload:
+        if (not isinstance(nominal, list) or len(nominal) != len(dates)
+                or any(type(value) not in (int, float) or not 0 < value <= 24
+                       or value % 0.5 != 0 for value in nominal)):
+            raise ValueError("actual_start_receipt_integrity_violation")
+    return ActualStartServiceDateAdjustmentReset(dates, hours, version,
+        nominal_daily_hours=tuple(nominal or ()))
 
 
 def _required_service_hours(payload: Mapping[str, Any], key: str) -> int | float:
@@ -1333,6 +1345,7 @@ def _receipt_payload(receipt):
             "service_dates": [day.isoformat() for day in reset.service_dates],
             "contracted_daily_hours": reset.contracted_daily_hours,
             "confirmed_version": reset.confirmed_version,
+            **({"nominal_daily_hours": reset.nominal_daily_hours} if reset.nominal_daily_hours else {}),
         }
     return payload
 

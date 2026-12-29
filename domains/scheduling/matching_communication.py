@@ -51,10 +51,23 @@ class CandidateMatchingError(MatchingCommunicationStaleError):
     """Candidate inquiry or Apply is blocked by current case or roster facts."""
 
 
-def candidate_inquiry_period(start: date, end: date) -> tuple[date, date]:
-    if start > end:
+_DEFAULT_INQUIRY_SPAN_DAYS = 180
+
+
+def matching_max_span_days(service_days: object) -> int:
+    """Orders' selectable range, with a bounded fallback for incomplete inquiries."""
+    if isinstance(service_days, int) and not isinstance(service_days, bool) and service_days > 0:
+        return service_days * 4 + 30
+    return _DEFAULT_INQUIRY_SPAN_DAYS
+
+
+def candidate_inquiry_period(
+    start: date, end: date, *, max_span_days: int = _DEFAULT_INQUIRY_SPAN_DAYS,
+) -> tuple[date, date]:
+    require_positive_integer(max_span_days, "inquiry span days")
+    if start > end or start == date.min or end == date.max:
         raise CandidateMatchingError("candidate_inquiry_dates_invalid")
-    if (end - start).days + 1 > 60:
+    if (end - start).days + 1 > max_span_days:
         raise CandidateMatchingError("candidate_inquiry_dates_too_long")
     return start, end
 

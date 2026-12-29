@@ -8,9 +8,12 @@ from typing import Any, Callable
 
 from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
 
-from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot
+from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot, build_acquired_event_payload
 from subsystems.scheduling.ports import unconfigured_connection_factory
 from subsystems.scheduling.occupancy_mutex import lock_staff_occupancy_mutex
+from subsystems.scheduling.matching_plan_protection import (
+    ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES, ordinary_matching_plan_blocker,
+)
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 
 
@@ -195,6 +198,83 @@ def _assert_lock_rows_match(expected: list[dict[str, Any]], actual: list[dict[st
         raise ValueError(f"{field_name} must match plan snapshot")
 
 
+def _acquired_lock_snapshot(
+    cursor: Any,
+    snapshot: dict[str, Any],
+    lock_row: dict[str, Any],
+    lock_days: list[dict[str, Any]],
+    *, lock: bool = True,
+) -> dict[str, Any]:
+    """Use immutable acquisition facts rather than inferring reserved workdays."""
+    lock_id = lock_row["id"]
+    cursor.execute(
+        "SELECT event.id,event.lock_id,event.event_type,event.event_key,event.actor,event.reason,event.payload,"
+        "lock_header.created_by AS lock_created_by "
+        "FROM caregiver_availability_lock_events event "
+        "JOIN caregiver_availability_locks lock_header ON lock_header.id=event.lock_id "
+        "WHERE event.lock_id=%s AND event.event_type='lock_acquired' ORDER BY event.id" + (" FOR UPDATE" if lock else ""),
+        (lock_id,),
+    )
+    event_rows = cursor.fetchall()
+    # PyMySQL DictCursor returns an empty tuple for zero rows.
+    events = _assert_row_list([] if event_rows == () else event_rows, "acquired lock events")
+    if not events:
+        # Preserve exact full-calendar legacy locks; a sparse or out-of-range
+        # lock without its acquired receipt is not sufficient evidence.
+        _assert_lock_rows_match(snapshot["lock_rows"], lock_days, "lock rows")
+        return snapshot
+    if len(events) != 1:
+        raise ValueError("acquired lock event must be unique")
+    event = _exact_row(events[0], frozenset({
+        "id", "lock_id", "event_type", "event_key", "actor", "reason", "payload", "lock_created_by",
+    }), "acquired lock event")
+    _positive_int(event["id"], "acquired lock event id")
+    if (
+        event["lock_id"] != lock_id
+        or event["event_type"] != "lock_acquired"
+        or event["reason"] is not None
+        or event["actor"] != event["lock_created_by"]
+    ):
+        raise ValueError("acquired lock event identity mismatch")
+    payload = _normalize_event_payload(event["payload"])
+    if set(payload) not in (set(snapshot) | {"actor", "lock_id"},
+                            set(snapshot) | {"actor", "lock_id", "preview_fingerprint"}):
+        raise ValueError("acquired lock event payload fields mismatch")
+    effective_snapshot = {key: payload[key] for key in snapshot}
+    request = {
+        "case_no": snapshot["case_no"],
+        "plan_id": snapshot["plan_id"],
+        "lock_id": lock_id,
+        "event_key": event["event_key"],
+        "actor": event["actor"],
+    }
+    try:
+        canonical = build_acquired_event_payload(request, effective_snapshot)
+        if "preview_fingerprint" in payload:
+            canonical["preview_fingerprint"] = PreviewFingerprint(payload["preview_fingerprint"]).value
+    except (TypeError, ValueError) as exc:
+        raise ValueError("acquired lock event payload invalid") from exc
+    if canonical != payload:
+        raise ValueError("acquired lock event payload mismatch")
+    binding_keys = ("segment_id", "segment_order", "staff_id")
+    def bindings(value):
+        return [tuple(segment[key] for key in binding_keys) for segment in value["segments"]]
+    if (
+        bindings(effective_snapshot) != bindings(snapshot)
+        or effective_snapshot["staff_ids"] != snapshot["staff_ids"]
+        or (len(snapshot["segments"]) != 1 and effective_snapshot["segments"] != snapshot["segments"])
+    ):
+        raise ValueError("acquired lock event segment binding mismatch")
+    # The acquisition owner may rebind a single-caregiver interval to the
+    # confirmed service dates without rewriting immutable plan segments.
+    if {(row["segment_id"], row["staff_id"]) for row in effective_snapshot["lock_rows"]} != {
+        (segment["segment_id"], segment["staff_id"]) for segment in effective_snapshot["segments"]
+    }:
+        raise ValueError("acquired lock event does not cover every segment")
+    _assert_lock_rows_match(effective_snapshot["lock_rows"], lock_days, "acquired lock rows")
+    return effective_snapshot
+
+
 def _assert_lock_days_active(lock_days: list[dict[str, Any]]) -> None:
     for index, row in enumerate(lock_days):
         if row["active_marker"] != 1:
@@ -316,17 +396,18 @@ def _assert_plan_row(plan_row: Any, case_no: str, plan_id: int) -> dict[str, Any
     return plan_row
 
 
-def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int, *, lock: bool = True) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id, case_no, status, is_active, start_date, end_date "
-        "FROM caregiver_matching_plans WHERE id = %s AND case_no = %s FOR UPDATE",
+        "FROM caregiver_matching_plans WHERE id = %s AND case_no = %s" + suffix,
         (plan_id, case_no),
     )
     plan_row = _assert_plan_row(cursor.fetchone(), case_no, plan_id)
 
     cursor.execute(
         "SELECT id, plan_id, segment_order, staff_id, assigned_start_date, assigned_end_date "
-        "FROM caregiver_matching_plan_segments WHERE plan_id = %s ORDER BY segment_order FOR UPDATE",
+        "FROM caregiver_matching_plan_segments WHERE plan_id = %s ORDER BY segment_order" + suffix,
         (plan_id,),
     )
     segment_rows = _assert_row_list(cursor.fetchall(), "plan_segment_rows")
@@ -366,10 +447,11 @@ def _load_plan_snapshot(cursor: Any, case_no: str, plan_id: int) -> tuple[dict[s
     return plan_row, segment_rows, snapshot
 
 
-def _load_lock_rows_for_update(cursor: Any, lock_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _load_lock_rows_for_update(cursor: Any, lock_id: int, *, lock: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id, plan_id, status, is_active, released_by, released_at "
-        "FROM caregiver_availability_locks WHERE id = %s FOR UPDATE",
+        "FROM caregiver_availability_locks WHERE id = %s" + suffix,
         (lock_id,),
     )
     lock_row = _exact_row(cursor.fetchone(), frozenset({"id", "plan_id", "status", "is_active", "released_by", "released_at"}), "lock_row")
@@ -378,7 +460,7 @@ def _load_lock_rows_for_update(cursor: Any, lock_id: int) -> tuple[dict[str, Any
     _positive_int(lock_row["plan_id"], "lock_row.plan_id")
     cursor.execute(
         "SELECT id, segment_id, staff_id, lock_date, active_marker, released_by, released_at "
-        "FROM caregiver_availability_lock_days WHERE lock_id = %s ORDER BY lock_date, segment_id, staff_id FOR UPDATE",
+        "FROM caregiver_availability_lock_days WHERE lock_id = %s ORDER BY lock_date, segment_id, staff_id" + suffix,
         (lock_id,),
     )
     lock_days = _assert_row_list(cursor.fetchall(), "lock_days")
@@ -476,6 +558,20 @@ def _assert_zero_deposit(deposit_projection: DepositReleaseFacts) -> None:
         raise ValueError("existing deposit net amount must be zero")
 
 
+def _deposit_release_blocker(deposit_projection: DepositReleaseFacts) -> str | None:
+    if isinstance(deposit_projection, UnreceivedDepositConfirmation):
+        return None if deposit_projection.confirmed else "deposit_receipt_unconfirmed"
+    return "deposit_not_zero" if deposit_projection["allocated_net_amount_ntd"] != 0 else None
+
+
+def ordinary_cancellation_deposit_blocker(cursor, connection, case_no: str) -> str | None:
+    """Reuse the release payment gate for the separate subsequent cancel transaction."""
+    deposit = _load_deposit_settlement_projection(
+        cursor, case_no, connection, allow_unconfirmed_missing=True,
+    )
+    return _deposit_release_blocker(deposit)
+
+
 def _release_blockers(
     order_row: dict[str, Any],
     deposit_projection: DepositReleaseFacts,
@@ -485,11 +581,9 @@ def _release_blockers(
     blockers: list[str] = []
     if order_row["status"] != "洽談中":
         blockers.append("case_not_in_negotiation")
-    if isinstance(deposit_projection, UnreceivedDepositConfirmation):
-        if not deposit_projection.confirmed:
-            blockers.append("deposit_receipt_unconfirmed")
-    elif deposit_projection["allocated_net_amount_ntd"] != 0:
-        blockers.append("deposit_not_zero")
+    deposit_blocker = _deposit_release_blocker(deposit_projection)
+    if deposit_blocker:
+        blockers.append(deposit_blocker)
     if lock_row["status"] != "active" or lock_row["is_active"] != 1:
         blockers.append("lock_not_active")
     if plan_row["status"] != "accepted" or plan_row["is_active"] != 1:
@@ -506,6 +600,7 @@ def _build_release_preview(
     snapshot: dict[str, Any],
     lock_row: dict[str, Any],
     lock_days: list[dict[str, Any]],
+    *, cancellation_blocker: str | None = None,
 ) -> dict[str, Any]:
     blockers = _release_blockers(
         order_row,
@@ -513,6 +608,8 @@ def _build_release_preview(
         plan_row,
         lock_row,
     )
+    if cancellation_blocker:
+        blockers.insert(0, cancellation_blocker)
     fingerprint_facts = _release_fingerprint_facts(
         request,
         order_row,
@@ -522,6 +619,8 @@ def _build_release_preview(
         lock_row,
         lock_days,
     )
+    if cancellation_blocker:
+        fingerprint_facts["cancellation_blocker"] = cancellation_blocker
     return {
         **request,
         "service_day_count": len(lock_days),
@@ -542,6 +641,8 @@ def _raise_release_blocker(blockers: list[str]) -> None:
         "lock_not_active": "lock is not active",
         "plan_not_accepted": "plan is not accepted",
     }
+    if blockers[0] in ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES:
+        raise ValueError(blockers[0])
     raise ValueError(messages[blockers[0]])
 
 
@@ -593,7 +694,7 @@ def _load_deposit_settlement_projection(
     cursor: Any,
     case_no: str,
     connection: Any,
-    *, confirmation_loader=None,
+    *, confirmation_loader=None, allow_unconfirmed_missing: bool = False,
 ) -> DepositReleaseFacts:
     confirmation = (confirmation_loader or get_unreceived_deposit_confirmation)(connection, case_no)
     if not isinstance(confirmation, UnreceivedDepositConfirmation) or confirmation.case_no != case_no:
@@ -607,7 +708,10 @@ def _load_deposit_settlement_projection(
     )
     row = cursor.fetchone()
     if row is None:
-        _assert_zero_deposit(confirmation)
+        # Atomic same-caregiver date alignment preserves receipt history.
+        # Standalone release still requires the original zero-deposit proof.
+        if not allow_unconfirmed_missing:
+            _assert_zero_deposit(confirmation)
         return confirmation
     deposit_projection = _normalize_deposit_settlement_projection(row)
     if deposit_projection["case_no"] != case_no:
@@ -645,7 +749,9 @@ def preview_caregiver_availability_lock_release(
         )
         if lock_row["plan_id"] != request["plan_id"]:
             raise ValueError("lock plan_id mismatch")
-        _assert_lock_rows_match(snapshot["lock_rows"], lock_days, "lock rows")
+        snapshot = _acquired_lock_snapshot(cursor, snapshot, lock_row, lock_days)
+        if lock_row["status"] == "active":
+            _assert_lock_days_active(lock_days)
         return _build_release_preview(
             request,
             order_row,
@@ -654,6 +760,7 @@ def preview_caregiver_availability_lock_release(
             snapshot,
             lock_row,
             lock_days,
+            cancellation_blocker=ordinary_matching_plan_blocker(cursor, request["case_no"]),
         )
     finally:
         if cursor is not None:
@@ -838,16 +945,9 @@ def _release_caregiver_availability_lock_in_transaction(
             raise ValueError("mutex result does not match lock staff")
 
         order_row = _load_order_snapshot(cursor, request["case_no"])
-        deposit_projection = _load_deposit_settlement_projection(
-            cursor,
-            request["case_no"],
-            connection,
-        )
-
         plan_row, _segment_rows, snapshot = _load_plan_snapshot(
             cursor, request["case_no"], request["plan_id"]
         )
-        _assert_lock_rows_match(snapshot["lock_rows"], pre_lock_rows, "lock rows")
         if pre_lock_row["plan_id"] != request["plan_id"]:
             raise ValueError("lock plan_id mismatch")
 
@@ -858,10 +958,10 @@ def _release_caregiver_availability_lock_in_transaction(
         if _snapshot_staff_ids(lock_days) != staff_ids:
             raise ValueError("locked lock staff mismatch")
 
+        snapshot = _acquired_lock_snapshot(cursor, snapshot, lock_row, lock_days)
         existing_event = _load_existing_event(cursor, request["event_key"], request["lock_id"])
         if existing_event is not None:
             _assert_order_row(order_row, request["case_no"])
-            _assert_zero_deposit(deposit_projection)
             return _existing_result(
                 request=request,
                 event_row=existing_event,
@@ -872,6 +972,12 @@ def _release_caregiver_availability_lock_in_transaction(
                 expected_preview_fingerprint=expected_fingerprint,
             )
 
+        cancellation_blocker = ordinary_matching_plan_blocker(cursor, request["case_no"])
+        if cancellation_blocker:
+            raise ValueError(cancellation_blocker)
+        deposit_projection = _load_deposit_settlement_projection(
+            cursor, request["case_no"], connection,
+        )
         fresh_preview = _build_release_preview(
             _normalize_preview_request(
                 request["case_no"],

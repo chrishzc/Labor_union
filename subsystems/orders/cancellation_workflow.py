@@ -21,6 +21,7 @@ from domains.orders.cancellation import (
     CancellationSchedulingFacts,
     ConfirmedServiceDay,
     build_cancellation_candidate,
+    confirmed_cancellation_service_hours,
 )
 from domains.orders.lifecycle import (
     OrderEstablishmentEvidence, OrderLifecycleRootFacts, OrderLifecycleStatus,
@@ -388,7 +389,18 @@ def _ensure_cancellation_allowed(
                 correlation_id, domain_blockers=tuple(sorted(set(blockers))),
             ))
         return
-    if facts.lifecycle.current_status is OrderLifecycleStatus.COMPLETED or (confirmed_service_days and len(confirmed_service_days) == facts.order.contracted_service_days):
+    full_service = False
+    if confirmed_service_days:
+        try:
+            full_service = (
+                confirmed_cancellation_service_hours(facts.order, facts.scheduling, confirmed_service_days)
+                == facts.order.contracted_service_hours
+            )
+        except CancellationCandidateError:
+            # Public nonzero cancellation is still blocked below. Historical
+            # recovery validates the exact source facts in the domain builder.
+            pass
+    if facts.lifecycle.current_status is OrderLifecycleStatus.COMPLETED or full_service:
         raise CancellationWorkflowError(TypedError(
             ErrorCategory.DOMAIN_BLOCKED, "order_cancellation_after_full_service",
             "全部服務已完成，不能取消訂單。", correlation_id,

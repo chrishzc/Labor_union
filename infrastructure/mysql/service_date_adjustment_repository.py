@@ -3,7 +3,7 @@
 import json
 from dataclasses import asdict
 from subsystems.scheduling.holiday_maintenance import HolidayCaseRepricingResult
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, NotRequired, TypedDict
 from pymysql.cursors import DictCursor
@@ -35,7 +35,7 @@ class MySqlServiceDateAdjustmentRepository:
         suffix = " FOR UPDATE" if lock else ""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT o.lifecycle_version,o.service_hours_per_day,COALESCE(a.aggregate_version,0) AS scheduling_version,"
+                "SELECT o.case_no,o.pricing_override_event_id,o.lifecycle_version,o.service_hours_per_day,COALESCE(a.aggregate_version,0) AS scheduling_version,"
                 "a.effective_generation_id,o.service_days,o.start_date,o.actual_start_date,o.status "
                 "FROM orders o LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
                 "WHERE o.case_no=%s" + suffix, (case_no,),
@@ -64,6 +64,27 @@ class MySqlServiceDateAdjustmentRepository:
                 selectable = MySqlServiceDateConfirmationRepository._selectable_dates(order)
                 planned_owners = tuple((day, owner) for day in selectable
                                        if (owner := _planned_owner(day, staff_rows)) is not None)
+            from infrastructure.mysql.pricing_configuration_repository import (
+                find_service_shortening_pricing_basis, load_case_ordered_service_plans,
+            )
+            quotas = tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order, lock=lock))
+            shortened = bool(quotas and generation_id is not None and
+                             find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None)
+            slices = None
+            if generation_id is not None and quotas:
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+                slices = load_current_financial_slices(cursor, case_no, int(generation_id), lock=lock)
+            if slices is not None:
+                from infrastructure.mysql.financial_slice_date_replay import (
+                    slice_quota_maps, subsequent_adjustment_receipts,
+                )
+                cursor.execute("SELECT resulting_aggregate_version FROM scheduling_generations WHERE id=%s AND case_no=%s" + suffix,
+                               (generation_id, case_no))
+                version = int(cursor.fetchone()["resulting_aggregate_version"])
+                receipts = subsequent_adjustment_receipts(cursor, case_no, generation_id, version, suffix=suffix)
+                nominal_hours, plan_indices = slice_quota_maps(slices, quotas, confirmed_shortening=shortened)
+            else:
+                nominal_hours, plan_indices = _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=shortened)
             pairs = _active_pairs(receipts, days)
             first_schedule_days = (
                 _original_schedule(days, receipts, int(confirmed_version["version"]), int(confirmed_version["scheduling_version"]))
@@ -81,6 +102,10 @@ class MySqlServiceDateAdjustmentRepository:
                 (latest_result := _parse_snapshot(receipts[-1]["result_snapshot"]).get("case_result")) else None),
             actual_start_date=order["actual_start_date"],
             order_status=order["status"],
+            service_day_quotas=quotas,
+            nominal_hours_by_date=nominal_hours,
+            plan_indices_by_date=plan_indices,
+            confirmed_shortening=shortened,
         )
 
     def history(self, case_no: str) -> tuple[ServiceDateAdjustmentHistoryEntry, ...]:
@@ -129,8 +154,19 @@ class MySqlServiceDateAdjustmentRepository:
 
     def validate_availability(self, facts, change, *, lock):
         with self._connection.cursor() as cursor:
+            if facts.generation_id is not None and facts.service_day_quotas and len(change.removed) == 1:
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+                slices = load_current_financial_slices(cursor, facts.case_no, facts.generation_id, lock=lock)
+                if slices is not None and not any(
+                        pair.change.inserted == change.removed and pair.change.removed == change.inserted
+                        for pair in facts.pairs):
+                    sources = {(part.source_assignment_identity, part.source_date) for part in slices
+                               if part.effective_date == change.removed[0].service_date}
+                    if len(sources) != 1:
+                        raise ValueError("service_date_adjustment_financial_slice_lineage_invalid")
             _validate_formal_targets(
                 cursor, facts.case_no, facts.generation_id, change.removed, change.inserted, lock=lock,
+                nominal_hours_by_date=dict(facts.nominal_hours_by_date) if facts.service_day_quotas else None,
             )
 
     def save(self, preview, request, *, key, fingerprint, actor):
@@ -195,6 +231,74 @@ class MySqlServiceDateAdjustmentRepository:
             cursor.execute("UPDATE service_date_adjustment_receipts SET result_snapshot=%s WHERE id=%s",
                 (json.dumps(snapshot), receipt_id))
             return ServiceDateAdjustmentReceipt(receipt_id, scheduling_version, confirmed_version, case_result)
+
+
+
+def _adjustment_nominal_hours(days, receipts, quotas: tuple[ServiceDayQuota, ...],
+                              *, confirmed_shortening: bool = False):
+    return _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=confirmed_shortening)[0]
+
+
+def _adjustment_quota_maps(days, receipts, quotas: tuple[ServiceDayQuota, ...],
+                           *, confirmed_shortening: bool = False):
+    """Allocate quotas to the original dates, not their edited calendar positions.
+
+    Adjustment receipts explicitly record overrides, so walking the retained
+    receipt chain back restores the nominal dates even after a split/merge.
+    An override always supersedes the nominal duration on the displayed date.
+    """
+    if not quotas or not days:
+        return (), ()
+    original = {day.service_date: day for day in days}
+    for receipt in reversed(receipts):
+        snapshot = _parse_snapshot(receipt["result_snapshot"])
+        for day in _snapshot_days(snapshot["inserted"]):
+            present = original.pop(day.service_date, None)
+            if present is None or present.hours_override != day.hours_override:
+                raise ValueError("service_date_adjustment_stale_pair")
+        for day in _snapshot_days(snapshot["removed"]):
+            if day.service_date in original:
+                raise ValueError("service_date_adjustment_ownership_conflict")
+            original[day.service_date] = day
+    allocation = assign_service_day_quotas(
+        quotas, tuple(sorted(original)),
+        confirmed_shortening=confirmed_shortening,
+    )
+    nominal = {row.occurred_on: row.nominal_hours for row in allocation}
+    plan_indices = {row.occurred_on: (row.quota_index,) for row in allocation}
+    operations: dict[int, dict[date, tuple[int, ...]]] = {}
+    # A legacy one-to-one move with no override retains its original duration.
+    # Merge/split targets have explicit 4/8 overrides; a reverse restores the
+    # source nominal day instead of ranking the new day into another plan.
+    for receipt in receipts:
+        snapshot = _parse_snapshot(receipt["result_snapshot"])
+        removed, inserted = _snapshot_days(snapshot["removed"]), _snapshot_days(snapshot["inserted"])
+        if len(removed) == len(inserted) == 1 and removed[0].hours_override is None and inserted[0].hours_override is None:
+            source_hours = nominal.get(removed[0].service_date)
+            existing_hours = nominal.get(inserted[0].service_date)
+            if source_hours is None or existing_hours not in (None, source_hours):
+                raise ValueError("service_date_adjustment_hours_conflict")
+            nominal[inserted[0].service_date] = source_hours
+
+        # Old cross-plan merges can have multiple source indices. Keep those
+        # for readback and exact restoration; do not invent new attribution.
+        try:
+            source = {day.service_date: plan_indices.pop(day.service_date) for day in removed}
+        except KeyError as error:
+            raise ValueError("service_date_adjustment_stale_pair") from error
+        reverse_id = receipt.get("reverse_receipt_id")
+        if reverse_id is not None:
+            targets = operations.get(int(reverse_id))
+            if targets is None or targets.keys() != {day.service_date for day in inserted}:
+                raise ValueError("service_date_adjustment_stale_pair")
+        else:
+            indices = tuple(sorted({index for values in source.values() for index in values}))
+            targets = {day.service_date: indices for day in inserted}
+        if plan_indices.keys() & targets.keys():
+            raise ValueError("service_date_adjustment_ownership_conflict")
+        plan_indices.update(targets)
+        operations[int(receipt["id"])] = source
+    return tuple(sorted(nominal.items())), tuple(sorted(plan_indices.items()))
 
 
 def _formal_days(cursor, generation_id, suffix):
@@ -307,6 +411,13 @@ def load_ordered_effective_service_hours(
     its financial source's nominal duration, even if a move reverses date order.
     Existing 4/8 overrides remain separately marked on the occupancy rows.
     """
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+    slices = load_current_financial_slices(cursor, case_no, generation_id, lock=lock)
+    if slices is not None:
+        totals = {}
+        for part in slices:
+            totals[part.effective_date] = totals.get(part.effective_date, Decimal(0)) + part.hours
+        return totals
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "
@@ -333,6 +444,43 @@ def load_ordered_effective_service_hours(
         confirmed_plan_shortening=confirmed_plan_shortening,
     )
     return {day: sum((token.hours for token in row.tokens), Decimal(0)) for day, row in ledger.items()}
+
+
+def load_adjusted_financial_service_days(
+    cursor, case_no: str, generation_id: int, effective: Sequence[Mapping[str, Any]],
+    service_day_quotas: tuple[ServiceDayQuota, ...], *, lock: bool,
+    confirmed_plan_shortening: bool = False,
+    financial_service_days: int | None = None,
+) -> tuple[dict, ...] | None:
+    """Keep the original financial dates for a proven date-only adjustment.
+
+    The same receipt/financial token owner used by occupancy and holiday
+    repricing must verify current execution before consumers retain the
+    original period, quantities and payment assignment. Ordinary explicit
+    overrides without an adjustment receipt retain their current date basis.
+    """
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT id,version,scheduling_version FROM confirmed_service_date_versions "
+                   "WHERE case_no=%s AND is_current=1" + suffix, (case_no,))
+    receipts = _load_formal_receipts(cursor, case_no, cursor.fetchone(), suffix)
+    if not receipts:
+        return None
+    cursor.execute("SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "
+                   "AND status IN ('planned','active','completed') ORDER BY id" + suffix,
+                   (case_no, generation_id))
+    assignments = tuple(cursor.fetchall())
+    staff = {int(row["id"]): int(row["staff_id"]) for row in assignments}
+    financial = load_payroll_service_dates(
+        cursor, generation_id, assignments,
+        financial_service_days if financial_service_days is not None else sum(quota.service_days for quota in service_day_quotas),
+        lock=lock, include_service_hours=True,
+    )
+    _attributed_service_days(
+        financial, effective, staff, receipts, service_day_quotas[0].daily_hours,
+        service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening,
+    )
+    return tuple({**row, "staff_id": staff[int(row["assignment_id"])],
+                  "service_hours_override": row.get("service_hours_override")} for row in financial)
 
 
 def _attribution_integer(value: object, field: str) -> int:
@@ -372,6 +520,18 @@ def _receipt_attribution_days(value: object) -> tuple[ServiceDay, ...]:
         hours = _attribution_override(row.get("hours_override"))
         days.append(ServiceDay(occurred_on, staff_id, hours))
     return tuple(days)
+
+
+def _coalesce_hour_tokens(tokens: tuple[_FinancialHourToken, ...]) -> tuple[_FinancialHourToken, ...]:
+    """Compare a split and its exact reverse without losing source identity."""
+    result: list[_FinancialHourToken] = []
+    for token in tokens:
+        if result and result[-1].financial_row == token.financial_row and result[-1].offset + result[-1].hours == token.offset:
+            previous = result[-1]
+            result[-1] = _FinancialHourToken(previous.financial_row, previous.offset, previous.hours + token.hours)
+        else:
+            result.append(token)
+    return tuple(result)
 
 
 def _attributed_service_days(
@@ -425,7 +585,7 @@ def _attributed_service_days(
             restored = operations.get(_attribution_integer(reverse_id, "reverse_receipt_id"))
             if restored is None or {item.day for item in restored} != set(inserted):
                 raise HolidayServiceAttributionError("exact_reverse_financial_pair")
-            if service_day_quotas and tokens != tuple(token for item in restored for token in item.tokens):
+            if service_day_quotas and _coalesce_hour_tokens(tokens) != _coalesce_hour_tokens(tuple(token for item in restored for token in item.tokens)):
                 raise HolidayServiceAttributionError("exact_reverse_financial_pair")
             replacements = restored
         elif len(inserted) == 1:
@@ -444,6 +604,12 @@ def _attributed_service_days(
                 if token_hours != expected_hours:
                     raise HolidayServiceAttributionError("receipt_conserved_service_hours")
             replacements = (_AttributedServiceDay(target, tokens),)
+        elif (service_day_quotas and len(tokens) == 1 and token_hours == 8
+                and len(inserted) == 2 and all(day.hours_override == 4 for day in inserted)):
+            token = tokens[0]
+            replacements = tuple(_AttributedServiceDay(day, (
+                _FinancialHourToken(token.financial_row, token.offset + Decimal(4 * index), Decimal(4)),
+            )) for index, day in enumerate(inserted))
         else:
             raise HolidayServiceAttributionError("per_financial_source_to_target_hour_mapping")
         for day in removed:
@@ -620,6 +786,18 @@ class BatchHolidayServiceDates:
     confirmations: Mapping[str, Sequence[Mapping[str, Any]]]
     barriers: Mapping[str, int]
     enabled_dates: frozenset[date]
+    leave_barriers: Mapping[str, int] = field(default_factory=dict)
+
+    def _active_receipts(self, case_no: str):
+        versions = self.confirmations.get(case_no, ())
+        current = next((row for row in versions if row["is_current"]), None)
+        receipts = _current_formal_receipts(
+            tuple(self.receipts.get(case_no, ())), current,
+            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(case_no),
+        )
+        leave_version = self.leave_barriers.get(case_no)
+        return (_after_restored_leave_barrier(receipts, leave_version)
+                if leave_version is not None else receipts)
 
     def _payroll_dates(
         self, generation_id: int, assignments: Sequence[Mapping[str, Any]], service_days: int,
@@ -643,6 +821,34 @@ class BatchHolidayServiceDates:
             lambda parent: self._payroll_dates(parent, self.assignments.get(parent, ()), service_days),
         )
 
+    def adjusted_priced_days(
+        self, generation_id: int, service_day_quotas: tuple[ServiceDayQuota, ...],
+        effective_schedules: Sequence[Mapping[str, Any]], *,
+        confirmed_plan_shortening: bool = False, include_holidays: bool = True,
+        financial_service_days: int | None = None,
+    ) -> tuple[HolidayPricedServiceDate, ...] | None:
+        """Batch-equivalent proof of a neutral adjustment using financial tokens."""
+        assignments = tuple(row for row in self.assignments.get(generation_id, ())
+                            if row["status"] in {"planned", "active", "completed"})
+        if not assignments:
+            return None
+        case_no = str(assignments[0]["case_no"])
+        receipts = self._active_receipts(case_no)
+        if not receipts:
+            return None
+        authorized_days = (financial_service_days if financial_service_days is not None
+                           else sum(quota.service_days for quota in service_day_quotas))
+        financial = self._payroll_dates(generation_id, assignments, authorized_days)
+        if len(financial) != authorized_days:
+            raise ValueError("pricing_service_plan_days_mismatch")
+        return _holiday_priced_rows(
+            financial, tuple(row for row in effective_schedules if row["is_work_day"]),
+            {int(row["id"]): int(row["staff_id"]) for row in assignments},
+            receipts, service_day_quotas[0].daily_hours, self.enabled_dates if include_holidays else frozenset(),
+            service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening,
+        )
+
+
     def priced_days(
         self, generation_id: int, service_days: int, hours_per_day: Decimal,
         effective_schedules: Sequence[Mapping[str, Any]],
@@ -658,12 +864,7 @@ class BatchHolidayServiceDates:
         if not all_assignments:
             raise HolidayServiceAttributionError("generation_case_binding")
         bound_case = str(all_assignments[0]["case_no"])
-        versions = self.confirmations.get(bound_case, ())
-        current = next((row for row in versions if row["is_current"]), None)
-        receipts = _current_formal_receipts(
-            tuple(self.receipts.get(bound_case, ())), current,
-            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(bound_case),
-        )
+        receipts = self._active_receipts(bound_case)
         return _holiday_priced_rows(
             financial, effective, {int(row["id"]): int(row["staff_id"]) for row in assignments},
             receipts, hours_per_day, self.enabled_dates, service_day_quotas=service_day_quotas,
@@ -673,6 +874,7 @@ class BatchHolidayServiceDates:
 
 def load_batch_holiday_service_dates(
     connection: Any, case_nos: tuple[str, ...], schedules: Mapping[int, Sequence[Mapping[str, Any]]],
+    *, receipt_case_nos: tuple[str, ...] = (), include_holidays: bool = True,
 ) -> BatchHolidayServiceDates | None:
     from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
 
@@ -685,10 +887,11 @@ def load_batch_holiday_service_dates(
     receipts: dict[str, list[Mapping[str, Any]]] = {}
     versions: dict[str, list[Mapping[str, Any]]] = {}
     barriers: dict[str, int] = {}
+    leave_barriers: dict[str, int] = {}
     dates = {row["work_date"] for rows in schedules.values() for row in rows
              if row["is_work_day"] and row["effective_marker"] == 1}
     enabled = frozenset()
-    if dates:
+    if dates and include_holidays:
         calendar = MySqlSchedulingHolidayQuery(connection).query(min(dates), max(dates), lock=False)
         enabled = frozenset(day.holiday_date for day in calendar.holidays if day.is_double_pay_default)
     with connection.cursor() as cursor:
@@ -712,20 +915,22 @@ def load_batch_holiday_service_dates(
         for row in cursor.fetchall():
             grouped = rebuild if row["command_family"] == "orders_actual_start_rebuild" else cancellation
             grouped.setdefault(int(row["generation_id"]), []).append(row)
-        if not dates.isdisjoint(enabled):
+        receipt_cases = case_nos if not dates.isdisjoint(enabled) else receipt_case_nos
+        if receipt_cases:
+            receipt_marks = ",".join("%s" for _ in receipt_cases)
             cursor.execute(
                 "SELECT case_no,id,reverse_receipt_id,result_snapshot,NULL AS version,NULL AS scheduling_version,"
                 "0 AS is_current,'receipt' AS kind FROM service_date_adjustment_receipts "
-                f"WHERE case_no IN ({marks}) "
+                f"WHERE case_no IN ({receipt_marks}) "
                 "UNION ALL SELECT case_no,id,NULL,NULL,version,scheduling_version,is_current,'version' "
-                f"FROM confirmed_service_date_versions WHERE case_no IN ({marks}) "
+                f"FROM confirmed_service_date_versions WHERE case_no IN ({receipt_marks}) "
                 "UNION ALL SELECT receipt.case_no,NULL,NULL,NULL,NULL,MAX(receipt.resulting_scheduling_version),0,'barrier' "
                 "FROM scheduling_command_receipts receipt JOIN order_actual_start_apply_receipts actual_receipt "
                 "ON actual_receipt.scheduling_command_receipt_id=receipt.id AND actual_receipt.case_no=receipt.case_no "
-                f"WHERE receipt.case_no IN ({marks}) AND receipt.command_family='orders_actual_start_rebuild' "
+                f"WHERE receipt.case_no IN ({receipt_marks}) AND receipt.command_family='orders_actual_start_rebuild' "
                 "AND JSON_CONTAINS_PATH(actual_receipt.result_snapshot,'one','$.service_date_adjustment_reset')=1 "
                 "GROUP BY receipt.case_no ORDER BY id",
-                (*case_nos, *case_nos, *case_nos),
+                (*receipt_cases, *receipt_cases, *receipt_cases),
             )
             for row in cursor.fetchall():
                 case_no = str(row["case_no"])
@@ -735,12 +940,25 @@ def load_batch_holiday_service_dates(
                     versions.setdefault(case_no, []).append(row)
                 else:
                     barriers[case_no] = int(row["scheduling_version"])
-    return BatchHolidayServiceDates(schedules, assignments, rebuild, cancellation, receipts, versions, barriers, enabled)
+        leave_cases = tuple(case_no for case_no, rows in receipts.items()
+                            if any(row["reverse_receipt_id"] is not None for row in rows))
+        if leave_cases:
+            leave_marks = ",".join("%s" for _ in leave_cases)
+            cursor.execute(
+                "SELECT receipt.case_no,MAX(receipt.resulting_scheduling_version) AS resulting_scheduling_version "
+                + _RESTORED_LEAVE_BARRIER_SOURCE + f" AND receipt.case_no IN ({leave_marks}) "
+                "GROUP BY receipt.case_no", leave_cases,
+            )
+            leave_barriers.update({str(row["case_no"]): int(row["resulting_scheduling_version"])
+                                   for row in cursor.fetchall()})
+    return BatchHolidayServiceDates(schedules, assignments, rebuild, cancellation, receipts,
+                                    versions, barriers, enabled, leave_barriers)
 
 
 def _validate_formal_targets(
     cursor: DictCursor, case_no: str, generation_id: int | None,
     removed: tuple[ServiceDay, ...], days: tuple[ServiceDay, ...], *, lock: bool,
+    nominal_hours_by_date: Mapping[date, Decimal] | None = None,
 ) -> None:
     staff_ids = tuple(sorted({day.staff_id for day in days if day.staff_id is not None}))
     current, _ = load_occupancy_snapshot(cursor, staff_ids, case_no, lock=lock)
@@ -754,7 +972,10 @@ def _validate_formal_targets(
                     and item.source_case_no == case_no
                     and (item.staff_id, item.occupancy_date, item.service_hours_override) in replaced):
                 continue
-            if shift_occupancy_conflict(day.service_date, None if day.hours_override is not None else terms, item):
+            target_terms = None if day.hours_override is not None else terms
+            if target_terms is not None and nominal_hours_by_date is not None:
+                target_terms = target_terms.for_daily_hours(nominal_hours_by_date[day.service_date])
+            if shift_occupancy_conflict(day.service_date, target_terms, item):
                 raise ValueError("service_date_adjustment_staff_availability_conflict")
 
 
@@ -854,6 +1075,26 @@ def _load_receipts(cursor, case_no, suffix):
     return tuple(cursor.fetchall())
 
 
+# Both direct and batched receipt owners require the same actual leave
+# generation, command/batch fingerprints, and complete immutable outcomes.
+_RESTORED_LEAVE_BARRIER_SOURCE = (
+    "FROM scheduling_command_receipts receipt "
+    "JOIN scheduling_leave_substitution_batches leave_batch "
+    "ON leave_batch.batch_key=receipt.idempotency_key AND leave_batch.case_no=receipt.case_no "
+    "AND leave_batch.command_fingerprint=receipt.command_fingerprint "
+    "AND leave_batch.preview_fingerprint=receipt.preview_fingerprint "
+    "JOIN scheduling_generations generation ON generation.id=receipt.resulting_generation_id "
+    "AND generation.case_no=receipt.case_no AND generation.resulting_aggregate_version=receipt.resulting_scheduling_version "
+    "WHERE receipt.command_family='scheduling_leave_substitution' "
+    "AND leave_batch.item_count=(SELECT COUNT(*) FROM scheduling_leave_substitution_outcomes outcome "
+    "JOIN case_staff_assignments assignment ON assignment.id=outcome.resulting_assignment_id "
+    "AND assignment.case_no=receipt.case_no AND assignment.generation_id=generation.id "
+    "WHERE outcome.batch_key=leave_batch.batch_key) "
+    "AND NOT EXISTS(SELECT 1 FROM scheduling_leave_substitution_outcomes outcome "
+    "WHERE outcome.batch_key=leave_batch.batch_key AND outcome.item_index>=leave_batch.item_count) "
+)
+
+
 def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
     cursor.execute(
         "SELECT receipt.resulting_scheduling_version FROM scheduling_command_receipts receipt "
@@ -875,10 +1116,84 @@ def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
         "WHERE case_no=%s" + suffix, (case_no,),
     )
     confirmation_versions = {row["version"]: row["scheduling_version"] for row in cursor.fetchall()}
-    return _current_formal_receipts(
+    active = _current_formal_receipts(
         receipts, current_confirmation, confirmation_versions,
         rebuild_barrier["resulting_scheduling_version"] if rebuild_barrier is not None else None,
     )
+    if not any(row["reverse_receipt_id"] is not None for row in active):
+        return active
+    # A later canonical leave generation owns a new financial/date basis only
+    # after every earlier date-adjustment pair was exactly restored. History
+    # remains immutable; replaying the cancelled pair on the new owner or
+    # shifted date would instead invalidate otherwise valid attribution. A complete
+    # scheduling receipt + immutable batch/outcomes is already established before
+    # finance impacts (the final workflow receipt is saved after them in the same UoW).
+    cursor.execute(
+        "SELECT receipt.resulting_scheduling_version " + _RESTORED_LEAVE_BARRIER_SOURCE
+        + " AND receipt.case_no=%s ORDER BY receipt.resulting_scheduling_version DESC LIMIT 1" + suffix,
+        (case_no,),
+    )
+    leave_barrier = cursor.fetchone()
+    if leave_barrier is None:
+        return active
+    return _after_restored_leave_barrier(active, int(leave_barrier["resulting_scheduling_version"]))
+
+
+def _after_restored_leave_barrier(receipts, leave_version):
+    earlier = tuple(row for row in receipts
+                    if _parse_snapshot(row["result_snapshot"])["scheduling_version"] < leave_version)
+    if not earlier or not _receipts_wholly_reversed(earlier):
+        return receipts
+    earlier_ids = {row["id"] for row in earlier}
+    return tuple(row for row in receipts if row["id"] not in earlier_ids)
+
+
+def _receipts_wholly_reversed(receipts):
+    pending = {}
+    seen = set()
+    try:
+        for row in receipts:
+            receipt_id = row["id"]
+            if receipt_id in seen:
+                return False
+            seen.add(receipt_id)
+            snapshot = _parse_snapshot(row["result_snapshot"])
+            removed = _snapshot_days(snapshot["removed"])
+            inserted = _snapshot_days(snapshot["inserted"])
+            if not removed or not inserted:
+                return False
+            reverse_id = row["reverse_receipt_id"]
+            if reverse_id is None:
+                pending[receipt_id] = (removed, inserted)
+            elif pending.pop(reverse_id, None) != (inserted, removed):
+                return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return not pending
+
+
+def ordered_leave_transition_requires_restore(
+    cursor, case_no, generation_id, service_days, hours_per_day, quotas, schedules, *, lock,
+):
+    """A non-neutral owner/date replacement cannot reinterpret active date-only tokens."""
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT id,version,scheduling_version FROM confirmed_service_date_versions "
+                   "WHERE case_no=%s AND is_current=1" + suffix, (case_no,))
+    confirmation = cursor.fetchone()
+    receipts = _load_formal_receipts(cursor, case_no, confirmation, suffix)
+    if receipts and not _receipts_wholly_reversed(receipts):
+        return True
+    dates = tuple(row.work_date for row in schedules)
+    try:
+        nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(quotas, dates)}
+        canonical_hours = {row.work_date: Decimal(row.service_hours_override) if row.service_hours_override is not None
+                           else nominal[row.work_date] for row in schedules}
+        actual_hours = load_ordered_effective_service_hours(
+            cursor, case_no, generation_id, service_days, Decimal(str(hours_per_day)), quotas, lock=lock,
+        )
+        return actual_hours != canonical_hours
+    except (HolidayServiceAttributionError, ValueError):
+        return True
 
 
 def _current_formal_receipts(

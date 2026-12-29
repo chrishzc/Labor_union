@@ -5,7 +5,7 @@ import pytest
 
 from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
 from subsystems.scheduling import availability_lock_release_workflow as service
-from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot
+from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot, build_acquired_event_payload
 
 
 def _segments(count: int):
@@ -132,6 +132,7 @@ class _Cursor:
             for index, row in enumerate(self.snapshot["lock_rows"])
         ]
 
+        self.acquired_events = []
         self.executed = []
         self.rowcount = 0
         self.closed = False
@@ -207,6 +208,12 @@ class _Cursor:
                 "released_at": self.lock_released_at,
             }
 
+        if any(table in self.executed[-1][0] for table in (
+            "precontract_service_commitments", "contract_external_signing_sessions",
+            "contract_signing_events", "actual_start_date", "case_staff_assignments",
+        )):
+            return None
+
         if "FROM orders" in self.executed[-1][0]:
             return {
                 "case_no": "C-1",
@@ -227,6 +234,9 @@ class _Cursor:
 
         if "FROM caregiver_availability_lock_days" in self.executed[-1][0]:
             return [dict(row) for row in self.lock_days]
+
+        if "FROM caregiver_availability_lock_events" in self.executed[-1][0]:
+            return [dict(row) for row in self.acquired_events]
 
         raise AssertionError(self.executed[-1][0])
 
@@ -499,3 +509,50 @@ def test_connection_cursor_cleanup_failures(monkeypatch):
         service.release_caregiver_availability_lock(**_default_request())
     assert connection2.commits == 1
     assert connection2.rollbacks == 1
+
+def _sparse_acquired_snapshot(cursor):
+    # Real acquisition can bind a single caregiver to the confirmed date
+    # span while its immutable recommendation interval remains unchanged.
+    snapshot = {
+        **cursor.snapshot,
+        'case_start_date': '2026-08-01', 'case_end_date': '2026-08-03',
+        'segments': [{**cursor.snapshot['segments'][0], 'assigned_end_date': '2026-08-03'}],
+        'lock_rows': [cursor.snapshot['lock_rows'][0], {**cursor.snapshot['lock_rows'][0], 'lock_date': '2026-08-03'}],
+    }
+    payload = build_acquired_event_payload(
+        dict(case_no='C-1', plan_id=7, event_key='acquired-1', actor='admin', lock_id=88), snapshot
+    )
+    cursor.acquired_events = [dict(id=100, lock_id=88, event_type='lock_acquired', event_key='acquired-1',
+                                   actor='admin', reason=None, payload=payload, lock_created_by='admin')]
+    cursor.lock_days.append({**cursor.lock_days[0], 'id': 502, 'lock_date': date(2026, 8, 3)})
+    return snapshot
+
+
+def test_sparse_acquired_dates_are_released_from_original_event_not_calendar_bounds(monkeypatch):
+    connection, cursor, _ = _install(monkeypatch)
+    snapshot = _sparse_acquired_snapshot(cursor)
+    preview = service.preview_caregiver_availability_lock_release('C-1',7,88)
+    assert preview['apply_allowed'] and preview['service_day_count'] == 2
+    receipt = service.release_caregiver_availability_lock(**_default_request(), expected_preview_fingerprint=preview['preview_fingerprint'])
+    assert receipt['lock_rows'] == snapshot['lock_rows']
+    assert connection.commits == 1
+
+
+@pytest.mark.parametrize('tamper', ['missing_row', 'wrong_staff', 'duplicate_event', 'missing_event', 'event_wrong_binding'])
+def test_sparse_acquired_dates_require_exact_original_evidence(monkeypatch, tamper):
+    connection, cursor, _ = _install(monkeypatch)
+    _sparse_acquired_snapshot(cursor)
+    if tamper == 'missing_row':
+        cursor.lock_days.pop()
+    elif tamper == 'wrong_staff':
+        cursor.lock_days[1]['staff_id'] = 55
+    elif tamper == 'duplicate_event':
+        cursor.acquired_events.append({**cursor.acquired_events[0], 'id': 101, 'event_key': 'acquired-2'})
+    elif tamper == 'missing_event':
+        cursor.acquired_events.clear()
+    else:
+        cursor.acquired_events[0]['payload']['plan_id'] = 9
+    with pytest.raises(ValueError, match='lock rows must match|acquired'):
+        service.release_caregiver_availability_lock(**_default_request())
+    assert not [sql for sql,_ in cursor.executed if sql.startswith(('UPDATE','INSERT'))]
+    assert connection.rollbacks == 1

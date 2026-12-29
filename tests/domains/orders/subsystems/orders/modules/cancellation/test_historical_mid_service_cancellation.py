@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from domains.orders.cancellation import CancellationOrderFacts, ConfirmedServiceDay
+from domains.orders.cancellation import CancellationOrderFacts, CancellationSchedulingFacts, ConfirmedServiceDay
 from domains.orders.lifecycle import OrderLifecycleStatus
 from shared_kernel.identities import CorrelationId
 from subsystems.orders.cancellation_workflow import (
@@ -24,6 +24,7 @@ def _facts(*, historical_origin: bool, status=OrderLifecycleStatus.CANCELLED):
             False,
             False,
         ),
+        scheduling=CancellationSchedulingFacts("HIST-1", 3, 1, ()),
         lifecycle=SimpleNamespace(
             current_status=status,
             cancellation_effective=status is OrderLifecycleStatus.CANCELLED,
