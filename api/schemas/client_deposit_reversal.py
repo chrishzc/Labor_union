@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _StrictModel(BaseModel):
@@ -36,7 +36,15 @@ class DepositReversalPreviewBody(_StrictModel):
 class DepositReversalApplyBody(DepositReversalPreviewBody):
     expected_account_version: int = Field(ge=0)
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    reason: str = Field(default="", max_length=500)
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        reason = value.strip()
+        if not reason:
+            raise ValueError("deposit_reversal_reason_required")
+        return reason
 
 
 class DepositReversalLifecycleImpactView(_StrictModel):

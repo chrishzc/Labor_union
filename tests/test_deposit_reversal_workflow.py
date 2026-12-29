@@ -159,3 +159,25 @@ def test_already_unsettled_receipt_reversal_never_repeats_lifecycle_or_anomaly()
         ("load", False), ("load", True), "ledger", "obligation", "projection", "refresh", "receipt",
     ]
     assert workflow.apply(_request(preview)) == receipt
+
+
+@pytest.mark.parametrize("reason", ["", "  \t\n", "x" * 501])
+def test_direct_apply_request_rejects_invalid_reason_before_any_write(reason):
+    repository = Repository(_facts())
+    unit = UnitOfWork()
+    workflow = DepositReversalWorkflow(repository, lambda: unit)
+    preview = workflow.preview(DepositReversalSelection("G14-CASE", 99, date(2026, 8, 4)))
+    with pytest.raises(ValueError, match="deposit_reversal_reason"):
+        workflow.apply(_request(preview, reason=reason))
+    assert repository.actions == [("load", False)]
+    assert not repository.receipts and not unit.committed
+
+
+def test_direct_request_canonical_reason_preserves_normalized_replay():
+    repository = Repository(_facts())
+    workflow = DepositReversalWorkflow(repository, UnitOfWork)
+    preview = workflow.preview(DepositReversalSelection("G14-CASE", 99, date(2026, 8, 4)))
+    request = _request(preview, reason="  verified  ")
+    assert request.reason == "verified"
+    first = workflow.apply(request)
+    assert workflow.apply(_request(preview, reason="verified")) == first

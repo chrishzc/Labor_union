@@ -125,6 +125,13 @@ class DepositReversalApplyRequest:
     reason: str
     correlation_id: CorrelationId
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("deposit_reversal_reason_required")
+        if len(self.reason) > 500:
+            raise ValueError("deposit_reversal_reason_too_long")
+        object.__setattr__(self, "reason", self.reason.strip())
+
 
 @dataclass(frozen=True, slots=True)
 class DepositReversalReceipt:

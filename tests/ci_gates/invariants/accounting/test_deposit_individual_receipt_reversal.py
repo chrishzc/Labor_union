@@ -277,11 +277,28 @@ def test_real_admin_route_contract_and_candidate_get_is_read_only(owner):
         command = {
             "original_ledger_entry_id":1, "reversal_occurred_on":"2026-08-04",
             "expected_account_version":preview["account_version"],
-            "preview_fingerprint":preview["preview_fingerprint"],"reason":"verified",
+            "preview_fingerprint":preview["preview_fingerprint"],"reason":"  verified  ",
         }
-        applied = client.post(path + "/apply", json=command, headers={"Idempotency-Key":"original","X-Correlation-ID":"api-test"})
+        headers = {"Idempotency-Key":"original","X-Correlation-ID":"api-test"}
+        before_writes = {
+            table: tuple(tuple(row) for row in db.execute(f"SELECT * FROM {table}").fetchall())
+            for table in ("client_finance_accounts", "client_ledger_entries",
+                          "client_obligations", "client_obligation_events", "client_finance_outbox")
+        }
+        missing_reason = {field: value for field, value in command.items() if field != "reason"}
+        for invalid_command in (missing_reason, {**command, "reason":""},
+                                {**command, "reason":"  \t\n"}, {**command, "reason":"x"*501}):
+            rejected = client.post(path + "/apply", json=invalid_command, headers=headers)
+            assert rejected.status_code == 422, rejected.text
+            for table, before_rows in before_writes.items():
+                assert tuple(tuple(row) for row in db.execute(f"SELECT * FROM {table}").fetchall()) == before_rows
+        applied = client.post(path + "/apply", json=command, headers=headers)
         assert applied.status_code == 200, applied.text
         assert applied.json()["data"]["lifecycle_intent"] == "deposit_reversed"
+        assert db.execute("SELECT reason FROM client_ledger_entries WHERE reversal_of_entry_id=1").fetchone()[0] == "verified"
+        replay = client.post(path + "/apply", json={**command, "reason":"verified"}, headers=headers)
+        assert replay.status_code == 200 and replay.json()["data"] == applied.json()["data"]
+        assert db.execute("SELECT COUNT(*) FROM client_ledger_entries WHERE reversal_of_entry_id=1").fetchone()[0] == 1
         listed_again = client.get(path + "/candidates").json()["data"]
         assert listed_again["deposit_settled"] is False and listed_again["deposit_due_ntd"] == 600
         assert [item["original_ledger_entry_id"] for item in listed_again["candidates"]] == [2]
