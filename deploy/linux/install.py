@@ -82,7 +82,7 @@ def bound_mkdir(root: Path, name: str, mode: int) -> Path:
     return path
 
 
-def create_file(root: Path, name: str, contents: bytes, mode: int, *, preserve=False) -> Path:
+def create_file(root: Path, name: str, contents: bytes, mode: int, *, preserve=False, group=None) -> Path:
     path = local_path(root, name)
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     try:
@@ -90,12 +90,15 @@ def create_file(root: Path, name: str, contents: bytes, mode: int, *, preserve=F
     except FileExistsError:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or (group is not None and info.st_gid != group)
                 or stat.S_IMODE(info.st_mode) != mode
                 or (not preserve and path.read_bytes() != contents)):
             raise InstallBlocked(f"filesystem：已有不同的 {path.name}，不會覆寫。") from None
     else:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as stream:
+            if group is not None:
+                os.fchown(stream.fileno(), -1, group)
+            os.fchmod(stream.fileno(), mode)
             stream.write(contents)
     return path
 
@@ -175,7 +178,7 @@ OPS_STATUS = "var/lib/union/ops-status"
 OPS_STATE = "var/lib/union/ops-private"
 OPS_SOCKET = "union-ops-helper.socket"
 UPDATE_HOOK_DIR = "usr/local/libexec/union-hooks"
-UPDATE_HOOKS = ("snapshot", "schema-gate", "restart", "readiness")
+UPDATE_HOOKS = ("snapshot", "schema-migrate", "schema-gate", "restart", "readiness")
 BACKUP_DIRS = ("var/lib/union/backups", "var/lib/union/backup-staging")
 OPS_ASSETS = {
     "bin/union-ops-helper": ("opt/union/bin/union-ops-helper", 0o755),
@@ -246,7 +249,8 @@ def install_ops_assets(root: Path, assets: dict[str, bytes]) -> None:
             os.close(fd)
     bound_mkdir(root, UPDATE_HOOK_DIR, 0o755)
     for name in UPDATE_HOOKS:
-        create_file(root, f"{UPDATE_HOOK_DIR}/{name}", assets[f"hooks/{name}"], 0o755, preserve=True)
+        group = 0 if name == "schema-migrate" and os.geteuid() == 0 else None
+        create_file(root, f"{UPDATE_HOOK_DIR}/{name}", assets[f"hooks/{name}"], 0o755, preserve=True, group=group)
     for source, (target, mode) in OPS_ASSETS.items():
         bound_mkdir(root, str(Path(target).parent), 0o755)
         create_file(root, target, assets[source], mode)

@@ -24,6 +24,7 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setattr(ops.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=os.getegid()))
     # /tmp is shared; the actual files and all direct parents in this test are private.
     monkeypatch.setattr(ops, "guard_dir", lambda path: path.stat())
+    monkeypatch.setattr(ops, "boot_id", lambda: "synthetic-boot-id")
     instance = ops.Ops()
     for name in ("etc", "status", "state", "backups", "root", "timers", "schedule_locks"):
         path = tmp_path / name
@@ -126,6 +127,7 @@ def test_apply_conflicts_then_dispatches_once_and_is_pinned(native, monkeypatch)
     (0, "v1.1.0", "succeeded", None), (0, "v1.0.0", "failed", "update_failed"),
     (4, "v1.0.0", "rolled_back", "candidate_health_failed"), (4, "v1.1.0", "failed", "update_failed"),
     (6, "v1.0.0", "failed", "schema_gate_failed"), (6, "v1.1.0", "failed", "update_failed"),
+    (7, "v1.0.0", "failed", "schema_migrate_failed"), (7, "v1.1.0", "failed", "update_failed"),
 ])
 def test_worker_only_reports_verified_target_or_healthy_rollback(
     native, monkeypatch, returncode, actual, expected, expected_error
@@ -148,6 +150,29 @@ def test_worker_only_reports_verified_target_or_healthy_rollback(
     assert saved_op["error"] == expected_error
     with pytest.raises(ops.OpsError, match="no_pending_operation"):
         native.worker()
+
+
+@pytest.mark.parametrize(("opt_in", "expected"), [
+    ({}, []),
+    ({"schema_migrate": ["/trusted/migrate"]}, []),
+    ({"schema_migrate": None}, ["schema_migrate"]),
+    ({"schema_migrate": []}, ["schema_migrate"]),
+    ({"schema_migrate": ["relative"]}, ["schema_migrate"]),
+])
+def test_optional_schema_migrate_readiness(native, monkeypatch, opt_in, expected):
+    import runpy
+    module = runpy.run_path(str(LINUX / "bin/union-update"))
+    mandatory = ("snapshot", "schema_gate", "restart", "readiness")
+    cfg = {name: [f"/trusted/{name}"] for name in mandatory}
+    cfg.update(opt_in)
+    config = native.etc / "updater.conf"
+    config.write_text(json.dumps(cfg))
+    config.chmod(0o600)
+    monkeypatch.setattr(native, "entry", lambda _: module)
+    monkeypatch.setitem(module["hook"].__globals__, "secure_file", lambda *args, **kwargs: None)
+    _, _, status = native.updater_settings()
+    assert status["missing_hooks"] == expected
+    assert status["hooks_ready"] == (not expected)
 
 
 @pytest.mark.parametrize(("current", "op_status", "target", "expect_hidden"), [

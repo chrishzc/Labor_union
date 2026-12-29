@@ -21,9 +21,14 @@ deploy/linux/bin/union-update verify \
 | `download_key_file` | 選填的 0600 憑證檔；HTTPS 客戶端僅向已設定 origin 傳送，不跟隨轉址 |
 | `readiness_timeout_seconds` / `rollback_readiness_timeout_seconds` | 選填整數秒（1–900），預設新版 120 秒、回滾後舊版 90 秒 |
 | `mode` | `auto` 或 `notify`；未設定時 `--auto` 只查檢查結果，不做切換 |
-| `snapshot`、`schema_gate`、`restart`、`readiness` | 四個本機受信任命令，為 argv 陣列，以絕對路徑起始。每個命令收到 `UNION_OLD_RELEASE` 和 `UNION_CANDIDATE_RELEASE` |
+| `snapshot`、`schema_gate`、`restart`、`readiness` | 四個必填本機受信任命令，為 argv 陣列，以絕對路徑起始。每個命令收到 `UNION_OLD_RELEASE` 和 `UNION_CANDIDATE_RELEASE` |
+| `schema_migrate` | 選填、預設省略；標準樣板為 `["/usr/local/libexec/union-hooks/schema-migrate"]`。同樣是絕對路徑起始的本機受信任 argv，僅 update 時且快照完成後才執行 |
 
-`snapshot` 須先完成可用快照，`schema_gate` 須唯讀驗證兩版本與當前 schema 相容。無可靠驗證就讓它失敗；此工具不會執行 migration 或灌回 SQL。`restart` 須重啟預先配置的服務，`readiness` 須讀回實際本機服務，不可只回傳成功值。缺任何命令時不允許切換。
+`snapshot` 須先完成可用快照。未啟用選填 `schema_migrate` 時，仍依 snapshot → schema_gate → restart → readiness 執行；啟用後在 snapshot 與 schema_gate 中間才增加 schema_migrate；同一輪已驗證的本機快照路徑以 `UNION_SCHEMA_SNAPSHOT` 交給受控 hook，不從過往快照任意挑選。沒有這項證據時只允許 schema 已最新的唯讀 no-op，不允許執行 DDL。不論是否啟用，`schema_gate` 始終唯讀驗證 schema，沒有可靠驗證就讓它失敗；rollback 不執行另一輪 migration。`restart` 須重啟預先配置的服務，`readiness` 須讀回實際本機服務，不可只回傳成功值。缺任一必填命令，或啟用的選填命令無效，均不允許切換。
+
+`schema_migrate` 只有已證明向後相容的 `in_place_additive` 變更可以自動執行；不自動處理 replacement／刪除物件／縮窄或變更欄位型別／強化到舊版寫入不相容的觸發器。即使 DDL 類型看似 additive（如 1096 媒合觸發器），仍須與實際舊版程式判定相容，且前置資料不變量健檢零違規。標準 hook 僅對 snapshot 涵蓋的本機 `union_db` 執行；專用憑證檔 `/etc/union/migration.env`（普通檔案、root:root、0600）優先，不存在才使用 `union.env`，不自動擴大應用帳號權限。systemd-run 隔離遷移服務的執行上限為 120 秒，外層等待上限 140 秒。安裝樣板不等於啟用此功能；由操作員明確配置。
+
+遷移拒絕、錯誤或逾時會以 `schema_migrate_failed` 停止切換，保留舊版指標，不呼叫 restart。不得把此結果理解成已提交的 MySQL DDL 自動回滾：該版本仍須人工核對資料庫、遷移紀錄及快照，破壞性或不明變更必須依受控人工維護流程。
 
 `update --check` 只讀已簽清單，不下載壓縮檔。指定 `--version` 只接受清單內該版本；不根據版本字串猜下載路徑。變更版本使用排他鎖；重啟 hook 在 30 秒內返回；其後新版預設最多探測 120 秒。失敗時恢復舊指標、重新啟動，舊服務預設另輪詢最多 90 秒。失敗版本保留供檢查，不自動覆寫或清理。作業系統強制終止或斷電時仍需確認實際指標和服務；本工具未提供跨程序的停電復原。
 

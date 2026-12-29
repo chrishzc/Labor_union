@@ -29,7 +29,7 @@ LIMIT = 65536
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}")
 VERSION = re.compile(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 ARCHIVE = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup")
-HOOKS = ("snapshot", "schema_gate", "restart", "readiness")
+HOOKS = ("snapshot", "schema_migrate", "schema_gate", "restart", "readiness")
 APPLY = "union-ops-apply.service"
 BACKUP = "union-backup.service"
 REQUEST_FIELDS = {
@@ -373,6 +373,8 @@ class Ops:
         config["root"] = self.root
         missing = []
         for name in HOOKS:
+            if name == "schema_migrate" and name not in config:
+                continue
             try:
                 module["hook"](config, name)
             except (OSError, ValueError, KeyError, module["UpdateError"]):
@@ -517,6 +519,8 @@ class Ops:
                 error = "stale_version"
             elif result.returncode == 6 and current == op["expected_current_version"]:
                 error = "schema_gate_failed"
+            elif result.returncode == 7 and current == op["expected_current_version"]:
+                error = "schema_migrate_failed"
         except (OSError, subprocess.SubprocessError):
             error = "update_worker_interrupted"
         finally:
