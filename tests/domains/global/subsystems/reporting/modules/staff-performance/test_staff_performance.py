@@ -629,7 +629,7 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
     database.create_function("YEAR", 1, lambda value: int(value[:4]))
     database.executescript("""
         CREATE TABLE orders (case_no TEXT, actual_start_date DATE, status TEXT, service_hours_per_day REAL,
-            service_days INT, client_id INT);
+            service_days INT, client_id INT, pricing_override_event_id INT);
         CREATE TABLE clients (id INT, service_type TEXT);
         CREATE TABLE staff (id INT, union_no TEXT, name TEXT);
         CREATE TABLE scheduling_generations (id INT, case_no TEXT, effective_marker INT);
@@ -649,11 +649,11 @@ def test_historical_hours_follow_rest_mode_and_confirmed_days_across_months(monk
         INSERT INTO staff VALUES (1,'U1','甲'),(2,'U2','乙');
         INSERT INTO clients VALUES (1,'週休二日'),(2,'週休一日');
         INSERT INTO orders VALUES
-            ('H','2024-10-30','歷史訂單－帳務完成',8,11,1),
-            ('P','2023-11-02','歷史訂單－服務完成',8,4,2),
-            ('A','2024-10-03','歷史訂單－服務中',8,3,1),
-            ('U','2024-10-01','歷史訂單－未服務',8,5,1),
-            ('S','2024-10-20','歷史訂單－服務完成',8,4,1);
+            ('H','2024-10-30','歷史訂單－帳務完成',8,11,1,NULL),
+            ('P','2023-11-02','歷史訂單－服務完成',8,4,2,NULL),
+            ('A','2024-10-03','歷史訂單－服務中',8,3,1,NULL),
+            ('U','2024-10-01','歷史訂單－未服務',8,5,1,NULL),
+            ('S','2024-10-20','歷史訂單－服務完成',8,4,1,NULL);
         INSERT INTO historical_order_adoption_receipts VALUES
             (1,'H','adopted'),(2,'H','adopted'),(3,'P','adopted'),(4,'A','adopted'),
             (5,'U','adopted'),(6,'S','adopted');
@@ -864,12 +864,12 @@ def test_sql_mixed_effective_days_preserve_12_hours_and_isolate_invalid_value(ca
     database = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
     database.row_factory = sqlite3.Row
     database.executescript("""
-        CREATE TABLE orders (case_no TEXT, service_hours_per_day REAL);
+        CREATE TABLE orders (case_no TEXT, service_hours_per_day REAL, pricing_override_event_id INT, service_days INT, status TEXT);
         CREATE TABLE scheduling_generations (id INT, effective_marker INT);
         CREATE TABLE case_staff_assignments (id INT, staff_id INT, case_no TEXT, generation_id INT, status TEXT);
         CREATE TABLE staff_schedule (assignment_id INT, generation_id INT, effective_marker INT, is_work_day INT,
             work_date DATE, service_hours_override REAL);
-        INSERT INTO orders VALUES ('A',8),('B',8);
+        INSERT INTO orders VALUES ('A',8,NULL,3,'服務中'),('B',8,NULL,1,'服務中');
         INSERT INTO scheduling_generations VALUES (1,1),(2,1);
         INSERT INTO case_staff_assignments VALUES (1,1,'A',1,'active'),(2,1,'B',2,'active');
         INSERT INTO staff_schedule VALUES (1,1,1,1,'2026-10-01',4),(1,1,1,1,'2026-10-01',4),

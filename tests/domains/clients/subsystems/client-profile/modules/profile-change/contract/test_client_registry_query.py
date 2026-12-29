@@ -1282,3 +1282,59 @@ def test_approved_pending_case_citizens_endpoint_returns_clients_without_case_no
     assert body["total"] == 1
     assert body["items"][0]["client_id"] == 291
     assert body["items"][0]["has_questionnaire"] is True
+
+
+@pytest.mark.parametrize("reverse,override,terminal,fallback", [
+    (False, False, False, False), (True, False, False, False),
+    (False, True, True, False), (True, True, True, True),
+])
+def test_registry_ordered_service_total_follows_the_finance_owner(monkeypatch, reverse, override, terminal, fallback):
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120),
+        HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 350), HourlyRates(0, 320))
+    plans = (ServicePricingPlan(24, Decimal(13), self_pay),
+             ServicePricingPlan(20, Decimal(8), entitlement))
+    if reverse:
+        plans = plans[::-1]
+    nominal = [plan.daily_hours for plan in plans for _ in range(plan.service_days)]
+    case_no = "SYNTH-REGISTRY"
+    start = date(2027, 5, 3)
+    # Fallback is the preserved pre-existing obligation path after formal
+    # shortening has made the agreed deposit day count larger than actual days.
+    if fallback:
+        nominal = nominal[:18]
+    override_index = nominal.index(8) if override else -1
+    facts = ClientFinanceTermsFacts(
+        case_no, 1, plans[0].daily_hours, MoneyNTD(0),
+        tuple(ClientChargeDay(start + timedelta(days=i), False,
+              service_hours=Decimal(4) if i == override_index else None)
+              for i in range(len(nominal))),
+        ClientPaymentTerms(20 if fallback else 5, MoneyNTD(350),
+            date(2027, 4, 1), start, date(2027, 5, 15)),
+        (), identity_status="補助市民", pricing=entitlement,
+        ordered_pricing_plans=plans, confirmed_plan_shortening=fallback,
+    )
+    responses = [
+        {"case_no": case_no, "status": "訂單完成" if terminal else "洽談中"},
+        {"received_total_ntd": 0}, (), (),
+    ]
+    if fallback:
+        responses.append(())
+    responses.append(())
+    connection = _SqlConnection(responses)
+    module = "infrastructure.mysql.client_registry_query_repository."
+    def unexpected(*a, **kw):
+        raise AssertionError("wrong lifecycle fact selector")
+    monkeypatch.setattr(module + "load_contract_client_finance_facts", (lambda *a, **kw: facts) if terminal else unexpected)
+    monkeypatch.setattr(module + "load_calculable_client_finance_facts", unexpected if terminal else lambda *a, **kw: (facts, None))
+    monkeypatch.setattr(module + "_case_virtual_account", lambda *a, **kw: None)
+
+    status, code, values = _finance_values(connection, case_no)
+
+    assert (status, code) == ("ready", None)
+    assert values["service_hours"] == sum(nominal) - (4 if override else 0)
+    assert values["service_hours"] == facts.total_charge_hours

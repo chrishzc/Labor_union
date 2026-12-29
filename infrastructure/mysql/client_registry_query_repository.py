@@ -1045,7 +1045,10 @@ def _finance_values(connection, case_no):
             deposit_amount = stages["deposit"].amount.amount
             first_payment_amount = stages["first"].amount.amount
             second_payment_amount = stages["second"].amount.amount
-            service_hours = len(facts.charge_days) * facts.service_hours_per_day
+            service_hours = (
+                len(facts.charge_days) * facts.service_hours_per_day if status.startswith("歷史")
+                else float(facts.total_charge_hours)
+            )
         else:
             with connection.cursor() as cursor:
                 cursor.execute(
@@ -1117,7 +1120,7 @@ def _finance_values(connection, case_no):
                 else:
                     customer_payable = 0
             else:
-                service_hours = len(facts.charge_days) * facts.service_hours_per_day
+                service_hours = float(facts.total_charge_hours) if facts.charge_days else 0.0
                 customer_payable = sum(int(r["amount_due_ntd"]) for r in receivable_rows)
 
         stage_amounts = {"deposit": deposit_amount, "first": first_payment_amount, "second": second_payment_amount}
