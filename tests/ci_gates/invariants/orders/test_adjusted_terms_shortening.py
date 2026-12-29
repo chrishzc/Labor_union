@@ -28,24 +28,26 @@ CASE = "SYNTH-F6-TERMS"
 START = date(2027, 1, 1)
 
 
-def fixture(reverse, kind):
+def fixture(reverse, kind, *, adjusted_last=False):
     base = 8 if kind == "split" else 4
-    plans = (ServicePricingPlan(2,D(base),SELF), ServicePricingPlan(2,D(base),SUB))
-    if reverse:
-        plans = plans[::-1]
-    shorter = (plans[0], replace(plans[1], service_days=1))
+    first_count = 1 if adjusted_last else 2
+    first, second = (SUB, SELF) if reverse else (SELF, SUB)
+    plans = (ServicePricingPlan(first_count,D(base),first), ServicePricingPlan(4-first_count,D(base),second))
+    shorter = (plans[0], replace(plans[1], service_days=3-first_count))
     source_days = tuple(START+timedelta(days=i*2) for i in range(4))
     # First plan is adjusted; all of it is retained in the new prefix.
     slices = []
+    split_index = 2 if adjusted_last else 0
+    merge_index = 2 if adjusted_last else 1
     for i, day in enumerate(source_days):
-        if kind=="split" and i==0:
+        if kind=="split" and i==split_index:
             parts=((day,D(0),D(4)),(day+timedelta(days=1),D(4),D(4)))
-        elif kind=="merge" and i==1:
-            parts=((source_days[0],D(0),D(4)),)
+        elif kind=="merge" and i==merge_index:
+            parts=((source_days[merge_index-1],D(0),D(4)),)
         else:
             parts=((day,D(0),D(base)),)
         for target, offset, hours in parts:
-            assignment = 1 if i<2 else 2
+            assignment = 1 if i<first_count else 2
             staff = 6+assignment
             identity = f"assignment:{assignment}"
             slices.append(FinancialServiceSlice(identity,day,D(base),offset,hours,target,staff,identity,staff,False,staff))
@@ -100,7 +102,10 @@ class Repo:
         assert len(candidate.effective_staff_hours)==len(candidate.service_dates)
         assert tuple(day for day,_,_ in candidate.effective_staff_hours)==candidate.service_dates
         assert any(hours in (4,8) for _,_,hours in candidate.effective_staff_hours)
-    def persist_client_finance_impact(self,command): self.commands.append("client"); assert self.snapshot is not None
+    def persist_client_finance_impact(self,command):
+        self.commands.append("client")
+        self.client_command=command
+        assert self.snapshot is not None
     def persist_payroll_impact(self,command): self.commands.append("payroll"); assert command.early_end_unpaid_only
     def save_receipt(self,command): self.saved=command.stored_receipt; self.commands.append("receipt")
 
@@ -209,3 +214,22 @@ def test_terms_slice_readback_consumes_exact_generation_and_fails_closed_on_shif
         load_terms_financial_slices(Cursor([receipt,bound,[],broken]),CASE,777,lock=False)
     with pytest.raises(ValueError,match="leave_financial_slice_lineage_invalid"):
         load_terms_financial_slices(Cursor([receipt,bound,[],physical,identity_rows,historical[1:]]),CASE,777,lock=False)
+
+
+
+@pytest.mark.parametrize("kind", ["split","merge"])
+@pytest.mark.parametrize("at_day_end", [False,True])
+def test_retained_coordinated_final_day_does_not_refund_at_inferred_shift_time(kind,at_day_end):
+    facts,proposed,options=fixture(False,kind,adjusted_last=True)
+    repo=Repo(facts)
+    final=options["replacement_service_dates"][-1]
+    moment=datetime.combine(final,time.max if at_day_end else time(18),TAIPEI_TIME_ZONE)
+    work=OrderTermsWorkflow(repo,Uow,FixedBusinessClock(moment))
+    preview=work.preview(CASE,proposed,**options)
+    assert preview.lifecycle_impact.completion_instant==datetime.combine(final,time.max,TAIPEI_TIME_ZONE)
+    assert preview.lifecycle_impact.after_status is OrderLifecycleStatus.IN_SERVICE
+    request=OrderTermsApplyRequest(CASE,proposed,ExpectedVersion(2),ExpectedVersion(3),ExpectedVersion(4),ExpectedVersion(5),
+        preview.fingerprint,IdempotencyKey("synthetic-final"),ActorContext("test"),"提前結束",CorrelationId("synthetic-final"),**options)
+    work.apply(request)
+    assert repo.client_command.defer_refund_until_completion is (not at_day_end)
+    assert repo.client_command.completion_correction_end_date==(final if at_day_end else None)

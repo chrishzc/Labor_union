@@ -736,6 +736,7 @@ class OrderTermsWorkflow:
                 lifecycle = build_terms_lifecycle_impact(
                     lifecycle_facts, _adjusted_completion_terms(effective_schedule_terms, adjusted_shortening), scheduling,
                     settlement, self._clock.now(),
+                    coordinated_final_day=_adjusted_final_day_is_coordinated(adjusted_shortening),
                 )
             elif (facts.accounting_frozen or
                   (started_volume_change and facts.early_end_reconciliation_allowed is False)) and not floor_fee_correction:
@@ -1029,6 +1030,19 @@ def _adjusted_completion_terms(terms, adjustment):
     hours = sum((part.hours for part in adjustment.slices if part.effective_date == last), Decimal(0))
     return replace(terms, service_time=terms.service_time.for_daily_hours(hours))
 
+
+
+def _adjusted_final_day_is_coordinated(adjustment):
+    if adjustment is None:
+        return False
+    last = max(part.effective_date for part in adjustment.slices)
+    parts = tuple(part for part in adjustment.slices if part.effective_date == last)
+    # The receipt records volume, not a new agreed clock interval. Scheduling
+    # treats split/merged/moved final days as coordinated until Taipei day end.
+    return not (len(parts) == 1 and parts[0].source_date == last
+                and parts[0].offset == 0 and parts[0].hours == parts[0].source_day_hours
+                and all(last not in dict(item.service_hours_overrides)
+                        for item in adjustment.scheduling.assignments))
 
 def _started_service_volume_changed(facts, after_terms, scheduling):
     """Compare financially meaningful effective shifts, not a bare date move."""
