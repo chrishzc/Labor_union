@@ -1186,7 +1186,7 @@ def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("transfer_offset", [0, 4])
-@pytest.mark.parametrize("receipt_family", ["leave", "terms"])
+@pytest.mark.parametrize("receipt_family", ["leave_v1", "leave_v2", "terms"])
 def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     report_source, reverse, transfer_offset, receipt_family, monkeypatch,
 ):
@@ -1282,7 +1282,17 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
         (json.dumps({"case_no":"115000001","preview_fingerprint":"preview","outcome_event_ids":[1]}),))
 
     floor_fee = 0
-    if receipt_family == "terms":
+    if receipt_family == "leave_v2":
+        from infrastructure.mysql.leave_financial_floor_fees import floor_fee_snapshot
+        floor_fee = 200
+        retained = slice_snapshot(slices)
+        retained["version"] = 2
+        retained["original_assignment_floor_fees"] = floor_fee_snapshot(
+            slices, (("assignment:6", MoneyNTD(floor_fee)),))
+        snapshot["financial_service_slices"] = retained
+        db.execute("UPDATE scheduling_leave_substitution_outcomes SET outcome_snapshot=?,result_fingerprint=?",
+            (json.dumps(snapshot), fingerprint_payload(snapshot).value))
+    elif receipt_family == "terms":
         from infrastructure.mysql.leave_financial_floor_fees import floor_fee_snapshot
         floor_fee = 200
         # Same canonical source after a Terms owner transition, including its
@@ -1328,7 +1338,7 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     facts = _service_facts(assignments, _schedule_index(assignments, schedules))
     from infrastructure.mysql.terms_financial_slices import load_current_financial_floor_fees
     floor_fees = load_current_financial_floor_fees(conn, "115000001", 1, lock=False)
-    assert floor_fees == ((("assignment:6", MoneyNTD(200)),) if receipt_family == "terms" else ())
+    assert floor_fees == ((("assignment:6", MoneyNTD(200)),) if floor_fee else ())
     payroll_terms = _payroll_terms({"service_days": 4, "service_hours_per_day": 24, "floor_fee": floor_fee,
         "ordered_pricing_plans": plans, "financial_service_slices": slices,
         "original_assignment_floor_fees": floor_fees}, entitlement)
