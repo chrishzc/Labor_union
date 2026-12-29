@@ -10,6 +10,7 @@ import json
 
 from domains.orders.actual_start import calculate_service_dates
 from domains.orders.terms import canonical_service_mode
+from domains.orders.service_day_quota import assign_service_day_quotas
 from domains.scheduling.assignment_plan import (
     AssignmentPlanDomainError,
     AssignmentPlanIntent,
@@ -552,10 +553,14 @@ def preview_office_schedule(
         intent = _office_assignment_intent(segments, dates, actual_start_date)
         _require_retired_staff_assignment_preservation(cursor, facts, intent, lock=lock)
         existing = {item.staff_id: item.assignment_id for item in facts.scheduling.segments}
+        quotas = facts.order.terms.service_day_quotas
+        nominal = {day.occurred_on: day.nominal_hours for day in assign_service_day_quotas(quotas, dates)} if quotas else {}
         assignments = tuple(AssignmentCandidate(
             f'office-preview:{index}', existing.get(segment.staff_id), segment.staff_id, index,
             segment.service_dates[0], segment.service_dates[-1], segment.service_dates,
-            len(segment.service_dates) * float(facts.order.terms.service_hours_per_day),
+            sum(float(nominal[day]) for day in segment.service_dates)
+            if nominal else len(segment.service_dates) * float(facts.order.terms.service_hours_per_day),
+            nominal_service_hours_by_date=tuple((day, nominal[day]) for day in segment.service_dates) if nominal else (),
         ) for index, segment in enumerate(segments, start=1))
         candidate = SchedulingGenerationCandidate(
             case_no, facts.scheduling.generation_number + 1, facts.scheduling.aggregate_version,
@@ -594,13 +599,13 @@ def preview_office_schedule(
                 require_exact_commitment_execution(commitment.matching_plan_id, plan_ids, signed_days, execution_days, **options)
         service_time = load_case_service_time(cursor, case_no, lock=lock)
         try:
-            validate_shift_occupancy(case_no, service_time, assignments, occupied)
+            validate_shift_occupancy(case_no, service_time, assignments, occupied, service_day_quotas=quotas)
         except AssignmentPlanDomainError as error:
             if error.issue is AssignmentPlanIssue.STAFF_OCCUPANCY_REQUIRES_REVIEW:
                 raise ServiceStartConflict(error.issue.value, str(error)) from error
             if error.issue is not AssignmentPlanIssue.STAFF_OCCUPANCY_CONFLICT:
                 raise
-            conflict = first_shift_conflict(case_no, service_time, assignments, occupied)
+            conflict = first_shift_conflict(case_no, service_time, assignments, occupied, service_day_quotas=quotas)
             if conflict is None:
                 raise
             raise ServiceStartConflict('office_schedule_occupancy_conflict',
