@@ -1,16 +1,19 @@
 """Exercise the release client with an ephemeral signing key and local fixtures."""
 
 from argparse import Namespace
+from contextlib import redirect_stderr
 import gzip
 from hashlib import sha256
 import io
 import json
+import os
 import runpy
 from pathlib import Path
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
@@ -156,6 +159,212 @@ class TestSignedLinuxRelease(unittest.TestCase):
         self.assertEqual((self.root / "current").readlink(), Path("releases/v1.0.0"))
         self.assertEqual((self.root / "previous").readlink(), Path("releases/v1.1.0"))
         self.assertIn("readiness:v1.0.0", self.hook_log.read_text())
+
+    def _enable_schema_migrate(self, *, fail=False, snapshot=None):
+        script = self.folder / "schema_migrate"
+        before_switch = f"test \"$(readlink '{self.root / 'current'}')\" = releases/v1.0.0 || exit 1"
+        proof_check = (f"test \"$UNION_SCHEMA_SNAPSHOT\" = '{snapshot}' || exit 1\n"
+                       if snapshot else 'test -z "$UNION_SCHEMA_SNAPSHOT" || exit 1\n')
+        script.write_text(
+            "#!/bin/sh\n"
+            + before_switch + "\n" + proof_check
+            + f"printf 'schema_migrate:%s\\n' \"${{UNION_CANDIDATE_RELEASE##*/}}\" >> '{self.hook_log}'\n"
+            + ("printf 'synthetic-private-db-value\\n' >&2\nexit 1\n" if fail else "")
+        )
+        script.chmod(0o700)
+        self.config["schema_migrate"] = [str(script)]
+        self.cfg.write_text(json.dumps(self.config))
+
+    def test_opt_in_schema_migrate_precedes_gate_and_rollback_never_migrates(self):
+        self.sign()
+        self._enable_schema_migrate()
+        r = self.run_cli("update")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.hook_log.read_text().splitlines(), [
+            "snapshot:payload", "schema_migrate:payload", "schema_gate:payload",
+            "restart:v1.1.0", "readiness:v1.1.0",
+        ])
+        self.assertEqual((self.root / "current").readlink(), Path("releases/v1.1.0"))
+        r = self.run_cli("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.hook_log.read_text().splitlines()[5:], [
+            "snapshot:v1.0.0", "schema_gate:v1.0.0",
+            "restart:v1.0.0", "readiness:v1.0.0",
+        ])
+
+    def test_schema_migrate_failure_keeps_old_release_and_hides_diagnostics(self):
+        self.sign()
+        self._enable_schema_migrate(fail=True)
+        r = self.run_cli("update")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("schema_migrate_failed; no release switched", r.stderr)
+        self.assertNotIn("synthetic-private-db-value", r.stdout + r.stderr)
+        self.assertEqual(self.hook_log.read_text().splitlines(), [
+            "snapshot:payload", "schema_migrate:payload",
+        ])
+        self.check_old_untouched()
+        self.assertFalse((self.root / "releases/v1.1.0").exists())
+
+    def test_schema_migrate_symlink_cannot_select_release_executable(self):
+        self.sign()
+        path = self.folder / "migration-link"
+        path.symlink_to(self.old / "runtime/bin/python3")
+        self.config["schema_migrate"] = [str(path)]
+        self.cfg.write_text(json.dumps(self.config))
+        r = self.run_cli("update")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("schema_migrate must not come from a release", r.stderr)
+        self.assertFalse(self.hook_log.exists())
+        self.check_old_untouched()
+
+    def _run_native_update(self, backup_directory):
+        scope = runpy.run_path(str(UPDATER))
+        fake_ops = SimpleNamespace(reserved_operation=lambda: "op123", refresh_cli=lambda *a, **kw: None)
+        argv = [str(UPDATER), "update", "--root", str(self.root), "--config", str(self.cfg),
+                "--expected-current", "v1.0.0", "--operation-id", "op123"]
+        stderr = io.StringIO()
+        # Native paths and owner identity are adapted only for this disposable
+        # unprivileged test. The updater still verifies the actual artifact.
+        owner = backup_directory.stat()
+        with patch.dict(scope["main"].__globals__, {
+                    "NATIVE_ROOT": self.root.resolve(),
+                    "NATIVE_SNAPSHOT_DIR": backup_directory,
+                    "NATIVE_SNAPSHOT_OWNER": (owner.st_uid, owner.st_gid),
+                }), \
+                patch.object(scope["registration_redis"], "require_candidate_acl", lambda *_a, **_kw: None), \
+                patch.dict(sys.modules, {"native_ops": fake_ops}), \
+                patch.object(sys, "argv", argv), redirect_stderr(stderr):
+            return scope["main"](), stderr.getvalue()
+
+    def test_native_opt_in_rejects_successful_snapshot_without_fresh_private_gzip(self):
+        for kind in ("missing", "rename", "rename_other", "rename_outside_stale",
+                     "hardlink", "symlink", "empty", "invalid_gzip", "truncated", "bad_crc",
+                     "public", "ambiguous"):
+            with self.subTest(kind=kind):
+                # Each unsafe snapshot must fail on a fresh release root even on
+                # the historical updater that accidentally switched the pointer.
+                self.setUp()
+                self.sign()
+                backup = self.folder / ("backups-" + kind)
+                backup.mkdir(mode=0o700)
+                original = backup / ("other-existing.sql.gz" if kind == "rename_other"
+                                     else "pre-update-existing.sql.gz")
+                original.write_bytes(gzip.compress(b"SELECT 1;"))
+                original.chmod(0o600)
+                candidate = backup / "pre-update-fresh.sql.gz"
+                self._enable_schema_migrate(snapshot=candidate)
+                outside = self.folder / "stale-snapshot.sql.gz"
+                outside.write_bytes(gzip.compress(b"SELECT 1;"))
+                outside.chmod(0o600)
+                stale_time = time.time_ns() - 60_000_000_000
+                os.utime(outside, ns=(stale_time, stale_time))
+                compressed = gzip.compress(b"SELECT 1;\n" * 5000)
+                truncated = self.folder / "truncated.sql.gz"
+                truncated.write_bytes(compressed[:-8])
+                bad_crc = self.folder / "bad-crc.sql.gz"
+                bad_crc.write_bytes(compressed[:-8] + bytes([compressed[-8] ^ 1]) + compressed[-7:])
+                action = {
+                    "missing": ":",
+                    "rename": f"mv '{original}' '{candidate}'",
+                    "rename_other": f"mv '{original}' '{candidate}'",
+                    "rename_outside_stale": f"mv '{outside}' '{candidate}'",
+                    "hardlink": f"ln '{original}' '{candidate}'",
+                    "symlink": f"ln -s '{original}' '{candidate}'",
+                    "empty": f"printf '' | /usr/bin/gzip -c > '{candidate}'",
+                    "invalid_gzip": f"printf 'not-gzip' > '{candidate}'",
+                    "truncated": f"cat '{truncated}' > '{candidate}'",
+                    "bad_crc": f"cat '{bad_crc}' > '{candidate}'",
+                    "public": f"printf 'SELECT 1;' | /usr/bin/gzip -c > '{candidate}'; chmod 0644 '{candidate}'",
+                    "ambiguous": (f"printf 'SELECT 1;' | /usr/bin/gzip -c > '{candidate}'; "
+                                  f"printf 'SELECT 2;' | /usr/bin/gzip -c > '{backup / 'pre-update-other.sql.gz'}'"),
+                }[kind]
+                snapshot = self.folder / "snapshot"
+                snapshot.write_text("#!/bin/sh\n"
+                                    f"printf 'snapshot:payload\\n' >> '{self.hook_log}'\n"
+                                    f"umask 077\nsleep 0.02\n{action}\nexit 0\n")
+                self.hook_log.unlink(missing_ok=True)
+                status, error = self._run_native_update(backup)
+                self.assertEqual(status, 1, error)
+                self.assertIn("snapshot artifact", error)
+                self.assertEqual(self.hook_log.read_text().splitlines(), ["snapshot:payload"])
+                self.check_old_untouched()
+                self.assertFalse((self.root / "releases/v1.1.0").exists())
+
+    def _prepare_native_valid_snapshot(self):
+        self.sign()
+        backup = self.folder / "backups"
+        backup.mkdir(mode=0o700)
+        output = backup / "pre-update-fresh.sql.gz"
+        self._enable_schema_migrate(snapshot=output)
+        snapshot = self.folder / "snapshot"
+        snapshot.write_text("#!/bin/sh\n"
+                            f"printf 'snapshot:payload\\n' >> '{self.hook_log}'\n"
+                            f"umask 077\nsleep 0.02\nprintf 'SELECT 1;' | /usr/bin/gzip -c > '{output}'\n")
+        return backup, output
+
+    def test_native_opt_in_accepts_new_private_snapshot_before_migration(self):
+        backup, output = self._prepare_native_valid_snapshot()
+        status, error = self._run_native_update(backup)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(gzip.decompress(output.read_bytes()), b"SELECT 1;")
+        self.assertEqual(self.hook_log.read_text().splitlines(), [
+            "snapshot:payload", "schema_migrate:payload", "schema_gate:payload",
+            "restart:v1.1.0", "readiness:v1.1.0",
+        ])
+
+    def test_native_snapshot_full_verification_timeout_is_fail_closed(self):
+        backup, _ = self._prepare_native_valid_snapshot()
+        real_run = subprocess.run
+        verify_calls = []
+
+        def run(cmd, **kwargs):
+            if tuple(cmd[:3]) == ("/usr/bin/python3", "-I", "-c"):
+                self.assertGreater(kwargs["timeout"], 0)
+                self.assertLessEqual(kwargs["timeout"], 45)
+                self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                self.assertTrue(stat.S_ISREG(os.fstat(kwargs["stdin"].fileno()).st_mode))
+                self.assertNotIn("DB_PASSWORD", kwargs["env"])
+                verify_calls.append(cmd)
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=b"private-db-value")
+            return real_run(cmd, **kwargs)
+
+        with patch.object(subprocess, "run", run):
+            status, error = self._run_native_update(backup)
+        self.assertEqual(len(verify_calls), 1)
+        self.assertEqual(status, 1, error)
+        self.assertIn("snapshot artifact", error)
+        self.assertNotIn("private-db-value", error)
+        self.assertEqual(self.hook_log.read_text().splitlines(), ["snapshot:payload"])
+        self.check_old_untouched()
+
+    def test_native_snapshot_must_remain_same_file_after_integrity_check(self):
+        for kind in ("rewrite", "replace"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                backup, output = self._prepare_native_valid_snapshot()
+                real_run = subprocess.run
+                verify_calls = []
+
+                def run(cmd, **kwargs):
+                    result = real_run(cmd, **kwargs)
+                    if tuple(cmd[:3]) == ("/usr/bin/python3", "-I", "-c"):
+                        self.assertEqual(result.returncode, 0)
+                        verify_calls.append(cmd)
+                        changed = output if kind == "rewrite" else backup / "replacement"
+                        changed.write_bytes(gzip.compress(b"SELECT 'different complete dump';"))
+                        changed.chmod(0o600)
+                        if kind == "replace":
+                            os.replace(changed, output)
+                    return result
+
+                with patch.object(subprocess, "run", run):
+                    status, error = self._run_native_update(backup)
+                self.assertEqual(len(verify_calls), 1)
+                self.assertEqual(status, 1, error)
+                self.assertIn("snapshot artifact", error)
+                self.assertEqual(self.hook_log.read_text().splitlines(), ["snapshot:payload"])
+                self.check_old_untouched()
 
     def test_manifest_byte_change_fails_before_download_or_hooks(self):
         manifest, _, _ = self.sign()

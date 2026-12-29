@@ -124,13 +124,16 @@ describe('Ubuntu 維運', () => {
       { id: 'op', target: '1.1.0', until: 0 })).toBe('unknown');
   });
 
-  it('schema_gate_failed 於最近更新摘要與即時失敗提示皆顯示資料庫 migration 說明', async () => {
+  it.each([
+    ['schema_gate_failed', '資料庫結構檢查未通過（此版本包含資料庫變更，請先於主機執行資料庫 migration 後再更新）'],
+    ['schema_migrate_failed', '受控資料庫遷移未通過（本次更新已停止，請核對快照與資料庫狀態，必要時交由主機管理者人工維護）'],
+  ])('%s 於最近更新摘要與即時失敗提示皆顯示資料庫維護說明', async (error, expectedHint) => {
     vi.useFakeTimers();
     vi.mocked(sessionClient.getUser).mockReturnValue({ is_root: false } as NonNullable<ReturnType<typeof sessionClient.getUser>>);
     const failed = {
       ...updater,
       current: '1.0.0',
-      operation: { operation_id: 'op-gate', status: 'failed' as const, target_version: '1.1.0', error: 'schema_gate_failed' },
+      operation: { operation_id: 'op-gate', status: 'failed' as const, target_version: '1.1.0', error },
     };
     vi.mocked(api.updater).mockResolvedValueOnce(updater).mockResolvedValueOnce(failed);
     vi.mocked(api.apply).mockResolvedValue({ operation_id: 'op-gate', target_version: '1.1.0' });
@@ -140,7 +143,6 @@ describe('Ubuntu 維運', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '確認更新' })); });
     await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
 
-    const expectedHint = '資料庫結構檢查未通過（此版本包含資料庫變更，請先於主機執行資料庫 migration 後再更新）';
     expect(screen.getByText(`最近更新：1.1.0，失敗（${expectedHint}）。`)).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(`更新失敗。目前運作版本：1.0.0。${expectedHint}`);
   });

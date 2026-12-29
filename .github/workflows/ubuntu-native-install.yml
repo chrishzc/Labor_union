@@ -9,6 +9,7 @@ on:
       - scripts/windows_migration_backup.py
       - tests/ci_gates/invariants/deployment/test_offline_windows_migration.py
       - scripts/migrate_preserved_database_additive_schema.py
+      - scripts/apply_runtime_additive_schema.py
       - scripts/initialize_nas_schema.py
       - tests/deployment/ubuntu_native_acceptance.sh
       - tests/deployment/ubuntu_remote_backup_acceptance.sh

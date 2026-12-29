@@ -94,6 +94,16 @@ def test_write_requires_persisted_admin(fixture, monkeypatch, method, path, body
         assert calls == []
 
 
+@pytest.mark.parametrize("hooks", [[], ["schema_migrate"], ["snapshot", "schema_migrate"]])
+def test_updater_status_exposes_opt_in_hook_without_changing_response_shape(fixture, monkeypatch, hooks):
+    _, client = fixture
+    status = UPDATER_STATUS | {"hooks_ready": not hooks, "missing_hooks": hooks}
+    monkeypatch.setattr(ubuntu_ops.ops, "status_snapshot", lambda _: status)
+    response = client.get(f"{BASE}/updater")
+    assert response.status_code == 200
+    assert response.json() == status
+
+
 def test_apply_returns_202_and_filters_helper_result(fixture, monkeypatch):
     _, client = fixture
 

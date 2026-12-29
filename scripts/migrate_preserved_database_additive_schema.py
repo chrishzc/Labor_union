@@ -4052,43 +4052,17 @@ def _local_receipt_reference(path: Any) -> str:
         return str(resolved)
 
 
-def _local_ordered_chain_plan(
+def _ordered_schema_chain_preflight(
     config: Any,
     source: str,
     snapshot: Mapping[str, Any],
-    *,
-    qualification_path: Path | None = None,
+    entries: tuple[Mapping[str, Any], ...],
 ) -> dict[str, Any]:
-    """Classify one continuous exact prefix and qualify every missing release."""
-    entries = _local_ordered_upgrade_entries()
-    explicit_release_id: str | None = None
-    explicit_artifact_name: str | None = None
-    if qualification_path is not None:
-        explicit_path = Path(qualification_path).expanduser().resolve()
-        receipt_root = (ROOT / "validation" / "receipts").resolve()
-        try:
-            explicit_path.relative_to(receipt_root)
-        except ValueError:
-            raise LocalAdditiveBlocked(
-                "explicit qualification must be a published validation receipt",
-                code="qualification_invalid",
-            ) from None
-        explicit_qualification = _local_validate_qualification(explicit_path)
-        explicit_release_id = explicit_qualification.get("release_id")
-        explicit_artifact = explicit_qualification.get("artifact")
-        explicit_artifact_name = (
-            explicit_artifact.get("name")
-            if isinstance(explicit_artifact, Mapping)
-            else None
-        )
-        if (
-            not isinstance(explicit_release_id, str)
-            or not isinstance(explicit_artifact_name, str)
-        ):
-            raise LocalAdditiveBlocked(
-                "explicit qualification identity is incomplete",
-                code="qualification_invalid",
-            )
+    """Shared read-only release-chain admission; never executes statements.
+
+    Development's qualification receipts are separate from production's more
+    restrictive backward-compatibility policy.
+    """
     artifacts: list[dict[str, Any]] = []
     states = _local_classify_ordered_entries(config, source, entries, snapshot)
     for entry, state in zip(entries, states, strict=True):
@@ -4177,7 +4151,6 @@ def _local_ordered_chain_plan(
                          "artifact":entry["artifact"]["name"],
                          "backfills":list(entry["backfill_ids"])},
             )
-    pending: list[dict[str, Any]] = []
     for projected, entry in zip(artifacts, entries, strict=True):
         if projected["state"] not in {"absent", "dependency_pending"}:
             continue
@@ -4195,6 +4168,52 @@ def _local_ordered_chain_plan(
                     "data_effect": projected["data_effect"],
                 },
             )
+    return chain_details
+
+
+def _local_ordered_chain_plan(
+    config: Any,
+    source: str,
+    snapshot: Mapping[str, Any],
+    *,
+    qualification_path: Path | None = None,
+) -> dict[str, Any]:
+    """Classify one continuous exact prefix and qualify every missing release."""
+    entries = _local_ordered_upgrade_entries()
+    explicit_release_id: str | None = None
+    explicit_artifact_name: str | None = None
+    if qualification_path is not None:
+        explicit_path = Path(qualification_path).expanduser().resolve()
+        receipt_root = (ROOT / "validation" / "receipts").resolve()
+        try:
+            explicit_path.relative_to(receipt_root)
+        except ValueError:
+            raise LocalAdditiveBlocked(
+                "explicit qualification must be a published validation receipt",
+                code="qualification_invalid",
+            ) from None
+        explicit_qualification = _local_validate_qualification(explicit_path)
+        explicit_release_id = explicit_qualification.get("release_id")
+        explicit_artifact = explicit_qualification.get("artifact")
+        explicit_artifact_name = (
+            explicit_artifact.get("name")
+            if isinstance(explicit_artifact, Mapping)
+            else None
+        )
+        if (
+            not isinstance(explicit_release_id, str)
+            or not isinstance(explicit_artifact_name, str)
+        ):
+            raise LocalAdditiveBlocked(
+                "explicit qualification identity is incomplete",
+                code="qualification_invalid",
+            )
+    chain_details = _ordered_schema_chain_preflight(config, source, snapshot, entries)
+    artifacts = chain_details["artifacts"]
+    pending: list[dict[str, Any]] = []
+    for projected, entry in zip(artifacts, entries, strict=True):
+        if projected["state"] not in {"absent", "dependency_pending"}:
+            continue
         try:
             qualification = _local_discover_qualification(
                 qualification_path
@@ -4906,6 +4925,7 @@ def _local_resume_context(
 def _local_maintenance_lock(config: Any, source: str, timeout: int) -> Any:
     connection = _local_connect(config, None, LOCAL_ADDITIVE_MAX_DURATION_MS)
     lock_name = f"labor_union:additive:{source}"
+    acquired = False
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT GET_LOCK(%s,%s) AS locked", (lock_name, timeout))
@@ -4913,15 +4933,17 @@ def _local_maintenance_lock(config: Any, source: str, timeout: int) -> Any:
             locked = row.get("locked", 0) if isinstance(row, Mapping) else row[0]
             if int(locked or 0) != 1:
                 raise LocalAdditiveBlocked("additive maintenance lock timeout", code="lock_timeout")
+        acquired = True
         yield connection
     finally:
         try:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT RELEASE_LOCK(%s) AS released", (lock_name,))
-                row = cursor.fetchone() or {}
-                released = row.get("released", 0) if isinstance(row, Mapping) else row[0]
-                if int(released or 0) != 1:
-                    raise LocalAdditiveBlocked("additive maintenance lock was not released", code="lock_release_failed")
+            if acquired:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT RELEASE_LOCK(%s) AS released", (lock_name,))
+                    row = cursor.fetchone() or {}
+                    released = row.get("released", 0) if isinstance(row, Mapping) else row[0]
+                    if int(released or 0) != 1:
+                        raise LocalAdditiveBlocked("additive maintenance lock was not released", code="lock_release_failed")
         finally:
             connection.close()
 

@@ -84,6 +84,7 @@ const localTime = (t?: string | null) => t ? new Date(t).toLocaleString('zh-TW',
 const resultLabel = (status: string) => ({ passed: '成功', succeeded: '成功', success: '成功', failed: '失敗', rolled_back: '已回滾', running: '執行中', available: '有新版', current: '目前已是最新版本' })[status] ?? status;
 const UPDATER_ERROR_LABELS: Record<string, string> = {
   schema_gate_failed: '資料庫結構檢查未通過（此版本包含資料庫變更，請先於主機執行資料庫 migration 後再更新）',
+  schema_migrate_failed: '受控資料庫遷移未通過（本次更新已停止，請核對快照與資料庫狀態，必要時交由主機管理者人工維護）',
   candidate_health_failed: '新版本啟動健康檢查未通過，已自動回滾',
   stale_version: '版本狀態已變更，請重新檢查更新',
   update_worker_interrupted: '更新作業中斷，請先確認主機服務狀態',

@@ -33,7 +33,7 @@ TIME = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 VERSION = r"^v?(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$"
 DriveId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{10,128}$")]
 Version = Annotated[str, Field(pattern=VERSION)]
-Hook = Literal["snapshot", "schema_gate", "restart", "readiness"]
+Hook = Literal["snapshot", "schema_migrate", "schema_gate", "restart", "readiness"]
 
 
 class StrictInput(BaseModel):

@@ -29,7 +29,10 @@ LIMIT = 65536
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}")
 VERSION = re.compile(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 ARCHIVE = re.compile(r"union-\d{8}T\d{6}Z-[0-9a-f]{12}\.backup")
-HOOKS = ("snapshot", "schema_gate", "restart", "readiness")
+HOOKS = ("snapshot", "schema_migrate", "schema_gate", "restart", "readiness")
+UPDATE_WORKER_TIMEOUT = 1200
+# Match union-update SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT + SCHEMA_MIGRATE_TIMEOUT.
+SCHEMA_MIGRATE_WORKER_EXTRA = 45 + 140
 APPLY = "union-ops-apply.service"
 BACKUP = "union-backup.service"
 REQUEST_FIELDS = {
@@ -373,6 +376,8 @@ class Ops:
         config["root"] = self.root
         missing = []
         for name in HOOKS:
+            if name == "schema_migrate" and name not in config:
+                continue
             try:
                 module["hook"](config, name)
             except (OSError, ValueError, KeyError, module["UpdateError"]):
@@ -497,6 +502,26 @@ class Ops:
                 raise OpsError("dispatch_unknown") from None
         return {k: record[k] for k in ("operation_id", "target_version")}
 
+    def update_worker_timeout(self):
+        # Optional preflight only chooses the outer wait budget. union-update
+        # remains responsible for accepting or rejecting the actual config.
+        try:
+            raw = read(self.etc / "updater.conf", optional=True)
+            if not raw:
+                return UPDATE_WORKER_TIMEOUT
+            module = self.entry("union-update")
+        except (OSError, OpsError):
+            return UPDATE_WORKER_TIMEOUT
+        try:
+            config = module["load_json"](raw)
+            config["root"] = self.root
+            if "schema_migrate" in config:
+                module["hook"](config, "schema_migrate")
+                return UPDATE_WORKER_TIMEOUT + SCHEMA_MIGRATE_WORKER_EXTRA
+        except (OSError, ValueError, KeyError, module["UpdateError"]):
+            pass
+        return UPDATE_WORKER_TIMEOUT
+
     def worker(self):
         with lock(self.state / ".ops.lock", waiting=True):
             op = self.private_state(".operation.json")
@@ -506,7 +531,7 @@ class Ops:
         try:
             result = run(str(self.control), "update", "--version", op["target_version"],
                          "--expected-current", op["expected_current_version"],
-                         "--operation-id", op["operation_id"], timeout=1200)
+                         "--operation-id", op["operation_id"], timeout=self.update_worker_timeout())
             _, module, _ = self.updater_settings()
             current = self.active(module, "current")
             if result.returncode == 0 and current == op["target_version"]:
@@ -517,6 +542,8 @@ class Ops:
                 error = "stale_version"
             elif result.returncode == 6 and current == op["expected_current_version"]:
                 error = "schema_gate_failed"
+            elif result.returncode == 7 and current == op["expected_current_version"]:
+                error = "schema_migrate_failed"
         except (OSError, subprocess.SubprocessError):
             error = "update_worker_interrupted"
         finally:

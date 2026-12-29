@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Signed Ubuntu release client; never invokes a migration implicitly."""
+"""Signed Ubuntu release client with an explicit opt-in additive migration hook."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -24,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import registration_redis  # noqa: E402
 
 NATIVE_ROOT = Path("/opt/union")
+NATIVE_SNAPSHOT_DIR = Path("/var/lib/union/backups")
+NATIVE_SNAPSHOT_OWNER = (0, 0)
 
 MANIFEST_LIMIT = 64 * 1024
 ARCHIVE_LIMIT = 2 * 1024**3
@@ -31,6 +33,10 @@ EXTRACT_LIMIT = 4 * 1024**3
 READINESS_TIMEOUT = 120
 ROLLBACK_READINESS_TIMEOUT = 90
 SCHEMA_GATE_TIMEOUT = 120
+SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT = 45
+# The standard transient service bounds start/runtime/stop to 10/120/5s.
+# Leave a short buffer for systemd-run --wait to collect its final result.
+SCHEMA_MIGRATE_TIMEOUT = 140
 VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 
@@ -47,6 +53,10 @@ class StaleOperation(UpdateError):
 
 
 class SchemaGateFailed(UpdateError):
+    pass
+
+
+class SchemaMigrateFailed(UpdateError):
     pass
 
 
@@ -332,19 +342,130 @@ def hook(config, name):
     require(executable.is_absolute(), f"{name} executable must be absolute")
     # Hooks are administrator-owned configuration. Never execute one from an artifact.
     require(not executable.is_relative_to(config["root"]), f"{name} must not come from a release")
-    secure_file(executable.resolve())
+    resolved = executable.resolve()
+    if name == "schema_migrate":
+        require(not resolved.is_relative_to(config["root"]), f"{name} must not come from a release")
+    secure_file(resolved)
     return cmd
 
 
-def run_hook(cmd, old, candidate, timeout):
+def run_hook(cmd, old, candidate, timeout, *, snapshot=None):
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
            "UNION_OLD_RELEASE": str(old), "UNION_CANDIDATE_RELEASE": str(candidate)}
+    if snapshot is not None:
+        env["UNION_SCHEMA_SNAPSHOT"] = str(snapshot)
     try:
         process = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, timeout=timeout, check=False)
     except (subprocess.TimeoutExpired, OSError):
         return False
     return process.returncode == 0
+
+
+def _snapshot_entries(directory_fd, *, candidates_only=True):
+    return {
+        name: os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        for name in os.listdir(directory_fd)
+        if not candidates_only or (name.startswith("pre-update-") and name.endswith(".sql.gz"))
+    }
+
+
+def _private_snapshot(info):
+    return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+            and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER and info.st_size > 0)
+
+
+def _snapshot_fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_snapshot_gzip(source, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    # A bounded full validation, equivalent to gzip -t plus a non-empty
+    # check. Read the already verified FD; never store decompressed SQL or
+    # emit diagnostics. Reading to EOF verifies all members' CRC and sizes.
+    command = (
+        "/usr/bin/python3", "-I", "-c",
+        "import gzip, sys\n"
+        "seen = False\n"
+        "with gzip.GzipFile(fileobj=sys.stdin.buffer, mode='rb') as data:\n"
+        "    while data.read(1024 * 1024):\n"
+        "        seen = True\n"
+        "sys.exit(0 if seen else 1)\n",
+    )
+    result = subprocess.run(command, stdin=source, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=remaining, check=False,
+                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    return result.returncode == 0 and time.monotonic() <= deadline
+
+
+def _new_nonempty_snapshot(directory_fd, before, started_at_ns):
+    deadline = time.monotonic() + SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT
+    old_inodes = {(info.st_dev, info.st_ino) for info in before.values()}
+    candidates = [
+        (name, info) for name, info in _snapshot_entries(directory_fd).items()
+        if name not in before and (info.st_dev, info.st_ino) not in old_inodes
+        and _private_snapshot(info) and info.st_mtime_ns >= started_at_ns
+    ]
+    # A single snapshot is required; ambiguity or a timeout must not allow a
+    # second file to be accepted as a substitute for the original proof.
+    if len(candidates) != 1:
+        return None
+    name, info = candidates[0]
+    fingerprint = _snapshot_fingerprint(info)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        with os.fdopen(fd, "rb") as source:
+            if (_snapshot_fingerprint(os.fstat(source.fileno())) != fingerprint
+                    or not _verify_snapshot_gzip(source, deadline)):
+                return None
+            # Reject a rewritten or replaced file even if its new contents
+            # would independently pass a fresh gzip integrity check.
+            after = os.fstat(source.fileno())
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (_snapshot_fingerprint(after) != fingerprint
+                    or _snapshot_fingerprint(named) != fingerprint):
+                return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return name
+
+
+@contextmanager
+def require_new_snapshot(directory):
+    """For an opt-in writer, substantiate snapshot hook success on the native host."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise UpdateError("snapshot artifact directory unavailable; no release switched") from exc
+    try:
+        info = os.fstat(fd)
+        require(stat.S_IMODE(info.st_mode) == 0o700
+                and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER,
+                "snapshot artifact directory must be private; no release switched")
+        before = _snapshot_entries(fd, candidates_only=False)
+        started_at_ns = time.time_ns()
+
+        def verify_directory():
+            current = directory.lstat()
+            require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
+                    and stat.S_IMODE(current.st_mode) == 0o700
+                    and (current.st_uid, current.st_gid) == NATIVE_SNAPSHOT_OWNER,
+                    "snapshot artifact directory changed; no release switched")
+
+        def verify():
+            verify_directory()
+            name = _new_nonempty_snapshot(fd, before, started_at_ns)
+            require(name is not None, "snapshot artifact missing, invalid or ambiguous; no release switched")
+            verify_directory()
+            return directory / name
+
+        yield verify
+    finally:
+        os.close(fd)
 
 
 def configured_timeout(config, name, default):
@@ -502,6 +623,10 @@ def execute(args, config):
         commands = {name: hook(config, name) for name in
                     ("snapshot", "schema_gate", "restart", "readiness")}
         if args.action == "update":
+            # Missing means disabled; a present but malformed setting is an error.
+            # An explicit rollback must never apply the older release's schema.
+            if "schema_migrate" in config:
+                commands["schema_migrate"] = hook(config, "schema_migrate")
             candidate = Path("releases") / version_name(data["version"])
             require(not (root / candidate).exists() and not (root / candidate).is_symlink(),
                     "candidate directory already exists; refusing to overwrite")
@@ -523,10 +648,22 @@ def execute(args, config):
                             f"{exc}; no release switched. See the signed release's "
                             "deploy/linux/RELEASE_CLIENT.md (registration Redis ACL preflight)"
                         ) from None
-                require(run_hook(commands["snapshot"], root / current, payload, 600),
-                        "snapshot failed; no release switched")
-                # An explicit, read-only schema gate is required; updates never
-                # infer or execute a database migration from the archive.
+                snapshot_proof = (require_new_snapshot(NATIVE_SNAPSHOT_DIR)
+                                  if root == NATIVE_ROOT and "schema_migrate" in commands else nullcontext())
+                snapshot_path = None
+                with snapshot_proof as verify_snapshot:
+                    require(run_hook(commands["snapshot"], root / current, payload, 600),
+                            "snapshot failed; no release switched")
+                    if verify_snapshot is not None:
+                        snapshot_path = verify_snapshot()
+                # Only an administrator-configured additive migration command may
+                # run, and never before the snapshot contract has succeeded.
+                if "schema_migrate" in commands and not run_hook(
+                    commands["schema_migrate"], root / current, payload, SCHEMA_MIGRATE_TIMEOUT,
+                    snapshot=snapshot_path,
+                ):
+                    raise SchemaMigrateFailed("schema_migrate_failed; no release switched")
+                # The independent, read-only schema gate is always required.
                 if not run_hook(commands["schema_gate"], root / current, payload, SCHEMA_GATE_TIMEOUT):
                     raise SchemaGateFailed("schema gate failed; no release switched")
                 os.rename(payload, root / candidate)
@@ -609,6 +746,8 @@ def main():
                 return 5
             if isinstance(exc, SchemaGateFailed):
                 return 6
+            if isinstance(exc, SchemaMigrateFailed):
+                return 7
         return 1
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
         # Do not leak service output, header credentials, or document contents.
