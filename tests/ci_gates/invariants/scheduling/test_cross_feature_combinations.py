@@ -356,12 +356,14 @@ def test_f4_split_insertion_cannot_change_earlier_plan_membership():
         )))
 
 
-def test_f6_handover_before_after_uses_adjusted_actual_volume_for_owner_accounting():
+@pytest.mark.parametrize("paid", [0, 13120], ids=["unpaid", "fully-paid-original"] )
+def test_f6_handover_before_after_uses_adjusted_actual_volume_for_owner_accounting(paid):
     from types import SimpleNamespace
     from domains.client_finance.obligation_planning import ClientFinanceTermsSourceFacts
     from domains.orders.terms import OrderTerms, ServiceTimeTerms
     from subsystems.payroll.terms_impact import (
         PayrollTermsSourceFacts, SourceAssignmentPayrollTerms, build_payroll_handover_impact,
+        ExistingStaffObligationTermsFact, StaffObligationKind, StaffObligationDirection,
     )
     from subsystems.scheduling.assignment_plan_impacts import build_client_finance_assignment_impact
     from subsystems.scheduling.service_handover_accounting import build_handover_accounting
@@ -382,9 +384,12 @@ def test_f6_handover_before_after_uses_adjusted_actual_volume_for_owner_accounti
     scheduling = build_leave_substitution_candidate(source, intent).scheduling
     terms = OrderTerms(dates[0], 4, 13, MoneyNTD(0), ServiceTimeTerms(None,None,None),
                        service_day_quotas=quotas)
+    original = (ExistingStaffObligationTermsFact("original-obligation", 1, 7,
+        StaffObligationKind.SERVICE_PAY, StaffObligationDirection.PAYABLE_TO_STAFF,
+        MoneyNTD(13120), MoneyNTD(13120-paid), MoneyNTD(paid), True, dates[-1]),) if paid else ()
     payroll = PayrollTermsSourceFacts("synthetic-handover", 1,
         (SourceAssignmentPayrollTerms(1,7,"synthetic-policy",PayrollPolicyKind.CITIZEN),),
-        (), dates[-1], ordered_pricing_plans=plans, pricing_entitlement=GENERAL)
+        original, dates[-1], ordered_pricing_plans=plans, pricing_entitlement=GENERAL)
     finance = ClientFinanceTermsSourceFacts("synthetic-handover", 1,
         ClientPaymentTerms(0, MoneyNTD(350), dates[0], dates[0], dates[-1]), (), (),
         pricing=GENERAL, identity_status="一般市民", ordered_pricing_plans=plans)
@@ -403,3 +408,8 @@ def test_f6_handover_before_after_uses_adjusted_actual_volume_for_owner_accounti
     assert person[8].after.salary_ntd == 4*300
     assert sum(item.before.salary_ntd for item in accounting.staff) == sum(item.after.salary_ntd for item in accounting.staff)
     assert accounting.client.after_ntd == 26*350 + 12*300 + 4*350
+    if paid:
+        assert payroll.existing_obligations == original
+        assert person[7].paid_net_ntd == paid
+        assert person[7].recovery_increase_ntd == 1200
+        assert person[8].payable_after_ntd == 1200
