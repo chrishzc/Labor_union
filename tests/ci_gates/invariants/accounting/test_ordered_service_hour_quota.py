@@ -139,3 +139,35 @@ def test_financial_split_pays_each_slice_once_without_resetting_daily_cap():
     from dataclasses import replace
     with pytest.raises(ValueError, match="financial_service_slice_source_coverage"):
         build_case_payroll_candidate(facts, rates, replace(terms, financial_service_slices=slices[:-1]))
+
+
+def test_terms_source_slices_keep_client_and_payroll_financial_bases_in_sync():
+    from domains.client_finance.obligation_planning import (
+        ClientFinanceTermsSourceFacts, _terms_facts_from_service_dates, _daily_charges,
+    )
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from domains.orders.terms import OrderTerms, ServiceTimeTerms
+    from subsystems.payroll.terms_impact import PayrollTermsSourceFacts, _payroll_terms
+
+    a, b, c = (date(2027, 1, 4) + timedelta(days=i) for i in range(3))
+    plans = (ServicePricingPlan(1, D(13), SELF), ServicePricingPlan(1, D(8), GENERAL))
+    slices = (
+        FinancialServiceSlice("assignment:1", a, D(13), D(0), D(13), a, 1, "assignment:1", 1, False, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 1, "assignment:1", 1, True, 1),
+        FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
+    )
+    order = OrderTerms(a, 2, 13, MoneyNTD(0), ServiceTimeTerms(None, None, None),
+                       service_day_quotas=tuple(plan.quota for plan in plans))
+    source = ClientFinanceTermsSourceFacts("SYNTH-CROSS", 0, ClientPaymentTerms(0, MoneyNTD(300), a, a, c), (), (),
+        identity_status=GENERAL.identity_name, pricing=GENERAL, ordered_pricing_plans=plans,
+        allocate_by_hours=False, financial_service_slices=slices)
+    facts = _terms_facts_from_service_dates(source, order, (a, b, c), overrides={b: D(4), c: D(4)})
+    assert facts.total_charge_hours == 21
+    assert tuple(day.service_date for day in facts.charge_days) == (a, b)
+    assert project_ordered_subsidy(facts.ordered_allocations).covered_hours == 4
+    assert _daily_charges(facts) == {a: MoneyNTD(4550), b: MoneyNTD(3800)}
+    payroll = _payroll_terms(order, PayrollTermsSourceFacts("SYNTH-CROSS", 0, (), (), None,
+        ordered_pricing_plans=plans, pricing_entitlement=GENERAL,
+        allocate_by_hours=False, financial_service_slices=slices))
+    assert payroll.financial_service_slices == slices
+    assert payroll.allocate_by_hours is False
