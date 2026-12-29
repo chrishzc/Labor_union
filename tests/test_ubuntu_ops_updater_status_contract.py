@@ -143,6 +143,137 @@ def test_union_update_execute_raises_schema_gate_failed_on_hook_failure(monkeypa
     assert ("/bin/schema_gate", 120) in hook_calls
 
 
+@pytest.mark.parametrize(
+    ("action", "opt_in", "failure", "expected_hooks"),
+    [
+        ("update", False, None, ["snapshot", "schema_gate", "restart", "readiness"]),
+        ("update", True, None, ["snapshot", "schema_migrate", "schema_gate", "restart", "readiness"]),
+        ("update", True, "snapshot", ["snapshot"]),
+        ("update", True, "schema_migrate", ["snapshot", "schema_migrate"]),
+        ("update", True, "schema_migrate_timeout", ["snapshot", "schema_migrate"]),
+        ("update", True, "config", []),
+        ("update", True, "schema_gate", ["snapshot", "schema_migrate", "schema_gate"]),
+        ("rollback", True, None, ["snapshot", "schema_gate", "restart", "readiness"]),
+    ],
+)
+def test_union_update_optional_schema_migrate_pipeline(
+    monkeypatch, tmp_path, capsys, action, opt_in, failure, expected_hooks,
+):
+    scope = _load_updater_scope()
+    execute = scope["execute"]
+    g = execute.__globals__
+    root = tmp_path / "union"
+    current = Path("releases/v1.0.0")
+    previous = Path("releases/v0.9.0")
+    for path in (current, previous):
+        (root / path).mkdir(parents=True)
+    pointers = {"current": current, "previous": previous}
+    config = {"public_key": "/etc/union/pub.pem"}
+    names = ("snapshot", "schema_gate", "restart", "readiness")
+    if opt_in:
+        names += ("schema_migrate",)
+    # Administrator-owned hook argv, with real parser and fake executable
+    # result only. No database connection or production paths are opened.
+    for name in names:
+        path = tmp_path / name
+        path.write_text("synthetic hook")
+        config[name] = [str(path)]
+    if failure == "config":
+        # The option is disabled only when it is omitted, not malformed.
+        config["schema_migrate"] = []
+    monkeypatch.setitem(g, "secure_file", lambda _p: None)
+    monkeypatch.setitem(g, "guarded_dir", lambda _p: None)
+    monkeypatch.setitem(g, "active", lambda _r, role: pointers[role])
+    monkeypatch.setitem(g, "select", lambda _r, role, path: pointers.__setitem__(role, path))
+    monkeypatch.setitem(g, "exclusive_lock", lambda _root: nullcontext())
+    monkeypatch.setitem(g, "ReleaseSource", lambda _cfg: object())
+    monkeypatch.setitem(
+        g, "verify_manifest",
+        lambda *_a: (
+            {"version": "1.1.0", "min_compatible_version": "1.0.0", "sha256": "0" * 64},
+            "stable/release.tar.gz",
+        ),
+    )
+    monkeypatch.setitem(g, "download", lambda *_a: None)
+    monkeypatch.setitem(g, "extract_archive", lambda *_a: None)
+    monkeypatch.setitem(g, "validate_payload", lambda *_a: None)
+    hook_calls = []
+
+    def run(cmd, *, env, timeout, **kwargs):
+        assert "UNION_SCHEMA_SNAPSHOT" not in env
+        name = Path(cmd[0]).name
+        new_path = Path(env["UNION_CANDIDATE_RELEASE"])
+        old_path = Path(env["UNION_OLD_RELEASE"])
+        hook_calls.append(name)
+        if name in ("schema_migrate", "schema_gate", "snapshot"):
+            assert pointers == {"current": current, "previous": previous}
+            assert old_path == root.resolve() / current
+            assert new_path.is_dir()
+        if name == "schema_migrate":
+            assert timeout == 140
+            assert old_path != new_path
+            assert "DB_PASSWORD" not in env
+            assert kwargs["stdout"] == kwargs["stderr"] == scope["subprocess"].DEVNULL
+            if failure == "schema_migrate_timeout":
+                # Real run_hook maps a subprocess timeout to hook failure.
+                raise scope["subprocess"].TimeoutExpired(cmd, timeout, output=b"private-db-value")
+        return SimpleNamespace(returncode=int(failure == name))
+
+    monkeypatch.setattr(scope["subprocess"], "run", run)
+    args = SimpleNamespace(
+        action=action, root=str(root), check=False, auto=False, version=None,
+    )
+    if failure is None:
+        execute(args, config)
+        expected_current = previous if action == "rollback" else Path("releases/v1.1.0")
+        assert pointers == {"current": expected_current, "previous": current}
+    else:
+        expected_error = {
+            "snapshot": lambda: scope["UpdateError"],
+            "schema_migrate": lambda: scope["SchemaMigrateFailed"],
+            "schema_migrate_timeout": lambda: scope["SchemaMigrateFailed"],
+            "config": lambda: scope["UpdateError"],
+            "schema_gate": lambda: scope["SchemaGateFailed"],
+        }[failure]()
+        message = "schema_migrate" if failure == "config" else "no release switched"
+        with pytest.raises(expected_error, match=message):
+            execute(args, config)
+        assert pointers == {"current": current, "previous": previous}
+        assert not (root / "releases/v1.1.0").exists()
+    assert hook_calls == expected_hooks
+    stdio = capsys.readouterr()
+    assert "private-db-value" not in stdio.out + stdio.err
+
+
+@pytest.mark.parametrize("value", [None, [], {}, "relative", ["relative"], ["/absolute", ""]])
+def test_schema_migrate_present_config_requires_valid_argv(monkeypatch, tmp_path, value):
+    scope = _load_updater_scope()
+    monkeypatch.setitem(scope["hook"].__globals__, "secure_file", lambda _p: None)
+    with pytest.raises(scope["UpdateError"], match="schema_migrate"):
+        scope["hook"]({"root": tmp_path, "schema_migrate": value}, "schema_migrate")
+
+
+def test_union_update_schema_migrate_failed_exit_codes(monkeypatch, tmp_path, capsys):
+    scope = _load_updater_scope()
+    g = scope["main"].__globals__
+    monkeypatch.setitem(g, "secure_file", lambda _p: None)
+    monkeypatch.setitem(g, "read_small", lambda _p, _n: b"{}")
+
+    def fail(_args, _cfg):
+        raise scope["SchemaMigrateFailed"]("schema_migrate_failed; no release switched")
+
+    monkeypatch.setitem(g, "execute", fail)
+    base_argv = [
+        str(UPDATER_PATH), "update", "--root", str(tmp_path),
+        "--config", str(tmp_path / "updater.conf"),
+    ]
+    monkeypatch.setattr(sys, "argv", base_argv + ["--operation-id", "op123"])
+    assert scope["main"]() == 7
+    monkeypatch.setattr(sys, "argv", base_argv)
+    assert scope["main"]() == 1
+    assert capsys.readouterr().err.count("schema_migrate_failed; no release switched") == 2
+
+
 def test_ops_worker_maps_returncode_6_to_schema_gate_failed(monkeypatch, tmp_path):
     ops = _load_native_ops()
     updater = _load_updater_scope()

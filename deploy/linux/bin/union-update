@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Signed Ubuntu release client; never invokes a migration implicitly."""
+"""Signed Ubuntu release client with an explicit opt-in additive migration hook."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -24,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import registration_redis  # noqa: E402
 
 NATIVE_ROOT = Path("/opt/union")
+NATIVE_SNAPSHOT_DIR = Path("/var/lib/union/backups")
+NATIVE_SNAPSHOT_OWNER = (0, 0)
 
 MANIFEST_LIMIT = 64 * 1024
 ARCHIVE_LIMIT = 2 * 1024**3
@@ -31,6 +35,9 @@ EXTRACT_LIMIT = 4 * 1024**3
 READINESS_TIMEOUT = 120
 ROLLBACK_READINESS_TIMEOUT = 90
 SCHEMA_GATE_TIMEOUT = 120
+# The standard transient service bounds start/runtime/stop to 10/120/5s.
+# Leave a short buffer for systemd-run --wait to collect its final result.
+SCHEMA_MIGRATE_TIMEOUT = 140
 VERSION = re.compile(r"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 
@@ -47,6 +54,10 @@ class StaleOperation(UpdateError):
 
 
 class SchemaGateFailed(UpdateError):
+    pass
+
+
+class SchemaMigrateFailed(UpdateError):
     pass
 
 
@@ -331,20 +342,89 @@ def hook(config, name):
     executable = Path(cmd[0])
     require(executable.is_absolute(), f"{name} executable must be absolute")
     # Hooks are administrator-owned configuration. Never execute one from an artifact.
-    require(not executable.is_relative_to(config["root"]), f"{name} must not come from a release")
-    secure_file(executable.resolve())
+    resolved = executable.resolve()
+    require(not executable.is_relative_to(config["root"])
+            and not resolved.is_relative_to(config["root"]), f"{name} must not come from a release")
+    secure_file(resolved)
     return cmd
 
 
-def run_hook(cmd, old, candidate, timeout):
+def run_hook(cmd, old, candidate, timeout, *, snapshot=None):
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
            "UNION_OLD_RELEASE": str(old), "UNION_CANDIDATE_RELEASE": str(candidate)}
+    if snapshot is not None:
+        env["UNION_SCHEMA_SNAPSHOT"] = str(snapshot)
     try:
         process = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, timeout=timeout, check=False)
     except (subprocess.TimeoutExpired, OSError):
         return False
     return process.returncode == 0
+
+
+def _snapshot_entries(directory_fd, *, candidates_only=True):
+    return {
+        name: os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        for name in os.listdir(directory_fd)
+        if not candidates_only or (name.startswith("pre-update-") and name.endswith(".sql.gz"))
+    }
+
+
+def _private_snapshot(info):
+    return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+            and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER and info.st_size > 0)
+
+
+def _new_nonempty_snapshot(directory_fd, before):
+    old_inodes = {(info.st_dev, info.st_ino) for info in before.values()}
+    valid = []
+    for name, info in _snapshot_entries(directory_fd).items():
+        identity = info.st_dev, info.st_ino
+        if name in before or identity in old_inodes or not _private_snapshot(info):
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            with os.fdopen(fd, "rb") as source:
+                actual = os.fstat(source.fileno())
+                if ((actual.st_dev, actual.st_ino) != identity or not _private_snapshot(actual)):
+                    continue
+                with gzip.GzipFile(fileobj=source, mode="rb") as sql:
+                    # The root-owned snapshot hook validates the whole dump;
+                    # check a new, readable, non-empty gzip without a second full dump read.
+                    if sql.read(1):
+                        valid.append(name)
+        except (OSError, EOFError, zlib.error):
+            continue
+    return valid[0] if len(valid) == 1 else None
+
+
+@contextmanager
+def require_new_snapshot(directory):
+    """For an opt-in writer, substantiate snapshot hook success on the native host."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise UpdateError("snapshot artifact directory unavailable; no release switched") from exc
+    try:
+        info = os.fstat(fd)
+        require(stat.S_IMODE(info.st_mode) == 0o700
+                and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER,
+                "snapshot artifact directory must be private; no release switched")
+        before = _snapshot_entries(fd, candidates_only=False)
+
+        def verify():
+            current = directory.lstat()
+            require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
+                    and stat.S_IMODE(current.st_mode) == 0o700
+                    and (current.st_uid, current.st_gid) == NATIVE_SNAPSHOT_OWNER,
+                    "snapshot artifact directory changed; no release switched")
+            name = _new_nonempty_snapshot(fd, before)
+            require(name is not None, "snapshot artifact missing, invalid or ambiguous; no release switched")
+            return directory / name
+
+        yield verify
+    finally:
+        os.close(fd)
 
 
 def configured_timeout(config, name, default):
@@ -502,6 +582,10 @@ def execute(args, config):
         commands = {name: hook(config, name) for name in
                     ("snapshot", "schema_gate", "restart", "readiness")}
         if args.action == "update":
+            # Missing means disabled; a present but malformed setting is an error.
+            # An explicit rollback must never apply the older release's schema.
+            if "schema_migrate" in config:
+                commands["schema_migrate"] = hook(config, "schema_migrate")
             candidate = Path("releases") / version_name(data["version"])
             require(not (root / candidate).exists() and not (root / candidate).is_symlink(),
                     "candidate directory already exists; refusing to overwrite")
@@ -523,10 +607,22 @@ def execute(args, config):
                             f"{exc}; no release switched. See the signed release's "
                             "deploy/linux/RELEASE_CLIENT.md (registration Redis ACL preflight)"
                         ) from None
-                require(run_hook(commands["snapshot"], root / current, payload, 600),
-                        "snapshot failed; no release switched")
-                # An explicit, read-only schema gate is required; updates never
-                # infer or execute a database migration from the archive.
+                snapshot_proof = (require_new_snapshot(NATIVE_SNAPSHOT_DIR)
+                                  if root == NATIVE_ROOT and "schema_migrate" in commands else nullcontext())
+                snapshot_path = None
+                with snapshot_proof as verify_snapshot:
+                    require(run_hook(commands["snapshot"], root / current, payload, 600),
+                            "snapshot failed; no release switched")
+                    if verify_snapshot is not None:
+                        snapshot_path = verify_snapshot()
+                # Only an administrator-configured additive migration command may
+                # run, and never before the snapshot contract has succeeded.
+                if "schema_migrate" in commands and not run_hook(
+                    commands["schema_migrate"], root / current, payload, SCHEMA_MIGRATE_TIMEOUT,
+                    snapshot=snapshot_path,
+                ):
+                    raise SchemaMigrateFailed("schema_migrate_failed; no release switched")
+                # The independent, read-only schema gate is always required.
                 if not run_hook(commands["schema_gate"], root / current, payload, SCHEMA_GATE_TIMEOUT):
                     raise SchemaGateFailed("schema gate failed; no release switched")
                 os.rename(payload, root / candidate)
@@ -609,6 +705,8 @@ def main():
                 return 5
             if isinstance(exc, SchemaGateFailed):
                 return 6
+            if isinstance(exc, SchemaMigrateFailed):
+                return 7
         return 1
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
         # Do not leak service output, header credentials, or document contents.
