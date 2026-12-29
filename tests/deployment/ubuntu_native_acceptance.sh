@@ -243,7 +243,11 @@ test "$(stat -c '%U:%G %a' "$hook")" = 'root:root 755'
 python3 - <<'PYTHON'
 import json
 from pathlib import Path
-assert "schema_migrate" not in json.loads(Path("/etc/union/updater.conf").read_text())
+config = Path("/etc/union/updater.conf")
+# The actual fresh install wizard declines updater configuration entirely.
+# No config is also the opt-out contract; if there is a config, it must not
+# include the newly available migration hook.
+assert not config.exists() or "schema_migrate" not in json.loads(config.read_text())
 PYTHON
 test ! -e /etc/union/migration.env
 test ! -L /etc/union/migration.env
