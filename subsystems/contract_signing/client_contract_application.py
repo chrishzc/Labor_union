@@ -388,13 +388,13 @@ def _client_template_facts(connection, case_no: str, facts: dict[str, object]) -
             "client.service_time,client.service_type,client.baby_info,client.notes,"
             "MIN(day_row.service_date) AS committed_service_start_date,"
             "MAX(day_row.service_date) AS committed_service_end_date "
-            "FROM orders order_row JOIN clients client ON client.case_no=order_row.case_no "
+            "FROM orders order_row JOIN clients client ON client.id=order_row.client_id "
             "JOIN precontract_service_commitment_days day_row ON day_row.commitment_id=%s "
             "WHERE order_row.case_no=%s FOR UPDATE",
             (facts["commitment_id"], case_no),
         )
         snapshot = cursor.fetchone()
-    if snapshot is None:
+    if snapshot is None or snapshot["case_no"] is None:
         raise ValueError("contract_signing_case_facts_not_found")
     return dict(snapshot)
 

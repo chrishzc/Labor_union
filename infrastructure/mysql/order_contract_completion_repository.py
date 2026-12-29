@@ -514,7 +514,7 @@ _ORDER_SELECT_SQL = (
     "o.service_start_time,o.service_end_time,o.service_end_day_offset,"
     "o.actual_start_date,o.pricing_policy_id,o.pricing_override_event_id,o.pricing_revision,"
     "c.identity_status AS client_identity_status "
-    "FROM orders o JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s"
+    "FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s"
 )
 _CONTRACT_EVENT_SELECT_SQL = (
     "SELECT id FROM order_contract_flow_events "

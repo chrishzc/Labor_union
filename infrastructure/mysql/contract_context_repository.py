@@ -35,7 +35,7 @@ b.query_no AS beclass_query_no,b.birth_date AS client_birth_date,
 CASE WHEN JSON_VALID(b.survey_details) THEN
 NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(b.survey_details,'$."身分證字號"')),''),'null')
 END AS client_identity_card,b.survey_details,b.admin_notes AS beclass_admin_notes
-FROM orders o JOIN clients c ON c.case_no=o.case_no
+FROM orders o JOIN clients c ON c.id=o.client_id
 LEFT JOIN beclass_records b ON b.bound_case_no=o.case_no WHERE o.case_no=%s"""
 
 _ASSIGNMENTS_SQL = """SELECT a.id AS assignment_id,a.case_no,a.staff_id,
