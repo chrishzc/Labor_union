@@ -16,7 +16,11 @@ from tests.ci_gates.invariants.scheduling.test_ordered_performance_hours import 
 
 class _CustomerPricingCursor(_Cursor):
     def execute(self, sql, params):
-        if "SELECT receipt.id,receipt.lifecycle_status,receipt.scheduling_version" in sql:
+        if "FROM scheduling_leave_substitution_receipts r" in sql:
+            # Historical fixture has no canonical financial-slice outcome.
+            # The legacy adjustment reader still validates its own receipts.
+            self.result = ()
+        elif "SELECT receipt.id,receipt.lifecycle_status,receipt.scheduling_version" in sql:
             self.result = (self.shortening,) if self.shortening else ()
         elif "JOIN scheduling_leave_substitution_batches leave_batch" in sql:
             assert "leave_batch.command_fingerprint=receipt.command_fingerprint" in sql

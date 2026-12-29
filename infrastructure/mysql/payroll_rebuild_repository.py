@@ -118,10 +118,26 @@ class MySqlPayrollRebuildRepository:
             ))
             if plans:
                 root = dict(root, ordered_pricing_plans=plans, confirmed_plan_shortening=confirmed_shortening)
-            schedules = _load_schedules(
-                cursor, root, assignments, for_update,
-                include_service_hours=self._preflight_service_hours or bool(plans),
-            )
+            slices = None
+            if plans and root["effective_generation_id"] is not None:
+                from infrastructure.mysql.leave_financial_slices import load_leave_financial_slices
+                slices = load_leave_financial_slices(
+                    cursor, case_no, int(root["effective_generation_id"]), lock=for_update)
+            if slices is None:
+                schedules = _load_schedules(
+                    cursor, root, assignments, for_update,
+                    include_service_hours=self._preflight_service_hours or bool(plans),
+                )
+            else:
+                from infrastructure.mysql.order_terms_read_model import (
+                    is_holiday_pricing_excluded, load_financial_slice_holidays, project_financial_slice_holidays,
+                )
+                holiday_order = {"case_no": case_no, "status": root.get("order_status")}
+                slices = (project_financial_slice_holidays(slices, ()) if
+                          is_holiday_pricing_excluded(cursor, holiday_order, lock=for_update)
+                          else load_financial_slice_holidays(cursor.connection, slices, lock=for_update))
+                schedules = _financial_slice_schedules(slices, assignments)
+                root = dict(root, financial_service_slices=slices)
             rates = _load_rates(cursor, assignments, for_update)
             rates = _apply_explicit_case_rate(
                 cursor,
@@ -511,6 +527,19 @@ def _load_schedules(cursor, root, assignments, lock, *, include_service_hours=Fa
     )
 
 
+def _financial_slice_schedules(slices, assignments):
+    # Do not map protected historical payees onto unrelated current owners.
+    # Existing settlement/handover owns those rows, not ordinary rebuild.
+    payees = {_assignment_identity(row["id"]): int(row["staff_id"]) for row in assignments}
+    if set(payees) != {part.payee_assignment_identity for part in slices} or any(
+        payees[part.payee_assignment_identity] != part.payee_staff_id for part in slices
+    ):
+        raise ValueError("payroll_handover_settlement_required")
+    unique = {(part.payee_assignment_identity, part.source_date) for part in slices}
+    return tuple({"assignment_id": _parse_assignment_identity(owner), "work_date": day}
+                 for owner, day in sorted(unique))
+
+
 def _load_rates(cursor, assignments, lock):
     return _select_assignment_rows(
         cursor,
@@ -730,6 +759,7 @@ def _payroll_terms(root, pricing=None):
         ordered_pricing_plans=root.get("ordered_pricing_plans", ()),
         pricing_entitlement=pricing if root.get("ordered_pricing_plans") else None,
         confirmed_plan_shortening=root.get("confirmed_plan_shortening", False),
+        financial_service_slices=root.get("financial_service_slices", ()),
     )
 
 

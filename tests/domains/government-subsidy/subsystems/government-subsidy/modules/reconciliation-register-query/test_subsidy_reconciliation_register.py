@@ -881,6 +881,15 @@ def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False
     conn.connection.executescript("""
         CREATE TABLE case_pricing_events (id INT, case_no TEXT, pricing_json TEXT);
         CREATE TABLE assignment_payroll_rate_snapshots (assignment_id INT,hourly_rate_ntd INT);
+        CREATE TABLE scheduling_leave_substitution_receipts (batch_key TEXT,case_no TEXT,
+            command_fingerprint TEXT,preview_fingerprint TEXT,outcome_event_ids TEXT,
+            resulting_scheduling_version INT,resulting_generation_number INT,result_snapshot TEXT,
+            scheduling_receipt_id INT);
+        CREATE TABLE scheduling_leave_substitution_batches (batch_key TEXT,case_no TEXT,
+            command_fingerprint TEXT,preview_fingerprint TEXT,item_count INT);
+        CREATE TABLE scheduling_command_receipts (id INT,case_no TEXT,command_family TEXT,
+            resulting_scheduling_version INT,rebuild_event_id INT,resulting_generation_id INT,
+            command_fingerprint TEXT,preview_fingerprint TEXT,result_snapshot TEXT);
         ALTER TABLE staff_schedule ADD COLUMN id INT;
         UPDATE orders SET actual_start_date='2026-12-30',actual_end_date='2027-01-03',
             service_days=4,service_hours_per_day=24,pricing_override_event_id=101 WHERE case_no='115000001';
@@ -1044,8 +1053,6 @@ def test_ordered_subsidy_date_only_split_preserves_financial_period_and_amount(r
     db.create_function("JSON_CONTAINS_PATH", 3,
                        lambda snapshot, mode, path: int(path.removeprefix("$.") in json.loads(snapshot)))
     db.executescript("""
-        CREATE TABLE scheduling_command_receipts (id INT,case_no TEXT,command_family TEXT,
-            resulting_scheduling_version INT,rebuild_event_id INT);
         CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,
             result_snapshot TEXT);
         CREATE TABLE scheduling_rebuild_lineage (new_assignment_id INT,old_assignment_identity TEXT,
@@ -1118,8 +1125,6 @@ def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves
         CREATE TABLE order_terms_apply_receipts (id INT,case_no TEXT,order_terms_event_id INT,
             lifecycle_status TEXT,scheduling_version INT,order_version INT);
         CREATE TABLE order_terms_change_events (id INT,case_no TEXT,before_terms TEXT,after_terms TEXT);
-        CREATE TABLE scheduling_command_receipts (id INT,case_no TEXT,command_family TEXT,
-            resulting_scheduling_version INT,rebuild_event_id INT);
         CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,
             result_snapshot TEXT);
         CREATE TABLE scheduling_rebuild_lineage (new_assignment_id INT,old_assignment_identity TEXT,
@@ -1176,3 +1181,127 @@ def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves
     during = read()["ordered_subsidy_source"]
     assert during.projection == before.projection
     assert during.assignment_projection(2) == before.assignment_projection(2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("transfer_offset", [0, 4])
+def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
+    report_source, reverse, transfer_offset,
+):
+    """Read exact immutable ledger via production SQL, not physical date sort."""
+    import json
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from infrastructure.mysql.leave_financial_slices import slice_snapshot
+    from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
+    from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
+    from infrastructure.mysql.payroll_rebuild_repository import _financial_slice_schedules, _service_facts, _schedule_index, _payroll_terms
+    from domains.payroll.calculation import build_case_payroll_candidate, rate_snapshot, PayrollPolicyKind
+    from domains.client_finance.obligation_planning import financial_slice_charge_days, ClientFinanceTermsFacts, ClientPaymentTerms
+    from infrastructure.mysql.order_terms_read_model import project_financial_slice_holidays
+    from shared_kernel.money import MoneyNTD
+    from shared_kernel.fingerprints import fingerprint_payload
+
+    conn = _ordered_report_fixture(report_source, reverse=reverse)
+    db = conn.connection
+    db.row_factory = lambda cursor, row: {
+        column[0]: date.fromisoformat(value) if value and column[0] in {
+            "actual_end_date", "service_end_date", "work_date", "original_work_date", "resulting_service_date",
+        } else value for column, value in zip(cursor.description, row, strict=True)
+    }
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(40),
+        HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(4))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+        HourlyRates(0, 350), HourlyRates(0, 320))
+    plans = (ServicePricingPlan(2, Decimal(24), self_pay),
+             ServicePricingPlan(2, Decimal(8), entitlement))
+    if reverse:
+        plans = plans[::-1]
+    db.execute("UPDATE case_pricing_events SET pricing_json=?", (json.dumps(ordered_plans_payload(entitlement, plans)),))
+    order = db.execute("SELECT * FROM orders WHERE case_no='115000001'").fetchone()
+    before = load_ordered_subsidy_source(conn, order)
+    assert before.projection.covered_hours == 8
+    dates = (date(2026,12,30), date(2026,12,31), date(2027,1,2), date(2027,1,3))
+    source = dates[1 if reverse else 3]
+    physical = date(2027,4,2)
+    slices = []
+    for index, day in enumerate(dates):
+        hours = Decimal(8 if ((index < 2) == reverse) else 24)
+        if day != source:
+            slices.append(FinancialServiceSlice("assignment:2", day, hours, Decimal(0), hours,
+                day, 1, "assignment:2", 1, False, 1))
+            continue
+        for offset in (0, 4):
+            transferred = offset == transfer_offset
+            effective_date = physical if transferred else source
+            slices.append(FinancialServiceSlice("assignment:2", day, hours, Decimal(offset), Decimal(4),
+                effective_date, 2 if transferred else 1, "assignment:5" if transferred else "assignment:2",
+                2 if transferred else 1, False, 1))
+    slices = tuple(sorted(slices, key=lambda part: (part.effective_date, part.source_date, part.offset)))
+    db.executescript("""
+        ALTER TABLE staff_schedule ADD COLUMN staff_id INT;
+        UPDATE staff_schedule SET staff_id=1;
+        INSERT INTO case_staff_assignments VALUES (5,'115000001',2,'completed',3,1);
+        CREATE TABLE scheduling_leave_substitution_outcomes (id INT,batch_key TEXT,item_index INT,
+            outcome_snapshot TEXT,result_fingerprint TEXT,original_assignment_id INT,
+            original_schedule_id INT,original_staff_id INT,original_work_date TEXT,
+            resulting_assignment_id INT,resulting_staff_id INT,resulting_service_date TEXT);
+    """)
+    db.execute("UPDATE staff_schedule SET service_hours_override=4 WHERE work_date=?", (source.isoformat(),))
+    db.execute("""INSERT INTO staff_schedule
+        (case_no,assignment_id,generation_id,effective_marker,is_work_day,work_date,service_hours_override,id,staff_id)
+        VALUES ('115000001',5,1,1,1,?,4,5,2)""", (physical.isoformat(),))
+    snapshot = {
+        "original_assignment_id": 2, "original_schedule_id": 4, "original_staff_id": 1,
+        "original_work_date": source.isoformat(), "resulting_assignment_id": 5,
+        "resulting_staff_id": 2, "resulting_service_date": physical.isoformat(),
+        "financial_service_slices": slice_snapshot(slices),
+    }
+    db.execute("INSERT INTO scheduling_leave_substitution_outcomes VALUES(1,'fake-batch',0,?,?,2,4,1,?,5,2,?)",
+        (json.dumps(snapshot), fingerprint_payload(snapshot).value, source.isoformat(), physical.isoformat()))
+    db.execute("""INSERT INTO scheduling_command_receipts
+        (id,case_no,command_family,resulting_scheduling_version,resulting_generation_id,command_fingerprint,
+         preview_fingerprint,result_snapshot) VALUES(1,'115000001','scheduling_leave_substitution',3,1,'cmd','preview',?)""",
+        (json.dumps({"case_no":"115000001","generation_number":1,"scheduling_version":3}),))
+    db.execute("INSERT INTO scheduling_leave_substitution_batches VALUES('fake-batch','115000001','cmd','preview',1)")
+    db.execute("INSERT INTO scheduling_leave_substitution_receipts VALUES('fake-batch','115000001','cmd','preview','[1]',3,1,?,1)",
+        (json.dumps({"case_no":"115000001","preview_fingerprint":"preview","outcome_event_ids":[1]}),))
+
+    after = load_ordered_subsidy_source(conn, order)
+    assert after.projection == before.projection
+    # Transfer the covered half or excess half of one original cap unit.
+    transferred_projection, _ = after.assignment_projection(5)
+    assert transferred_projection.covered_hours == (4 if transfer_offset == 0 else 0)
+    assert transferred_projection.service_end == source
+    assert transferred_projection.amount_ntd == (1200 if transfer_offset == 0 else 0)
+    assert after.assignment_projection(2)[0].amount_ntd + transferred_projection.amount_ntd == before.projection.amount_ntd
+    assert len(financial_slice_charge_days(slices)) == 4
+    assert sum(day.service_hours for day in financial_slice_charge_days(slices)) == 64
+    # A later holiday policy toggle affects only actual physical work, while
+    # original source day and offsets continue to own the subsidy cap.
+    projected = project_financial_slice_holidays(slices, (physical,))
+    charge_days = financial_slice_charge_days(projected)
+    source_charge = next(day for day in charge_days if day.service_date == source)
+    assert source_charge.holiday_hour_segments == ((Decimal(transfer_offset), Decimal(4)),)
+    assert not any(part.double_pay for part in slices)  # receipt not rewritten
+    assert not any(day.holiday_hours for day in financial_slice_charge_days(
+        project_financial_slice_holidays(projected, ())))
+    client = ClientFinanceTermsFacts("SYNTH", 1, 24, MoneyNTD(0), charge_days,
+        ClientPaymentTerms(0, MoneyNTD(350), dates[0], dates[0], None), (),
+        pricing=entitlement, ordered_pricing_plans=plans)
+    assert sum(row.covered_hours for row in client.ordered_allocations) == 8
+    # Same ledger is accepted by rebuilt payroll; no physical-day cap reset.
+    assignments = ({"id": 2, "staff_id": 1}, {"id": 5, "staff_id": 2})
+    schedules = _financial_slice_schedules(slices, assignments)
+    facts = _service_facts(assignments, _schedule_index(assignments, schedules))
+    payroll_terms = _payroll_terms({"service_days": 4, "service_hours_per_day": 24, "floor_fee": 0,
+        "ordered_pricing_plans": plans, "financial_service_slices": slices}, entitlement)
+    payroll = build_case_payroll_candidate(facts, tuple(rate_snapshot(
+        item.assignment_identity, "v1", PayrollPolicyKind.SUBSIDIZED_CITIZEN) for item in facts), payroll_terms)
+    transferred = next(item for item in payroll.assignments if item.staff_id == 2)
+    assert transferred.actual_hours == 4
+    assert transferred.covered_salary == (1200 if transfer_offset == 0 else 0)
+    assert transferred.excess_salary == (0 if transfer_offset == 0 else 1280)
+    with pytest.raises(ValueError, match="payroll_handover_settlement_required"):
+        _financial_slice_schedules(slices, ({"id": 2, "staff_id": 1}, {"id": 6, "staff_id": 2}))
