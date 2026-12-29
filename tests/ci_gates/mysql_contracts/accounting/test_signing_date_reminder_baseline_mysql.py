@@ -111,8 +111,8 @@ def test_signing_date_save_requeues_initial_then_replaces_only_never_attempted_f
     deposit = DepositNotificationApplication(units, lambda: clock[0], liff_id="synthetic-liff", bank_code="807")
     worker = PaymentReminderNotificationWorker(units, lambda: clock[0], deposit)
 
-    def save(value, *, sync_due_date=False):
-        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=sync_due_date,
+    def save(value):
+        return workflow.update(case_no, contract_signing_date=value, sync_deposit_due_date=True,
                                actor=ActorContext("synthetic"), correlation_id=CorrelationId("synthetic-date"))
 
     def tasks(source):
