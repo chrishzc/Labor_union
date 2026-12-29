@@ -131,8 +131,8 @@ def load_initial_ordered_leave_financial_basis(cursor, order, generation_id, sch
         cursor, generation_id, assignments, order.terms.service_days, lock=lock, include_service_hours=True,
     )
     facts, actual = _original_facts(financial, slices)
-    from domains.payroll.calculation import original_assignment_floor_fee_allocations_from_basis
-    fees = original_assignment_floor_fee_allocations_from_basis(
+    from domains.payroll.calculation import original_assignment_floor_fee_allocations_from_volume
+    fees = original_assignment_floor_fee_allocations_from_volume(
         facts,
         contracted_service_days=order.terms.service_days,
         contracted_service_hours=order.terms.agreed_service_hours,
