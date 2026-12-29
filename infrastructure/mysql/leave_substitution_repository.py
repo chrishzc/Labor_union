@@ -187,10 +187,12 @@ class MySqlLeaveSubstitutionRepository:
                     ),
                 )
             blocked, slices = _ordered_adjustment_state(cursor, source.order, schedules, lock=False)
+            protection = _financial_slice_protection(cursor, source, slices, lock=False)
             return _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
                 ordered_adjustments_require_restore=blocked, financial_service_slices=slices,
+                financial_protection_blocker=protection,
             )
 
     def list_effective_assignments(self, case_no):
@@ -297,10 +299,12 @@ class MySqlLeaveSubstitutionRepository:
                 lock=True,
             )
             blocked, slices = _ordered_adjustment_state(cursor, source.order, schedules, lock=True)
+            protection = _financial_slice_protection(cursor, source, slices, lock=True)
             facts = _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
                 ordered_adjustments_require_restore=blocked, financial_service_slices=slices,
+                financial_protection_blocker=protection,
             )
         return _apply_evidence(facts, claim_state, evidence_rows), linked_request
 
@@ -368,6 +372,7 @@ def _workflow_facts(
     fixed_rest_weekdays,
     approved_holiday_work_dates,
     *, ordered_adjustments_require_restore=False, financial_service_slices=(),
+    financial_protection_blocker=None,
 ):
     impact_facts = build_assignment_plan_workflow_facts(
         source,
@@ -381,7 +386,24 @@ def _workflow_facts(
         approved_holiday_work_dates=approved_holiday_work_dates,
         ordered_adjustments_require_restore=ordered_adjustments_require_restore,
         financial_service_slices=financial_service_slices,
+        financial_protection_blocker=financial_protection_blocker,
     )
+
+
+def _financial_slice_protection(cursor, source, slices, *, lock):
+    if not slices or source.accounting_frozen:
+        return None
+    # Formal handover intentionally loads payroll despite customer receipts.
+    # Paid roots go through the existing immutable difference settlement;
+    # manually controlled amounts and explicit case closure never become
+    # mutable solely because their schedule has a valid hour-token chain.
+    from infrastructure.mysql.accounting_freeze import has_client_manual_override, has_root_accounting_marker
+    if has_root_accounting_marker(cursor, source.order.case_no, lock=lock):
+        return "handover_historical_payment_review_required"
+    if (has_client_manual_override(cursor, source.order.case_no, lock=lock)
+            or any(item.amount_manually_controlled for item in source.payroll.existing_obligations)):
+        return "handover_adjustment_review_required"
+    return None
 
 
 def _ordered_adjustment_state(cursor, order, schedules, *, lock):

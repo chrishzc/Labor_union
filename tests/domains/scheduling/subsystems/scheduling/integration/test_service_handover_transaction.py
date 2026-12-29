@@ -356,3 +356,102 @@ def test_ordered_source_requiring_restore_is_typed_and_apply_does_not_commit():
     assert failed_apply.value.error.code == "leave_ordered_date_adjustment_requires_restore"
     assert repo.state == {}
     assert uow.commits == 0
+
+
+@pytest.mark.parametrize("fail", (False, True))
+def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomically(fail):
+    from decimal import Decimal
+    from domains.orders.financial_service_slices import FinancialServiceSlice
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.client_finance.obligation_planning import ClientFinanceTermsSourceFacts, ClientPaymentTerms
+
+    application, repository, uow = workflow(fail=fail)
+    days = tuple(TODAY + timedelta(days=i) for i in (-4, -3, -2, -1, 0))
+    self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
+                                HourlyRates(0, 350), HourlyRates(0, 320))
+    citizen = CasePricingTerms("一般市民", IdentityRule.CITIZEN, Decimal(40),
+                               HourlyRates(300, 350), HourlyRates(300, 350),
+                               daily_subsidy_hours=Decimal(4))
+    plans = (ServicePricingPlan(2, Decimal(13), self_pay), ServicePricingPlan(2, Decimal(8), citizen))
+    quotas = tuple(plan.quota for plan in plans)
+    plan = AssignmentPlanFacts("HANDOVER", 1, 1, 1, 1, 1, 4, 13, True,
+        (EffectiveAssignmentFact(1, 7, 1, days[0], days[-1], days),), service_day_quotas=quotas)
+    payroll = replace(source_facts().impact_facts.payroll, ordered_pricing_plans=plans,
+                      pricing_entitlement=citizen, existing_obligations=(replace(
+                          source_facts().impact_facts.payroll.existing_obligations[0],
+                          contractual_amount=MoneyNTD(13520), outstanding_amount=MoneyNTD(11520),
+                      ),))
+    finance = ClientFinanceTermsSourceFacts("HANDOVER", 1,
+        ClientPaymentTerms(2, MoneyNTD(350), days[0] - timedelta(days=2), days[0], None), (), (),
+        ordered_pricing_plans=plans, pricing=citizen)
+    from dataclasses import dataclass
+    @dataclass(frozen=True)
+    class Owners:
+        assignment_plan: object
+        lifecycle: object
+        payroll: object
+        order_terms: object
+        client_finance: object
+        accounting_frozen: bool = False
+    owners = Owners(plan, SimpleNamespace(service_data_locked=False), payroll,
+                    OrderTerms(days[0], 4, 13, MoneyNTD(0), ServiceTimeTerms(None, None, None),
+                               service_day_quotas=quotas), finance)
+    slices = tuple(FinancialServiceSlice(
+        "assignment:1", days[min(i, 3)], Decimal(13 if i < 2 else 8),
+        Decimal(4 if i == 4 else 0), Decimal(13 if i < 2 else 8 if i == 2 else 4),
+        day, 7, "assignment:1", 7, False, 7,
+    ) for i, day in enumerate(days))
+    repository.facts = LeaveSubstitutionWorkflowFacts(
+        owners, tuple(OfficialScheduleFact(i + 10, 1, 7, day,
+                      service_hours_override=4 if i > 2 else None) for i, day in enumerate(days)),
+        financial_service_slices=slices,
+    )
+    intent = LeaveSubstitutionBatchIntent(1, (
+        LeaveSubstitutionItem(14, TODAY, LeaveResolutionType.SUBSTITUTE, 8),
+    ), TODAY)
+    preview = application.preview(LeaveSubstitutionPreviewRequest("HANDOVER", intent, CorrelationId("preview")))
+    assert repository.state == {}
+    assert preview.apply_readiness.status == "ready"
+    before = next(row for row in preview.accounting.staff if row.staff_id == 7)
+    successor = next(row for row in preview.accounting.staff if row.staff_id == 8)
+    # Original 8h B day splits into covered [0,4) and excess [4,8).
+    # Handover of only the late 4h therefore moves 1,400, not 1,200.
+    assert before.before.salary_ntd == 13520
+    assert before.after.salary_ntd == 12120
+    assert successor.after.salary_ntd == 1400
+    assert before.paid_net_ntd == 2000
+    request = replace(command(preview), intent=intent)
+    if fail:
+        with pytest.raises(LeaveSubstitutionWorkflowError):
+            application.apply(request)
+        assert repository.state == {}
+        assert uow.commits == 0
+        return
+    receipt = application.apply(request)
+    assert uow.commits == 1
+    completed = deepcopy(repository.state)
+    assert application.apply(request) == receipt
+    assert repository.state == completed
+    assert repository.fresh_reads == 1
+
+
+def test_adjusted_handover_protects_manual_and_root_accounting_but_not_customer_receipts(monkeypatch):
+    from infrastructure.mysql import accounting_freeze
+    from infrastructure.mysql.leave_substitution_repository import _financial_slice_protection
+
+    owners = source_facts().impact_facts
+    source = SimpleNamespace(order=SimpleNamespace(case_no="HANDOVER"),
+                             accounting_frozen=False, payroll=owners.payroll)
+    monkeypatch.setattr(accounting_freeze, "has_root_accounting_marker", lambda *_a, **_k: False)
+    monkeypatch.setattr(accounting_freeze, "has_client_manual_override", lambda *_a, **_k: False)
+    assert _financial_slice_protection(None, source, ("verified-slices",), lock=True) is None
+    source.payroll = replace(source.payroll, existing_obligations=(
+        replace(source.payroll.existing_obligations[0], amount_manually_controlled=True),
+    ))
+    assert _financial_slice_protection(None, source, ("verified-slices",), lock=True) == "handover_adjustment_review_required"
+    source.payroll = owners.payroll
+    monkeypatch.setattr(accounting_freeze, "has_root_accounting_marker", lambda *_a, **_k: True)
+    assert _financial_slice_protection(None, source, ("verified-slices",), lock=True) == "handover_historical_payment_review_required"
+    source.accounting_frozen = True
+    assert _financial_slice_protection(None, source, ("verified-slices",), lock=True) is None

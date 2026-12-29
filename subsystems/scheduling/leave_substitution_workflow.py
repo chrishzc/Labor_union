@@ -38,6 +38,7 @@ class LeaveSubstitutionWorkflowFacts:
     approved_holiday_work_dates: tuple[date, ...] = ()
     ordered_adjustments_require_restore: bool = False
     financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    financial_protection_blocker: str | None = None
 
     @property
     def leave_facts(self) -> LeaveSubstitutionFacts:
@@ -417,6 +418,9 @@ class LeaveSubstitutionWorkflow:
         return result
 
     def _build_impacts(self, facts, candidate, correlation_id, intent):
+        if facts.financial_protection_blocker is not None:
+            blocked = _blocked_impact(facts.financial_protection_blocker)
+            return blocked, blocked, blocked
         if facts.impact_facts is None:
             blocked = tuple(_blocked_impact(code) for code in facts.preview_blockers)
             return blocked[0], blocked[0], blocked[0]
