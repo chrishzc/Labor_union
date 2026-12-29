@@ -109,9 +109,16 @@ describe('身分與授權精簡工作區', () => {
     const retry = within(row).getByRole('button', { name: '重新同步選單' });
     expect(retry).toBeEnabled();
     fireEvent.click(retry);
-    await screen.findByText('選單同步中');
+    // The command response can be rendered before the subsequent list reload clears the row.
+    await waitFor(() => {
+      expect(api.listBindings.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const refreshedRow = screen.getByRole('row', { name: new RegExp(binding.subject_name) });
+      expect(within(refreshedRow).getByText('選單同步中')).toBeVisible();
+      const refreshedRetry = within(refreshedRow).getByRole('button', { name: '重新同步選單' });
+      expect(refreshedRetry).toBeVisible();
+      expect(refreshedRetry).toBeDisabled();
+    });
     expect(api.resyncMenu).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: '重新同步選單' })).toBeDisabled();
   });
 
   it('一般讀回不一致不可誤判用戶封鎖或未加好友', async () => {
@@ -153,13 +160,17 @@ describe('身分與授權精簡工作區', () => {
       .mockResolvedValue({ items: [pending], total: 1, page: 1, page_size: 25 });
     render(<LineIdentityWorkbench client={api} />);
     fireEvent.click(await screen.findByRole('button', { name: '重新同步選單' }));
-    await screen.findByText('選單同步中');
+    await waitFor(() => {
+      expect(api.listBindings.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const refreshedRow = screen.getByRole('row', { name: new RegExp(binding.subject_name) });
+      expect(within(refreshedRow).getByText('選單同步中')).toBeVisible();
+      expect(within(refreshedRow).getByRole('button', { name: '重新同步選單' })).toBeDisabled();
+    });
     expect(api.resyncMenu).toHaveBeenCalledExactlyOnceWith(
       binding.line_user_id,
       { expected_version: binding.version, idempotency_key: expect.any(String) },
       expect.objectContaining({ subjectType: 'customer' }),
     );
-    expect(await screen.findByRole('button', { name: '重新同步選單' })).toBeDisabled();
     expect(screen.queryByText('選單已同步')).toBeNull();
   });
 
