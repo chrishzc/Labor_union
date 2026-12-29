@@ -573,7 +573,15 @@ def allocate_financial_slice_floor_fee(
         for part in parts:
             owner = part.payee_assignment_identity
             weights[owner] = weights.get(owner, Fraction(0)) + Fraction(part.hours) / Fraction(part.source_day_hours)
-        ordered = sorted(weights, key=assignment_floor_fee_order)
+        # Preview candidate keys become numeric assignment IDs on apply.
+        # Tie-breaking uses immutable staff and source offsets instead of the
+        # transient ID so a cent cannot move when rebuilding the same receipt.
+        owner_order = {
+            owner: min((part.payee_staff_id, part.source_date, part.offset)
+                       for part in parts if part.payee_assignment_identity == owner)
+            for owner in weights
+        }
+        ordered = sorted(weights, key=owner_order.__getitem__)
         width = len(str(len(ordered)))
         indexed = tuple((str(index).zfill(width), owner) for index, owner in enumerate(ordered))
         denominator = lcm(*(weight.denominator for weight in weights.values()))

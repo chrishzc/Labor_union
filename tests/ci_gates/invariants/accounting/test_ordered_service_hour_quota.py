@@ -195,7 +195,7 @@ def test_floor_fee_preserves_unaffected_original_assignment_integer_amount():
     with pytest.raises(ValueError, match="financial_service_slice_source_coverage"):
         allocate_financial_slice_floor_fee(MoneyNTD(101), parts[:-2], original_assignment_floor_fees=original)
 
-    # One-dollar tie is stable under numeric (rather than lexical) ID order.
+    # One-dollar tie is stable under preview -> persisted ID remapping.
     same_day = (
         FinancialServiceSlice("assignment:1", b, D(8), D(0), D(4), b, 10, "assignment:10", 10, False, 1),
         FinancialServiceSlice("assignment:1", b, D(8), D(4), D(4), c, 2, "assignment:2", 2, False, 1),
@@ -203,6 +203,13 @@ def test_floor_fee_preserves_unaffected_original_assignment_integer_amount():
     assert allocate_financial_slice_floor_fee(MoneyNTD(1), same_day,
         original_assignment_floor_fees={"assignment:1": MoneyNTD(1)}) == {
         "assignment:2": MoneyNTD(1), "assignment:10": MoneyNTD(0),
+    }
+    from dataclasses import replace
+    transient = (replace(same_day[0], payee_assignment_identity="PREVIEW:a1"),
+                 replace(same_day[1], payee_assignment_identity="PREVIEW:a2"))
+    assert allocate_financial_slice_floor_fee(MoneyNTD(1), transient,
+        original_assignment_floor_fees={"assignment:1": MoneyNTD(1)}) == {
+        "PREVIEW:a2": MoneyNTD(1), "PREVIEW:a1": MoneyNTD(0),
     }
 
 
