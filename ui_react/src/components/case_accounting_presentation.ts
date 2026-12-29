@@ -1,3 +1,4 @@
+import {ApiHttpError,formatApiMutationError,formatMutationErrorDetails} from '../api/shared/typed_errors';
 import type {CaseAccounting} from '../api/finance_import/finance_accounting_client';
 
 export const fullSubsidyPlanLabels = { split: '方案 1（補助款給月嫂）', direct: '方案 3（政府直撥給月嫂）' };
@@ -156,6 +157,23 @@ export function isChineseUserMessage(message:string | null | undefined):boolean 
 export function formatAccountingReasonForUser(reason:string, fallback = '帳務來源待核對。'):string {
  return hasAccountingReason(reason) ? accountingReasons[reason] : fallback;
 }
+// Read failures preserve the structured, user-facing business rejection.
+// Never render transport/raw exception messages when the typed contract is absent.
+export function formatAccountingQueryError(error:unknown,fallback:string):string {
+ if (!(error instanceof ApiHttpError)) return fallback;
+ const typed = formatApiMutationError(error);
+ if (typed) return typed;
+ if (error.status === 503 && error.typedError?.category === 'unavailable') {
+  const details = error.typedError;
+  return formatMutationErrorDetails({
+   message:details.message,code:details.code,fieldErrors:details.field_errors,domainBlockers:details.domain_blockers,
+  });
+ }
+ return error.status === 409 || error.status === 422
+  ? formatAccountingReasonForUser(error.code, fallback)
+  : fallback;
+}
+
 export function accountingReason(reason:string):string {
  return accountingReasons[reason] ?? `帳務來源待核對（${reason}）。`;
 }

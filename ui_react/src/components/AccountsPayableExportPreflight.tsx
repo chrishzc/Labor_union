@@ -5,6 +5,7 @@ import type { AccountsPayablePreview, UnselectedSubsidyCase } from '../api/accou
 import { monthlyAccountingClient } from '../api/finance_import/monthly_accounting_client';
 import { financeAccountingClient, type CaseSubsidyPlan } from '../api/finance_import/finance_accounting_client';
 import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
+import { formatAccountingQueryError } from './case_accounting_presentation';
 import { FinanceSubsidyPlanForm } from './FinanceSubsidyPlanForm';
 import { financeMoney } from './FinanceReceiptsWorkspace';
 import './AccountsPayableExportPreflight.css';
@@ -18,7 +19,7 @@ type Props = {
 
 export function AccountsPayableExportPreflight({ month, revision, onOpenCase, onChanged }: Props) {
   const views = useAdminOperationsViews();
-  const [state, setState] = useState<{month: string; result: AccountsPayablePreview | null}>();
+  const [state, setState] = useState<{month: string; result: AccountsPayablePreview | null; error?: string}>();
   const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -33,8 +34,8 @@ export function AccountsPayableExportPreflight({ month, revision, onOpenCase, on
     const controller = new AbortController();
     void accountsPayableQueryClient.query(month, { signal: controller.signal }).then(result => {
       if (!controller.signal.aborted) setState({ month, result });
-    }).catch(() => {
-      if (!controller.signal.aborted) setState({ month, result: null });
+    }).catch(error => {
+      if (!controller.signal.aborted) setState({ month, result: null, error: formatAccountingQueryError(error, '無法讀取匯出預檢。') });
     });
     return () => controller.abort();
   }, [month, retry, revision]);
@@ -97,7 +98,7 @@ export function AccountsPayableExportPreflight({ month, revision, onOpenCase, on
   return <section className="finance-case-subview payable-export-preflight" aria-label="應付帳款匯出預檢">
     <h4>匯出月份預檢</h4>
     {result === undefined && <p role="status">正在查詢匯出清冊…</p>}
-    {result === null && <p role="alert">無法讀取匯出預檢。 <button type="button" onClick={reload}>重新查詢預檢</button></p>}
+    {result === null && <p role="alert">{state?.error ?? '無法讀取匯出預檢。'} <button type="button" onClick={reload}>重新查詢預檢</button></p>}
     {result && preflight && <>
       <div className="payable-export-metrics">
         <span>預計匯出 <strong>{result.row_count} 筆</strong></span>

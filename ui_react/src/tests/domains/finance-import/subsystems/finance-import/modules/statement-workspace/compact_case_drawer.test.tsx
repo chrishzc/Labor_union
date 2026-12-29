@@ -1,3 +1,4 @@
+import {financeQueryError} from '../../../../../../fixtures/finance/typed_query_error';
 /**
  * File: compact_case_drawer.test.tsx
  * Description: 案件精簡抽屜之帳務呈現、方案確認、退款沖抵與核對整合測試。
@@ -478,6 +479,32 @@ it('方案二已保存但沒有正式退款時，直接顯示正式預檢的中�
  });
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText(/正式補助退款尚未建立。客戶實際墊款依據不足/)).toBeVisible();
+});
+it('方案二預檢失敗時顯示後端具體原因',async()=>{
+ vi.mocked(financeAccountingClient.previewSubsidyPlan).mockRejectedValueOnce(financeQueryError(422,'subsidy_receipt_missing','尚無本案有效的客戶核銷實收。'));
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),accounting_action_hints:actionHints({subsidy_refund_pending:true,subsidy_reconfirmation_required:true}),scheme:'advance',subsidy_ntd:12000,
+  client_items:facts().client_items.filter(row=>row.direction!=='payable'),
+  subsidy_plan:{case_no:caseNo,version:1,events:[{version:1,scheme:'advance',actor:'synthetic',created_at:'2026-10-01T00:00:00Z'}]},
+ });
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ expect(await screen.findByText(/正式補助退款尚未建立。尚無本案有效的客戶核銷實收/)).toBeVisible();
+ expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
+});
+it('原流水查詢失敗時顯示後端具體原因並保留重試按鈕',async()=>{
+ const bank={row_id:7,row_identity:'bank:7',bank:'sinopac',direction:'incoming',transaction_date:'2026-11-09',
+  reference:'synthetic',amount_ntd:1000,status:'pending',classification_type:'client_receipt',
+  reconciliation_target:{case_no:caseNo,staff_id:null,obligation_identities:['first'],requires_selection:false}} as FinanceBankTransaction;
+ vi.mocked(financeImportQueryClient.listBankTransactions).mockRejectedValueOnce(financeQueryError(409,'finance_bank_row_changed','原流水狀態已變更，請重新查詢。'));
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} bankReconciliation={{row:bank,onPosted:vi.fn(),onBusyChange:vi.fn()}}/>);
+ expect(await screen.findByText(/原流水狀態已變更，請重新查詢。/)).toBeVisible();
+ expect(screen.getByRole('button',{name:'重新查詢原流水'})).toBeEnabled();
+ expect(clientReceiptReconciliationClient.apply).not.toHaveBeenCalled();
+});
+it('月嫂追償讀取失敗時顯示後端具體原因',async()=>{
+ vi.mocked(differenceResolutionClient.staff).mockRejectedValueOnce(financeQueryError(409,'accounting_difference_write_conflict','資料已由其他操作更新，請重新查詢。'));
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ expect(await screen.findByText(/資料已由其他操作更新，請重新查詢。/)).toBeVisible();
+ expect(screen.queryByRole('button',{name:'核對追償'})).not.toBeInTheDocument();
 });
 it.each([false,true])('方案二正式補助退款只列一次（已退 %s）',async(settled)=>{
  const subsidy={identity:'subsidy-return',obligation_type:'subsidy_return',label:'補助退款／工會代墊',
