@@ -413,6 +413,9 @@ def test_native_rematch_waiting_deposit_without_m3_package(
     day = date(2026, 9, 1)
     actor = ActorContext("synthetic operator", ("scheduling.replace",))
     with closing(pymysql.connect(**disposable_database)) as connection:
+        if generation:
+            from infrastructure.mysql.nas_mutations import ensure_nas_procedures
+            ensure_nas_procedures(connection)
         date_seed["_seed_order"](connection, case, "洽談中")
         if generation:
             from domains.scheduling.generation import SchedulingGenerationCandidate

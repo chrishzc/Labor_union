@@ -22,7 +22,8 @@ describe('Order Workbench V2 parity reconciliation', () => {
     expect(drawerSource).toContain('historicalServiceAccountingClient.applyPrecisionRestart(');
     expect(drawerSource).toContain("observed.order_status !== '訂單成立'");
     expect(drawerSource).toContain('<OrderServiceBeforeRematch');
-    expect(recommendationSource).toContain('<OrderRecommendationReplacementPanel caseNo={caseNo}');
+    expect(recommendationSource).toMatch(/<OrderRecommendationReplacementPanel\b[^>]*\bcaseNo=\{caseNo\}/);
+    expect(replacementSource).toMatch(/<OrderServiceBeforeRematch\b[^>]*\brequireUnsigned/);
     expect(replacementSource).toContain('<ServiceBeforeReplacementActions caseNo={caseNo}');
     expect(drawerSource).toContain("historicalAccounting.status === 'error'");
   });
