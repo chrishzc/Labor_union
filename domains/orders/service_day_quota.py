@@ -76,6 +76,11 @@ def _assign_hours(quotas, dates, day_hours, *, confirmed_shortening):
     if not set(day_hours).issubset(dates):
         raise ValueError("pricing_service_dates_invalid")
     remaining = [q.daily_hours * q.service_days for q in quotas]
+    if len(day_hours) == len(dates):
+        actual = sum(_service_hours(day_hours[day]) for day in dates)
+        expected = sum(remaining)
+        if actual > expected or (actual != expected and not confirmed_shortening):
+            raise ValueError("pricing_service_plan_hours_mismatch")
     index = 0
     rows = []
     for day in dates:
