@@ -576,11 +576,13 @@ def cancel_matching_plan_route(
             message="已取消目前配對組合並保留歷史",
         )
     except ValueError as error:
+        from subsystems.scheduling.matching_plan_protection import ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES
+
         cancellation_errors = {
             "recommendation_stale": ("conflict", "推薦資料已變更，請重新讀取後再確認換人。"),
-            "recommendation_has_assignment": ("domain_blocked", "本案已有正式指派，請走正式換人或請假代班流程。"),
             "recommendation_lock_release_required": ("domain_blocked", "請先完成檔期釋放的預覽與確認，再重新推薦月嫂。"),
         }
+        cancellation_errors.update({code: ("domain_blocked", message) for code, message in ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES.items()})
         if str(error) in cancellation_errors:
             category, message = cancellation_errors[str(error)]
             raise typed_http_error(409, category, str(error), message, "") from error

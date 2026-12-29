@@ -11,6 +11,9 @@ from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
 from subsystems.scheduling.availability_lock_helpers import normalize_plan_snapshot
 from subsystems.scheduling.ports import unconfigured_connection_factory
 from subsystems.scheduling.occupancy_mutex import lock_staff_occupancy_mutex
+from subsystems.scheduling.matching_plan_protection import (
+    ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES, ordinary_matching_plan_blocker,
+)
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 
 
@@ -506,6 +509,7 @@ def _build_release_preview(
     snapshot: dict[str, Any],
     lock_row: dict[str, Any],
     lock_days: list[dict[str, Any]],
+    *, cancellation_blocker: str | None = None,
 ) -> dict[str, Any]:
     blockers = _release_blockers(
         order_row,
@@ -513,6 +517,8 @@ def _build_release_preview(
         plan_row,
         lock_row,
     )
+    if cancellation_blocker:
+        blockers.insert(0, cancellation_blocker)
     fingerprint_facts = _release_fingerprint_facts(
         request,
         order_row,
@@ -522,6 +528,8 @@ def _build_release_preview(
         lock_row,
         lock_days,
     )
+    if cancellation_blocker:
+        fingerprint_facts["cancellation_blocker"] = cancellation_blocker
     return {
         **request,
         "service_day_count": len(lock_days),
@@ -542,6 +550,8 @@ def _raise_release_blocker(blockers: list[str]) -> None:
         "lock_not_active": "lock is not active",
         "plan_not_accepted": "plan is not accepted",
     }
+    if blockers[0] in ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES:
+        raise ValueError(blockers[0])
     raise ValueError(messages[blockers[0]])
 
 
@@ -657,6 +667,7 @@ def preview_caregiver_availability_lock_release(
             snapshot,
             lock_row,
             lock_days,
+            cancellation_blocker=ordinary_matching_plan_blocker(cursor, request["case_no"]),
         )
     finally:
         if cursor is not None:
@@ -875,6 +886,9 @@ def _release_caregiver_availability_lock_in_transaction(
                 expected_preview_fingerprint=expected_fingerprint,
             )
 
+        cancellation_blocker = ordinary_matching_plan_blocker(cursor, request["case_no"])
+        if cancellation_blocker:
+            raise ValueError(cancellation_blocker)
         fresh_preview = _build_release_preview(
             _normalize_preview_request(
                 request["case_no"],

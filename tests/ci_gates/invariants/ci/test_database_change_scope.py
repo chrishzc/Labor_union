@@ -22,6 +22,9 @@ def test_persistence_adapters_schema_and_database_fixtures_enable_database_ci():
         "infrastructure/db/connection.py",
         "infrastructure/mysql/order_information_repository.py",
         "subsystems/scheduling/candidate_contact_pool_workflow.py",
+        "subsystems/scheduling/matching_plan_protection.py",
+        "subsystems/scheduling/matching_communication_workflow.py",
+        "subsystems/scheduling/availability_lock_release_workflow.py",
         "tests/ci_gates/mysql_contracts/orders/test_transactions.py",
         "tests/domains/finance-import/test_refund_mysql.py",
     ]

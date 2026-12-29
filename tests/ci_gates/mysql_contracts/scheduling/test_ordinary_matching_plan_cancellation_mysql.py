@@ -1,0 +1,177 @@
+"""Spec 02A §3.2: ordinary release/cancellation preserve signing and interaction history."""
+
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+import runpy
+from uuid import uuid4
+
+import pymysql
+import pytest
+
+from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
+from subsystems.scheduling import availability_lock_release_workflow as release
+from subsystems.scheduling import matching_communication_workflow as communication
+
+_SHARED = runpy.run_path(str(Path(__file__).with_name("test_matching_lifecycle_guards_mysql.py")))
+disposable_database = _SHARED["disposable_database"]
+_seed = _SHARED["_seed"]
+_insert_day = _SHARED["_insert_day"]
+_ACTOR = "synthetic-ordinary-cancel"
+
+
+@pytest.fixture
+def configured_database(disposable_database, monkeypatch):
+    monkeypatch.setattr(release, "get_connection", lambda: pymysql.connect(**disposable_database))
+    monkeypatch.setattr(communication, "get_connection", lambda: pymysql.connect(**disposable_database))
+    monkeypatch.setattr(release, "get_unreceived_deposit_confirmation",
+                        lambda connection, case: MySqlClientReceiptReconciliationRepository(connection).query_unreceived_deposit(case))
+    return disposable_database
+
+
+def _seed_case(connection, *, accepted):
+    with connection.cursor() as cursor:
+        case, plan, segment, staff, lock = _seed(cursor, status="proposed", with_lock=accepted)
+        if accepted:
+            for offset in range(1, 5):
+                _insert_day(cursor, lock, segment, staff, date(2027, 6, 28) + timedelta(days=offset))
+            cursor.execute("UPDATE caregiver_matching_plans SET status='accepted' WHERE id=%s", (plan,))
+        cursor.execute("SELECT communication_version FROM caregiver_matching_plans WHERE id=%s", (plan,))
+        version = cursor.fetchone()["communication_version"]
+    connection.commit()
+    return case, plan, segment, staff, lock, version
+
+
+def _insert_protection(cursor, case, plan, segment, protection):
+    if protection == "commitment":
+        cursor.execute(
+            "INSERT INTO precontract_service_commitments(case_no,matching_plan_id,commitment_key,plan_snapshot_sha256,created_by) "
+            "VALUES (%s,%s,%s,%s,%s)", (case, plan, uuid4().hex, "a"*64, _ACTOR),
+        )
+    elif protection in {"external_signing", "superseded_session"}:
+        cursor.execute(
+            "INSERT INTO contract_external_signing_sessions(external_signing_session_id,case_no,matching_plan_id,"
+            "current_document_set_sha256,session_state,activated_by_actor) VALUES (%s,%s,%s,%s,%s,%s)",
+            ("ces_"+uuid4().hex, case, plan, "a"*64,
+             "superseded" if protection == "superseded_session" else "staff_reporting", _ACTOR),
+        )
+    else:
+        cursor.execute("INSERT INTO media_assets(category,storage_key,mime_type,file_size,sha256) VALUES ('contract',%s,'application/pdf',1,%s)", (uuid4().hex, "a"*64))
+        asset = cursor.lastrowid
+        target = uuid4().hex
+        cursor.execute(
+            "INSERT INTO contract_document_versions(case_no,document_scope,document_role,matching_plan_id,matching_segment_id,"
+            "document_target_key,media_asset_id,version_number,created_by,template_key,template_sha256,mapping_sha256,facts_snapshot_sha256)"
+            " VALUES (%s,'staff_segment','template_generated',%s,%s,%s,%s,1,%s,'template',%s,%s,%s)",
+            (case, plan, segment, target, asset, _ACTOR, "a"*64, "a"*64, "a"*64),
+        )
+        generated = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO contract_document_versions(case_no,document_scope,document_role,matching_plan_id,matching_segment_id,"
+            "document_target_key,media_asset_id,version_number,created_by,source_document_version_id)"
+            " VALUES (%s,'staff_segment','signed_return',%s,%s,%s,%s,2,%s,%s)",
+            (case, plan, segment, target, asset, _ACTOR, generated),
+        )
+        cursor.execute(
+            "INSERT INTO contract_signing_events(case_no,document_version_id,matching_plan_id,matching_segment_id,event_type,event_key,actor,payload)"
+            " VALUES (%s,%s,%s,%s,'signed_received',%s,%s,JSON_OBJECT())",
+            (case, cursor.lastrowid, plan, segment, uuid4().hex, _ACTOR),
+        )
+
+
+def _add_interaction(cursor, plan, segment, status, scope):
+    cursor.execute(
+        "INSERT INTO matching_line_interactions(token_hash,plan_id,segment_id,action_scope,recipient_line_user_id,interaction_status,expires_at_utc)"
+        " VALUES (%s,%s,%s,%s,'synthetic-line',%s,'2030-01-01')",
+        (uuid4().hex*2, plan, segment if scope == "caregiver_willingness" else None, scope, status),
+    )
+    return cursor.lastrowid
+
+
+def _cancel(case, plan, version, key):
+    return communication.cancel_matching_plan(case, plan, key, _ACTOR, "synthetic cancellation", version)
+
+
+def _release(case, plan, lock, preview, key):
+    return release.release_caregiver_availability_lock(
+        case, plan, lock, key, _ACTOR, "synthetic release",
+        expected_preview_fingerprint=preview["preview_fingerprint"],
+    )
+
+
+@pytest.mark.parametrize("protection", ["signed_received", "external_signing", "commitment"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_actual_signing_or_commitment_blocks_ordinary_mutations(configured_database, protection, accepted):
+    with closing(pymysql.connect(**configured_database)) as connection:
+        case, plan, segment, _, lock, version = _seed_case(connection, accepted=accepted)
+        initial = release.preview_caregiver_availability_lock_release(case, plan, lock) if accepted else None
+        if initial:
+            assert initial["apply_allowed"]
+        with connection.cursor() as cursor:
+            _insert_protection(cursor, case, plan, segment, protection)
+            _add_interaction(cursor, plan, segment, "active", "customer_decision")
+        connection.commit()
+        if accepted:
+            preview = release.preview_caregiver_availability_lock_release(case, plan, lock)
+            assert not preview["apply_allowed"]
+            assert "recommendation_signing_or_commitment_locked" in preview["blockers"]
+            with pytest.raises(ValueError, match="recommendation_signing_or_commitment_locked"):
+                _release(case, plan, lock, initial, uuid4().hex)
+        with pytest.raises(ValueError, match="recommendation_signing_or_commitment_locked"):
+            _cancel(case, plan, version, uuid4().hex)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+            assert cursor.fetchone() == {"status": "accepted" if accepted else "proposed", "is_active": 1}
+            cursor.execute("SELECT COUNT(*) AS active_count FROM matching_line_interactions WHERE plan_id=%s AND interaction_status='active'", (plan,))
+            assert cursor.fetchone()["active_count"] == 1
+            cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_matching_plan_events WHERE plan_id=%s AND event_type='plan_cancelled'", (plan,))
+            assert cursor.fetchone()["event_count"] == 0
+            if accepted:
+                cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+                assert cursor.fetchone() == {"status": "active", "is_active": 1}
+                cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
+                assert cursor.fetchone()["active_count"] == 5
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_unsigned_ordinary_cancel_retires_only_active_cards_and_replays(configured_database, accepted):
+    with closing(pymysql.connect(**configured_database)) as connection:
+        case, plan, segment, _, lock, version = _seed_case(connection, accepted=accepted)
+        _, other_plan, other_segment, *_ = _seed_case(connection, accepted=False)
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE orders SET contract_signing_date='2027-06-20' WHERE case_no=%s", (case,))
+            _insert_protection(cursor, case, plan, segment, "superseded_session")
+            expected = {
+                _add_interaction(cursor, plan, segment, "active", "customer_decision"): "revoked",
+                _add_interaction(cursor, plan, segment, "active", "caregiver_willingness"): "revoked",
+                _add_interaction(cursor, plan, segment, "consumed", "customer_decision"): "consumed",
+                _add_interaction(cursor, plan, segment, "expired", "caregiver_willingness"): "expired",
+                _add_interaction(cursor, other_plan, other_segment, "active", "customer_decision"): "active",
+            }
+        connection.commit()
+        if accepted:
+            preview = release.preview_caregiver_availability_lock_release(case, plan, lock)
+            assert preview["apply_allowed"]
+            release_key = uuid4().hex
+            assert _release(case, plan, lock, preview, release_key)["result"] == "created"
+            assert _release(case, plan, lock, preview, release_key)["result"] == "existing"
+        cancel_key = uuid4().hex
+        first = _cancel(case, plan, version, cancel_key)
+        assert first["status"] == "cancelled"
+        assert _cancel(case, plan, version, cancel_key) == {"status": "idempotent_replay", "event_id": first["event_id"]}
+        with pytest.raises(ValueError, match="active matching plan not found"):
+            communication.get_active_matching_plan_state(case)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+            assert cursor.fetchone() == {"status": "cancelled", "is_active": None}
+            cursor.execute("SELECT id,interaction_status FROM matching_line_interactions WHERE plan_id IN (%s,%s)", (plan, other_plan))
+            assert {row["id"]: row["interaction_status"] for row in cursor.fetchall()} == expected
+            cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_matching_plan_events WHERE plan_id=%s AND event_type='plan_cancelled'", (plan,))
+            assert cursor.fetchone()["event_count"] == 1
+            if accepted:
+                cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_availability_lock_events WHERE lock_id=%s AND event_type='lock_released'", (lock,))
+                assert cursor.fetchone()["event_count"] == 1
+                cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+                assert cursor.fetchone() == {"status": "released", "is_active": None}
+                cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
+                assert cursor.fetchone()["active_count"] == 0

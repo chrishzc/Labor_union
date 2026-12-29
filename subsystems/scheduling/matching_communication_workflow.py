@@ -16,6 +16,7 @@ from domains.line.delivery import (
 from domains.line.identities import LineDeliveryTaskId, LineUserId
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.scheduling.ports import unconfigured_connection_factory
+from subsystems.scheduling.matching_plan_protection import ordinary_matching_plan_blocker
 from subsystems.line.delivery_contracts import (
     EnqueueLineDeliveryResult,
     LineDeliveryCommandOutcome,
@@ -465,15 +466,9 @@ def _cancel_matching_plan_in_transaction(
             raise ValueError("event_key belongs to a different matching event")
         if expected_version is not None and plan.get("communication_version") != expected_version:
             raise ValueError("recommendation_stale")
-        cursor.execute(
-            "SELECT assignment.id FROM case_staff_assignments assignment "
-            "JOIN scheduling_aggregates aggregate ON aggregate.case_no=assignment.case_no "
-            "AND aggregate.effective_generation_id=assignment.generation_id "
-            "WHERE assignment.case_no=%s LIMIT 1 FOR UPDATE",
-            (case_no,),
-        )
-        if cursor.fetchone() is not None:
-            raise ValueError("recommendation_has_assignment")
+        blocker = ordinary_matching_plan_blocker(cursor, case_no)
+        if blocker:
+            raise ValueError(blocker)
         cursor.execute(
             "SELECT id FROM caregiver_availability_locks WHERE plan_id=%s "
             "AND status='active' AND is_active=1 LIMIT 1 FOR UPDATE", (plan_id,),
@@ -495,6 +490,11 @@ def _cancel_matching_plan_in_transaction(
         )
         if cursor.rowcount != 1:
             raise ValueError("matching plan cancellation did not affect one row")
+        cursor.execute(
+            "UPDATE matching_line_interactions SET interaction_status='revoked' "
+            "WHERE plan_id=%s AND interaction_status='active'",
+            (plan_id,),
+        )
         cursor.execute(
             """INSERT INTO caregiver_matching_plan_events
                    (plan_id, segment_id, event_type, event_key, actor, payload)

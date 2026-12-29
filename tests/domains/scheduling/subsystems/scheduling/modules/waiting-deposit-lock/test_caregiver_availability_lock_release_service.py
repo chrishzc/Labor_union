@@ -207,6 +207,12 @@ class _Cursor:
                 "released_at": self.lock_released_at,
             }
 
+        if any(table in self.executed[-1][0] for table in (
+            "precontract_service_commitments", "contract_external_signing_sessions",
+            "contract_signing_events", "actual_start_date", "case_staff_assignments",
+        )):
+            return None
+
         if "FROM orders" in self.executed[-1][0]:
             return {
                 "case_no": "C-1",

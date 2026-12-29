@@ -45,15 +45,10 @@ def accepted_alignment(cursor, case_no, plan_id, expected, *, covered, lock):
 
 
 def _precontract_edit_blocker(cursor, order, *, lock):
-    suffix = " FOR UPDATE" if lock else ""
-    for sql in (
-        "SELECT id FROM precontract_service_commitments WHERE case_no=%s LIMIT 1",
-        "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
-        "SELECT id FROM contract_signing_events WHERE case_no=%s AND event_type='signed_received' LIMIT 1",
-    ):
-        cursor.execute(sql + suffix, (order["case_no"],))
-        if cursor.fetchone():
-            return "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
+    from subsystems.scheduling.matching_plan_protection import has_precontract_signing_or_commitment
+
+    if has_precontract_signing_or_commitment(cursor, order["case_no"], lock=lock):
+        return "本案已進入簽約或已確認服務，不可自動更換媒合方案。"
     return None
 
 

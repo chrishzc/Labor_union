@@ -79,3 +79,16 @@ def test_release_routes_accept_positive_integer_url_ids(monkeypatch, operation):
     assert len(observed) == 1
     assert client.post(path.replace("matching-plans/1/", "matching-plans/invalid/"), json=body, headers=headers).status_code == 422
     assert len(observed) == 1
+
+
+@pytest.mark.parametrize("code", [
+    "recommendation_signing_or_commitment_locked",
+    "recommendation_service_started",
+    "recommendation_has_assignment",
+])
+def test_release_protection_maps_to_a_clear_typed_domain_blocker(code):
+    error = _waiting_lock_value_error(ValueError(code), CorrelationId("ordinary-release-protection"))
+    assert error.status_code == 409
+    assert error.detail["error"]["code"] == code
+    assert error.detail["error"]["domain_blockers"] == [code]
+    assert "檔期" in error.detail["error"]["message"] or "正式指派" in error.detail["error"]["message"]
