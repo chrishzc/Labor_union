@@ -78,6 +78,73 @@ describe('身分與授權精簡工作區', () => {
     );
   });
 
+  it.each([
+    ['active', '已加入官方帳號好友'],
+    ['blocked', '已封鎖官方帳號'],
+    ['unknown', '好友狀態尚未確認'],
+    [undefined, '好友狀態尚未確認'],
+  ] as const)('分別呈現好友狀態 %s，必要時保留舊 API 相容', async (friend_status, label) => {
+    render(<LineIdentityWorkbench client={client([{ ...binding, friend_status }])} />);
+    const row = await screen.findByRole('row', { name: new RegExp(binding.subject_name) });
+    expect(within(row).getByText(label)).toBeInTheDocument();
+    expect(within(row).getByText('已綁定')).toBeInTheDocument();
+  });
+
+  it('未能接觸用戶的同步失敗提供加好友或解除封鎖引導，且仍可手動重試', async () => {
+    const unreachable: LineIdentityBindingView = {
+      ...binding,
+      friend_status: 'blocked',
+      rich_menu_sync_status: 'failed',
+      rich_menu_sync_error_code: 'rich_menu_binding_user_not_reachable',
+    };
+    const pending = { ...unreachable, rich_menu_sync_status: 'pending' as const, rich_menu_sync_error_code: null };
+    const api = { ...client([unreachable]), resyncMenu: vi.fn().mockResolvedValue(pending) };
+    api.listBindings.mockResolvedValueOnce({ items: [unreachable], total: 1, page: 1, page_size: 25 })
+      .mockResolvedValue({ items: [pending], total: 1, page: 1, page_size: 25 });
+    render(<LineIdentityWorkbench client={api} />);
+    const row = await screen.findByRole('row', { name: new RegExp(binding.subject_name) });
+    expect(within(row).getByText('已封鎖官方帳號')).toBeInTheDocument();
+    expect(within(row).getByText(/可能尚未加入官方帳號好友或已封鎖/)).toBeInTheDocument();
+    expect(within(row).getByText(/加入好友或解除封鎖後將自動同步/)).toBeInTheDocument();
+    const retry = within(row).getByRole('button', { name: '重新同步選單' });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await screen.findByText('選單同步中');
+    expect(api.resyncMenu).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: '重新同步選單' })).toBeDisabled();
+  });
+
+  it('一般讀回不一致不可誤判用戶封鎖或未加好友', async () => {
+    const mismatch: LineIdentityBindingView = {
+      ...binding,
+      friend_status: 'active',
+      rich_menu_sync_status: 'failed',
+      rich_menu_sync_error_code: 'rich_menu_binding_readback_mismatch',
+    };
+    const api = { ...client([mismatch]), resyncMenu: vi.fn() };
+    render(<LineIdentityWorkbench client={api} />);
+    const row = await screen.findByRole('row', { name: new RegExp(binding.subject_name) });
+    expect(within(row).getByText('已加入官方帳號好友')).toBeInTheDocument();
+    expect(within(row).getByText(/選單設定與 LINE 讀回結果不一致/)).toBeInTheDocument();
+    expect(within(row).queryByText(/可能尚未加入官方帳號好友或已封鎖/)).not.toBeInTheDocument();
+    expect(within(row).getByRole('button', { name: '重新同步選單' })).toBeEnabled();
+  });
+
+  it('既有角色限定 API 解碼 friend_status，不鬆動嚴格 schema', async () => {
+    vi.spyOn(sessionClient, 'getToken').mockReturnValue('test-session');
+    const view = { ...binding, friend_status: 'blocked' as const };
+    const page = { items: [view], total: 1, page: 1, page_size: 25 };
+    const get = vi.spyOn(transport, 'get')
+      .mockResolvedValueOnce({ success: true, data: page, message: 'ok', error: null })
+      .mockResolvedValueOnce({ success: true, data: { ...page, items: [{ ...view, friend_status: 'invalid' }] }, message: 'ok', error: null });
+    await expect(lineIdentityClient.listBindings({ subject_type: 'customer' })).resolves.toEqual(page);
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/line/identity-bindings',
+      expect.objectContaining({ params: expect.objectContaining({ subject_type: 'customer' }) }),
+    );
+    await expect(lineIdentityClient.listBindings({ subject_type: 'customer' })).rejects.toBeInstanceOf(LineIdentityClientError);
+  });
+
   it('對選單未切換的客戶排入單筆同步，並停用處理中的按鈕', async () => {
     const failed = { ...binding, rich_menu_sync_status: 'failed' as const };
     const pending = { ...binding, rich_menu_sync_status: 'pending' as const };
