@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Callable, Literal, Protocol
 
 from domains.orders.lifecycle import OrderLifecycleStatus
+from domains.orders.service_day_quota import ServiceDayQuota, assign_service_day_quotas
 from domains.scheduling.service_date_adjustment import (
     AdjustmentTarget,
     ServiceDateAdjustment,
@@ -41,6 +42,18 @@ class ServiceDateAdjustmentFacts:
     accounting_result: HolidayCaseRepricingResult | None = None
     actual_start_date: date | None = None
     order_status: str | None = None
+    service_day_quotas: tuple[ServiceDayQuota, ...] = ()
+    nominal_hours_by_date: tuple[tuple[date, Decimal], ...] = ()
+
+    def service_hours(self, day: ServiceDay) -> Decimal:
+        if day.hours_override is not None:
+            return Decimal(day.hours_override)
+        if self.service_day_quotas:
+            try:
+                return dict(self.nominal_hours_by_date)[day.service_date]
+            except KeyError as error:
+                raise ValueError("service_date_adjustment_hours_conflict") from error
+        return self.daily_hours
 
     @property
     def versions(self) -> tuple[int, int, int | None]:
@@ -162,14 +175,20 @@ def _preview(facts: ServiceDateAdjustmentFacts, request: ServiceDateAdjustmentIn
                 or not set(request.initial_dates).issubset(facts.selectable_dates)):
             raise ValueError("service_date_adjustment_invalid_initial_dates")
         owners = dict(facts.planned_owners)
-        facts = replace(facts, days=tuple(ServiceDay(day, owners.get(day), None) for day in sorted(request.initial_dates)))
+        selected = tuple(sorted(request.initial_dates))
+        nominal = tuple((day.occurred_on, day.nominal_hours) for day in assign_service_day_quotas(
+            facts.service_day_quotas, selected,
+        )) if facts.service_day_quotas else ()
+        facts = replace(facts, days=tuple(ServiceDay(day, owners.get(day), None) for day in selected),
+                        nominal_hours_by_date=nominal)
     matched = next((pair.change for pair in facts.pairs if pair.receipt_id == request.reverse_receipt_id), None)
     if request.reverse_receipt_id is not None and matched is None:
         raise ValueError("service_date_adjustment_stale_pair")
     staff_ids = {staff_id for staff_id, _ in facts.staff}
     if any(target.staff_id not in staff_ids for target in request.targets):
         raise ValueError("service_date_adjustment_staff_ownership_conflict")
-    change = plan_service_date_adjustment(facts.days, facts.daily_hours, request.source_dates, request.targets, reverse=matched)
+    change = plan_service_date_adjustment(facts.days, facts.daily_hours, request.source_dates, request.targets, reverse=matched,
+        nominal_hours_by_date=dict(facts.nominal_hours_by_date) if facts.service_day_quotas else None)
     fingerprint = fingerprint_payload({
         "case_no": facts.case_no,
         "versions": facts.versions,

@@ -440,11 +440,13 @@ def _query_payload(facts) -> dict[str, Any]:
 
 
 def _adjusted_days(facts, days):
-    return [{**service_day_payload(day), "service_hours": day.hours(facts.daily_hours)} for day in days]
+    return [{**service_day_payload(day), "service_hours": facts.service_hours(day)} for day in days]
 
 
 def _adjustment_query_payload(facts):
     from dataclasses import asdict
+    from domains.orders.service_day_quota import quota_daily_hours
+    nominal = quota_daily_hours(facts.service_day_quotas)[:facts.contracted_days] if facts.service_day_quotas else ()
     return {
         "accounting_result": asdict(facts.accounting_result) if facts.accounting_result is not None else None,
         "days": _adjusted_days(facts, facts.days),
@@ -454,8 +456,9 @@ def _adjustment_query_payload(facts):
              "inserted": _adjusted_days(facts, pair.change.inserted)}
             for pair in facts.pairs
         ],
-        "total_hours": sum(day.hours(facts.daily_hours) for day in facts.days),
+        "total_hours": sum(facts.service_hours(day) for day in facts.days),
         "contracted_daily_hours": facts.daily_hours,
+        **({"nominal_daily_hours": nominal} if len(set(nominal)) > 1 else {}),
         "first_schedule_days": _adjusted_days(facts, facts.first_schedule_days),
     }
 

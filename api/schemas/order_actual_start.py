@@ -31,6 +31,9 @@ class ActualStartServiceDateAdjustmentResetView(BaseModel):
 
     service_dates: list[date] = Field(min_length=1)
     contracted_daily_hours: float = Field(gt=0, multiple_of=0.5)
+    nominal_daily_hours: list[Annotated[float, Field(gt=0, le=24, multiple_of=0.5)]] | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None,
+    )
     confirmed_version: int | None = Field(ge=1)
 
 

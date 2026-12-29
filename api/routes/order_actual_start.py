@@ -335,6 +335,7 @@ def _adjustment_reset_payload(
             "service_dates": reset.service_dates,
             "contracted_daily_hours": reset.contracted_daily_hours,
             "confirmed_version": reset.confirmed_version,
+            **({"nominal_daily_hours": reset.nominal_daily_hours} if reset.nominal_daily_hours else {}),
         },
     }
 

@@ -24,6 +24,7 @@ from domains.orders.actual_start import (
     to_scheduling_generation_candidate,
 )
 from domains.scheduling.generation import EffectiveAssignmentSegment
+from domains.orders.service_day_quota import assign_service_day_quotas
 from domains.orders.lifecycle import (
     LifecycleImpactCandidate,
     OrderLifecycleStatus,
@@ -56,12 +57,24 @@ _CASE_NUMBER_MAXIMUM_LENGTH = 50
 _REASON_MAXIMUM_LENGTH = 500
 
 
+def actual_start_reset_nominal_hours(quotas, dates):
+    if not quotas:
+        return ()
+    hours = tuple(float(row.nominal_hours) for row in assign_service_day_quotas(quotas, dates))
+    return hours if len(set(hours)) > 1 else ()
+
+
 @dataclass(frozen=True, slots=True)
 class ActualStartServiceDateAdjustmentReset:
     service_dates: tuple[date, ...]
     contracted_daily_hours: float
     confirmed_version: int | None
     staff_ids: tuple[int | None, ...] = ()
+    nominal_daily_hours: tuple[float, ...] = ()
+
+    @property
+    def total_hours(self) -> float:
+        return sum(self.nominal_daily_hours) if self.nominal_daily_hours else len(self.service_dates) * self.contracted_daily_hours
 
     def fingerprint_payload(self) -> dict[str, object]:
         return {
@@ -69,6 +82,7 @@ class ActualStartServiceDateAdjustmentReset:
             "contracted_daily_hours": self.contracted_daily_hours,
             "confirmed_version": self.confirmed_version,
             "staff_ids": self.staff_ids,
+            **({"nominal_daily_hours": self.nominal_daily_hours} if self.nominal_daily_hours else {}),
         }
 
 
@@ -721,6 +735,7 @@ class ActualStartWorkflow:
             reset = ActualStartServiceDateAdjustmentReset(
                 recalculated_service_dates, float(facts.order.terms.service_hours_per_day),
                 confirmed_version,
+                nominal_daily_hours=actual_start_reset_nominal_hours(facts.order.terms.service_day_quotas, recalculated_service_dates),
             )
         elif normal_replacement and selected_service_dates is None:
             recalculated_service_dates, calendar_version = (

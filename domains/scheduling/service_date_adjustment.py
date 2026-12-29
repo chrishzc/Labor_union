@@ -1,5 +1,6 @@
 """Scheduling's service-day merge, split and restoration rules."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -37,7 +38,18 @@ def plan_service_date_adjustment(
     targets: tuple[AdjustmentTarget, ...],
     *,
     reverse: ServiceDateAdjustment | None = None,
+    nominal_hours_by_date: Mapping[date, Decimal] | None = None,
 ) -> ServiceDateAdjustment:
+    def hours(day: ServiceDay) -> Decimal:
+        if day.hours_override is not None:
+            return Decimal(day.hours_override)
+        if nominal_hours_by_date is not None:
+            try:
+                return nominal_hours_by_date[day.service_date]
+            except KeyError as error:
+                raise ValueError("service_date_adjustment_hours_conflict") from error
+        return contracted_daily_hours
+
     current = {day.service_date: day for day in days}
     if len(current) != len(days):
         raise ValueError("service_date_adjustment_ownership_conflict")
@@ -51,7 +63,7 @@ def plan_service_date_adjustment(
         removed, inserted = reverse.inserted, reverse.removed
     else:
         removed = tuple(current[day] for day in sorted(source_dates))
-        source_hours = tuple(day.hours(contracted_daily_hours) for day in removed)
+        source_hours = tuple(hours(day) for day in removed)
         if source_hours == (4, 4) and len(targets) == 1:
             replacement_hours = 8
         elif source_hours == (8,) and len(targets) == 2:
@@ -68,8 +80,8 @@ def plan_service_date_adjustment(
         if day.service_date in current:
             raise ValueError("service_date_adjustment_ownership_conflict")
         current[day.service_date] = day
-    total = sum((day.hours(contracted_daily_hours) for day in current.values()), Decimal(0))
-    before = sum((day.hours(contracted_daily_hours) for day in days), Decimal(0))
+    total = sum((hours(day) for day in current.values()), Decimal(0))
+    before = sum((hours(day) for day in days), Decimal(0))
     if total != before:
         raise ValueError("service_date_adjustment_hours_conflict")
     return ServiceDateAdjustment(removed, inserted, tuple(current[key] for key in sorted(current)), total)

@@ -1700,3 +1700,36 @@ def test_ordered_actual_start_reschedule_preserves_nominal_occupancy_and_public_
     assert first_new.actual_hours == 4
     assert first_new.service_hours_overrides == ((target_dates[0], 4),)
     assert second_new.actual_hours == hours[1]
+
+
+def test_segmented_actual_start_reset_receipt_has_fixed_per_day_basis_and_legacy_compatibility():
+    from datetime import timedelta
+    from infrastructure.mysql.order_actual_start_repository import _receipt_from_payload
+    from api.routes.order_actual_start import _adjustment_reset_payload
+    from shared_kernel.fingerprints import fingerprint_payload
+    from subsystems.orders.actual_start_workflow import ActualStartRescheduleReceipt
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from subsystems.orders.actual_start_workflow import actual_start_reset_nominal_hours
+
+    dates = tuple(date(2027, 5, 1) + timedelta(days=i) for i in range(44))
+    nominal = actual_start_reset_nominal_hours((ServiceDayQuota(24, 13), ServiceDayQuota(20, 8)), dates)
+    assert nominal == (13,) * 24 + (8,) * 20
+    reset = ActualStartServiceDateAdjustmentReset(dates, 13, 2, nominal_daily_hours=nominal)
+    assert fingerprint_payload(reset.fingerprint_payload()) != fingerprint_payload(
+        replace(reset, nominal_daily_hours=tuple(reversed(nominal))).fingerprint_payload())
+    base = OrderTermsReceipt("SYNTH-RESET", 2, 3, 2, 1, 1, OrderLifecycleStatus.IN_SERVICE,
+        True, (), ("new:1",), 44, 472, fingerprint_payload(reset.fingerprint_payload()))
+    receipt = ActualStartRescheduleReceipt.with_adjustment_reset(base, reset)
+    payload = json.loads(json.dumps(_receipt_payload(receipt)))
+    assert _receipt_from_payload(payload) == receipt
+    assert _adjustment_reset_payload(reset)["service_date_adjustment_reset"]["nominal_daily_hours"] == nominal
+    for changed in ([13] * 44, [13] * 43, [13] * 43 + [0]):
+        bad = {**payload, "service_date_adjustment_reset": {
+            **payload["service_date_adjustment_reset"], "nominal_daily_hours": changed}}
+        with pytest.raises(ValueError, match="actual_start_receipt_integrity_violation"):
+            _receipt_from_payload(bad)
+    legacy = ActualStartServiceDateAdjustmentReset(dates, 13, 2)
+    legacy_receipt = ActualStartRescheduleReceipt.with_adjustment_reset(replace(base, official_service_hours=572), legacy)
+    legacy_payload = json.loads(json.dumps(_receipt_payload(legacy_receipt)))
+    assert "nominal_daily_hours" not in legacy_payload["service_date_adjustment_reset"]
+    assert _receipt_from_payload(legacy_payload) == legacy_receipt
