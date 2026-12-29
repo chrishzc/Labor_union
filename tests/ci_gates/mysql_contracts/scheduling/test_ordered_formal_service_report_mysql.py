@@ -11,6 +11,7 @@ import pytest
 from infrastructure.mysql.multi_caregiver_schedule_query_repository import MySqlMultiCaregiverScheduleQueryRepository
 from infrastructure.mysql.pricing_configuration_repository import _append_case_pricing_event, ordered_plans_payload
 from infrastructure.mysql.weekly_operations_report_query_adapter import MySqlWeeklyOperationsReportQueryAdapter
+from infrastructure.mysql.staff_performance_query_repository import MySqlStaffPerformanceQueryRepository
 from subsystems.scheduling.multi_caregiver_schedule_query import MultiCaregiverScheduleQueryApplication
 
 # Same isolated fresh-schema gate as the other real scheduling contracts.
@@ -90,6 +91,12 @@ def test_real_weekly_and_assignment_queries_project_ordered_formal_hours(disposa
             assert row.service_hours_per_day == (group[0] if len(set(group)) == 1 else None)
         later = [row for row in weekly.list_service_facts(days[35],days[36]) if row.case_no == case]
         assert sum(row.weekly_hours for row in later) == sum(expected[35:37])
+
+        performance = MySqlStaffPerformanceQueryRepository(connection)
+        formal = [row for row in performance.list_service_days(days[0], days[-1]) if row.case_no == case]
+        assert [(row.work_date, row.hours) for row in formal] == list(zip(days, expected, strict=True))
+        assert [row.hours for row in performance.list_service_days(days[35], days[36])
+                if row.case_no == case] == expected[35:37]
 
         repository = MySqlMultiCaregiverScheduleQueryRepository(connection)
         for assignment,hours in zip(assignment_ids,(expected[:30],expected[30:]),strict=True):
