@@ -111,17 +111,30 @@ def _original_facts(financial, slices):
 def load_initial_ordered_leave_financial_basis(cursor, order, generation_id, schedules, *, lock):
     """Bind the first verified source-day allocation or reuse existing evidence."""
     from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
-    slices = load_initial_ordered_leave_slices(cursor, order, generation_id, schedules, lock=lock)
-    if slices is None:
-        return None, ()
-    existing = load_leave_financial_floor_fees(cursor, order.case_no, generation_id, lock=lock)
-    if existing is not None:
+    from infrastructure.mysql.terms_financial_slices import (
+        load_current_financial_floor_fees, load_current_financial_slices,
+    )
+    # An adjusted Terms generation already owns the narrowed original source
+    # prefix and its integral allowance map. Read both from the same verified
+    # current receipt before trying the first Step5-only source replay.
+    # Neither common reader invokes this initial allocator.
+    slices = load_current_financial_slices(cursor, order.case_no, generation_id, lock=lock)
+    if slices is not None:
+        existing = load_current_financial_floor_fees(cursor, order.case_no, generation_id, lock=lock)
+        if existing is None:
+            raise ValueError(_ERROR)
         if not existing:
             if not order.terms.floor_fee.is_zero:
                 raise ValueError(_ERROR)
             existing = tuple((identity, MoneyNTD(0)) for identity in
                              sorted({row.source_assignment_identity for row in slices}))
+        floor_fee_snapshot(slices, existing)
+        if sum(value.amount for _, value in existing) > order.terms.floor_fee.amount:
+            raise ValueError(_ERROR)
         return slices, existing
+    slices = load_initial_ordered_leave_slices(cursor, order, generation_id, schedules, lock=lock)
+    if slices is None:
+        return None, ()
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "

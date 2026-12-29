@@ -108,3 +108,63 @@ def test_leave_writer_binds_original_floor_allocation_to_immutable_outcome_and_r
         allocation = allocate_financial_slice_floor_fee(MoneyNTD(405), slices,
                                                         original_assignment_floor_fees=dict(fees))
         assert allocation == dict(fees)
+
+
+def test_new_leave_basis_reuses_verified_shortened_terms_prefix_and_original_allowance(monkeypatch):
+    """A current Terms receipt wins before the older original-day allocator."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from domains.scheduling.assignment_plan import AssignmentPlanFacts, EffectiveAssignmentFact
+    from domains.scheduling.leave_substitution import (
+        LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionFacts,
+        LeaveSubstitutionItem, OfficialScheduleFact, build_leave_substitution_candidate,
+    )
+    from infrastructure.mysql import leave_financial_slices, terms_financial_slices
+    from infrastructure.mysql.leave_financial_floor_fees import load_initial_ordered_leave_financial_basis
+
+    _, all_slices = _basis()
+    # Current lowered quota retains the original first three service days,
+    # including only one 8h subsidy day. Its authorized map differs from
+    # the old four-day fee (203/202), and must not be recomputed from dates.
+    kept = tuple(row for row in all_slices if row.source_date < all_slices[-1].source_date)
+    kept = tuple(replace(row, payee_assignment_identity=f"assignment:{11 if row.source_staff_id == 7 else 12}",
+                         payee_staff_id=row.source_staff_id) for row in kept)
+    fees = (("assignment:1", MoneyNTD(270)), ("assignment:2", MoneyNTD(135)))
+    payload = {"version": 2, "slices": [row.canonical_payload() for row in kept],
+               "original_assignment_floor_fees": floor_fee_snapshot(kept, fees)}
+    map_from_receipt = parse_original_assignment_floor_fees(payload, source_slices=kept)
+    seen = []
+    def current_slices(*_args, **_kwargs):
+        seen.append("current slices")
+        return kept
+    def current_fees(*_args, **_kwargs):
+        seen.append("current fees")
+        return map_from_receipt
+    def wrong_source(*_args, **_kwargs):
+        raise AssertionError("retained Terms receipt must not replay the earlier original ledger")
+    monkeypatch.setattr(terms_financial_slices, "load_current_financial_slices", current_slices)
+    monkeypatch.setattr(terms_financial_slices, "load_current_financial_floor_fees", current_fees)
+    monkeypatch.setattr(leave_financial_slices, "load_initial_ordered_leave_slices", wrong_source)
+    quotas = (ServiceDayQuota(2, Decimal(13)), ServiceDayQuota(1, Decimal(8)))
+    order = SimpleNamespace(case_no="SYNTH-RETAINED-LEAVE", terms=SimpleNamespace(
+        floor_fee=MoneyNTD(405), service_day_quotas=quotas,
+    ))
+    rows = tuple(OfficialScheduleFact(i + 1, 11 if i < 2 else 12, row.effective_staff_id,
+                                     row.effective_date) for i, row in enumerate(kept))
+    slices, allocation = load_initial_ordered_leave_financial_basis(None, order, 2, rows, lock=True)
+    assert seen == ["current slices", "current fees"] and slices == kept and allocation == fees
+    dates = tuple(row.work_date for row in rows)
+    plan = AssignmentPlanFacts(order.case_no, 2, 2, 2, 1, 1, 3, 13, True, (
+        EffectiveAssignmentFact(11, 7, 1, dates[0], dates[1], dates[:2]),
+        EffectiveAssignmentFact(12, 9, 2, dates[-1], dates[-1], dates[-1:]),
+    ), service_day_quotas=quotas)
+    candidate = build_leave_substitution_candidate(
+        LeaveSubstitutionFacts(plan, rows, False, financial_service_slices=slices),
+        LeaveSubstitutionBatchIntent(12, (LeaveSubstitutionItem(rows[-1].schedule_id, dates[-1],
+                                   LeaveResolutionType.SUBSTITUTE, 10),)),
+    )
+    owner_fees = allocate_financial_slice_floor_fee(MoneyNTD(405), candidate.financial_service_slices,
+                                                 original_assignment_floor_fees=dict(allocation))
+    by_staff = {row.staff_id: owner_fees[row.candidate_key] for row in candidate.scheduling.assignments}
+    assert by_staff == {7: MoneyNTD(270), 10: MoneyNTD(135)}

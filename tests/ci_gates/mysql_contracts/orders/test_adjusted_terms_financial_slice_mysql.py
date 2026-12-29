@@ -21,9 +21,14 @@ from domains.client_finance.pricing_policy import CasePricingTerms, IdentityRule
 from domains.orders.service_date_confirmation import AdjustedConfirmedServiceDateCandidate
 from domains.orders.terms import OrderAggregateFacts, OrderTerms, ServiceTimeTerms
 from domains.orders.terms_adjusted_shortening import build_adjusted_shortening
-from domains.payroll.calculation import allocate_original_floor_fee
+from domains.payroll.calculation import allocate_original_floor_fee, allocate_financial_slice_floor_fee
 from domains.scheduling.generation import EffectiveAssignmentSegment, SchedulingGenerationFacts
-from domains.scheduling.leave_substitution import OfficialScheduleFact
+from domains.scheduling.leave_substitution import (
+    LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionFacts,
+    LeaveSubstitutionItem, OfficialScheduleFact, build_leave_substitution_candidate,
+)
+from domains.scheduling.assignment_plan import AssignmentPlanFacts, EffectiveAssignmentFact
+from infrastructure.mysql.leave_financial_floor_fees import load_initial_ordered_leave_financial_basis
 from domains.scheduling.service_date_adjustment import AdjustmentTarget
 from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
 from infrastructure.mysql.nas_mutations import ensure_nas_procedures
@@ -46,7 +51,8 @@ disposable_database = runpy.run_path(str(Path(__file__).resolve().parents[1] /
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("kind", ["split","merge"])
-def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(disposable_database, reverse, kind):
+@pytest.mark.parametrize("floor", [0, 405])
+def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(disposable_database, reverse, kind, floor):
     case = "SYNTH-ADJ-TERMS-" + uuid4().hex[:12]
     start = date(2027, 5, 3)
     dates = tuple(start+timedelta(days=i*2) for i in range(4))
@@ -56,7 +62,7 @@ def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(dispos
     plans=(ServicePricingPlan(2,D(base),selfpay),ServicePricingPlan(2,D(base),subsidy))
     if reverse:
         plans=plans[::-1]
-    terms=OrderTerms(start,4,base,MoneyNTD(0),ServiceTimeTerms(time(8),time(8+base),0),
+    terms=OrderTerms(start,4,base,MoneyNTD(floor),ServiceTimeTerms(time(8),time(8+base),0),
         ordered_pricing_choices=tuple(ServicePricingPlanChoice.from_snapshot(p) for p in plans))
     shorter=(plans[0],replace(plans[1],service_days=1))
     proposed=replace(terms,service_days=3,service_day_quotas=tuple(p.quota for p in shorter),
@@ -69,8 +75,8 @@ def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(dispos
             client=cursor.lastrowid
             cursor.execute("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,end_date,"
                 "service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,"
-                "service_end_day_offset,actual_start_date,actual_end_date) VALUES(%s,%s,'服務中',0,%s,%s,4,%s,0,"
-                "'08:00:00',%s,0,%s,%s)",(case,client,start,dates[-1],base,terms.service_time.end_time,start,dates[-1]))
+                "service_end_day_offset,actual_start_date,actual_end_date) VALUES(%s,%s,'服務中',0,%s,%s,4,%s,%s,"
+                "'08:00:00',%s,0,%s,%s)",(case,client,start,dates[-1],base,floor,terms.service_time.end_time,start,dates[-1]))
             _append_case_pricing_event(cursor,case,0,ordered_plans_payload(subsidy,plans),"synthetic","bound quota",terms_order_version=0)
             cursor.execute("INSERT INTO staff(name,status) VALUES('Synthetic adjusted caregiver','active')")
             staff=cursor.lastrowid
@@ -124,7 +130,7 @@ def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(dispos
                 CorrelationId(case+":shorten"),service_time=proposed.service_time,actual_start_date=start,
                 preserve_leave_occupancy=True,service_day_quotas=proposed.service_day_quotas,
                 financial_service_slices=retained_plan.slices,financial_source_fingerprint=fingerprint.value,
-                financial_floor_fee=MoneyNTD(0),original_assignment_floor_fees=allocate_original_floor_fee(MoneyNTD(0),retained_plan.slices))
+                financial_floor_fee=MoneyNTD(floor),original_assignment_floor_fees=allocate_original_floor_fee(MoneyNTD(floor),retained_plan.slices))
             result=persist_scheduling_replacement(cursor,command)
             assert result.scheduling_version == current.scheduling_version+1
             cursor.execute("UPDATE orders SET service_days=3,end_date=%s,actual_end_date=%s,lifecycle_version=lifecycle_version+1 WHERE case_no=%s",
@@ -142,6 +148,40 @@ def test_native_adjusted_terms_preserves_scoped_source_and_effective_rows(dispos
         assert actual and sum(part.hours for part in actual)==3*base
         assert tuple(sorted({part.effective_date for part in actual}))==retained
         assert len({part.source_date for part in actual})==3
+        cursor.execute("SELECT id,assignment_id,staff_id,work_date,service_hours_override FROM staff_schedule WHERE generation_id=%s "
+                       "AND is_work_day=1 AND effective_marker=1 ORDER BY work_date", (result.generation_id,))
+        new_schedules = tuple(OfficialScheduleFact(int(row["id"]), int(row["assignment_id"]), int(row["staff_id"]),
+                                                   row["work_date"], service_hours_override=row["service_hours_override"])
+                              for row in cursor.fetchall())
+        # Use the exact current Terms receipt (three retained original service
+        # days, fee unchanged), not the superseded four-day source ledger.
+        active_order = OrderAggregateFacts(case, current.order_version+1, proposed, False, subsidy.identity_name)
+        kept, floor_map = load_initial_ordered_leave_financial_basis(
+            cursor, active_order, result.generation_id, new_schedules, lock=False,
+        )
+        assert kept == actual
+        assert floor_map == ((f"assignment:{assignment}", MoneyNTD(floor)),)
+        cursor.execute("INSERT INTO staff(name,status) VALUES('Synthetic retained successor','active')")
+        successor = cursor.lastrowid
+        source_assignment = new_schedules[0].assignment_id
+        active_assignment = EffectiveAssignmentFact(source_assignment, staff, 1, retained[0], retained[-1], retained)
+        active_plan = AssignmentPlanFacts(case, current.order_version+1, result.scheduling_version,
+            retained_plan.scheduling.generation_number, 1, 1, 3, base, True, (active_assignment,),
+            service_day_quotas=proposed.service_day_quotas)
+        # For a split, hand over only the late half of the source day. For
+        # a merge, move the unmerged third original day. Both are ordinary
+        # owner changes and must consume exactly the persisted original fee.
+        target = new_schedules[1] if kind=="split" else new_schedules[-1]
+        leave = build_leave_substitution_candidate(
+            LeaveSubstitutionFacts(active_plan,new_schedules,False,financial_service_slices=kept),
+            LeaveSubstitutionBatchIntent(source_assignment,(LeaveSubstitutionItem(
+                target.schedule_id,target.work_date,LeaveResolutionType.SUBSTITUTE,successor),)),
+        )
+        after = allocate_financial_slice_floor_fee(MoneyNTD(floor),leave.financial_service_slices,
+                                                   original_assignment_floor_fees=dict(floor_map))
+        by_staff = {row.staff_id: after[row.candidate_key].amount for row in leave.scheduling.assignments}
+        moved = (67 if kind=="split" else 135) if floor else 0
+        assert by_staff == {staff: floor-moved, successor: moved}
         cursor.execute("SELECT v.service_day_count,d.service_date,d.staff_id,d.service_hours_override FROM confirmed_service_date_versions v "
             "JOIN confirmed_service_date_days d ON d.confirmed_version_id=v.id WHERE v.case_no=%s AND v.is_current=1 ORDER BY d.ordinal",(case,))
         rows=cursor.fetchall()
