@@ -63,8 +63,11 @@ def main():
     ]
     if snapshot is not None:
         args.append(f"--setenv=UNION_SCHEMA_SNAPSHOT={snapshot}")
-    args.extend([f"{release}/runtime/bin/python3", "-m", "scripts.apply_runtime_additive_schema",
-                 "--windows-production"])
+    # EnvironmentFile has higher precedence than Environment= on systemd.
+    # Pass nonsecret updater-proven paths in argv, including an explicit empty
+    # proof so a stale variable in that file cannot authorize DDL.
+    args.extend(["--", f"{release}/runtime/bin/python3", "-m", "scripts.apply_runtime_additive_schema",
+                 "--windows-production", "--old-release", old, f"--snapshot={snapshot or ''}"])
     try:
         os.execv(SYSTEMD_RUN, args)
     except OSError:

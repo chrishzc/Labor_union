@@ -73,8 +73,9 @@ def test_hook_selects_root_migration_env_and_forwards_same_round_paths(hook, cap
         f"--setenv=UNION_SCHEMA_SNAPSHOT={snapshot}",
     ):
         assert value in args
-    assert args[-4:] == ["/opt/union/releases/v2.0.0/runtime/bin/python3", "-m",
-                         "scripts.apply_runtime_additive_schema", "--windows-production"]
+    assert args[-8:] == ["--", "/opt/union/releases/v2.0.0/runtime/bin/python3", "-m",
+                         "scripts.apply_runtime_additive_schema", "--windows-production",
+                         "--old-release", "/opt/union/releases/v1.0.0", f"--snapshot={snapshot}"]
     assert not any("synthetic-secret" in arg or "DB_PASSWORD" in arg for arg in args)
     assert not any(str(config / "union.env") in arg for arg in args)
     assert capsys.readouterr() == ("", "")
@@ -86,6 +87,9 @@ def test_absent_dedicated_credentials_use_only_the_existing_environment_file(hoo
         main()
     assert f"--property=EnvironmentFile={config / 'union.env'}" in calls[0][1]
     assert not any(arg.startswith("--setenv=UNION_SCHEMA_SNAPSHOT=") for arg in calls[0][1])
+    # Explicit no-proof sentinel prevents an EnvironmentFile from replacing
+    # missing updater proof with a stale path (no-op may still succeed).
+    assert calls[0][1][-3:] == ["--old-release", "/opt/union/releases/v1.0.0", "--snapshot="]
 
 
 @pytest.mark.parametrize("kind", ["permissions", "uid", "gid", "symlink", "broken_symlink", "directory"])

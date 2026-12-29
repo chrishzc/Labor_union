@@ -46,10 +46,10 @@ sudo /opt/union/current/deploy/linux/install.sh --upgrade-ops
   }
   ```
 
-  不要用此片段覆蓋完整設定；新裝與 `--upgrade-ops` 只安裝缺少的樣板，不建立選填欄位或自動建立遷移帳號。未設定時原四步順序不變；已設定但命令不合法會拒絕更新，不能默默跳過。
+  不要用此片段覆蓋完整設定；新裝與 `--upgrade-ops` 只安裝缺少的樣板，不建立選填欄位或自動建立遷移帳號。未設定時原四步順序不變；已設定但命令不合法會拒絕更新，不能默默跳過。啟用後若採自訂 snapshot，亦必須在 root:root、0700 的 `/var/lib/union/backups` 中發布本輪唯一新增的、root:root 0600 普通 `pre-update-*.sql.gz`，不可同名覆寫或重用舊檔 inode；gzip／內容與來源須通過驗證。沒有合格快照或驗證結果不唯一時，禁止進入遷移。
 - 受控遷移以候選版 CLI `scripts.apply_runtime_additive_schema --windows-production` 執行。只接受與實際舊版相容、可由既有 SQL 計畫證明為 `in_place_additive` 的操作，且資料庫必須是標準快照涵蓋的本機 `union_db`。新增不破壞舊程式的資料表、欄位、索引或觸發器仍須經相容性檢查；例如 1096 加強媒合檔期觸發器守門，若舊版寫入順序不相容，便不是可自動套用的變更。replacement／刪表／刪欄／縮窄或改型／無法證明相容的變更，以及歷史資料不變量（如孤兒鎖）未通過，均拒絕寫入、交由人工維護。候選版不健康時只回切程式，**不會回灌 SQL 快照**；若 MySQL 已部分提交安全 DDL，仍須由管理者核對 schema、遷移結果及備份，不可把停止更新當成資料庫已回滾。
 - 建議專用 `/etc/union/migration.env`：`root:root`、`0600`、真正的普通檔案，不可為符號連結；設定 `APP_ENV=production`、本機 `DB_HOST`、`DB_DATABASE=union_db`、`DB_PORT` 及遷移專用 `DB_USER`、`DB_PASSWORD`。僅提供通過允許計畫所需的 MySQL 權限，不把遷移權限授給日常應用帳號；不把憑證內容貼到回報或命令列。專用檔案不存在才使用原本 `union.env`，檔案已存在卻權限不符則拒絕，絕不回退。原本安裝器建立的應用帳號未含一般 CREATE／ALTER 授權，因此 fallback 不保證能套用新增資料表或欄位；不得為了自動更新而自動擴大權限。
-- 遷移 hook 由 systemd-run 讀取 EnvironmentFile（不以 shell source），使用 `ProtectSystem=strict`、`ProtectHome=yes`、`NoNewPrivileges=yes`；120 秒 service 執行上限、10 秒啟動、5 秒停止，外層 140 秒逾時。既有短鎖與 DDL 執行上限仍由 CLI 控制。必要的遷移紀錄僅保存在 `/var/lib/union-schema-migrate`（root 私有，0700）；勿刪除此目錄當作重試或解除守門的方法。
+- 遷移 hook 由 systemd-run 讀取 EnvironmentFile（不以 shell source），使用 `ProtectSystem=strict`、`ProtectHome=yes`、`NoNewPrivileges=yes`；120 秒 service 執行上限、10 秒啟動、5 秒停止，外層 140 秒逾時。既有短鎖與 DDL 執行上限仍由 CLI 控制。舊版與本輪快照路徑另以非機密 CLI 參數固定，避免 EnvironmentFile 覆蓋而誤用歷史證據。必要的遷移紀錄僅保存在 `/var/lib/union-schema-migrate`（root 私有，0700）；勿刪除此目錄當作重試或解除守門的方法。
 - 從尚未支援這些修正的舊 updater 第一次跨版時，依 [發版驗證與更新](RELEASE_CLIENT.md) 先離線驗簽並解包至受控 staging，再由操作員審核／安裝候選樣板，以已驗簽候選 updater 執行更新。舊 updater 不會因為網路上有新版就自行取得新逾時或新請求標頭。候選不健康時，先依輸出核對舊版指標及健康結果；不得把「指標已復原」當成「服務已健康」。
 
 ### GitHub Actions 與 R2
