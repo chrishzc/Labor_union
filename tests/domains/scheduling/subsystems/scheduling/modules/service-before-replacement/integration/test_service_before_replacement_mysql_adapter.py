@@ -137,20 +137,20 @@ def _assert_target(connection: pymysql.Connection) -> None:
     assert str(target["host_name"]).strip()
 
 
-def _sources(case_no: str, *, generation_number: int = 8) -> tuple[MatchingSourceVersion, ...]:
+def _sources(case_no: str) -> tuple[MatchingSourceVersion, ...]:
     return tuple(
         MatchingSourceVersion(
             kind,
-            f"{kind}:{case_no}:{generation_number if kind == 'scheduling_effective_generation' else 8}",
-            generation_number if kind == "scheduling_effective_generation" else 8,
+            f"{kind}:{case_no}:8",
+            8,
             fingerprint_payload({"case_no": case_no, "kind": kind}).value,
         )
         for kind in SOURCE_KINDS
     )
 
 
-def _seed_prerequisites(connection: pymysql.Connection, case_no: str, *, generation_number: int = 8) -> tuple[dict[str, object], str]:
-    versions = _sources(case_no, generation_number=generation_number)
+def _seed_prerequisites(connection: pymysql.Connection, case_no: str) -> tuple[dict[str, object], str]:
+    versions = _sources(case_no)
     service_day = date(2026, 9, 1)
     criteria = {"required_service_dates": [service_day.isoformat()]}
     criteria_digest = fingerprint_payload({
@@ -191,22 +191,22 @@ def _seed_prerequisites(connection: pymysql.Connection, case_no: str, *, generat
         cursor.execute(
             "INSERT INTO scheduling_generations "
             "(case_no,generation_number,resulting_aggregate_version,status,effective_marker,"
-            "created_by,change_reason) VALUES (%s,%s,%s,'effective',1,'task96-rpre','fixture')",
-            (case_no, generation_number, generation_number),
+            "created_by,change_reason) VALUES (%s,8,8,'effective',1,'task96-rpre','fixture')",
+            (case_no,),
         )
         prior_generation_id = int(cursor.lastrowid)
         cursor.execute(
             "INSERT INTO scheduling_aggregates "
             "(case_no,aggregate_version,generation_counter,effective_generation_id) "
-            "VALUES (%s,%s,%s,%s)",
-            (case_no, generation_number, generation_number, prior_generation_id),
+            "VALUES (%s,8,8,%s)",
+            (case_no, prior_generation_id),
         )
         cursor.execute(
             "INSERT INTO scheduling_rebuild_events "
             "(case_no,new_generation_id,expected_order_version,expected_scheduling_version,"
             "resulting_scheduling_version,preview_fingerprint,idempotency_key,actor,reason,correlation_id) "
-            "VALUES (%s,%s,0,%s,%s,%s,%s,'task96-rpre','fixture',%s)",
-            (case_no, prior_generation_id, generation_number - 1, generation_number, fingerprint_payload({"case_no": case_no}).value,
+            "VALUES (%s,%s,0,7,8,%s,%s,'task96-rpre','fixture',%s)",
+            (case_no, prior_generation_id, fingerprint_payload({"case_no": case_no}).value,
              f"fixture-rebuild:{case_no.lower()}", f"correlation:{case_no}:rebuild"),
         )
         prior_event_identity = f"scheduling-rebuild-event:{case_no}:{int(cursor.lastrowid)}"

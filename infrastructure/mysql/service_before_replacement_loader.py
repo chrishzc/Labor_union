@@ -49,7 +49,25 @@ class MySqlServiceBeforeReplacementLoader:
     def load_facts(self, request: object, *, for_update: bool) -> ServiceBeforeReplacementFacts:
         try:
             case_no, scenario = _request_identity(request)
-            base, schedules = self._scheduling_base(case_no, for_update=for_update)
+            try:
+                base, schedules = self._scheduling_base(case_no, for_update=for_update)
+            except ServiceBeforeReplacementSourceUnavailable as error:
+                # Ordinary recommendation/waiting-lock owners need not have
+                # created a Scheduling generation or M3 package. The existing
+                # same-case rematch owns that route, not the M3 successor QPA.
+                if (
+                    scenario is ReplacementScenario.R04
+                    and error.code in {
+                        "replacement_scheduling_root_unavailable",
+                        "replacement_prior_event_unavailable",
+                        "replacement_rebuild_predecessor_binding_drift",
+                    }
+                    and self._waiting_only_rematch(case_no, for_update=for_update)
+                ):
+                    raise ServiceBeforeReplacementSourceUnavailable(
+                        "replacement_waiting_requires_rematch"
+                    ) from error
+                raise
             # A newer empty generation gives read-only access to the committed
             # R-04 result; it is not a predecessor for another replacement route.
             if base.get("advanced_r04_continuation") and scenario is not ReplacementScenario.R04:
@@ -103,14 +121,7 @@ class MySqlServiceBeforeReplacementLoader:
                     for_update=for_update,
                 )
                 )
-            waiting_only = (
-                scenario is ReplacementScenario.R04 and not schedules
-                and any(root.kind is ReplacementRootKind.WAITING_LOCK for root in roots)
-            )
-            # The waiting-only branch proved no effective assignment, actual
-            # service log or service lock. Nominal start-time fields prove
-            # nothing about actual service when no formal schedule exists.
-            actual_dates = () if waiting_only else self._started_service_dates(base, schedules)
+            actual_dates = self._started_service_dates(base, schedules)
             proof = AuthoritativeActualServiceProof(
                 case_no=case_no,
                 service_dates=actual_dates,
@@ -483,7 +494,9 @@ class MySqlServiceBeforeReplacementLoader:
             )
         if scenario is ReplacementScenario.R04:
             if not schedules:
-                return self._r04_waiting_roots(case_no, base, for_update=for_update)
+                if self._waiting_only_rematch(case_no, for_update=for_update):
+                    raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_requires_rematch")
+                raise ServiceBeforeReplacementSourceUnavailable("replacement_official_schedule_unavailable")
             assignments = tuple({int(row["assignment_id"]): (int(row["assignment_id"]), int(row["staff_id"]), int(row["assignment_sequence"]), row["assignment_status"]) for row in schedules}.values())
             official = tuple(row for row in schedules if row.get("effective_marker") == 1 and row.get("is_work_day") == 1)
             if not official:
@@ -498,64 +511,19 @@ class MySqlServiceBeforeReplacementLoader:
             return ()
         return (_root(ReplacementRootKind.SUCCESSOR_ROUND, case_no, "matching.successor-round", (successor.canonical_tuple,)),)
 
-    def _r04_waiting_roots(self, case_no, base, *, for_update):
-        # Empty schedules are not enough to prove zero service. Only the
-        # already accepted, unassigned waiting-lock path can use these roots.
-        order = self._one(
-            "SELECT status FROM orders WHERE case_no=%s",
+    def _waiting_only_rematch(self, case_no, *, for_update):
+        """Recognize the ordinary recommendation owner without inventing M3 facts."""
+        return self._one(
+            "SELECT o.case_no FROM orders o "
+            "LEFT JOIN scheduling_aggregates a ON a.case_no=o.case_no "
+            "WHERE o.case_no=%s AND o.status IN ('洽談中','訂單成立') "
+            "AND EXISTS (SELECT 1 FROM caregiver_matching_plans p "
+            "WHERE p.case_no=o.case_no AND p.is_active=1 AND p.status IN ('proposed','accepted')) "
+            "AND NOT EXISTS (SELECT 1 FROM case_staff_assignments ass "
+            "WHERE ass.case_no=o.case_no AND ass.status IN ('planned','active','completed') "
+            "AND (ass.generation_id IS NULL OR ass.generation_id=a.effective_generation_id))",
             (case_no,), for_update,
-        )
-        if order is None or order["status"] != "洽談中":
-            raise ServiceBeforeReplacementSourceUnavailable("replacement_official_schedule_unavailable")
-        for sql in (
-            "SELECT id FROM case_staff_assignments WHERE case_no=%s AND status IN ('planned','active','completed') "
-            "AND (generation_id IS NULL OR generation_id=%s) LIMIT 1",
-            "SELECT case_no FROM order_service_data_locks WHERE case_no=%s LIMIT 1",
-            "SELECT id FROM scheduling_service_day_logs WHERE case_no=%s LIMIT 1",
-            "SELECT case_no FROM order_lifecycle_control_state WHERE case_no=%s "
-            "AND control_type='cancellation' AND control_key='order_cancelled' AND state='active' LIMIT 1",
-        ):
-            params = (case_no, base["generation_id"]) if "generation_id" in sql else (case_no,)
-            if self._one(sql, params, for_update) is not None:
-                raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_protection_present")
-        staff_ids = self._preflight_r03_staff_ids(case_no)
-        if for_update:
-            with self._connection.cursor() as cursor:
-                locked = tuple(lock_staff_occupancy_mutex(cursor, list(staff_ids)))
-            if locked != staff_ids:
-                raise ServiceBeforeReplacementSourceUnavailable("scheduling_lock_set_stale")
-        plan, segments = self._plan(case_no, for_update)
-        plan_revision = self._one(
-            "SELECT communication_version FROM caregiver_matching_plans WHERE id=%s AND case_no=%s AND is_active=1",
-            (plan["id"], case_no), for_update,
-        )
-        if plan_revision is None:
-            raise ServiceBeforeReplacementSourceUnavailable("replacement_matching_plan_unavailable")
-        plan = {**plan, "communication_version": _required_nonnegative_int(plan_revision, "communication_version")}
-        if tuple(sorted(int(row["staff_id"]) for row in segments)) != staff_ids:
-            raise ServiceBeforeReplacementSourceUnavailable("scheduling_lock_set_stale")
-        for sql in (
-            "SELECT c.id FROM precontract_service_commitments c WHERE c.case_no=%s AND c.matching_plan_id=%s "
-            "AND NOT EXISTS (SELECT 1 FROM precontract_service_commitment_events terminal WHERE terminal.commitment_id=c.id) LIMIT 1",
-            "SELECT id FROM contract_signing_events WHERE case_no=%s AND matching_plan_id=%s "
-            "AND event_type='signed_received' LIMIT 1",
-        ):
-            if self._one(sql, (case_no, plan["id"]), for_update) is not None:
-                raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_signing_requires_rematch")
-        if self._one(
-            "SELECT id FROM contract_external_signing_sessions WHERE case_no=%s AND session_state<>'superseded' LIMIT 1",
-            (case_no,), for_update,
-        ) is not None:
-            raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_signing_requires_rematch")
-        # The old recommendation is being retired, not transferred to newly
-        # requested dates. The active historic lock itself proves occupancy;
-        # changed dates must not make its safe release impossible.
-        return (
-            _root(ReplacementRootKind.EFFECTIVE_GENERATION, case_no, "scheduling.effective-generation", (base,)),
-            _root(ReplacementRootKind.MATCHING_PLAN, case_no, "matching.plan", (plan,)),
-            _root(ReplacementRootKind.MATCHING_SEGMENT, case_no, "matching.segments", segments),
-            _root(ReplacementRootKind.WAITING_LOCK, case_no, "scheduling.waiting-lock", self._waiting_lock(int(plan["id"]), segments, None, for_update)),
-        )
+        ) is not None
 
     def _matching_zero_candidate_proof(
         self, request: object, *, for_update: bool
@@ -856,7 +824,7 @@ class MySqlServiceBeforeReplacementLoader:
             raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_unavailable")
         days = self._all("SELECT id,lock_id,segment_id,staff_id,lock_date,active_marker FROM caregiver_availability_lock_days WHERE lock_id=%s ORDER BY lock_date,segment_id,id", (lock["id"],), for_update)
         events = self._all("SELECT id,lock_id,event_type,event_key,payload FROM caregiver_availability_lock_events WHERE lock_id=%s AND event_type='lock_acquired' ORDER BY id", (lock["id"],), for_update)
-        expected = None if service_dates is None else {(int(segment["id"]), service_date) for segment in segments for service_date in service_dates if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]}
+        expected = {(int(segment["id"]), service_date) for segment in segments for service_date in service_dates if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]}
         actual = set()
         for row in days:
             if (
@@ -867,21 +835,13 @@ class MySqlServiceBeforeReplacementLoader:
             ):
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_partial")
             segment = next((item for item in segments if item.get("id") == row.get("segment_id")), None)
-            if (
-                segment is None or row.get("staff_id") != segment.get("staff_id")
-                or not segment["assigned_start_date"] <= row["lock_date"] <= segment["assigned_end_date"]
-                or (service_dates is not None and row["lock_date"] not in service_dates)
-            ):
+            if segment is None or row.get("staff_id") != segment.get("staff_id") or row["lock_date"] not in service_dates:
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_binding_drift")
             key = (int(row["segment_id"]), row["lock_date"])
             if key in actual:
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_partial")
             actual.add(key)
-        if (
-            len(events) != 1 or not actual
-            or (expected is not None and actual != expected)
-            or {segment_id for segment_id, _ in actual} != {int(segment["id"]) for segment in segments}
-        ):
+        if len(events) != 1 or actual != expected:
             raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_partial")
         event = events[0]
         if (
@@ -890,15 +850,7 @@ class MySqlServiceBeforeReplacementLoader:
             or event.get("event_type") != "lock_acquired"
         ):
             raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_partial")
-        acquired_payload = _json_object(event.get("payload"))
-        if service_dates is None and "lock_rows" in acquired_payload:
-            canonical_rows = [
-                {"segment_id": int(row["segment_id"]), "staff_id": int(row["staff_id"]),
-                 "lock_date": row["lock_date"].isoformat()}
-                for row in sorted(days, key=lambda row: (row["lock_date"], row["segment_id"], row["staff_id"]))
-            ]
-            if acquired_payload.get("lock_rows") != canonical_rows:
-                raise ServiceBeforeReplacementSourceUnavailable("replacement_waiting_lock_binding_drift")
+        _json_object(event.get("payload"))
         return (lock, *days, *events)
 
     def _commitment(self, case_no, plan_id, segments, service_dates, for_update):
@@ -907,7 +859,7 @@ class MySqlServiceBeforeReplacementLoader:
             raise ServiceBeforeReplacementSourceUnavailable("replacement_commitment_unavailable")
         days = self._all("SELECT id,commitment_id,matching_segment_id,staff_id,service_date FROM precontract_service_commitment_days WHERE commitment_id=%s ORDER BY service_date,matching_segment_id,id", (commitment["id"],), for_update)
         terminal = self._all("SELECT id,event_type,event_key FROM precontract_service_commitment_events WHERE commitment_id=%s ORDER BY id", (commitment["id"],), for_update)
-        expected = None if service_dates is None else {(int(segment["id"]), service_date) for segment in segments for service_date in service_dates if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]}
+        expected = {(int(segment["id"]), service_date) for segment in segments for service_date in service_dates if segment["assigned_start_date"] <= service_date <= segment["assigned_end_date"]}
         actual = set()
         if commitment.get("case_no") != case_no or _required_positive_int(commitment, "matching_plan_id") != plan_id:
             raise ServiceBeforeReplacementSourceUnavailable("replacement_commitment_binding_drift")
@@ -1179,12 +1131,6 @@ class MySqlServiceBeforeReplacementLoader:
             ReplacementRootKind.ASSIGNMENT,
             ReplacementRootKind.OFFICIAL_SCHEDULE,
         }
-        waiting_superseded = {
-            ReplacementRootKind.EFFECTIVE_GENERATION,
-            ReplacementRootKind.MATCHING_PLAN,
-            ReplacementRootKind.MATCHING_SEGMENT,
-            ReplacementRootKind.WAITING_LOCK,
-        }
         found_superseded = set()
         for row in rows:
             try:
@@ -1200,7 +1146,7 @@ class MySqlServiceBeforeReplacementLoader:
             seen.add(root_id)
             if disposition == "created" and kind is ReplacementRootKind.SUCCESSOR_ROUND and root_id == successor.round_identity:
                 current.append(ReplacementRootIdentity(kind, root_id, case_no))
-            elif disposition == "superseded" and kind in expected_superseded | waiting_superseded:
+            elif disposition == "superseded" and kind in expected_superseded:
                 found_superseded.add(kind)
                 history.append(ReplacementRootIdentity(kind, root_id, case_no, current=False))
             elif disposition == "retained":
@@ -1209,8 +1155,8 @@ class MySqlServiceBeforeReplacementLoader:
                 raise ServiceBeforeReplacementSourceUnavailable("replacement_successor_root_binding_drift")
         if (
             len(current) != 1
-            or found_superseded not in (expected_superseded, waiting_superseded)
-            or len(history) < len(found_superseded)
+            or found_superseded != expected_superseded
+            or len(history) < len(expected_superseded)
         ):
             raise ServiceBeforeReplacementSourceUnavailable("replacement_successor_root_binding_drift")
         return tuple(current), tuple(history)

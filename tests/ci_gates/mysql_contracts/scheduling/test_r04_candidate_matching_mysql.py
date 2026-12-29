@@ -298,7 +298,7 @@ def date_seed():
     )))
 
 
-def _seed_waiting_only(connection, case, day, date_seed, *, projected, stale=False):
+def _seed_waiting_only(connection, case, day, date_seed, *, projected, stale=False, with_lock=True):
     with connection.cursor() as cursor:
         cursor.execute(
             "UPDATE orders SET status='洽談中',start_date=%s,end_date=%s,actual_start_date=NULL,"
@@ -321,7 +321,21 @@ def _seed_waiting_only(connection, case, day, date_seed, *, projected, stale=Fal
         )
         cursor.execute("INSERT INTO staff(name,status) VALUES('Synthetic waiting caregiver','active')")
         old_staff = cursor.lastrowid
-        plan_id, lock_id = _seed_matching_plan(cursor, case, old_staff, day - timedelta(days=1) if stale else day, status="accepted", with_lock=True)
+        plan_id, lock_id = _seed_matching_plan(
+            cursor, case, old_staff, day - timedelta(days=1) if stale else day,
+            status="accepted", with_lock=True,
+        )
+        if not with_lock:
+            # The historic release completed before the late receipt was
+            # allocated. The plan is again proposed; there is no live lock.
+            from subsystems.scheduling.availability_lock_release_workflow import _persist_released_lock_rows
+            _persist_released_lock_rows(cursor, lock_id, plan_id, "synthetic", 1)
+            cursor.execute("UPDATE caregiver_matching_plans SET status='proposed' WHERE id=%s", (plan_id,))
+            cursor.execute(
+                "INSERT INTO caregiver_availability_lock_events(lock_id,event_type,event_key,actor,payload) "
+                "VALUES(%s,'lock_released',%s,'synthetic',JSON_OBJECT())",
+                (lock_id, f"seed-release:{case}"),
+            )
         cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES(%s,1)", (case,))
         date_seed["_seed_sync_deposit"](cursor, case, day, projected=projected)
         cursor.execute("INSERT INTO staff(name,status) VALUES('Synthetic successor waiting caregiver','active')")
@@ -349,12 +363,13 @@ def _waiting_finance_snapshot(cursor, case):
 def _assert_waiting_replaced(cursor, case, plan, lock, finance, day):
     cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
     assert cursor.fetchone() == {"status": "superseded", "is_active": None}
-    cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
-    assert cursor.fetchone() == {"status": "released", "is_active": None}
-    cursor.execute("SELECT active_marker FROM caregiver_availability_lock_days WHERE lock_id=%s", (lock,))
-    assert tuple(cursor.fetchall()) == ({"active_marker": None},)
-    cursor.execute("SELECT event_type FROM caregiver_availability_lock_events WHERE lock_id=%s ORDER BY id", (lock,))
-    assert tuple(row["event_type"] for row in cursor.fetchall()) == ("lock_acquired", "lock_released")
+    if lock is not None:
+        cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+        assert cursor.fetchone() == {"status": "released", "is_active": None}
+        cursor.execute("SELECT active_marker FROM caregiver_availability_lock_days WHERE lock_id=%s", (lock,))
+        assert tuple(cursor.fetchall()) == ({"active_marker": None},)
+        cursor.execute("SELECT event_type FROM caregiver_availability_lock_events WHERE lock_id=%s ORDER BY id", (lock,))
+        assert tuple(row["event_type"] for row in cursor.fetchall()) == ("lock_acquired", "lock_released")
     cursor.execute("SELECT event_type FROM caregiver_matching_plan_events WHERE plan_id=%s AND event_type='plan_cancelled'", (plan,))
     assert len(cursor.fetchall()) == 1
     assert _interaction_statuses(cursor, plan) == {"revoked", "consumed"}
@@ -364,82 +379,58 @@ def _assert_waiting_replaced(cursor, case, plan, lock, finance, day):
     assert candidate_matching_blocker(cursor, case, as_of_date=day) is None
 
 
+@pytest.mark.parametrize("lane", ["no_generation", "empty_generation", "released_then_paid"])
 @pytest.mark.parametrize("projected", [False, True])
-def test_native_r04_empty_generation_paid_waiting_lock(disposable_database, replacement_seed, date_seed, projected):
-    """Native Scheduling facts + writer; existing valid generation but no assignments."""
-    from infrastructure.mysql.service_before_replacement_loader import MySqlServiceBeforeReplacementLoader
-    from shared_kernel.identities import ActorContext, ExpectedVersion, IdempotencyKey
-    from subsystems.scheduling.service_before_replacement_workflow import ApplyServiceBeforeReplacement
-
-    case = "R04-WAIT-" + uuid4().hex[:16]
-    today = date(2026, 8, 31)
-    day = date(2026, 9, 1)
-    clock = FixedBusinessClock(datetime(2026, 8, 31, 12, tzinfo=TAIPEI_TIME_ZONE))
-    with closing(pymysql.connect(**disposable_database)) as connection:
-        source, _ = replacement_seed["_seed_prerequisites"](connection, case, generation_number=1)
-        plan, lock, _ = _seed_waiting_only(connection, case, day, date_seed, projected=projected, stale=projected)
-        with connection.cursor() as cursor:
-            finance = _waiting_finance_snapshot(cursor, case)
-        loader = MySqlServiceBeforeReplacementLoader(connection, None, clock)
-        workflow = ServiceBeforeReplacementWorkflow(
-            MySqlServiceBeforeReplacementRepository(
-                connection, MatchingSuccessorPersistenceAdapter(connection),
-                facts_loader=loader.load_facts, matching_source_loader=lambda _request, *, for_update: source,
-            ),
-            lambda: MySqlUnitOfWork(connection),
-        )
-        request = ServiceBeforeReplacementQueryRequest(
-            case, ReplacementScenario.R04, CorrelationId(f"corr:{case}"),
-            "synthetic waiting caregiver replacement", ("fixture:paid-waiting",),
-        )
-        query = workflow.query(request)
-        assert not query.blockers and query.actual_service_day_count == 0
-        preview = workflow.preview(request)
-        assert preview.can_apply
-        key = f"replace:{case.lower()}"
-        command = ApplyServiceBeforeReplacement(
-            case, ReplacementScenario.R04, ExpectedVersion(preview.expected_generation_version),
-            ExpectedVersion(preview.expected_event_version), ExpectedVersion(preview.expected_aggregate_version),
-            preview.prior_generation_identity, preview.prior_event_identity, preview.prior_aggregate_identity,
-            preview.fingerprint, IdempotencyKey(key), ActorContext("synthetic operator", ("scheduling.replace",)),
-            request.reason, request.evidence, CorrelationId(key),
-        )
-        result = workflow.apply(command)
-        assert result.status is ReplacementApplyStatus.APPLIED, result
-        replay = workflow.apply(command)
-        assert replay.status is ReplacementApplyStatus.REPLAYED and replay.receipt == result.receipt
-        query_after = workflow.query(request)
-        assert query_after.successor_round is not None
-        assert query_after.resume_step.value == "step_2"
-
-    with closing(pymysql.connect(**disposable_database)) as readback, readback.cursor() as cursor:
-        _assert_waiting_replaced(cursor, case, plan, lock, finance, today)
-
-
-@pytest.mark.parametrize("projected", [False, True])
-def test_native_rematch_without_generation_preserves_paid_waiting_deposit(
-    disposable_database, date_seed, projected, monkeypatch,
+def test_native_rematch_waiting_deposit_without_m3_package(
+    disposable_database, date_seed, projected, lane, monkeypatch,
 ):
-    """The existing rematch compatibility path needs no fabricated generation."""
-    from infrastructure.mysql.service_before_rematch_repository import MySqlServiceBeforeRematchRepository
+    """Production rematch owns ordinary waiting recommendations with or without generation."""
+    from api.dependencies.service_before_replacement import build_service_before_replacement_application
+    from api.routes import service_before_replacement as routes
+    from infrastructure.mysql.service_before_replacement_loader import ServiceBeforeReplacementSourceUnavailable
     from shared_kernel.identities import ActorContext, IdempotencyKey
     from subsystems.orders.service_before_rematch import RematchApply, ServiceBeforeRematch, ServiceBeforeRematchError
 
+    generation = lane == "empty_generation"
+    with_lock = lane != "released_then_paid"
     case = "REMATCH-WAIT-" + uuid4().hex[:14]
     today = date(2026, 8, 31)
     day = date(2026, 9, 1)
     actor = ActorContext("synthetic operator", ("scheduling.replace",))
     with closing(pymysql.connect(**disposable_database)) as connection:
         date_seed["_seed_order"](connection, case, "洽談中")
-        plan, lock, successor = _seed_waiting_only(connection, case, day, date_seed, projected=projected)
+        if generation:
+            from domains.scheduling.generation import SchedulingGenerationCandidate
+            from infrastructure.mysql.scheduling_replacement_writer import persist_scheduling_replacement
+            from shared_kernel.fingerprints import fingerprint_payload
+            from subsystems.orders.terms_workflow import SchedulingReplacementCommand
+            fp = fingerprint_payload({"case": case, "version": 0})
+            with MySqlUnitOfWork(connection) as transaction, connection.cursor() as cursor:
+                persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
+                    SchedulingGenerationCandidate(case, 1, 0, 1, (), (), ()), "orders_terms_rebuild",
+                    1, fp, fp, IdempotencyKey(f"gen:{case.lower()}"), actor, "synthetic empty generation",
+                    CorrelationId(case), business_today=today,
+                ))
+                transaction.commit()
+        plan, lock, successor = _seed_waiting_only(connection, case, day, date_seed, projected=projected, stale=projected, with_lock=with_lock)
         with connection.cursor() as cursor:
             finance = _waiting_finance_snapshot(cursor, case)
-        workflow = ServiceBeforeRematch(
-            MySqlServiceBeforeRematchRepository(connection),
-            lambda: MySqlUnitOfWork(connection), lambda: today,
-        )
+            cursor.execute("SELECT id FROM matching_coordination_package_lineage WHERE case_no=%s", (case,))
+            assert not cursor.fetchall()
+        generic = build_service_before_replacement_application(connection)
+        request = ServiceBeforeReplacementQueryRequest(case, ReplacementScenario.R04, CorrelationId(case))
+        with pytest.raises(ServiceBeforeReplacementSourceUnavailable, match="replacement_waiting_requires_rematch"):
+            generic.query(request)
+        with pytest.raises(ServiceBeforeReplacementSourceUnavailable, match="replacement_waiting_requires_rematch"):
+            generic.preview(request)
+
+    # Exercise the same request-scoped composition as the production API.
+    monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**disposable_database))
+    with closing(routes._rematch_application()) as entry:
+        workflow, _repository = next(entry)
         preview = workflow.preview(case)
-        assert preview.scheduling_generation_id is None and preview.signed_document_count == 0
+        assert (preview.scheduling_generation_id is not None) == generation
+        assert preview.signed_document_count == 0
         key = f"rematch:{case.lower()}"
         command = RematchApply(case, preview.order_version, preview.fingerprint(), IdempotencyKey(key), actor, CorrelationId(key))
         receipt, replayed = workflow.apply(command)
@@ -457,14 +448,17 @@ def test_native_rematch_without_generation_preserves_paid_waiting_deposit(
         )
         assert len(cursor.fetchall()) == 1
         cursor.execute("SELECT effective_generation_id FROM scheduling_aggregates WHERE case_no=%s", (case,))
-        assert cursor.fetchone()["effective_generation_id"] is None
+        current_generation = cursor.fetchone()["effective_generation_id"]
+        assert (current_generation is not None) == generation
+        cursor.execute("SELECT id FROM matching_coordination_package_lineage WHERE case_no=%s", (case,))
+        assert not cursor.fetchall()
 
     # Exercise the real candidate-add writer after the rematch; the coverage
     # result is the separate query adapter boundary, not the eligibility SQL.
     monkeypatch.setattr(candidate_contact_pool_workflow, "get_connection", lambda: pymysql.connect(**disposable_database))
     monkeypatch.setattr(candidate_contact_pool_workflow, "_require_current_candidate", lambda _case, staff, start, end: {
         "staff_id": staff, "case_period_start": start, "case_period_end": end,
-        "required_service_dates": [start], "supported_service_dates": [start], "source_scheduling_version": 0,
+        "required_service_dates": [start], "supported_service_dates": [start], "source_scheduling_version": 2 if generation else 0,
     })
     candidate_contact_pool_workflow.add_candidates(
         case, [{"staff_id": successor, "start_date": day.isoformat(), "end_date": day.isoformat()}],
@@ -479,41 +473,90 @@ def test_native_rematch_without_generation_preserves_paid_waiting_deposit(
         assert tuple(cursor.fetchall()) == ({"staff_id": successor},)
 
 
-@pytest.mark.parametrize("blocker", ["signing", "in_service"])
-def test_native_waiting_r04_never_retires_protected_case(
-    disposable_database, replacement_seed, date_seed, blocker,
-):
-    from infrastructure.mysql.service_before_replacement_loader import (
-        MySqlServiceBeforeReplacementLoader, ServiceBeforeReplacementSourceUnavailable,
-    )
+@pytest.mark.parametrize("lane,guard", [
+    ("no_generation", "service_lock"),
+    ("empty_generation", "in_service"),
+    ("released_then_paid", "cancellation"),
+])
+def test_native_waiting_rematch_refuses_protected_case(disposable_database, date_seed, lane, guard, monkeypatch):
+    """An old preview cannot bypass independent lifecycle/service protection."""
+    from api.routes import service_before_replacement as routes
+    from subsystems.orders.service_before_rematch import RematchApply, ServiceBeforeRematchError
+    from shared_kernel.identities import ActorContext, IdempotencyKey
+    from domains.scheduling.generation import SchedulingGenerationCandidate
+    from infrastructure.mysql.scheduling_replacement_writer import persist_scheduling_replacement
+    from shared_kernel.fingerprints import fingerprint_payload
+    from subsystems.orders.terms_workflow import SchedulingReplacementCommand
 
-    case = "R04-PROTECT-" + uuid4().hex[:14]
+    case = "REMATCH-PROTECT-" + uuid4().hex[:12]
     day = date(2026, 9, 1)
-    clock = FixedBusinessClock(datetime(2026, 8, 31, 12, tzinfo=TAIPEI_TIME_ZONE))
+    today = date(2026, 8, 31)
+    actor = ActorContext("synthetic operator")
     with closing(pymysql.connect(**disposable_database)) as connection:
-        replacement_seed["_seed_prerequisites"](connection, case, generation_number=1)
-        plan, lock, _ = _seed_waiting_only(connection, case, day, date_seed, projected=True)
+        date_seed["_seed_order"](connection, case, "洽談中")
+        if lane == "empty_generation":
+            fp = fingerprint_payload({"case": case, "version": 0})
+            with MySqlUnitOfWork(connection) as transaction, connection.cursor() as cursor:
+                persist_scheduling_replacement(cursor, SchedulingReplacementCommand(
+                    SchedulingGenerationCandidate(case, 1, 0, 1, (), (), ()), "orders_terms_rebuild",
+                    1, fp, fp, IdempotencyKey(f"gen:{case.lower()}"), actor,
+                    "synthetic empty generation", CorrelationId(case), business_today=today,
+                ))
+                transaction.commit()
+        plan, lock, _ = _seed_waiting_only(
+            connection, case, day, date_seed, projected=True, with_lock=lane != "released_then_paid",
+        )
         with connection.cursor() as cursor:
-            if blocker == "signing":
-                cursor.execute(
-                    "INSERT INTO precontract_service_commitments(case_no,matching_plan_id,commitment_key,"
-                    "plan_snapshot_sha256,created_by) VALUES(%s,%s,%s,%s,'synthetic')",
-                    (case, plan, f"commitment:{case}", sha256(case.encode()).hexdigest()),
-                )
-                expected = "replacement_waiting_signing_requires_rematch"
-            else:
-                cursor.execute("UPDATE orders SET status='服務中' WHERE case_no=%s", (case,))
-                expected = "replacement_official_schedule_unavailable"
             finance = _waiting_finance_snapshot(cursor, case)
+    monkeypatch.setattr(routes, "get_connection", lambda: pymysql.connect(**disposable_database))
+    with closing(routes._rematch_application()) as entry:
+        workflow, _ = next(entry)
+        preview = workflow.preview(case)
+        command = RematchApply(case, preview.order_version, preview.fingerprint(), IdempotencyKey(f"protect:{case.lower()}"),
+                               actor, CorrelationId(case))
+
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        if guard == "in_service":
+            cursor.execute("UPDATE orders SET status='服務中' WHERE case_no=%s", (case,))
+            expected = "service_before_rematch_in_service"
+        elif guard == "service_lock":
+            cursor.execute(
+                "INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,after_status,"
+                "actor,business_date,expected_version,idempotency_key,facts_snapshot) "
+                "VALUES(%s,'actual_start_confirmed','洽談中','洽談中','synthetic',%s,1,%s,JSON_OBJECT())",
+                (case, today, f"start:{case}"),
+            )
+            cursor.execute(
+                "INSERT INTO order_service_data_locks(case_no,lifecycle_event_id,client_settlement_fingerprint,created_by) "
+                "VALUES(%s,%s,%s,'synthetic')", (case, cursor.lastrowid, sha256(case.encode()).hexdigest()),
+            )
+            expected = "service_before_rematch_in_service"
+        else:
+            cursor.execute(
+                "INSERT INTO order_lifecycle_control_events(case_no,control_type,control_key,scope,action,"
+                "actor,reason,expected_version,idempotency_key,payload_hash,payload_snapshot) "
+                "VALUES(%s,'cancellation','order_cancelled','order','activate','synthetic','fixture',1,%s,SHA2('{}',256),JSON_OBJECT())",
+                (case, f"control:{case}"),
+            )
+            cursor.execute(
+                "INSERT INTO order_lifecycle_control_state(case_no,control_type,control_key,scope,state,"
+                "current_event_id,reason,changed_by) VALUES(%s,'cancellation','order_cancelled','order','active',%s,'fixture','synthetic')",
+                (case, cursor.lastrowid),
+            )
+            expected = "service_before_rematch_case_closed"
         connection.commit()
-        loader = MySqlServiceBeforeReplacementLoader(connection, None, clock)
-        request = ServiceBeforeReplacementQueryRequest(case, ReplacementScenario.R04, CorrelationId(case))
-        with pytest.raises(ServiceBeforeReplacementSourceUnavailable, match=expected):
-            loader.load_facts(request, for_update=False)
-        with connection.cursor() as cursor:
-            assert _waiting_finance_snapshot(cursor, case) == finance
-            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
-            assert cursor.fetchone() == {"status": "accepted", "is_active": 1}
-            cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
-            assert cursor.fetchone() == {"status": "active", "is_active": 1}
-            assert _interaction_statuses(cursor, plan) == {"active", "consumed"}
+
+    with closing(routes._rematch_application()) as entry:
+        workflow, _ = next(entry)
+        with pytest.raises(ServiceBeforeRematchError, match=expected):
+            workflow.preview(case)
+        with pytest.raises(ServiceBeforeRematchError, match=expected):
+            workflow.apply(command)
+    with closing(pymysql.connect(**disposable_database)) as connection, connection.cursor() as cursor:
+        assert _waiting_finance_snapshot(cursor, case) == finance
+        cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+        assert cursor.fetchone() == {"status": "proposed" if lane == "released_then_paid" else "accepted", "is_active": 1}
+        cursor.execute("SELECT status,is_active FROM caregiver_availability_locks WHERE id=%s", (lock,))
+        assert cursor.fetchone() == ({"status": "released", "is_active": None} if lane == "released_then_paid"
+                                     else {"status": "active", "is_active": 1})
+        assert _interaction_statuses(cursor, plan) == {"active", "consumed"}

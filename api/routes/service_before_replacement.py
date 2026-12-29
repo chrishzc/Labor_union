@@ -635,10 +635,10 @@ def _call(operation, message: str, correlation: CorrelationId):
         typed = TypedError(ErrorCategory.CONFLICT, "replacement_version_conflict", "服務前換人與目前資料衝突，請重新查詢與 Preview。", correlation)
         raise _http_error(409, typed) from error
     except ServiceBeforeReplacementSourceUnavailable as error:
-        if error.code == "replacement_waiting_signing_requires_rematch":
+        if error.code == "replacement_waiting_requires_rematch":
             typed = TypedError(
                 ErrorCategory.DOMAIN_BLOCKED, "replacement_blocked",
-                "本案仍有有效簽約或服務承諾，請先確認簽回清除影響，再辦理服務前重新媒合。",
+                "本案尚無正式指派但已有目前推薦方案，請使用服務前重新媒合，確認影響後保留原訂金並退回重選。",
                 correlation, domain_blockers=(error.code,), retryable=False,
             )
             raise _http_error(409, typed) from error

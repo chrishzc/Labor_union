@@ -59,25 +59,23 @@ class MySqlServiceBeforeRematchRepository:
             }:
                 return RematchOrdersState(case_no, status, int(row["lifecycle_version"]), None, None, (), (), 0)
             scheduling = load_service_before_rematch_scheduling_state(cursor, case_no, lock=lock)
-            if scheduling.generation_id is None and scheduling.waiting_locks:
-                # The waiting-only compatibility route has no formal schedule
-                # to prove zero service. Never clear real service or active
-                # cancellation merely because the aggregate is pristine.
-                suffix = " FOR UPDATE" if lock else ""
-                for sql in (
-                    "SELECT case_no FROM order_service_data_locks WHERE case_no=%s LIMIT 1",
-                    "SELECT id FROM scheduling_service_day_logs WHERE case_no=%s LIMIT 1",
-                ):
-                    cursor.execute(sql + suffix, (case_no,))
-                    if cursor.fetchone() is not None:
-                        raise ServiceBeforeRematchError("service_before_rematch_in_service")
-                cursor.execute(
-                    "SELECT case_no FROM order_lifecycle_control_state WHERE case_no=%s "
-                    "AND control_type='cancellation' AND control_key='order_cancelled' AND state='active' LIMIT 1"
-                    + suffix, (case_no,),
-                )
+            # Actual service facts and active cancellation are hard guards,
+            # not inferred from an optional waiting lock or generation.
+            suffix = " FOR UPDATE" if lock else ""
+            for sql in (
+                "SELECT case_no FROM order_service_data_locks WHERE case_no=%s LIMIT 1",
+                "SELECT id FROM scheduling_service_day_logs WHERE case_no=%s LIMIT 1",
+            ):
+                cursor.execute(sql + suffix, (case_no,))
                 if cursor.fetchone() is not None:
-                    raise ServiceBeforeRematchError("service_before_rematch_case_closed")
+                    raise ServiceBeforeRematchError("service_before_rematch_in_service")
+            cursor.execute(
+                "SELECT case_no FROM order_lifecycle_control_state WHERE case_no=%s "
+                "AND control_type='cancellation' AND control_key='order_cancelled' AND state='active' LIMIT 1"
+                + suffix, (case_no,),
+            )
+            if cursor.fetchone() is not None:
+                raise ServiceBeforeRematchError("service_before_rematch_case_closed")
         signing = self._signbacks.preview(case_no, for_update=lock)
         return RematchOrdersState(
             case_no, status, int(row["lifecycle_version"]),

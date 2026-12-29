@@ -922,3 +922,15 @@ def test_successor_round_empty_r04_is_distinct_from_r07(scenario,count,dispositi
     else:
         with pytest.raises(ValueError):
             SuccessorRoundFact(*args)
+
+
+def test_r04_ordinary_waiting_recommendation_points_to_existing_rematch():
+    """Generic M3 successor preview must not promise an Apply it cannot own."""
+    class WaitingLoader(MySqlServiceBeforeReplacementLoader):
+        def _waiting_only_rematch(self, case_no, *, for_update):
+            assert case_no == "CASE-1"
+            return True
+
+    loader = WaitingLoader(object(), None)
+    with pytest.raises(ServiceBeforeReplacementSourceUnavailable, match="replacement_waiting_requires_rematch"):
+        loader._scenario_roots("CASE-1", ReplacementScenario.R04, {}, (), for_update=False)
