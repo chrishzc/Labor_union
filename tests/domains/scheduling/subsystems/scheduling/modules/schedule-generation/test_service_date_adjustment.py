@@ -634,3 +634,30 @@ def test_step5_query_uses_bound_pricing_event_not_case_daily_scalar(monkeypatch,
     if ordered:
         assert wire["nominal_daily_hours"] == [13] * 24 + [8] * 20
     getter.assert_called_once_with(cursor, order, lock=False)
+
+
+@pytest.mark.parametrize("mode", ("complete", "active", "wrong_reverse", "no_leave"))
+def test_leave_barrier_removes_only_exactly_restored_date_adjustments(mode):
+    from unittest.mock import Mock
+
+    first = {"service_date": "2027-01-01", "staff_id": 7, "hours_override": None}
+    split = [{"service_date": "2027-01-01", "staff_id": 7, "hours_override": 4},
+             {"service_date": "2027-01-03", "staff_id": 7, "hours_override": 4}]
+    def receipt(identity, version, removed, inserted, reverse=None):
+        return {"id": identity, "reverse_receipt_id": reverse, "result_snapshot": {
+            "scheduling_version": version, "confirmed_version": 1,
+            "removed": removed, "inserted": inserted}}
+    old = receipt(1, 2, [first], split)
+    reversed_old = receipt(2, 3, split,
+                           [first] if mode != "wrong_reverse" else [{**first, "staff_id": 8}], 1)
+    later = receipt(3, 5, [{**first, "staff_id": 8}],
+                    [{**split[0], "staff_id": 8}, {**split[1], "staff_id": 8}])
+    receipts = (old, reversed_old, later) if mode != "active" else (old, later)
+    cursor = Mock()
+    cursor.fetchone.side_effect = [None, {"resulting_scheduling_version": 4} if mode != "no_leave" else None]
+    cursor.fetchall.side_effect = [receipts, ()]
+    result = _load_formal_receipts(cursor, "CASE-1", None, "")
+    assert result == ((later,) if mode == "complete" else receipts)
+    assert cursor.fetchall.call_count == 2
+    # Historical records remain intact; only the active replay basis changes.
+    assert len(receipts) == (2 if mode == "active" else 3)

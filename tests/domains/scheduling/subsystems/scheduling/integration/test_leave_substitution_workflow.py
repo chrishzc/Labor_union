@@ -477,3 +477,53 @@ class _HolidayCursor:
             {"holiday_date": date(2026, 8, 8), "holiday_name": "父親節", "is_double_pay_default": False},
             {"holiday_date": date(2026, 8, 15), "holiday_name": "地方紀念日", "is_double_pay_default": False},
         ]
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_segmented_leave_candidate_uses_global_daily_plan_and_conflict(reverse):
+    from datetime import time, timedelta
+    from decimal import Decimal
+    from domains.orders.service_day_quota import ServiceDayQuota
+    from domains.orders.terms import ServiceTimeTerms
+    from domains.scheduling.assignment_plan import StaffOccupancyFact
+
+    days = tuple(date(2027, 5, 1) + timedelta(days=i) for i in range(4))
+    quotas = (ServiceDayQuota(2, Decimal(13)), ServiceDayQuota(2, Decimal(8)))
+    if reverse:
+        quotas = tuple(reversed(quotas))
+    first = quotas[0].daily_hours
+    assignment = EffectiveAssignmentFact(1, 7, 1, days[0], days[-1], days)
+    plan = AssignmentPlanFacts(
+        "CASE-1", 1, 1, 1, 1, 1, 4, first, True, (assignment,),
+        external_occupancy=(StaffOccupancyFact(8, days[-1], "OTHER",
+            ServiceTimeTerms(time(17), time(18), 0)),),
+        service_time=ServiceTimeTerms(time(8), time(21 if first == 13 else 16), 0),
+        service_day_quotas=quotas,
+    )
+    facts = LeaveSubstitutionFacts(plan,
+        tuple(OfficialScheduleFact(i + 1, 1, 7, day) for i, day in enumerate(days)), False)
+    intent = LeaveSubstitutionBatchIntent(1, (LeaveSubstitutionItem(4, days[-1], LeaveResolutionType.SUBSTITUTE, 8),))
+    if reverse:
+        with pytest.raises(LeaveSubstitutionDomainError, match="occupancy|staff 8"):
+            build_leave_substitution_candidate(facts, intent)
+    else:
+        candidate = build_leave_substitution_candidate(facts, intent)
+        assert tuple(item.actual_hours for item in candidate.scheduling.assignments) == (34, 8)
+        assert dict(candidate.scheduling.assignments[-1].nominal_service_hours_by_date) == {days[-1]: Decimal(8)}
+
+
+def test_segmented_split_leave_explains_restore_instead_of_reallocating_financial_ownership():
+    from datetime import timedelta
+    from decimal import Decimal
+    from domains.orders.service_day_quota import ServiceDayQuota
+
+    days = tuple(date(2027, 5, 1) + timedelta(days=i) for i in range(5))
+    assignment = EffectiveAssignmentFact(1, 7, 1, days[0], days[-1], days)
+    facts = LeaveSubstitutionFacts(
+        AssignmentPlanFacts("CASE-1", 1, 1, 1, 1, 1, 4, 13, True, (assignment,),
+            service_day_quotas=(ServiceDayQuota(2, Decimal(13)), ServiceDayQuota(2, Decimal(8)))),
+        tuple(OfficialScheduleFact(i + 1, 1, 7, day, service_hours_override=4 if i in (3, 4) else None)
+              for i, day in enumerate(days)), False)
+    command = LeaveSubstitutionBatchIntent(1, (LeaveSubstitutionItem(2, days[1], LeaveResolutionType.SUBSTITUTE, 8),))
+    with pytest.raises(LeaveSubstitutionDomainError, match="leave_ordered_date_adjustment_requires_restore"):
+        build_leave_substitution_candidate(facts, command)

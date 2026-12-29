@@ -35,6 +35,7 @@ class LeaveSubstitutionWorkflowFacts:
     scheduling_facts: LeaveSubstitutionFacts | None = None
     fixed_rest_weekdays: tuple[int, ...] = ()
     approved_holiday_work_dates: tuple[date, ...] = ()
+    ordered_adjustments_require_restore: bool = False
 
     @property
     def leave_facts(self) -> LeaveSubstitutionFacts:
@@ -48,6 +49,7 @@ class LeaveSubstitutionWorkflowFacts:
             self.impact_facts.lifecycle.service_data_locked,
             self.fixed_rest_weekdays,
             self.approved_holiday_work_dates,
+            ordered_adjustments_require_restore=self.ordered_adjustments_require_restore,
         )
 
 
@@ -145,6 +147,7 @@ class LeaveSubstitutionApplyRequest:
 class LeaveSubstitutionPersistenceContext(AssignmentPlanPersistenceContext):
     handover_date: date | None = None
     expected_scheduling_version: int = field(kw_only=True)
+    service_day_quotas: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,7 +356,8 @@ class LeaveSubstitutionWorkflow:
         _validate_locked_staff_set(request, facts, preflight); _validate_expected_versions(request, facts.leave_facts)
         preview = self._build_preview(facts, request.intent, request.correlation_id, linked, lock_holidays=True); _validate_preview_fingerprint(request, preview)
         _raise_if_impacts_blocked(request.correlation_id, preview.client_finance_impact, preview.payroll_impact, preview.orders_impact)
-        return self._persist(request, preview, command_fingerprint, linked)
+        return self._persist(request, preview, command_fingerprint, linked,
+                             service_day_quotas=facts.leave_facts.assignment_plan.service_day_quotas)
 
     def _build_preview(self, facts, intent, correlation_id, linked_request, *, lock_holidays):
         facts = replace(facts, scheduling_facts=replace(
@@ -391,6 +395,7 @@ class LeaveSubstitutionWorkflow:
             from subsystems.scheduling.service_handover_accounting import build_handover_accounting
             result = replace(result, accounting=build_handover_accounting(
                 facts.impact_facts, candidate.scheduling, payroll, client_finance,
+                official_schedules=facts.leave_facts.official_schedules,
             ))
         return result
 
@@ -420,7 +425,7 @@ class LeaveSubstitutionWorkflow:
         )
         return client_finance, payroll, orders
 
-    def _persist(self, request, preview, command_fingerprint, linked):
+    def _persist(self, request, preview, command_fingerprint, linked, *, service_day_quotas=()):
         context = LeaveSubstitutionPersistenceContext(
             idempotency_key=request.idempotency_key,
             actor=request.actor,
@@ -434,6 +439,7 @@ class LeaveSubstitutionWorkflow:
             expected_payroll_version=preview.payroll_version,
             handover_date=request.intent.handover_date,
             expected_scheduling_version=preview.scheduling_version,
+            service_day_quotas=service_day_quotas,
         )
         scheduling_result = self._repository.replace_scheduling_generation(preview.candidate.scheduling, context)
         event_ids = self._repository.append_batch_outcomes(request, preview, command_fingerprint, scheduling_result)
@@ -658,6 +664,9 @@ def _domain_workflow_error(correlation_id, exception):
         "handover_requires_one_successor": "請指定同一位接任月嫂承接這次剩餘服務。",
         "handover_must_preserve_service_terms": "換人必須保留原服務日期與時數。",
     }
+    if code == "leave_ordered_date_adjustment_requires_restore":
+        return _workflow_error(correlation_id, ErrorCategory.DOMAIN_BLOCKED, code,
+            "本案分段服務仍有未復原或無法核對的服務日期合併／分裂紀錄。請先由服務日期確認處使用原配對還原正常班表，再重新預覽換人或延期；原班表與帳務未變更。")
     if code in handover_messages:
         return _workflow_error(correlation_id,
             ErrorCategory.CONFLICT if code == "handover_remaining_service_changed" else ErrorCategory.VALIDATION,

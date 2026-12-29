@@ -986,10 +986,96 @@ def _load_formal_receipts(cursor, case_no, current_confirmation, suffix):
         "WHERE case_no=%s" + suffix, (case_no,),
     )
     confirmation_versions = {row["version"]: row["scheduling_version"] for row in cursor.fetchall()}
-    return _current_formal_receipts(
+    active = _current_formal_receipts(
         receipts, current_confirmation, confirmation_versions,
         rebuild_barrier["resulting_scheduling_version"] if rebuild_barrier is not None else None,
     )
+    if not any(row["reverse_receipt_id"] is not None for row in active):
+        return active
+    # A later canonical leave generation owns a new financial/date basis only
+    # after every earlier date-adjustment pair was exactly restored. History
+    # remains immutable; replaying the cancelled pair on the new owner or
+    # shifted date would instead invalidate otherwise valid attribution. A complete
+    # scheduling receipt + immutable batch/outcomes is already established before
+    # finance impacts (the final workflow receipt is saved after them in the same UoW).
+    cursor.execute(
+        "SELECT receipt.resulting_scheduling_version FROM scheduling_command_receipts receipt "
+        "JOIN scheduling_leave_substitution_batches leave_batch "
+        "ON leave_batch.batch_key=receipt.idempotency_key AND leave_batch.case_no=receipt.case_no "
+        "AND leave_batch.command_fingerprint=receipt.command_fingerprint "
+        "AND leave_batch.preview_fingerprint=receipt.preview_fingerprint "
+        "JOIN scheduling_generations generation ON generation.id=receipt.resulting_generation_id "
+        "AND generation.case_no=receipt.case_no AND generation.resulting_aggregate_version=receipt.resulting_scheduling_version "
+        "WHERE receipt.case_no=%s AND receipt.command_family='scheduling_leave_substitution' "
+        "AND leave_batch.item_count=(SELECT COUNT(*) FROM scheduling_leave_substitution_outcomes outcome "
+        "JOIN case_staff_assignments assignment ON assignment.id=outcome.resulting_assignment_id "
+        "AND assignment.case_no=receipt.case_no AND assignment.generation_id=generation.id "
+        "WHERE outcome.batch_key=leave_batch.batch_key) "
+        "AND NOT EXISTS(SELECT 1 FROM scheduling_leave_substitution_outcomes outcome "
+        "WHERE outcome.batch_key=leave_batch.batch_key AND outcome.item_index>=leave_batch.item_count) "
+        "ORDER BY receipt.resulting_scheduling_version DESC LIMIT 1" + suffix, (case_no,),
+    )
+    leave_barrier = cursor.fetchone()
+    if leave_barrier is None:
+        return active
+    return _after_restored_leave_barrier(active, int(leave_barrier["resulting_scheduling_version"]))
+
+
+def _after_restored_leave_barrier(receipts, leave_version):
+    earlier = tuple(row for row in receipts
+                    if _parse_snapshot(row["result_snapshot"])["scheduling_version"] < leave_version)
+    if not earlier or not _receipts_wholly_reversed(earlier):
+        return receipts
+    earlier_ids = {row["id"] for row in earlier}
+    return tuple(row for row in receipts if row["id"] not in earlier_ids)
+
+
+def _receipts_wholly_reversed(receipts):
+    pending = {}
+    seen = set()
+    try:
+        for row in receipts:
+            receipt_id = row["id"]
+            if receipt_id in seen:
+                return False
+            seen.add(receipt_id)
+            snapshot = _parse_snapshot(row["result_snapshot"])
+            removed = _snapshot_days(snapshot["removed"])
+            inserted = _snapshot_days(snapshot["inserted"])
+            if not removed or not inserted:
+                return False
+            reverse_id = row["reverse_receipt_id"]
+            if reverse_id is None:
+                pending[receipt_id] = (removed, inserted)
+            elif pending.pop(reverse_id, None) != (inserted, removed):
+                return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return not pending
+
+
+def ordered_leave_transition_requires_restore(
+    cursor, case_no, generation_id, service_days, hours_per_day, quotas, schedules, *, lock,
+):
+    """A non-neutral owner/date replacement cannot reinterpret active date-only tokens."""
+    suffix = " FOR UPDATE" if lock else ""
+    cursor.execute("SELECT id,version,scheduling_version FROM confirmed_service_date_versions "
+                   "WHERE case_no=%s AND is_current=1" + suffix, (case_no,))
+    confirmation = cursor.fetchone()
+    receipts = _load_formal_receipts(cursor, case_no, confirmation, suffix)
+    if receipts and not _receipts_wholly_reversed(receipts):
+        return True
+    dates = tuple(row.work_date for row in schedules)
+    try:
+        nominal = {row.occurred_on: row.nominal_hours for row in assign_service_day_quotas(quotas, dates)}
+        canonical_hours = {row.work_date: Decimal(row.service_hours_override) if row.service_hours_override is not None
+                           else nominal[row.work_date] for row in schedules}
+        actual_hours = load_ordered_effective_service_hours(
+            cursor, case_no, generation_id, service_days, Decimal(str(hours_per_day)), quotas, lock=lock,
+        )
+        return actual_hours != canonical_hours
+    except (HolidayServiceAttributionError, ValueError):
+        return True
 
 
 def _current_formal_receipts(

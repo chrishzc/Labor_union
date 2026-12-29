@@ -278,3 +278,81 @@ def test_handover_cannot_resolve_linked_temporary_leave_or_enqueue_its_notificat
             "leave_request_id": 77, "expected_leave_request_version": 1})
     with pytest.raises(ValueError, match="handover_linked_leave_not_supported"):
         LeaveSubstitutionPreviewRequest("HANDOVER", INTENT, CorrelationId("preview"), LinkedLeaveRequestIntent(77, 1))
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_ordered_handover_preview_apply_replay_keeps_customer_and_payroll_totals(reverse):
+    from decimal import Decimal
+    from domains.client_finance.ordered_service_pricing import ServicePricingPlan
+    from domains.client_finance.pricing_policy import CasePricingTerms, HourlyRates, IdentityRule
+    from domains.client_finance.obligation_planning import (
+        ClientFinanceTermsSourceFacts, ClientPaymentTerms, build_client_finance_terms_impact,
+    )
+    from domains.scheduling.generation import AssignmentCandidate, SchedulingGenerationCandidate
+    from subsystems.scheduling.assignment_plan_impacts import build_client_finance_assignment_impact
+    SELF = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0), HourlyRates(0, 350), HourlyRates(0, 320))
+    SOCIAL = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(120), HourlyRates(300, 350), HourlyRates(300, 300),
+                              daily_subsidy_hours=Decimal(8))
+    plans = (ServicePricingPlan(2, Decimal(13), SELF), ServicePricingPlan(6, Decimal(8), SOCIAL))
+    if reverse:
+        plans = tuple(reversed(plans))
+    quotas = tuple(plan.quota for plan in plans)
+    current = source_facts()
+    owner = current.impact_facts
+    terms = replace(owner.order_terms, service_hours_per_day=quotas[0].daily_hours,
+                    service_day_quotas=quotas, floor_fee=MoneyNTD(0))
+    finance = ClientFinanceTermsSourceFacts("HANDOVER", 1,
+        ClientPaymentTerms(2, MoneyNTD(350), DAYS[0] - timedelta(days=2), DAYS[0], None), (), (),
+        pricing=SOCIAL, identity_status="補助市民", ordered_pricing_plans=plans)
+    before_generation = SchedulingGenerationCandidate("HANDOVER", 1, 1, 2, (), (
+        AssignmentCandidate("before", 1, 7, 1, DAYS[0], DAYS[-1], DAYS, 74),), ())
+    initial = build_client_finance_terms_impact(finance, terms, before_generation, "initial")
+    owner.order_terms = terms
+    owner.assignment_plan = replace(owner.assignment_plan, service_hours_per_day=quotas[0].daily_hours,
+                                    service_day_quotas=quotas)
+    owner.payroll = replace(owner.payroll, existing_obligations=(), ordered_pricing_plans=plans,
+                            pricing_entitlement=SOCIAL)
+    owner.client_finance = finance
+    owner.accounting_frozen = False
+    owner.first_schedule_adjusted_days = ()
+
+    application, repo, uow = workflow()
+    repo.facts = current
+    # Test the actual finance owner, not a hard-coded preview stage.
+    class FinanceOwner(FinancePort):
+        def preview_leave_substitution(self, facts, scheduling):
+            return build_client_finance_assignment_impact(facts, scheduling)
+    application._client_finance_port = FinanceOwner(repo)
+    preview = application.preview(LeaveSubstitutionPreviewRequest("HANDOVER", INTENT, CorrelationId("preview")))
+    assert preview.apply_readiness.blockers == ()
+    assert sum(item.actual_hours for item in preview.candidate.scheduling.assignments) == 74
+    assert preview.accounting.client.after_ntd == sum(item.amount.amount for item in initial.stage_plans)
+    assert sum(item.before.salary_ntd for item in preview.accounting.staff) == 26 * 320 + 48 * 300
+    assert sum(item.after.salary_ntd for item in preview.accounting.staff) == 26 * 320 + 48 * 300
+    assert repo.state == {}
+    request = command(preview)
+    receipt = application.apply(request)
+    assert uow.commits == 1
+    before = deepcopy(repo.state)
+    assert application.apply(request) == receipt
+    assert repo.state == before
+    assert repo.fresh_reads == 1
+
+
+def test_ordered_source_requiring_restore_is_typed_and_apply_does_not_commit():
+    from decimal import Decimal
+    from domains.orders.service_day_quota import ServiceDayQuota
+    application, repo, uow = workflow()
+    preview = application.preview(LeaveSubstitutionPreviewRequest("HANDOVER", INTENT, CorrelationId("preview")))
+    owner = repo.facts.impact_facts
+    owner.assignment_plan = replace(owner.assignment_plan, service_day_quotas=(ServiceDayQuota(8, Decimal(8)),))
+    repo.facts = replace(repo.facts, ordered_adjustments_require_restore=True)
+    with pytest.raises(LeaveSubstitutionWorkflowError) as caught:
+        application.preview(LeaveSubstitutionPreviewRequest("HANDOVER", INTENT, CorrelationId("preview")))
+    assert caught.value.error.code == "leave_ordered_date_adjustment_requires_restore"
+    assert "還原正常班表" in caught.value.error.message
+    with pytest.raises(LeaveSubstitutionWorkflowError) as failed_apply:
+        application.apply(command(preview))
+    assert failed_apply.value.error.code == "leave_ordered_date_adjustment_requires_restore"
+    assert repo.state == {}
+    assert uow.commits == 0

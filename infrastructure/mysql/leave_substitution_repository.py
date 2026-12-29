@@ -33,6 +33,7 @@ from infrastructure.mysql.order_terms_read_model import (
     select_order,
     select_scheduling_aggregate,
 )
+from infrastructure.mysql.service_date_adjustment_repository import ordered_leave_transition_requires_restore
 from infrastructure.mysql.scheduling_replacement_writer import (
     persist_scheduling_replacement,
 )
@@ -185,6 +186,7 @@ class MySqlLeaveSubstitutionRepository:
             return _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
+                ordered_adjustments_require_restore=_ordered_adjustment_blocker(cursor, source.order, schedules, lock=False),
             )
 
     def list_effective_assignments(self, case_no):
@@ -293,6 +295,7 @@ class MySqlLeaveSubstitutionRepository:
             facts = _workflow_facts(
                 source, occupancy, lock_ids, schedules, fixed_rest_weekdays,
                 approved_holiday_work_dates,
+                ordered_adjustments_require_restore=_ordered_adjustment_blocker(cursor, source.order, schedules, lock=True),
             )
         return _apply_evidence(facts, claim_state, evidence_rows), linked_request
 
@@ -308,6 +311,7 @@ class MySqlLeaveSubstitutionRepository:
             reason=context.reason,
             correlation_id=context.correlation_id,
             preserve_leave_occupancy=getattr(context, "handover_date", None) is not None,
+            service_day_quotas=getattr(context, "service_day_quotas", ()),
         )
         with self._connection.cursor() as cursor:
             return persist_scheduling_replacement(cursor, command)
@@ -353,6 +357,7 @@ def _workflow_facts(
     schedules,
     fixed_rest_weekdays,
     approved_holiday_work_dates,
+    *, ordered_adjustments_require_restore=False,
 ):
     impact_facts = build_assignment_plan_workflow_facts(
         source,
@@ -364,6 +369,21 @@ def _workflow_facts(
         schedules,
         fixed_rest_weekdays=fixed_rest_weekdays,
         approved_holiday_work_dates=approved_holiday_work_dates,
+        ordered_adjustments_require_restore=ordered_adjustments_require_restore,
+    )
+
+
+def _ordered_adjustment_blocker(cursor, order, schedules, *, lock):
+    quotas = order.terms.service_day_quotas
+    if not quotas:
+        return False
+    aggregate = select_scheduling_aggregate(cursor, order.case_no, lock=lock)
+    generation_id = aggregate.get("effective_generation_id")
+    if generation_id is None or len(schedules) != order.terms.service_days:
+        return True
+    return ordered_leave_transition_requires_restore(
+        cursor, order.case_no, int(generation_id), order.terms.service_days,
+        order.terms.service_hours_per_day, quotas, schedules, lock=lock,
     )
 
 
@@ -406,6 +426,7 @@ def _scheduling_only_leave_facts(
         contracted_service_days=order.terms.service_days,
         service_hours_per_day=order.terms.service_hours_per_day,
         service_time=order.terms.service_time,
+        service_day_quotas=order.terms.service_day_quotas,
         service_started=order_row["actual_start_date"] is not None,
         effective_assignments=tuple(
             EffectiveAssignmentFact(
@@ -427,6 +448,7 @@ def _scheduling_only_leave_facts(
         order.service_data_locked,
         fixed_rest_weekdays,
         approved_holiday_work_dates,
+        ordered_adjustments_require_restore=_ordered_adjustment_blocker(cursor, order, schedules, lock=False),
     )
 
 
