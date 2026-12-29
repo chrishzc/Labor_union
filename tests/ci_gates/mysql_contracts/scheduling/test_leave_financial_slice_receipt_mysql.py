@@ -63,19 +63,33 @@ def _seed_receipt(cursor,mode):
                        "is_work_day,is_double_pay,effective_marker,service_hours_override) VALUES(%s,%s,%s,%s,%s,1,0,%s,%s)",
                        (case,staff,assignment_id,gen,day,marker,hours))
         return cursor.lastrowid
+    # The historical source ledger remains available even after the old
+    # generation is replaced. The 8h source row precedes the split halves.
+    schedule(old_generation,original_staff,original,a,None,None)
+    schedule(old_generation,original_staff,original,b,None,4 if mode=="wrong_origin_hours" else 8)
     original_schedule = schedule(old_generation,original_staff,original,c,None,4)
     schedule(generation,original_staff,retained,a,1,None)
     schedule(generation,original_staff,retained,b,1,4)
     schedule(generation,substitute_staff,substitute,c,1,8 if mode=="wrong_quantity" else 4)
     source_key = f"assignment:{original}"
+    source_b_key, source_b_staff, source_b_date = source_key, original_staff, b
+    if mode=="wrong_origin_date":
+        source_b_date = b-timedelta(days=7)
+    elif mode=="wrong_origin_staff":
+        # An actual historical assignment belonging to another staff member
+        # exists in this case; it has no historical work row on the claimed
+        # source date. Matching assignment/staff IDs alone cannot prove origin.
+        other_origin = assignment(old_generation,substitute_staff,2,c,c,"replaced")
+        schedule(old_generation,substitute_staff,other_origin,c,None,8)
+        source_b_key,source_b_staff = f"assignment:{other_origin}",substitute_staff
     old_payee = f"assignment:{retained}"
     new_payee = f"assignment:{substitute}"
     # Last slice's payee must point to the new assignment with matching staff.
     forged_payee = source_key if mode=="wrong_payee" else new_payee
     slices = (
         FinancialServiceSlice(source_key,a,D(13),D(0),D(13),a,original_staff,old_payee,original_staff,False,original_staff),
-        FinancialServiceSlice(source_key,b,D(8),D(0),D(4),b,original_staff,old_payee,original_staff,False,original_staff),
-        FinancialServiceSlice(source_key,b,D(8),D(4),D(4),c,substitute_staff,forged_payee,substitute_staff,True,original_staff),
+        FinancialServiceSlice(source_b_key,source_b_date,D(8),D(0),D(4),b,original_staff,old_payee,original_staff,False,source_b_staff),
+        FinancialServiceSlice(source_b_key,source_b_date,D(8),D(4),D(4),c,substitute_staff,forged_payee,substitute_staff,True,source_b_staff),
     )
     cursor.execute("INSERT INTO scheduling_rebuild_events(case_no,previous_generation_id,new_generation_id,"
                    "expected_order_version,expected_scheduling_version,resulting_scheduling_version,preview_fingerprint,"
@@ -136,7 +150,8 @@ def _seed_receipt(cursor,mode):
 
 
 @pytest.mark.parametrize("mode",["valid","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee",
-    "duplicate_projection","misplaced_projection"])
+    "duplicate_projection","misplaced_projection",
+    "wrong_origin_date","wrong_origin_staff","wrong_origin_hours"])
 def test_native_leave_receipt_financial_slice_readback(disposable_database,mode):
     with closing(pymysql.connect(**disposable_database)) as connection:
         with connection.cursor() as cursor:
