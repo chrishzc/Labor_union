@@ -71,6 +71,8 @@
 - **雙方簽約完成與 LINE 通知資格**：
   - 訂金繳費提醒與各期逾期待辦須同時滿足「客戶及所有月嫂簽約完成」（同案 `order_contract_flow_events.event_type = contract_completed` 且 `contract_identity` 等於現行 Orders 契約識別），逾期於臺灣到期日隔天起且餘額為正成立。
   - 正式訂金核銷於 `orders_deposit_reconciled` outbox payload 保存 `line_deposit_notification=true`；第一期正式核銷於 `projection_refresh` 保存 `line_first_payment_notification=true`（供 LINE 衍生內部通知待辦）；第二期正式核銷保存 `line_second_payment_notification=true`。所有 Query 與歷史無標記資料均不觸發通知。
+- **純訂金逐筆沖正**：system administrator 經專屬候選查詢及 Preview／Apply 選擇同案尚未沖正且可核對完整純訂金分攤的原收款，填寫理由與沖正日，按帳務版本與冪等鍵確認。每次只完整沖正該筆原收款及分攤，保留其他收款及原應收名目，按有效分攤淨額重算未收餘額。只有已結清變未結清時發出一次訂金沖正生命週期事件；已未結清時只更新帳務投影與 outbox。缺原義務、分攤、收款或沖正歷史等可信事實時拒絕寫入。一般沖正不得繞過專屬純訂金流程。歷史匯入路徑不變。
+
 <a id="unpaid-deposit-override"></a>
 
 - **未付訂金人工放行（`GET /api/v1/orders/{case_no}/client-finance/deposit-skip`、`POST /api/v1/orders/{case_no}/client-finance/deposit-skip/preview`、`POST /api/v1/orders/{case_no}/client-finance/deposit-skip/apply`）**：遇突發狀況時，admin 可經專用 Preview／Apply 放行一般市民、補助市民、原住民及非市民案件。身分別名依 `IDENTITY-FIX-01／02／04` 對照，案件須有尚未付清的訂金應收。放行透過 outbox 交 Orders 推至 `訂單成立`，Operational Stage 標示「定金未付，已人工放行」。實質付款條款或金額異動使放行失效；只有簽約日同步訂金到期日、確認服務日期同步期款到期日及未收期款人工到期日更正等明確純日期事件可保留既有放行，四個讀取入口共用最近一次非純日期條款事件的判定，不得將純日期異動視為撤銷或重新放行。LINE 案件群組綁定仍要求 `settlement_state = settled`。
