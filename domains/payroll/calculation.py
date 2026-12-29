@@ -457,6 +457,28 @@ def assignment_floor_fee_order(identity: str) -> tuple[int, int, str]:
     return (1, 0, identity)
 
 
+def original_assignment_floor_fee_allocations(
+    source_facts: tuple[OfficialAssignmentServiceFacts, ...],
+    terms: PayrollTerms,
+) -> tuple[tuple[str, MoneyNTD], ...]:
+    """Replay exactly the existing floor allocation on verified pre-adjustment facts.
+
+    The owner supplies the original financial dates, explicit override markers,
+    and terms. Never call on already-transferred slices or inferred physical
+    schedule rows; durable slice receipts retain the resulting integral map.
+    """
+    if terms.financial_service_slices or terms.original_assignment_floor_fees:
+        raise ValueError("payroll_original_floor_fee_source_required")
+    facts = tuple(item for item in source_facts if item.effective)
+    _validate_service_ownership(facts)
+    actual = None
+    if terms.ordered_pricing_plans:
+        _, _, actual, _, _ = _ordered_payroll_allocation(facts, terms)
+    earned = _earned_floor_fee(terms, facts, actual_hours_by_date=actual)
+    allocations = _allocate_floor_fee(earned, facts, terms, actual_hours_by_date=actual)
+    return tuple(sorted(allocations.items()))
+
+
 def allocate_financial_slice_floor_fee(
     earned_floor_fee: MoneyNTD,
     slices: tuple[FinancialServiceSlice, ...],

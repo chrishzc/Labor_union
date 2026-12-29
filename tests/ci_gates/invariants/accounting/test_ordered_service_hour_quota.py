@@ -262,3 +262,22 @@ def test_whole_day_merge_preserves_original_multi_staff_floor_fee_allocations():
     assert candidate.earned_floor_fee == MoneyNTD(101)
     assert tuple(row.floor_fee_allocated.amount for row in candidate.assignments) == (51, 50)
     assert tuple(row.actual_hours for row in candidate.assignments) == (D(8), D(8))
+
+
+@pytest.mark.parametrize("override", (False, True))
+def test_original_floor_fee_replay_matches_existing_payroll_owner(override):
+    from domains.payroll.calculation import original_assignment_floor_fee_allocations
+
+    a, b, c = (date(2027, 1, 4) + timedelta(days=i) for i in range(3))
+    plans = (ServicePricingPlan(1, D(13), SELF), ServicePricingPlan(2, D(8), GENERAL))
+    facts = (
+        OfficialAssignmentServiceFacts("assignment:1", 1, (a,)),
+        OfficialAssignmentServiceFacts("assignment:2", 2, (b, c), service_hours_overrides=((b, 4),) if override else ()),
+    )
+    rates = tuple(rate_snapshot(f.assignment_identity, "synthetic", PayrollPolicyKind.CITIZEN) for f in facts)
+    terms = PayrollTerms(3, D(13), MoneyNTD(101), plans, GENERAL)
+    before = build_case_payroll_candidate(facts, rates, terms)
+    original = original_assignment_floor_fee_allocations(facts, terms)
+    assert original == tuple((row.assignment_identity, row.floor_fee_allocated) for row in before.assignments)
+    assert sum(amount.amount for _, amount in original) == before.earned_floor_fee.amount
+    assert before.earned_floor_fee.amount == (87 if override else 101)
