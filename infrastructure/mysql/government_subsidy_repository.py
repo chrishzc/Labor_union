@@ -1687,7 +1687,7 @@ _EXISTING_CLAIM_BATCH_SELECT_SQL = (
 _CLAIM_PLANNING_SOURCE_SELECT_SQL = (
     "SELECT a.id AS assignment_id,a.case_no,a.staff_id,"
     "COUNT(DISTINCT s.work_date) AS official_service_day_count,"
-    "o.service_hours_per_day,c.identity_status,o.status AS order_status,"
+    "o.service_days,o.service_hours_per_day,c.identity_status,o.status AS order_status,"
     "o.pricing_override_event_id,o.pricing_policy_id,"
     "rate.hourly_rate_ntd AS subsidy_unit_price_ntd,"
     "CASE WHEN a.status NOT IN ('cancelled','replaced') "
@@ -1703,7 +1703,7 @@ _CLAIM_PLANNING_SOURCE_SELECT_SQL = (
     "WHERE s.effective_marker=1 AND s.is_work_day=1 "
     "AND s.work_date >= %s AND s.work_date < %s "
     "AND c.identity_status IN (%s,%s) "
-    "GROUP BY a.id,a.case_no,a.staff_id,o.service_hours_per_day,"
+    "GROUP BY a.id,a.case_no,a.staff_id,o.service_days,o.service_hours_per_day,"
     "c.identity_status,o.status,o.pricing_override_event_id,o.pricing_policy_id,"
     "rate.hourly_rate_ntd,a.status,g.effective_marker ORDER BY a.id"
 )
@@ -1837,7 +1837,7 @@ _BATCH_SELECT_SQL = (
 _CLAIM_ITEMS_SELECT_SQL = (
     "SELECT i.id AS item_id,i.assignment_id,i.case_no,i.staff_id,"
     "i.claimed_hours,i.unit_price,i.requested_amount,i.approved_amount,"
-    "b.application_year,b.quarter,b.revision,o.service_hours_per_day,o.status AS order_status,"
+    "b.application_year,b.quarter,b.revision,o.service_days,o.service_hours_per_day,o.status AS order_status,"
     "o.pricing_override_event_id,o.pricing_policy_id,"
     "CASE WHEN a.status NOT IN ('cancelled','replaced') "
     "AND g.effective_marker=1 THEN 1 ELSE 0 END AS assignment_effective,"

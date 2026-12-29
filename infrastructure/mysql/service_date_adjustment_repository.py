@@ -391,6 +391,7 @@ def load_adjusted_financial_service_days(
     cursor, case_no: str, generation_id: int, effective: Sequence[Mapping[str, Any]],
     service_day_quotas: tuple[ServiceDayQuota, ...], *, lock: bool,
     confirmed_plan_shortening: bool = False,
+    financial_service_days: int | None = None,
 ) -> tuple[dict, ...] | None:
     """Keep the original financial dates for a proven date-only adjustment.
 
@@ -411,7 +412,8 @@ def load_adjusted_financial_service_days(
     assignments = tuple(cursor.fetchall())
     staff = {int(row["id"]): int(row["staff_id"]) for row in assignments}
     financial = load_payroll_service_dates(
-        cursor, generation_id, assignments, sum(quota.service_days for quota in service_day_quotas),
+        cursor, generation_id, assignments,
+        financial_service_days if financial_service_days is not None else sum(quota.service_days for quota in service_day_quotas),
         lock=lock, include_service_hours=True,
     )
     _attributed_service_days(

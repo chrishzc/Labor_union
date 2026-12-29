@@ -134,7 +134,16 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
     rows = tuple(cursor.fetchall())
     status = order_row.get("order_status", order_row.get("status"))
     shortened = status in {"訂單取消", "成立後未服務"}
-    if rows and (len(rows) != sum(plan.service_days for plan in plans)
+    contracted_days = sum(plan.service_days for plan in plans)
+    current_days = order_row.get("service_days")
+    authorized_days = None
+    if status in {"服務中", "訂單完成"} and type(current_days) is int and 0 < current_days < contracted_days:
+        from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis
+        if find_service_shortening_pricing_basis(cursor, {**order_row, "status": status}, lock=lock) is None:
+            raise ValueError("pricing_service_plan_days_mismatch")
+        shortened = True
+        authorized_days = current_days
+    if rows and (len(rows) != contracted_days
                  or any(row["service_hours_override"] is not None for row in rows)):
         # Date-only merge/split retains the original subsidy financial basis.
         # Never apply ordered quotas afresh to the edited number of dates.
@@ -142,9 +151,12 @@ def load_ordered_subsidy_source(cursor, order_row, *, lock: bool = False) -> Ord
         financial = load_adjusted_financial_service_days(
             cursor, str(order_row["case_no"]), int(rows[0]["generation_id"]), rows,
             tuple(plan.quota for plan in plans), lock=lock, confirmed_plan_shortening=shortened,
+            financial_service_days=authorized_days,
         )
         if financial is not None:
             rows = financial
+    if authorized_days is not None and len(rows) != authorized_days:
+        raise ValueError("pricing_service_plan_days_mismatch")
     if not rows and not shortened:
         # Pre-contract commitment dates are the same fallback that Client
         # Finance uses. A projected pre-assignment day cannot become a claim.

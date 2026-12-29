@@ -594,7 +594,7 @@ def test_government_candidate_end_dates_keep_status_filter_and_follow_formal_cal
     with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as db:
         db.row_factory = sqlite3.Row
         db.executescript("""
-            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date DATE, end_date DATE, pricing_override_event_id INT, pricing_policy_id INT);
+            CREATE TABLE orders (case_no TEXT, status TEXT, actual_end_date DATE, end_date DATE, pricing_override_event_id INT, pricing_policy_id INT, service_days INT);
             CREATE TABLE staff_schedule (case_no TEXT, work_date DATE, effective_marker INTEGER, is_work_day INTEGER);
             INSERT INTO orders (case_no,status,actual_end_date,end_date) VALUES
                 ('actual', '訂單完成', '2026-08-31', '2026-09-20'),
@@ -853,7 +853,7 @@ def test_operations_report_bound_staff_names_cover_formal_historical_and_fallbac
     assert rows["115000005"]["綁定月嫂列表"] == ()
 
 
-def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False, two_rates=False):
+def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False, two_rates=False, subsidy_cap=8):
     """Persist the real event payload and raw effective work rows in the SQL adapter."""
     from dataclasses import replace
     from domains.client_finance.ordered_service_pricing import ServicePricingPlan
@@ -861,7 +861,7 @@ def _ordered_report_fixture(report_source, *, reverse=False, self_pay_only=False
     from infrastructure.mysql.pricing_configuration_repository import ordered_plans_payload
     import json
 
-    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(8),
+    entitlement = CasePricingTerms("補助市民", IdentityRule.SOCIAL, Decimal(subsidy_cap),
         HourlyRates(300, 350), HourlyRates(300, 320), daily_subsidy_hours=Decimal(8))
     self_pay = CasePricingTerms("非市民", IdentityRule.NON_CITIZEN, Decimal(0),
         HourlyRates(0, 350), HourlyRates(0, 320))
@@ -1092,3 +1092,87 @@ def test_ordered_subsidy_date_only_split_preserves_financial_period_and_amount(r
     restored = load_ordered_subsidy_source(conn, order_row)
     assert restored.projection == before.projection
     assert restored.assignment_projection(2) == before.assignment_projection(2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_subsidy_shortening_requires_current_terms_receipt_and_preserves_split_basis(report_source, reverse):
+    import json
+    from infrastructure.mysql.ordered_government_subsidy_source import load_ordered_subsidy_source
+
+    conn = _ordered_report_fixture(report_source, reverse=reverse, subsidy_cap=16)
+    db = conn.connection
+    db.row_factory = lambda cursor, row: {
+        column[0]: date.fromisoformat(value) if value and column[0] in {
+            "actual_end_date", "service_end_date", "work_date",
+        } else value for column, value in zip(cursor.description, row, strict=True)
+    }
+    db.create_function("JSON_CONTAINS_PATH", 3,
+                       lambda snapshot, mode, path: int(path.removeprefix("$.") in json.loads(snapshot)))
+    db.create_function("JSON_UNQUOTE", 1, lambda value: value)
+    execute = conn.execute
+    # SQLite allows the aliases in WHERE, not HAVING without aggregation.
+    conn.execute = lambda statement, params: execute(
+        statement.replace("HAVING before_days<>after_days", "AND before_days<>after_days"), params,
+    )
+    db.executescript("""
+        CREATE TABLE order_terms_apply_receipts (id INT,case_no TEXT,order_terms_event_id INT,
+            lifecycle_status TEXT,scheduling_version INT,order_version INT);
+        CREATE TABLE order_terms_change_events (id INT,case_no TEXT,before_terms TEXT,after_terms TEXT);
+        CREATE TABLE scheduling_command_receipts (id INT,case_no TEXT,command_family TEXT,
+            resulting_scheduling_version INT,rebuild_event_id INT);
+        CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,
+            result_snapshot TEXT);
+        CREATE TABLE scheduling_rebuild_lineage (new_assignment_id INT,old_assignment_identity TEXT,
+            rebuild_event_id INT,lineage_ordinal INT);
+        CREATE TABLE confirmed_service_date_versions (id INT,case_no TEXT,version INT,scheduling_version INT,
+            is_current INT);
+        CREATE TABLE service_date_adjustment_receipts (id INT,case_no TEXT,reverse_receipt_id INT,result_snapshot TEXT);
+        UPDATE orders SET status='服務中',service_days=3,actual_end_date='2027-01-02' WHERE case_no='115000001';
+        UPDATE scheduling_generations SET status='cancelled',effective_marker=NULL WHERE id=1;
+        INSERT INTO scheduling_generations VALUES (2,'115000001','effective',1);
+        UPDATE scheduling_aggregates SET effective_generation_id=2 WHERE case_no='115000001';
+        UPDATE case_staff_assignments SET generation_id=2 WHERE id=2;
+        UPDATE staff_schedule SET effective_marker=NULL WHERE work_date='2027-01-03';
+        UPDATE staff_schedule SET generation_id=2 WHERE effective_marker=1;
+    """)
+    def read():
+        # Exercise the real report projection (alias order_status, not status).
+        return register._select_established_cases(conn, None, None, case_no="115000001")[0]
+
+    assert read()["ordered_subsidy_error"] == "pricing_service_plan_days_mismatch"
+    # A shorter declared service volume without the receipt is invalid even
+    # when the calendar still holds the full original quota.
+    db.execute("UPDATE staff_schedule SET effective_marker=1,generation_id=2 WHERE work_date='2027-01-03'")
+    assert read()["ordered_subsidy_error"] == "pricing_service_plan_days_mismatch"
+    db.execute("UPDATE staff_schedule SET effective_marker=NULL,generation_id=1 WHERE work_date='2027-01-03'")
+    db.execute("INSERT INTO order_terms_change_events VALUES(1,'115000001',?,?)",
+               (json.dumps({"service_days": 4}), json.dumps({"service_days": 3})))
+    db.execute("INSERT INTO order_terms_apply_receipts VALUES(1,'115000001',1,'服務中',2,1)")
+    row = read()
+    before = row["ordered_subsidy_source"]
+    assert before.projection.covered_hours == (16 if reverse else 8)
+    assert before.projection.service_end == (date(2026, 12, 31) if reverse else date(2027, 1, 2))
+    assert register.project_receivable_estimate(row).amount_ntd == (4800 if reverse else 2400)
+
+    # Receipt is not a blanket authorization to accept any incomplete schedule.
+    db.execute("UPDATE staff_schedule SET effective_marker=NULL WHERE work_date='2027-01-02'")
+    assert read()["ordered_subsidy_error"] == "pricing_service_plan_days_mismatch"
+    db.execute("UPDATE staff_schedule SET effective_marker=1 WHERE work_date='2027-01-02'")
+    db.execute("UPDATE order_terms_change_events SET after_terms=? WHERE id=1", (json.dumps({"service_days": 2}),))
+    assert read()["ordered_subsidy_error"] == "pricing_service_plan_days_mismatch"
+    db.execute("UPDATE order_terms_change_events SET after_terms=? WHERE id=1", (json.dumps({"service_days": 3}),))
+
+    source_date = "2026-12-31" if reverse else "2027-01-02"
+    target_date = "2027-04-02"
+    original = {"service_date": source_date, "staff_id": 1, "hours_override": None}
+    split = [{"service_date": day, "staff_id": 1, "hours_override": 4} for day in (source_date, target_date)]
+    db.execute("UPDATE staff_schedule SET effective_marker=NULL WHERE work_date=?", (source_date,))
+    for index, day in enumerate((source_date, target_date), start=10):
+        db.execute("INSERT INTO staff_schedule(case_no,assignment_id,generation_id,effective_marker,is_work_day,"
+                   "work_date,service_hours_override,id) VALUES('115000001',2,2,1,1,?,4,?)", (day, index))
+    db.execute("INSERT INTO service_date_adjustment_receipts VALUES(1,'115000001',NULL,?)",
+               (json.dumps({"removed": [original], "inserted": split,
+                            "scheduling_version": 3, "confirmed_version": None}),))
+    during = read()["ordered_subsidy_source"]
+    assert during.projection == before.projection
+    assert during.assignment_projection(2) == before.assignment_projection(2)

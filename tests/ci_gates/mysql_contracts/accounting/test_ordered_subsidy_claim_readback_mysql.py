@@ -21,7 +21,7 @@ _DISPOSABLE = runpy.run_path(str(Path(__file__).with_name("test_historical_detai
 disposable_database = _DISPOSABLE["disposable_database"]
 
 
-def _seed(cursor, reverse):
+def _seed(cursor, reverse, *, revision=1):
     case = "SYNTH-GOV-" + uuid4().hex[:12]
     start = date(2026, 12, 10)
     dates = tuple(start + timedelta(days=i) for i in range(44))
@@ -70,8 +70,8 @@ def _seed(cursor, reverse):
     year, quarter = eligible_end.year, (eligible_end.month - 1) // 3 + 1
     cursor.execute("INSERT INTO subsidy_claim_batches(application_year,quarter,revision,status,requested_amount,"
                    "approved_amount,paid_amount,submitted_at,approved_at) "
-                   "VALUES(%s,%s,1,'approved',36000,36000,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-                   (year, quarter))
+                   "VALUES(%s,%s,%s,'approved',36000,36000,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                   (year, quarter, revision))
     batch = cursor.lastrowid
     cursor.execute("INSERT INTO subsidy_claim_batch_items(batch_id,case_no,assignment_id,staff_id,claimed_hours,"
                    "unit_price,requested_amount,approved_amount) VALUES(%s,%s,%s,%s,120,300,36000,36000)",
@@ -150,3 +150,47 @@ def test_existing_segmented_claim_and_period_readback_follow_financial_basis(dis
             assert _source(cursor, case).projection == source.projection
         conn.commit()
         assert repository.load_batch(batch, lock=False) == frozen
+
+
+@pytest.mark.parametrize("reverse,shortened,covered", [(False, 29, 40), (True, 14, 112)])
+def test_ordered_subsidy_period_readback_requires_matching_shortening_receipt(disposable_database, reverse, shortened, covered):
+    from infrastructure.mysql.government_subsidy_period_repository import query_case_subsidy_amount
+
+    with closing(pymysql.connect(**disposable_database)) as conn:
+        with conn.cursor() as cursor:
+            case, gen, _, _, _, _, _ = _seed(cursor, reverse, revision=2)
+            # Imported synthetic post-change facts; the production selector
+            # must still reject the shorter schedule until its real-shaped
+            # owner receipt proves the current service_days.
+            end = date(2026, 12, 10) + timedelta(days=shortened - 1)
+            cursor.execute("UPDATE orders SET service_days=%s,actual_end_date=%s,lifecycle_version=2 "
+                           "WHERE case_no=%s", (shortened, end, case))
+            cursor.execute("UPDATE staff_schedule SET effective_marker=NULL WHERE generation_id=%s "
+                           "AND work_date>%s", (gen, end))
+            cursor.execute("UPDATE scheduling_aggregates SET aggregate_version=2 WHERE case_no=%s", (case,))
+            with pytest.raises(ValueError, match="pricing_service_plan_days_mismatch"):
+                _source(cursor, case)
+            cursor.execute("INSERT INTO order_lifecycle_state_events(case_no,trigger_event,before_status,"
+                           "after_status,actor,business_date,expected_version,idempotency_key,facts_snapshot) "
+                           "VALUES(%s,'synthetic_terms','服務中','訂單完成','synthetic',%s,1,%s,'{}')",
+                           (case, end, case + ":life"))
+            lifecycle = cursor.lastrowid
+            cursor.execute("INSERT INTO order_terms_change_events(case_no,expected_order_version,"
+                           "resulting_order_version,preview_fingerprint,idempotency_key,actor,reason,"
+                           "correlation_id,before_terms,after_terms) "
+                           "VALUES(%s,1,2,%s,%s,'synthetic','fixture',%s,%s,%s)",
+                           (case, "a"*64, case + ":terms", case, json.dumps({"service_days": 44}),
+                            json.dumps({"service_days": shortened})))
+            event = cursor.lastrowid
+            cursor.execute("INSERT INTO order_terms_apply_receipts(idempotency_key,command_fingerprint,"
+                           "preview_fingerprint,case_no,order_terms_event_id,lifecycle_event_id,"
+                           "order_version,scheduling_version,scheduling_generation,lifecycle_status,"
+                           "service_data_lock_formed,correlation_id,result_snapshot) "
+                           "VALUES(%s,%s,%s,%s,%s,%s,2,2,1,'訂單完成',0,%s,'{}')",
+                           (case + ":receipt", "b"*64, "a"*64, case, event, lifecycle, case))
+            projected = _source(cursor, case).projection
+            assert projected.covered_hours == covered
+            assert projected.service_end == end
+        conn.commit()
+        assert query_case_subsidy_amount(conn, case).amount_ntd == covered * 300
+        assert end in MySqlGovernmentSubsidyPeriodRepository(conn).candidate_end_dates(end)
