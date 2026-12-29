@@ -197,6 +197,11 @@ def load_contract_client_finance_facts(
     generation_row = _select_generation(cursor, aggregate_row, lock)
     schedule_rows = _select_schedules(cursor, generation_row, lock)
     charge_days = _contract_charge_days(cursor, case_no, schedule_rows, lock)
+    adjusted, _ = _ordered_adjusted_financial_days(cursor, order_row, generation_row, schedule_rows, lock)
+    if adjusted is not None:
+        # Contract facts have never introduced holiday premiums; only their
+        # financial day ownership must survive a neutral date adjustment.
+        charge_days = _financial_charge_days(adjusted)
     source = _load_client_finance(cursor, order_row, lock, historical_registry=historical_registry)
     return _materialize_contract_client_finance_facts(order_row, charge_days, source)
 
@@ -248,6 +253,18 @@ def _effective_charge_days(schedule_rows: Sequence[Mapping[str, Any]]) -> tuple[
     )
 
 
+def _financial_charge_days(
+    financial: Sequence[Mapping[str, Any]], *, chronological: bool = True,
+) -> tuple[ClientChargeDay, ...]:
+    rows = sorted(financial, key=lambda row: row["work_date"]) if chronological else financial
+    return tuple(
+        ClientChargeDay(row["work_date"], False, row.get("holiday_hours", Decimal(0)),
+                        row.get("holiday_hour_segments", ()),
+                        Decimal(str(override)) if (override := row.get("service_hours_override")) is not None else None)
+        for row in rows
+    )
+
+
 def _charge_days_with_holiday_provenance(
     effective: tuple[ClientChargeDay, ...], financial: Sequence[Mapping[str, Any]],
 ) -> tuple[ClientChargeDay, ...]:
@@ -255,11 +272,22 @@ def _charge_days_with_holiday_provenance(
     # A generation without premium does not need that original date projection.
     if effective and not any(row["holiday_hours"] for row in financial):
         return effective
-    return tuple(
-        ClientChargeDay(row["work_date"], False, row["holiday_hours"], row["holiday_hour_segments"],
-                        Decimal(str(override)) if (override := row.get("service_hours_override")) is not None else None)
-        for row in financial
-    )
+    return _financial_charge_days(financial, chronological=False)
+
+
+def _ordered_adjusted_financial_days(cursor, order, generation, schedules, lock):
+    plans = _order_plans_from_row(order)
+    effective = tuple(row for row in schedules if row["is_work_day"])
+    if not plans or generation is None or not effective:
+        return None, False
+    from infrastructure.mysql.pricing_configuration_repository import find_service_shortening_pricing_basis
+    from infrastructure.mysql.service_date_adjustment_repository import load_adjusted_financial_service_days
+
+    shortened = find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None
+    return load_adjusted_financial_service_days(
+        cursor, str(order["case_no"]), int(generation["id"]), effective,
+        tuple(plan.quota for plan in plans), lock=lock, confirmed_plan_shortening=shortened,
+    ), shortened
 
 
 def _contract_charge_days(cursor, case_no, schedule_rows, lock):
@@ -322,6 +350,7 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
     if not days:
         _, dates = _select_confirmed_service_dates(cursor, case_no, lock)
         days = _planned_pricing_charge_days(order_row, dates)
+    adjusted, shortened = _ordered_adjusted_financial_days(cursor, order_row, generation, schedules, lock)
     if generation is not None and not is_holiday_pricing_excluded(cursor, order_row, lock=lock):
         from infrastructure.mysql.service_date_adjustment_repository import load_holiday_priced_service_dates
         assignments = _select_assignments(cursor, generation, lock)
@@ -329,9 +358,13 @@ def load_client_pricing_charge_days(cursor, order_row, *, lock: bool, allow_plan
             cursor, int(generation["id"]), assignments, int(order_row["service_days"]),
             Decimal(str(order_row["service_hours_per_day"])), lock=lock,
             **({"service_day_quotas": tuple(plan.quota for plan in _order_plans_from_row(order_row)),
-                "include_service_hours": True} if _order_plans_from_row(order_row) else {}),
+                "include_service_hours": True, "confirmed_plan_shortening": shortened}
+               if _order_plans_from_row(order_row) else {}),
         )
-        days = _charge_days_with_holiday_provenance(days, financial_days)
+        days = (_financial_charge_days(financial_days) if adjusted is not None
+                else _charge_days_with_holiday_provenance(days, financial_days))
+    elif adjusted is not None:
+        days = _financial_charge_days(adjusted)
     return days
 
 
@@ -406,11 +439,18 @@ def load_case_list_service_facts(
                 grouped.setdefault(str(row["case_no"]), []).append(row["service_date"])
 
     holiday_cases = tuple(case_no for case_no in scheduled_cases if not orders[case_no]["holiday_excluded"])
-    holidays = load_batch_holiday_service_dates(connection, holiday_cases, schedules)
+    ordered_cases = tuple(case_no for case_no in scheduled_cases if (
+        orders[case_no].get("ordered_service_plans") or orders[case_no].get("ordered_service_plans_json") is not None
+    ))
+    attribution_cases = tuple(dict.fromkeys((*holiday_cases, *ordered_cases)))
+    holidays = load_batch_holiday_service_dates(
+        connection, attribution_cases, schedules,
+        **({"receipt_case_nos": ordered_cases, "include_holidays": bool(holiday_cases)} if ordered_cases else {}),
+    )
     return {
         case_no: BatchClientPricingService(
             effective[case_no], tuple(committed.get(case_no, ())), tuple(confirmed.get(case_no, ())),
-            holidays if case_no in holiday_cases else None,
+            holidays if case_no in attribution_cases else None,
         )
         for case_no in orders
     }
@@ -433,6 +473,18 @@ def client_pricing_charge_days_from_batch(
             if source.committed else _planned_pricing_charge_days(order, source.confirmed)
         )
     if generation_id is not None and source.holidays is not None:
+        plans = _order_plans_from_row(order)
+        if plans and any(row["is_work_day"] for row in source.effective):
+            from infrastructure.mysql.pricing_configuration_repository import CaseListPricingFacts
+            shortened = CaseListPricingFacts(order, None, None).shortening is not None
+            adjusted = source.holidays.adjusted_priced_days(
+                int(generation_id), tuple(plan.quota for plan in plans), source.effective,
+                confirmed_plan_shortening=shortened, include_holidays=not order.get("holiday_excluded", False),
+            )
+            if adjusted is not None:
+                return _financial_charge_days(adjusted)
+        if order.get("holiday_excluded", False):
+            return days
         rows = source.holidays.priced_days(
             int(generation_id), int(order["service_days"]),
             Decimal(str(order["service_hours_per_day"])), source.effective,

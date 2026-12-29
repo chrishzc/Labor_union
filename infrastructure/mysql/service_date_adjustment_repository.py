@@ -750,6 +750,36 @@ class BatchHolidayServiceDates:
             lambda parent: self._payroll_dates(parent, self.assignments.get(parent, ()), service_days),
         )
 
+    def adjusted_priced_days(
+        self, generation_id: int, service_day_quotas: tuple[ServiceDayQuota, ...],
+        effective_schedules: Sequence[Mapping[str, Any]], *,
+        confirmed_plan_shortening: bool = False, include_holidays: bool = True,
+    ) -> tuple[HolidayPricedServiceDate, ...] | None:
+        """Batch-equivalent proof of a neutral adjustment using financial tokens."""
+        assignments = tuple(row for row in self.assignments.get(generation_id, ())
+                            if row["status"] in {"planned", "active", "completed"})
+        if not assignments:
+            return None
+        case_no = str(assignments[0]["case_no"])
+        versions = self.confirmations.get(case_no, ())
+        current = next((row for row in versions if row["is_current"]), None)
+        receipts = _current_formal_receipts(
+            tuple(self.receipts.get(case_no, ())), current,
+            {row["version"]: row["scheduling_version"] for row in versions}, self.barriers.get(case_no),
+        )
+        if not receipts:
+            return None
+        financial = self._payroll_dates(
+            generation_id, assignments, sum(quota.service_days for quota in service_day_quotas),
+        )
+        return _holiday_priced_rows(
+            financial, tuple(row for row in effective_schedules if row["is_work_day"]),
+            {int(row["id"]): int(row["staff_id"]) for row in assignments},
+            receipts, service_day_quotas[0].daily_hours, self.enabled_dates if include_holidays else frozenset(),
+            service_day_quotas=service_day_quotas, confirmed_plan_shortening=confirmed_plan_shortening,
+        )
+
+
     def priced_days(
         self, generation_id: int, service_days: int, hours_per_day: Decimal,
         effective_schedules: Sequence[Mapping[str, Any]],
@@ -780,6 +810,7 @@ class BatchHolidayServiceDates:
 
 def load_batch_holiday_service_dates(
     connection: Any, case_nos: tuple[str, ...], schedules: Mapping[int, Sequence[Mapping[str, Any]]],
+    *, receipt_case_nos: tuple[str, ...] = (), include_holidays: bool = True,
 ) -> BatchHolidayServiceDates | None:
     from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
 
@@ -795,7 +826,7 @@ def load_batch_holiday_service_dates(
     dates = {row["work_date"] for rows in schedules.values() for row in rows
              if row["is_work_day"] and row["effective_marker"] == 1}
     enabled = frozenset()
-    if dates:
+    if dates and include_holidays:
         calendar = MySqlSchedulingHolidayQuery(connection).query(min(dates), max(dates), lock=False)
         enabled = frozenset(day.holiday_date for day in calendar.holidays if day.is_double_pay_default)
     with connection.cursor() as cursor:
@@ -819,20 +850,22 @@ def load_batch_holiday_service_dates(
         for row in cursor.fetchall():
             grouped = rebuild if row["command_family"] == "orders_actual_start_rebuild" else cancellation
             grouped.setdefault(int(row["generation_id"]), []).append(row)
-        if not dates.isdisjoint(enabled):
+        receipt_cases = case_nos if not dates.isdisjoint(enabled) else receipt_case_nos
+        if receipt_cases:
+            receipt_marks = ",".join("%s" for _ in receipt_cases)
             cursor.execute(
                 "SELECT case_no,id,reverse_receipt_id,result_snapshot,NULL AS version,NULL AS scheduling_version,"
                 "0 AS is_current,'receipt' AS kind FROM service_date_adjustment_receipts "
-                f"WHERE case_no IN ({marks}) "
+                f"WHERE case_no IN ({receipt_marks}) "
                 "UNION ALL SELECT case_no,id,NULL,NULL,version,scheduling_version,is_current,'version' "
-                f"FROM confirmed_service_date_versions WHERE case_no IN ({marks}) "
+                f"FROM confirmed_service_date_versions WHERE case_no IN ({receipt_marks}) "
                 "UNION ALL SELECT receipt.case_no,NULL,NULL,NULL,NULL,MAX(receipt.resulting_scheduling_version),0,'barrier' "
                 "FROM scheduling_command_receipts receipt JOIN order_actual_start_apply_receipts actual_receipt "
                 "ON actual_receipt.scheduling_command_receipt_id=receipt.id AND actual_receipt.case_no=receipt.case_no "
-                f"WHERE receipt.case_no IN ({marks}) AND receipt.command_family='orders_actual_start_rebuild' "
+                f"WHERE receipt.case_no IN ({receipt_marks}) AND receipt.command_family='orders_actual_start_rebuild' "
                 "AND JSON_CONTAINS_PATH(actual_receipt.result_snapshot,'one','$.service_date_adjustment_reset')=1 "
                 "GROUP BY receipt.case_no ORDER BY id",
-                (*case_nos, *case_nos, *case_nos),
+                (*receipt_cases, *receipt_cases, *receipt_cases),
             )
             for row in cursor.fetchall():
                 case_no = str(row["case_no"])
