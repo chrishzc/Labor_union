@@ -63,8 +63,8 @@ class ServiceDateAdjustmentQueryView(BaseModel):
     pairs: list[ServiceDateAdjustmentPairView]
     total_hours: float
     contracted_daily_hours: float
-    nominal_daily_hours: list[Annotated[float, Field(gt=0, le=24, multiple_of=0.5)]] | SkipJsonSchema[None] = Field(
-        default=None, min_length=1, exclude_if=lambda value: value is None,
+    nominal_daily_hours: Annotated[list[Annotated[float, Field(gt=0, le=24, multiple_of=0.5)]], Field(min_length=1)] | SkipJsonSchema[None] = Field(
+        default=None, exclude_if=lambda value: value is None,
     )
     first_schedule_days: list[AdjustableServiceDayView]
 
