@@ -172,3 +172,48 @@ def test_native_leave_receipt_financial_slice_readback(disposable_database,mode)
             cursor.execute("SELECT COUNT(*) AS n FROM payroll_case_accounts WHERE case_no=%s",(case,))
             assert cursor.fetchone()["n"] == 0
         connection.rollback()
+
+
+def test_step5_after_leave_keeps_existing_payee_and_source_offsets(disposable_database):
+    from domains.scheduling.service_date_adjustment import (
+        AdjustmentTarget, ServiceDay, plan_service_date_adjustment,
+    )
+    from infrastructure.mysql.service_date_adjustment_repository import _write_formal
+    from subsystems.scheduling.service_date_adjustment import service_day_payload
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+
+    with closing(pymysql.connect(**disposable_database)) as connection:
+        with connection.cursor() as cursor:
+            case,_,generation,slices = _seed_receipt(cursor,"valid")
+            a,b,c = [part.effective_date for part in slices]
+            d = c + timedelta(days=1)
+            original = (ServiceDay(a,slices[0].effective_staff_id,None),
+                        ServiceDay(b,slices[1].effective_staff_id,4),
+                        ServiceDay(c,slices[2].effective_staff_id,4))
+            change = plan_service_date_adjustment(original,D(13),(b,c),
+                (AdjustmentTarget(d,slices[2].effective_staff_id),))
+            def save(change,version,reverse=None):
+                _write_formal(cursor,case,generation,change,restore=reverse is not None)
+                cursor.execute("UPDATE scheduling_aggregates SET aggregate_version=%s WHERE case_no=%s",
+                               (version,case))
+                snapshot = {"removed":[service_day_payload(day) for day in change.removed],
+                            "inserted":[service_day_payload(day) for day in change.inserted],
+                            "scheduling_version":version,"confirmed_version":None}
+                cursor.execute("INSERT INTO service_date_adjustment_receipts(case_no,idempotency_key,command_fingerprint,"
+                               "actor_id,reverse_receipt_id,result_snapshot) VALUES(%s,%s,%s,'synthetic',%s,%s)",
+                               (case,case+":"+str(version),"d"*64,reverse,json.dumps(snapshot)))
+                return cursor.lastrowid
+            first = save(change,3)
+            moved = load_current_financial_slices(cursor,case,generation,lock=True)
+            assert [part.effective_date for part in moved] == [a,d,d]
+            def identity(parts):
+                return [(part.source_date,part.source_assignment_identity,part.offset,part.hours,
+                         part.payee_assignment_identity,part.payee_staff_id) for part in parts]
+            assert identity(moved) == identity(slices)
+            assert {part.effective_staff_id for part in moved if part.effective_date==d} == {slices[2].effective_staff_id}
+            reverse = plan_service_date_adjustment(change.days,D(13),(d,),(),reverse=change)
+            save(reverse,4,first)
+            restored = load_current_financial_slices(cursor,case,generation,lock=True)
+            assert [part.effective_date for part in restored] == [a,b,c]
+            assert identity(restored) == identity(slices)
+        connection.commit()

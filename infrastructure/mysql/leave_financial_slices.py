@@ -156,6 +156,8 @@ def load_leave_financial_slices(cursor, case_no, generation_id, *, lock):
                 or snap.get("resulting_service_date") != outcome["resulting_service_date"].isoformat()):
             raise ValueError(_ERROR)
     slices = _parse_slices(first["financial_service_slices"])
+    from infrastructure.mysql.financial_slice_date_replay import load_replayed_slices
+    slices = load_replayed_slices(cursor, case_no, generation_id, int(receipt["resulting_scheduling_version"]), slices, suffix=suffix)
     _verify_effective_slices(cursor, case_no, generation_id, slices, suffix=suffix)
     return slices
 

@@ -72,6 +72,8 @@ def load_terms_financial_slices(cursor, case_no, generation_id, *, lock):
     allowed_payees = {f"assignment:{int(identifier)}" for identifier in payload["assignment_ids"].values()}
     if any(part.payee_assignment_identity not in allowed_payees for part in slices):
         raise ValueError(_ERROR)
+    from infrastructure.mysql.financial_slice_date_replay import load_replayed_slices
+    slices = load_replayed_slices(cursor, case_no, generation_id, int(row["resulting_scheduling_version"]), slices, suffix=suffix)
     _verify_effective_slices(cursor, case_no, generation_id, slices, suffix=suffix)
     return slices
 

@@ -70,7 +70,21 @@ class MySqlServiceDateAdjustmentRepository:
             quotas = tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order, lock=lock))
             shortened = bool(quotas and generation_id is not None and
                              find_service_shortening_pricing_basis(cursor, order, lock=lock) is not None)
-            nominal_hours, plan_indices = _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=shortened)
+            slices = None
+            if generation_id is not None and quotas:
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+                slices = load_current_financial_slices(cursor, case_no, int(generation_id), lock=lock)
+            if slices is not None:
+                from infrastructure.mysql.financial_slice_date_replay import (
+                    slice_quota_maps, subsequent_adjustment_receipts,
+                )
+                cursor.execute("SELECT resulting_aggregate_version FROM scheduling_generations WHERE id=%s AND case_no=%s" + suffix,
+                               (generation_id, case_no))
+                version = int(cursor.fetchone()["resulting_aggregate_version"])
+                receipts = subsequent_adjustment_receipts(cursor, case_no, generation_id, version, suffix=suffix)
+                nominal_hours, plan_indices = slice_quota_maps(slices, quotas, confirmed_shortening=shortened)
+            else:
+                nominal_hours, plan_indices = _adjustment_quota_maps(days, receipts, quotas, confirmed_shortening=shortened)
             pairs = _active_pairs(receipts, days)
             first_schedule_days = (
                 _original_schedule(days, receipts, int(confirmed_version["version"]), int(confirmed_version["scheduling_version"]))
@@ -140,6 +154,16 @@ class MySqlServiceDateAdjustmentRepository:
 
     def validate_availability(self, facts, change, *, lock):
         with self._connection.cursor() as cursor:
+            if facts.generation_id is not None and facts.service_day_quotas and len(change.removed) == 1:
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+                slices = load_current_financial_slices(cursor, facts.case_no, facts.generation_id, lock=lock)
+                if slices is not None and not any(
+                        pair.change.inserted == change.removed and pair.change.removed == change.inserted
+                        for pair in facts.pairs):
+                    sources = {(part.source_assignment_identity, part.source_date) for part in slices
+                               if part.effective_date == change.removed[0].service_date}
+                    if len(sources) != 1:
+                        raise ValueError("service_date_adjustment_financial_slice_lineage_invalid")
             _validate_formal_targets(
                 cursor, facts.case_no, facts.generation_id, change.removed, change.inserted, lock=lock,
                 nominal_hours_by_date=dict(facts.nominal_hours_by_date) if facts.service_day_quotas else None,
@@ -387,6 +411,13 @@ def load_ordered_effective_service_hours(
     its financial source's nominal duration, even if a move reverses date order.
     Existing 4/8 overrides remain separately marked on the occupancy rows.
     """
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+    slices = load_current_financial_slices(cursor, case_no, generation_id, lock=lock)
+    if slices is not None:
+        totals = {}
+        for part in slices:
+            totals[part.effective_date] = totals.get(part.effective_date, Decimal(0)) + part.hours
+        return totals
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(
         "SELECT id,staff_id FROM case_staff_assignments WHERE case_no=%s AND generation_id=%s "
