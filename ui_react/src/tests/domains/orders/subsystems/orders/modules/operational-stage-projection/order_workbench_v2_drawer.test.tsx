@@ -298,7 +298,7 @@ describe('待辦看板 唯讀工作 Drawer', () => {
       await waitFor(()=>expect(button).toBeEnabled());
       fireEvent.click(button);
       await waitFor(()=>expect(observed).toHaveBeenCalledTimes(1));
-      expect(align).toHaveBeenCalledWith(caseNo,{expected_order_version:12,expected_plan_id:7,expected_plan_version:1},expect.objectContaining({idempotencyKey:`matching-plan-sync:${caseNo}:12:7:1`}));
+      expect(align).toHaveBeenCalledWith(caseNo,{expected_order_version:12,expected_plan_id:7,expected_plan_version:1},expect.objectContaining({idempotencyKey:expect.stringMatching(/^[a-f0-9-]{36}$/i)}));
       await screen.findByText(/已同步更新媒合方案區段至/);
       expect(screen.queryByRole('alert',{name:'媒合方案日期同步'})).not.toBeInTheDocument();
       await waitFor(()=>expect(clientMocks.getOrderTerms).toHaveBeenCalledTimes(2));

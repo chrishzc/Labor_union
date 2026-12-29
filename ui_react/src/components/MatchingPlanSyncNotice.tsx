@@ -1,9 +1,10 @@
 import './OrderActionPanels.css';
 import { ServiceDateVersionComparison } from './ServiceDateVersionComparison';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { getAdminSessionScopeRevision, subscribeAdminSessionScope } from '../api/auth/session_client';
 import { matchingPlanNeedsAttention, matchingPlanSyncNextStep, type MatchingPlanSync } from '../api/orders/matching_plan_sync_schemas';
 import { orderTermsMutationClient, type OrderTermsQuery } from '../api/orders/order_terms_mutation_client';
-import { formatOrderMutationError } from '../api/orders/order_mutation_errors';
+import { ApiHttpError, OrderMutationError, formatOrderMutationError, isDefinitiveOrderMutationRejection } from '../api/orders/order_mutation_errors';
 
 const period = (dates: readonly string[], confirmedDays = true) => dates.length
   ? `${dates[0]} ～ ${dates.at(-1)}${confirmedDays ? `（${dates.length} 個服務日）` : ''}`
@@ -23,52 +24,77 @@ interface Props {
   onBusyChange?: (busy: boolean) => void;
 }
 
-type Operation = { result?: MatchingPlanSync; error?: string; busy: boolean; scope: string };
+type Operation = { result?: MatchingPlanSync; error?: string; busy: boolean; scope: string; readbackConfirmed?: boolean };
+type PendingRequest = { scope: string; controller: AbortController };
+const operationScope = (session: number, caseNo: string, orderVersion: number, sync?: MatchingPlanSync | null) =>
+  JSON.stringify([session, caseNo, orderVersion, sync?.plan_id ?? null, sync?.plan_version ?? null]);
+
+function isDefiniteRejection(error: unknown): boolean {
+  if (!(error instanceof OrderMutationError || error instanceof ApiHttpError) || error.retryable) return false;
+  return isDefinitiveOrderMutationRejection(error)
+    || (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429);
+}
 
 export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult, disabled, onRefreshed, onOpenMatching, onOpenServiceDates, onOpenIntake, onOpenContracts, onBusyChange }: Props) {
-  const scope = `${caseNo}:${orderVersion}:${sync?.plan_id ?? ''}:${sync?.plan_version ?? ''}`;
+  const session = useSyncExternalStore(subscribeAdminSessionScope, getAdminSessionScopeRevision);
+  const scope = operationScope(session, caseNo, orderVersion, sync);
   const [operation, setOperation] = useState<Operation>({scope, busy: false});
-  const controller = useRef<AbortController | null>(null);
-  const commandActive = useRef(false);
+  const pending = useRef<PendingRequest | null>(null);
+  const operationKey = useRef<{scope: string; key: string} | null>(null);
   const currentScope = useRef(scope);
+  const onBusy = useRef(onBusyChange);
   currentScope.current = scope;
-  useEffect(() => () => {
-    controller.current?.abort();
-    commandActive.current = false;
-    onBusyChange?.(false);
-  }, [caseNo, onBusyChange]);
+  onBusy.current = onBusyChange;
+  useEffect(() => {
+    setOperation(previous => previous.scope === scope ? previous : {scope, busy: false});
+    return () => {
+      if (operationKey.current?.scope === scope) operationKey.current = null;
+      if (pending.current?.scope === scope) {
+        pending.current.controller.abort();
+        pending.current = null;
+        onBusy.current?.(false);
+      }
+    };
+  }, [scope]);
 
   const state = operation.scope === scope ? operation : {scope, busy: false};
-  const result = state.result ?? applyResult ?? sync;
+  const response = state.result ?? applyResult;
+  const canRetryKnownResult = state.readbackConfirmed && state.result?.status !== 'synced';
+  const result = canRetryKnownResult && response?.status === 'unchanged' && matchingPlanNeedsAttention(sync) ? sync : response ?? sync;
   if (!result || (!matchingPlanNeedsAttention(result) && result.status !== 'synced' && !state.error && !result.accounting_freeze_reminder)) return null;
   const attention = matchingPlanNeedsAttention(result);
-  const canAlign = !result.requires_date_reconfirmation && result.status === 'stale' && result.can_align && sync?.can_align === true && sync.plan_id !== null && sync.plan_version !== null
-    && sync.matching_segment_id !== null && !state.result;
+  // A definite non-writing result does not close the action when fresh facts still allow alignment.
+  const canAlign = !sync?.requires_date_reconfirmation && sync?.status === 'stale' && sync.can_align
+    && sync.plan_id !== null && sync.plan_version !== null && sync.matching_segment_id !== null
+    && ((result.status === 'stale' && result.can_align && !result.requires_date_reconfirmation && !state.result)
+      || canRetryKnownResult);
   const nextStep = matchingPlanSyncNextStep(result);
   const openNextStep = (nextStep.work === 'service' ? onOpenServiceDates
     : nextStep.work === 'intake' ? onOpenIntake
       : nextStep.work === 'contracts' ? onOpenContracts : onOpenMatching) ?? onOpenMatching;
   const execute = async (previous?: MatchingPlanSync) => {
-    if (commandActive.current || disabled || (!previous && (!canAlign || !sync || sync.plan_id === null || sync.plan_version === null))) return;
-    commandActive.current = true;
-    const request = new AbortController();
-    controller.current?.abort();
-    controller.current = request;
-    const isCurrent = () => !request.signal.aborted && scope === currentScope.current;
+    if (pending.current?.scope === scope || disabled || (!previous && (!canAlign || !sync || sync.plan_id === null || sync.plan_version === null))) return;
+    const request = {scope, controller: new AbortController()};
+    pending.current?.controller.abort();
+    pending.current = request;
+    const signal = request.controller.signal;
+    const isCurrent = () => !signal.aborted && pending.current === request
+      && scope === currentScope.current && session === getAdminSessionScopeRevision();
     let received = previous;
     setOperation({scope, busy: true, result: previous});
-    onBusyChange?.(true);
+    onBusy.current?.(true);
     try {
       if (!received && sync?.plan_id !== null && sync?.plan_id !== undefined && sync.plan_version !== null) {
         const payload = {expected_order_version: orderVersion, expected_plan_id: sync.plan_id, expected_plan_version: sync.plan_version};
-        // Same case/version/plan expresses exactly the same operation after a timeout or remount.
-        const idempotencyKey = `matching-plan-sync:${caseNo}:${orderVersion}:${sync.plan_id}:${sync.plan_version}`;
-        received = await orderTermsMutationClient.syncMatchingPlan(caseNo, payload, {idempotencyKey, signal: request.signal});
+        if (operationKey.current?.scope !== scope) operationKey.current = {scope, key: crypto.randomUUID()};
+        received = await orderTermsMutationClient.syncMatchingPlan(caseNo, payload, {idempotencyKey: operationKey.current.key, signal});
         if (!isCurrent()) return;
+        // A decoded response is a known outcome; any later readback failure is query-only.
+        operationKey.current = null;
         setOperation({scope, busy: true, result: received});
       }
       if (!received) throw new Error('媒合方案同步未回傳結果。');
-      const refreshed = await orderTermsMutationClient.query(caseNo, {signal: request.signal});
+      const refreshed = await orderTermsMutationClient.query(caseNo, {signal});
       if (!isCurrent()) return;
       if (refreshed.case_no !== caseNo || refreshed.order_version < orderVersion) throw new Error('案件回讀版本不符。');
       if (received.status === 'synced' && (!refreshed.matching_plan_sync
@@ -78,16 +104,22 @@ export function MatchingPlanSyncNotice({ caseNo, orderVersion, sync, applyResult
         || refreshed.matching_plan_sync.matching_segment_id !== received.matching_segment_id)) {
         throw new Error('已同步，但尚未讀回相符的新媒合方案版本。');
       }
+      const observedScope = operationScope(session, caseNo, refreshed.order_version, refreshed.matching_plan_sync);
+      // The parent may adopt the observed version synchronously while handling this refresh.
+      if (observedScope !== scope) setOperation({scope: observedScope, busy: false, result: received, readbackConfirmed: true});
       await onRefreshed(refreshed, received);
-      if (!request.signal.aborted) setOperation({scope: `${caseNo}:${refreshed.order_version}:${refreshed.matching_plan_sync?.plan_id ?? ''}:${refreshed.matching_plan_sync?.plan_version ?? ''}`, busy:false, result: received});
+      if (isCurrent()) setOperation({scope: observedScope, busy: false, result: received, readbackConfirmed: true});
     } catch (error) {
-      if (isCurrent()) setOperation({scope, busy:false, result:received, error:received
-        ? '對齊結果已收到，但最新資料尚未確認，請重新讀取，不會再次送出。'
-        : formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '無法確認媒合方案對齊結果，請用同一筆操作重新確認。')});
+      if (isCurrent()) {
+        if (!received && isDefiniteRejection(error)) operationKey.current = null;
+        setOperation({scope, busy:false, result:received, error:received
+          ? '對齊結果已收到，但最新資料尚未確認，請重新讀取，不會再次送出。'
+          : formatOrderMutationError(error) ?? (error instanceof Error ? error.message : '無法確認媒合方案對齊結果，請用同一筆操作重新確認。')});
+      }
     } finally {
-      if (controller.current === request) {
-        commandActive.current = false;
-        onBusyChange?.(false);
+      if (pending.current === request) {
+        pending.current = null;
+        onBusy.current?.(false);
       }
     }
   };
