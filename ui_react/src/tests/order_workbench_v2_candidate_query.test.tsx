@@ -173,7 +173,7 @@ describe('待辦看板 Beta 第 2 階正式候選查詢、候選池寫入與回�
     ['candidate_matching_service_started', '辦理代班'],
     ['candidate_inquiry_dates_missing', '保存案件日期'],
     ['candidate_inquiry_dates_invalid', '保存正確的案件日期'],
-    ['candidate_inquiry_dates_too_long', '超過 60 天'],
+    ['candidate_inquiry_dates_too_long', '預計服務期間超過本案可選範圍'],
   ])('查詢遇到 %s 時顯示業務指引', async (code, message) => {
     mocks.searchInquiryCandidates.mockRejectedValue(new ApiHttpError(409, code, code));
     render(<OrderCandidateQueryPanel caseNo="115000204" includeMultiCaregiver={false} />);

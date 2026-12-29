@@ -14,6 +14,9 @@ import {
   type CaseWeeklyServicePreview,
 } from '../api/scheduling/candidate_contact_pool_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
+import { ordersMutationClient } from '../api/orders/order_mutation_client';
+import { ordersQueryClient } from '../api/orders/order_query_client';
+import { candidateInquiryDateErrorMessage } from '../adapters/scheduling/candidate_inquiry_date_error';
 import { sessionClient } from '../api/auth/session_client';
 import { defaultMatchingFilterPolicy, matchingCandidateWorkflowClient, type MatchingAvailability } from '../api/scheduling/matching_candidate_workflow_client';
 import { subscribeStaffAvailabilityChanges } from '../api/staff_availability/staff_availability_changes';
@@ -46,6 +49,35 @@ type ContactStatusState =
   | { status: 'error'; message: string };
 
 type CandidateContact = CandidateContactPool['candidates'][number];
+type InquiryPeriod = Pick<MatchingAvailability, 'planned_start_date' | 'planned_end_date'>;
+type AvailabilityFailure = { status: 'error'; caseNo: string; message: string; period: InquiryPeriod | null };
+
+/** Saved owner dates may signal a stale enquiry, but never authorize a period update without availability readback. */
+async function readSavedInquiryPeriod(caseNo: string, signal: AbortSignal): Promise<InquiryPeriod | null> {
+  try {
+    const saved = await ordersMutationClient.getServiceDates(caseNo, { signal });
+    if (signal.aborted) return null;
+    const dates = Array.from(new Set(saved.current_dates)).sort();
+    if (saved.case_no === caseNo && saved.current_version !== null
+      && dates.length > 0 && dates.length === saved.current_dates.length
+      && dates.length === saved.contracted_service_days) {
+      return { planned_start_date: dates[0], planned_end_date: dates[dates.length - 1] };
+    }
+  } catch {
+    // A case without confirmed dates can still have a persisted planned period.
+  }
+  if (signal.aborted) return null;
+  try {
+    const detail = await ordersQueryClient.getOrderDetail(caseNo, { signal });
+    if (!signal.aborted && detail.case_no === caseNo && detail.start_date && detail.end_date
+      && detail.start_date <= detail.end_date) {
+      return { planned_start_date: detail.start_date, planned_end_date: detail.end_date };
+    }
+  } catch {
+    // No usable owner readback: the enquiry period remains explicitly unverified.
+  }
+  return null;
+}
 
 const savedInformationCommand = z.strictObject({
   caseNo: z.string().min(1).max(50),
@@ -89,7 +121,7 @@ function deliveryStatus(delivery: CandidateContact['information']['package'] | u
 
 export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPanelProps> = ({ caseNo, onObserved, onAddCandidates, focusWillingness = false, revision = 0, onEditStateChange, presentation = 'legacy', onOpenCustomerConfirmation, focusedCandidateId, visible = true }) => {
   const [state, setState] = useState<ContactStatusState>({ status: 'idle' });
-  const [availability, setAvailability] = useState<MatchingAvailability | 'error' | null>(null);
+  const [availability, setAvailability] = useState<MatchingAvailability | AvailabilityFailure | null>(null);
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [reasonDrafts, setReasonDrafts] = useState<Record<number, string>>({});
@@ -247,18 +279,32 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
 
   const hasActiveCandidates = state.status === 'ready' && state.data.case_no === caseNo
     && state.data.candidates.some(candidate => candidate.status === 'active');
-  const currentAvailability = availability && availability !== 'error' && availability.case_no === caseNo ? availability : null;
+  const currentAvailability = availability && 'case_no' in availability && availability.case_no === caseNo ? availability : null;
+  const availabilityFailure = availability && 'status' in availability && availability.caseNo === caseNo ? availability : null;
   useEffect(() => {
     if (!workbench || !visible) return;
     return subscribeStaffAvailabilityChanges(() => setAvailabilityRevision(value => value + 1));
   }, [workbench, visible]);
   useEffect(() => {
-    setAvailability(null);
+    // A known failed period must not look verified while a retry is still pending.
+    setAvailability(previous => workbench && visible && hasActiveCandidates
+      && previous && 'status' in previous && previous.caseNo === caseNo ? previous : null);
     if (!workbench || !visible || !hasActiveCandidates) return;
     const controller = new AbortController();
     void matchingCandidateWorkflowClient.searchInquiryCandidates(caseNo, defaultMatchingFilterPolicy, { signal: controller.signal })
       .then(data => { if (!controller.signal.aborted) setAvailability(data); })
-      .catch(() => { if (!controller.signal.aborted) setAvailability('error'); });
+      .catch(async error => {
+        if (controller.signal.aborted) return;
+        const failure: AvailabilityFailure = {
+          status: 'error',
+          caseNo,
+          message: candidateInquiryDateErrorMessage(error) ?? '目前無法查詢候選月嫂的檔期。',
+          period: null,
+        };
+        setAvailability(failure);
+        const period = await readSavedInquiryPeriod(caseNo, controller.signal);
+        if (!controller.signal.aborted) setAvailability({ ...failure, period });
+      });
     return () => controller.abort();
   }, [caseNo, workbench, visible, hasActiveCandidates, availabilityRevision, revision]);
 
@@ -831,8 +877,8 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
       {presentation === 'workbench' && !onAddCandidates && datesReady === false &&
         <p>目前尚未具備新增候選月嫂所需的服務日期。未有正式安排時，請先保存每週服務說明；已有正式安排時，請依「服務安排」中的現行日期及月嫂安排核對處理。</p>}
       {presentation === 'workbench' && state.status === 'loading' && <p role="status">正在讀取人選…</p>}
-      {workbench && visible && hasActiveCandidates && (availability === 'error'
-        ? <p className="order-case-review-note" role="alert">目前無法查詢候選月嫂的檔期。{' '}
+      {workbench && visible && hasActiveCandidates && (availabilityFailure
+        ? <p className="order-case-review-note" role="alert">{availabilityFailure.message}{' '}
           <button type="button" onClick={() => setAvailabilityRevision(value => value + 1)}>重新查詢檔期</button></p>
         : !currentAvailability && <p role="status">正在查詢候選月嫂的檔期…</p>)}
       {state.status === 'ready' && state.data.candidates.length > 0 && (
@@ -847,7 +893,10 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                 || willingnessFlow?.status === 'outcome_unknown'
                 || willingnessFlow?.status === 'observation_failed'
                 || willingnessFlow?.status === 'observing';
-              const plannedPeriod = candidate.status === 'active' ? currentAvailability : null;
+              const verifiedPeriod = candidate.status === 'active' ? currentAvailability : null;
+              const failedPeriod = candidate.status === 'active' ? availabilityFailure : null;
+              const plannedPeriod = verifiedPeriod ?? failedPeriod?.period ?? null;
+              const periodUnverified = failedPeriod !== null;
               const inquiryPeriodChanged = plannedPeriod !== null && (
                 candidate.service_start_date !== plannedPeriod.planned_start_date
                 || candidate.service_end_date !== plannedPeriod.planned_end_date
@@ -855,16 +904,19 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
               if (presentation === 'workbench') return <article className="order-candidate-card compact" key={candidate.id} id={`candidate-inquiry-${caseNo}-${candidate.id}`} tabIndex={-1}>
                 <div className="candidate-card-identity"><h4>{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}</h4><p>
                   {inquiryPeriodChanged && plannedPeriod ? `期間變更：${candidate.service_start_date}–${candidate.service_end_date} → ${plannedPeriod.planned_start_date}–${plannedPeriod.planned_end_date}`
-                    : plannedPeriod ? `預計服務期間：${plannedPeriod.planned_start_date} ～ ${plannedPeriod.planned_end_date}`
+                    : plannedPeriod ? `${verifiedPeriod ? '預計服務期間' : '案件已保存期間'}：${plannedPeriod.planned_start_date} ～ ${plannedPeriod.planned_end_date}`
                     : `詢問期間：${candidate.service_start_date} ～ ${candidate.service_end_date}`}
                 </p>
+                  {failedPeriod && <p className="inline-reason">{inquiryPeriodChanged
+                    ? '案件期間已變更（依已保存日期），請先排除日期錯誤或重新查詢檔期後再更新詢問期間。'
+                    : '最新案件期間尚未完成檔期核對，請先排除日期錯誤或重新查詢檔期。'}</p>}
                   <div className="candidate-card-actions">
                   {inquiryPeriodChanged ? <>
-                    <button type="button" className="btn-primary-action" disabled={protectedOperation}
+                    <button type="button" className="btn-primary-action" disabled={protectedOperation || !verifiedPeriod}
                       onClick={() => refreshInquiryPeriod(candidate)}>更新詢問期間</button>
                     <span className="inline-reason">更新後可記錄意願與確認</span>
                   </> : <button type="button" aria-label={`手動記錄接案意願（${candidate.staff_name}）`} aria-expanded={responseTarget?.id === candidate.id}
-                    aria-controls={`candidate-willingness-${caseNo}-${candidate.id}`} disabled={candidate.status !== 'active' || protectedOperation || inquiryPeriodChanged} onClick={() => {
+                    aria-controls={`candidate-willingness-${caseNo}-${candidate.id}`} disabled={candidate.status !== 'active' || protectedOperation || inquiryPeriodChanged || periodUnverified} onClick={() => {
                     if (responseTarget?.id === candidate.id) { setResponseTarget(null); return; }
                     setResponseTarget({ id: candidate.id, name: staffDisplayLabel(candidate.staff_union_no, candidate.staff_name) });
                     setResponseChoice(candidate.willingness === 'pending' ? '' : candidate.willingness);
@@ -874,13 +926,13 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                   <span className={`order-candidate-willingness ${candidate.willingness}`}>{inquiryPeriodChanged && candidate.willingness !== 'pending' && '原期間・'}{candidate.status === 'withdrawn' ? '已退出' : candidate.status === 'selected' ? '已選定' : candidate.willingness === 'pending' && candidate.latest_willingness_event_id == null && !candidate.information.package && !candidate.information['1'] && !candidate.information['2'] ? '尚未詢問' : ({ pending: '待回覆', willing: '願意承接', unwilling: '無意願' })[candidate.willingness]}</span>
                   </div>
                 </div>
-                {plannedPeriod && <CandidateAvailabilityNotice availability={plannedPeriod} staffId={candidate.staff_id} showAdvisories={false} />}
+                {verifiedPeriod && <CandidateAvailabilityNotice availability={verifiedPeriod} staffId={candidate.staff_id} showAdvisories={false} />}
                 <div className="candidate-card-operations">
                   <CaregiverCommuteQuery caseNo={caseNo} staffId={candidate.staff_id} staffName={candidate.staff_name} compact />
                   <div className="candidate-card-footer">
                     {candidate.information.package && <p>{deliveryStatus(candidate.information.package)}</p>}
                     {candidate.status === 'active' && candidate.willingness === 'willing' && !inquiryPeriodChanged && (
-                      <button type="button" className="candidate-confirmation-link" disabled={protectedOperation || !plannedPeriod || inquiryPeriodChanged} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
+                      <button type="button" className="candidate-confirmation-link" disabled={protectedOperation || !verifiedPeriod || inquiryPeriodChanged} onClick={() => onOpenCustomerConfirmation?.(candidate.id)}>前往客戶確認準備 →</button>
                     )}
                     {candidate.information.package?.status !== 'failed' && renderSendButton(candidate)}
                   </div>
@@ -894,13 +946,13 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                 {responseTarget?.id === candidate.id && !inquiryPeriodChanged && <form noValidate className="candidate-willingness-form" id={`candidate-willingness-${caseNo}-${candidate.id}`}
                   aria-label={`手動記錄接案意願（${candidate.staff_name}）`} onSubmit={event => {
                     event.preventDefault();
-                    if (protectedOperation || inquiryPeriodChanged || !saveValidation.validate([
+                    if (protectedOperation || inquiryPeriodChanged || periodUnverified || !saveValidation.validate([
                       { value: responseChoice, label: '初步接案意願', ref: responseChoiceRef },
                     ]) || !responseChoice) return;
                     void submitWillingness(candidate.id, responseChoice, reasonDrafts[candidate.id] ?? '').then(saved => { if (saved) setResponseTarget(null); });
                   }}>
                   <h4>手動記錄接案意願</h4>
-                  <fieldset disabled={protectedOperation || inquiryPeriodChanged}><legend>初步接案意願</legend>
+                  <fieldset disabled={protectedOperation || inquiryPeriodChanged || periodUnverified}><legend>初步接案意願</legend>
                     <label><input ref={responseChoiceRef} type="radio" name="candidate-response" value="willing" required checked={responseChoice === 'willing'} onChange={() => setResponseChoice('willing')} />願意承接</label>
                     <label><input type="radio" name="candidate-response" value="unwilling" required checked={responseChoice === 'unwilling'} onChange={() => setResponseChoice('unwilling')} />無意願</label>
                     <label className="candidate-willingness-note">詢問結果備註<textarea ref={responseReasonRef} rows={3} maxLength={500} value={reasonDrafts[candidate.id] ?? ''}
@@ -910,7 +962,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                   {saveValidation.feedback}
                   {mutationError && <p role="alert">{mutationError}</p>}
                   <div className="order-case-action-row">
-                    <button type="submit" className="btn-primary-action" disabled={protectedOperation}>儲存接案意願</button>
+                    <button type="submit" className="btn-primary-action" disabled={protectedOperation || periodUnverified}>儲存接案意願</button>
                     <button type="button" disabled={protectedOperation} onClick={() => setResponseTarget(null)}>收起填寫</button>
                   </div>
                 </form>}
