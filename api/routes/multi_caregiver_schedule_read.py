@@ -75,6 +75,7 @@ def _assignment_schedule_view(result: AssignmentScheduleQuery) -> AssignmentSche
                 is_double_pay=item.is_double_pay,
                 notes=item.notes,
                 is_historical=item.is_historical,
+                service_hours=item.service_hours,
             )
             for item in result.schedule_days
         ],

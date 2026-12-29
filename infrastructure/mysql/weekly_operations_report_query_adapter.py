@@ -11,6 +11,7 @@ from decimal import Decimal
 from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.mysql.case_category_query import CASE_CATEGORY_SQL
 from infrastructure.mysql.order_establishment_read_model import establishment_event_exists_sql
+from infrastructure.mysql.ordered_formal_service_query import load_ordered_formal_hours
 from subsystems.government_subsidy import reconciliation_register_query
 from subsystems.reporting.weekly_operations_report_query import (
     SubsidyFact,
@@ -104,6 +105,27 @@ class MySqlWeeklyOperationsReportQueryAdapter:
         with self._connection.cursor() as cursor:
             cursor.execute(_SERVICE_FACTS_SQL, (start_date, end_date))
             rows = cursor.fetchall()
+            cache: dict[tuple[str, int], dict[date, Decimal] | None] = {}
+            projected_rows = []
+            for row in rows:
+                # Do not recompute historical/single-plan SQL totals.
+                if row.get("pricing_override_event_id") is not None:
+                    key = (row["case_no"], row["generation_id"])
+                    if key not in cache:
+                        cache[key] = load_ordered_formal_hours(cursor, {
+                            **row, "status": row["order_status"],
+                            "service_hours_per_day": row["order_daily_hours"],
+                        }, row["generation_id"])
+                    hours = cache[key]
+                    if hours is not None:
+                        # These are the original SQL group's exact work dates;
+                        # quotas were assigned before filtering by report week/staff.
+                        values = tuple(hours[_date(day)] for day in row["work_dates"].split(","))
+                        if len(values) != row["weekly_work_days"]:
+                            raise ValueError("ordered_weekly_service_days_mismatch")
+                        row = dict(row, weekly_hours=sum(values, Decimal(0)),
+                                   service_hours_per_day=values[0] if len(set(values)) == 1 else None)
+                projected_rows.append(row)
         return [
             WeeklyServiceFact(
                 assignment_id=int(row["assignment_id"]),
@@ -123,7 +145,7 @@ class MySqlWeeklyOperationsReportQueryAdapter:
                 weekly_rest_days=_json_rest_days(row.get("weekly_rest_days")),
                 case_last_service_date=_optional_date(row.get("case_last_service_date")),
             )
-            for row in rows
+            for row in projected_rows
         ]
 
     def list_subsidy_facts(self, start_date: date, end_date: date) -> SubsidyFacts:
@@ -334,7 +356,10 @@ SELECT MIN(a.id) AS assignment_id,a.case_no,c.name AS client_name,s.name AS staf
        DATE_ADD(DATE_SUB(ss.work_date, INTERVAL WEEKDAY(ss.work_date) DAY), INTERVAL 6 DAY) AS week_end_date,
        o.status AS order_status,MAX(a.status) AS assignment_status,
        s.weekly_rest_days,
-       case_last.case_last_service_date
+       case_last.case_last_service_date,
+       o.pricing_override_event_id, o.service_days,
+       o.service_hours_per_day AS order_daily_hours, g.id AS generation_id,
+       GROUP_CONCAT(DISTINCT ss.work_date ORDER BY ss.work_date SEPARATOR ',') AS work_dates
 FROM case_staff_assignments a
 JOIN scheduling_generations g ON g.id=a.generation_id AND g.effective_marker=1
 JOIN staff_schedule ss ON ss.assignment_id=a.id AND ss.generation_id=a.generation_id
@@ -354,7 +379,8 @@ LEFT JOIN (
 WHERE a.status NOT IN ('cancelled','replaced')
   AND ss.work_date >= %s AND ss.work_date <= %s
 GROUP BY a.case_no,c.name,s.id,s.name,s.union_no,o.status,s.weekly_rest_days,
-         week_start_date,week_end_date,case_last.case_last_service_date
+         week_start_date,week_end_date,case_last.case_last_service_date,
+         o.pricing_override_event_id,o.service_days,o.service_hours_per_day,g.id
 ORDER BY week_start_date,assignment_id
 """
 

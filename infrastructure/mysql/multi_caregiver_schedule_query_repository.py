@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from domains.orders.service_day_quota import quota_daily_hours
+from infrastructure.mysql.ordered_formal_service_query import load_ordered_formal_hours
+from infrastructure.mysql.pricing_configuration_repository import (
+    find_service_shortening_pricing_basis, load_case_ordered_service_plans,
+)
+from infrastructure.mysql.service_date_adjustment_repository import load_payroll_service_dates
 from subsystems.scheduling.multi_caregiver_schedule_query import (
     AssignmentScheduleAssignment,
     AssignmentScheduleDay,
@@ -47,12 +55,14 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
                 """SELECT a.id, a.case_no, a.staff_id, a.status,
                           a.assigned_start_date, a.assigned_end_date,
                           a.planned_hours, a.actual_hours,
-                          o.service_hours_per_day,
+                          o.service_hours_per_day,o.service_days,o.pricing_override_event_id,
+                          o.status AS order_status,g.id AS effective_generation_id,
                           s.name AS staff_name, c.name AS client_name
                      FROM case_staff_assignments a
                      JOIN orders o ON o.case_no = a.case_no
                      JOIN staff s ON s.id = a.staff_id
                      JOIN clients c ON c.id = o.client_id
+                     LEFT JOIN scheduling_generations g ON g.id=a.generation_id AND g.effective_marker=1
                     WHERE a.id = %s""",
                 (assignment_id,),
             )
@@ -83,16 +93,33 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
 
             cursor.execute(
                 """SELECT id, case_no, staff_id, assignment_id, work_date,
-                          is_work_day, is_double_pay, notes
+                          is_work_day, is_double_pay, notes,service_hours_override,effective_marker
                      FROM staff_schedule
                     WHERE assignment_id = %s
                     ORDER BY work_date ASC, id ASC""",
                 (assignment_id,),
             )
+            day_rows = tuple(cursor.fetchall() or ())
+            ordered_hours = load_ordered_formal_hours(cursor,
+                dict(assignment_row, status=assignment_row.get("order_status")),
+                assignment_row.get("effective_generation_id"))
+            old_segmented = (assignment_row.get("effective_generation_id") is None
+                             and assignment_row.get("pricing_override_event_id") is not None
+                             and bool(load_case_ordered_service_plans(cursor, assignment_row)))
+            if ordered_hours is not None:
+                # Current segmented schedules must not count a retired source
+                # day alongside the split/merge/move result.
+                day_rows = tuple(row for row in day_rows if row.get("effective_marker") == 1)
             schedule_days = tuple(
-                _schedule_day(row, assignment, database_current_date)
-                for row in (cursor.fetchall() or ())
+                _schedule_day(row, assignment, database_current_date, ordered_hours=ordered_hours,
+                              scalar_nominal_known=not old_segmented)
+                for row in day_rows
             )
+            if ordered_hours is not None:
+                current_hours = tuple(day.service_hours for day, row in zip(schedule_days, day_rows)
+                                      if day.is_work_day and row.get("effective_marker") == 1)
+                assignment = replace(assignment, service_hours_per_day=_uniform_hours(current_hours),
+                                     actual_hours=sum(current_hours, Decimal(0)))
         return AssignmentScheduleQuery(
             assignment=assignment,
             schedule_days=schedule_days,
@@ -131,6 +158,10 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
                           a.original_assigned_end_date,
                           a.planned_hours, a.actual_hours, o.service_days,
                           o.service_hours_per_day, s.name AS staff_name,
+                          o.pricing_override_event_id,o.status AS order_status,g.id AS effective_generation_id,
+                          (SELECT COUNT(*) FROM staff_schedule ss
+                            WHERE ss.assignment_id = a.id AND ss.is_work_day = FALSE AND ss.effective_marker=1)
+                            AS effective_rest_days,
                           (SELECT COUNT(*) FROM staff_schedule ss
                             WHERE ss.assignment_id = a.id AND ss.is_work_day = TRUE)
                             AS actual_service_days,
@@ -156,12 +187,53 @@ class MySqlMultiCaregiverScheduleQueryRepository(MultiCaregiverScheduleQueryRepo
                      FROM case_staff_assignments a
                      JOIN orders o ON o.case_no = a.case_no
                      JOIN staff s ON s.id = a.staff_id
+                     LEFT JOIN scheduling_generations g ON g.id=a.generation_id AND g.effective_marker=1
                     WHERE a.case_no = %s AND a.status <> 'cancelled'
                     {_SCHEDULE_ASSIGNMENT_FILTER}
                     ORDER BY a.assigned_start_date ASC, a.id ASC""",
                 (case_no,),
             )
-            return tuple(_case_assignment(row) for row in (cursor.fetchall() or ()))
+            rows = tuple(cursor.fetchall() or ())
+            current = tuple(row for row in rows if row.get("effective_generation_id") is not None
+                            and row["status"] in ("planned", "active", "completed"))
+            if not current or current[0].get("pricing_override_event_id") is None:
+                return tuple(_case_assignment(row) for row in rows)
+            order = dict(current[0], status=current[0]["order_status"])
+            quotas = tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order))
+            if not quotas:
+                return tuple(_case_assignment(row) for row in rows)
+
+            generation_id = order["effective_generation_id"]
+            service_days = int(order["service_days"])
+            shortened = find_service_shortening_pricing_basis(cursor, order) is not None
+            original = load_payroll_service_dates(cursor, generation_id, current, service_days,
+                                                  lock=False, include_service_hours=True)
+            required_by_assignment = Counter(day["assignment_id"] for day in original)
+            effective_hours = load_ordered_formal_hours(cursor, order, generation_id, quotas=quotas)
+            assert effective_hours is not None
+            cursor.execute("SELECT assignment_id,work_date,service_hours_override FROM staff_schedule "
+                           "WHERE generation_id=%s AND effective_marker=1 AND is_work_day=1 "
+                           "ORDER BY work_date", (generation_id,))
+            effective_by_assignment = defaultdict(list)
+            for day in cursor.fetchall():
+                effective_by_assignment[day["assignment_id"]].append(effective_hours[day["work_date"]])
+            target_hours = sum(quota_daily_hours(quotas)[:service_days] if shortened
+                               else quota_daily_hours(quotas), Decimal(0))
+            current_ids = {row["id"] for row in current}
+            return tuple(
+                _case_assignment(row, ordered_required_days=required_by_assignment[row["id"]],
+                                 ordered_daily_hours=_uniform_hours(effective_by_assignment[row["id"]]),
+                                 ordered_target_hours=target_hours,
+                                 ordered_actual_days=len(effective_by_assignment[row["id"]]),
+                                 ordered_actual_hours=sum(effective_by_assignment[row["id"]], Decimal(0)))
+                if row["id"] in current_ids else _case_assignment(row)
+                for row in rows
+            )
+
+
+def _uniform_hours(hours) -> Decimal | None:
+    values = set(hours)
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def _assignment(row: Mapping[str, object]) -> AssignmentScheduleAssignment:
@@ -184,6 +256,8 @@ def _schedule_day(
     row: Mapping[str, object],
     assignment: AssignmentScheduleAssignment,
     current_date: date,
+    *, ordered_hours: Mapping[date, Decimal] | None = None,
+    scalar_nominal_known: bool = True,
 ) -> AssignmentScheduleDay:
     if row.get("case_no") != assignment.case_no:
         raise ValueError("schedule day case does not match assignment")
@@ -192,16 +266,29 @@ def _schedule_day(
     if row.get("assignment_id") != assignment.id:
         raise ValueError("schedule day does not belong to assignment")
     work_date = _required_date(row.get("work_date"), "work_date")
+    is_work_day = _boolean(row, "is_work_day")
+    hours = None
+    if is_work_day:
+        if row.get("service_hours_override") is not None:
+            hours = _decimal(row["service_hours_override"], "service_hours_override")
+        elif ordered_hours is not None:
+            # Historical/ineffective entries are not recast using today's
+            # pricing pointer. Only current formal workdays have this mapping.
+            if row.get("effective_marker") == 1:
+                hours = ordered_hours[work_date]
+        elif scalar_nominal_known:
+            hours = assignment.service_hours_per_day
     return AssignmentScheduleDay(
         id=_positive(row, "id"),
         case_no=assignment.case_no,
         staff_id=assignment.staff_id,
         assignment_id=assignment.id,
         work_date=work_date,
-        is_work_day=_boolean(row, "is_work_day"),
+        is_work_day=is_work_day,
         is_double_pay=_boolean(row, "is_double_pay"),
         notes=_nullable_text(row.get("notes"), "notes", 1000),
         is_historical=work_date < current_date,
+        service_hours=hours,
     )
 
 
@@ -220,7 +307,11 @@ def _staff_option(row: Mapping[str, object]) -> StaffAssignmentOption:
     )
 
 
-def _case_assignment(row: Mapping[str, object]) -> CaseAssignment:
+def _case_assignment(
+    row: Mapping[str, object], *, ordered_required_days: int | None = None,
+    ordered_daily_hours: Decimal | None = None, ordered_target_hours: Decimal | None = None,
+    ordered_actual_days: int | None = None, ordered_actual_hours: Decimal | None = None,
+) -> CaseAssignment:
     return build_case_assignment(
         id=_positive(row, "id"),
         case_no=_text(row, "case_no", 50),
@@ -235,15 +326,20 @@ def _case_assignment(row: Mapping[str, object]) -> CaseAssignment:
             row.get("original_assigned_end_date"), "original_assigned_end_date"
         ),
         planned_hours=_decimal_or_zero(row.get("planned_hours"), "planned_hours"),
-        actual_hours=_decimal_or_zero(row.get("actual_hours"), "actual_hours"),
+        actual_hours=(ordered_actual_hours if ordered_actual_hours is not None else
+                      _decimal_or_zero(row.get("actual_hours"), "actual_hours")),
         service_days=_nonnegative_or_zero(row, "service_days"),
-        service_hours_per_day=_decimal(row.get("service_hours_per_day"), "service_hours_per_day"),
+        service_hours_per_day=(ordered_daily_hours if ordered_required_days is not None else
+                               _decimal(row.get("service_hours_per_day"), "service_hours_per_day")),
         staff_name=_text(row, "staff_name", 200),
-        actual_service_days=_nonnegative_or_zero(row, "actual_service_days"),
-        rest_days=_nonnegative_or_zero(row, "rest_days"),
+        actual_service_days=(ordered_actual_days if ordered_actual_days is not None else
+                             _nonnegative_or_zero(row, "actual_service_days")),
+        rest_days=_nonnegative_or_zero(row, "effective_rest_days" if ordered_actual_days is not None else "rest_days"),
         substitute_service_days=_nonnegative_or_zero(row, "substitute_service_days"),
         deferred_leave_days=_nonnegative_or_zero(row, "deferred_leave_days"),
         leave_resolution_days=_nonnegative_or_zero(row, "leave_resolution_days"),
+        ordered_required_service_days=ordered_required_days,
+        ordered_target_service_hours=ordered_target_hours,
     )
 
 
