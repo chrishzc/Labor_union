@@ -4943,11 +4943,12 @@ def local_additive_plan(
         )
     if not database_exists(config, source):
         raise LocalAdditiveBlocked("source database is absent; recovery is required", code="recovery_required")
-    snapshot = local_additive_source_snapshot(config, source)["snapshot"]
-    if _MATCHING_LIFECYCLE_GUARD_ARTIFACT in OWNED_OBJECTS and _metadata_state_for_artifact(
-        snapshot, _canonical_artifact_descriptor(_MATCHING_LIFECYCLE_GUARD_ARTIFACT),
-        _MATCHING_LIFECYCLE_GUARD_ARTIFACT, defer_missing_triggers=True,
-    ) == "absent":
+    source_readback = local_additive_source_snapshot(config, source)
+    snapshot = source_readback["snapshot"]
+    # Reuse the canonical classification already computed from this exact
+    # snapshot. Only a selected, pending matching release can require the
+    # legacy-row admission check; a genuinely older schema may lack its tables.
+    if source_readback["owned_states"].get(_MATCHING_LIFECYCLE_GUARD_ARTIFACT) == "absent":
         violations = _matching_lifecycle_migration_violations(config, source, snapshot)
         if violations:
             raise LocalAdditiveBlocked(
