@@ -34,7 +34,8 @@ def _seed_receipt(cursor,mode):
     client = cursor.lastrowid
     cursor.execute("INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,end_date,"
                    "service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) "
-                   "VALUES(%s,%s,'服務中',2,%s,%s,2,13,0,'08:00:00','21:00:00',0)",(case,client,a,c))
+                   "VALUES(%s,%s,'服務中',2,%s,%s,2,13,%s,'08:00:00','21:00:00',0)",
+                   (case,client,a,c,1200 if mode in {"valid_v2","bad_floor_map"} else 0))
     cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic original','active')")
     original_staff = cursor.lastrowid
     cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic substitute','active')")
@@ -118,6 +119,10 @@ def _seed_receipt(cursor,mode):
     }
     if mode not in {"legacy","misplaced_projection"}:
         outcome["financial_service_slices"] = slice_snapshot(slices)
+        if mode in {"valid_v2","bad_floor_map"}:
+            outcome["financial_service_slices"]["version"] = 2
+            outcome["financial_service_slices"]["original_assignment_floor_fees"] = [
+                [source_key if mode == "valid_v2" else f"assignment:{substitute}",1200]]
     result_hash = fingerprint_payload(outcome).value
     if mode=="wrong_hash":
         result_hash = "0"*64
@@ -149,7 +154,7 @@ def _seed_receipt(cursor,mode):
     return case,old_generation,generation,slices
 
 
-@pytest.mark.parametrize("mode",["valid","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee",
+@pytest.mark.parametrize("mode",["valid","valid_v2","bad_floor_map","legacy","wrong_hash","wrong_outcome","wrong_quantity","wrong_payee",
     "duplicate_projection","misplaced_projection",
     "wrong_origin_date","wrong_origin_staff","wrong_origin_hours"])
 def test_native_leave_receipt_financial_slice_readback(disposable_database,mode):
@@ -161,9 +166,16 @@ def test_native_leave_receipt_financial_slice_readback(disposable_database,mode)
     with closing(pymysql.connect(**disposable_database)) as connection:
         with connection.cursor() as cursor:
             assert load_leave_financial_slices(cursor,case,old_generation,lock=False) is None
-            if mode=="valid":
+            if mode in {"valid","valid_v2"}:
                 assert load_leave_financial_slices(cursor,case,generation,lock=False) == slices
                 assert load_leave_financial_slices(cursor,case,generation,lock=True) == slices
+                from infrastructure.mysql.terms_financial_slices import load_current_financial_floor_fees
+                from shared_kernel.money import MoneyNTD
+                expected = ((slices[0].source_assignment_identity,MoneyNTD(1200)),) if mode == "valid_v2" else ()
+                assert load_current_financial_floor_fees(cursor,case,generation,lock=True) == expected
+            elif mode=="bad_floor_map":
+                with pytest.raises(ValueError,match="leave_financial_floor_fee_lineage_invalid"):
+                    load_leave_financial_slices(cursor,case,generation,lock=False)
             elif mode=="legacy":
                 assert load_leave_financial_slices(cursor,case,generation,lock=False) is None
             else:
@@ -174,17 +186,21 @@ def test_native_leave_receipt_financial_slice_readback(disposable_database,mode)
         connection.rollback()
 
 
-def test_step5_after_leave_keeps_existing_payee_and_source_offsets(disposable_database):
+@pytest.mark.parametrize("mode",["valid","valid_v2"])
+def test_step5_after_leave_keeps_existing_payee_and_source_offsets(disposable_database,mode):
     from domains.scheduling.service_date_adjustment import (
         AdjustmentTarget, ServiceDay, plan_service_date_adjustment,
     )
     from infrastructure.mysql.service_date_adjustment_repository import _write_formal
     from subsystems.scheduling.service_date_adjustment import service_day_payload
-    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices
+    from infrastructure.mysql.terms_financial_slices import load_current_financial_slices, load_current_financial_floor_fees
+    from shared_kernel.money import MoneyNTD
 
     with closing(pymysql.connect(**disposable_database)) as connection:
         with connection.cursor() as cursor:
-            case,_,generation,slices = _seed_receipt(cursor,"valid")
+            case,_,generation,slices = _seed_receipt(cursor,mode)
+            floor = ((slices[0].source_assignment_identity,MoneyNTD(1200)),) if mode == "valid_v2" else ()
+            assert load_current_financial_floor_fees(cursor,case,generation,lock=True) == floor
             a,b,c = [part.effective_date for part in slices]
             d = c + timedelta(days=1)
             original = (ServiceDay(a,slices[0].effective_staff_id,None),
@@ -210,10 +226,12 @@ def test_step5_after_leave_keeps_existing_payee_and_source_offsets(disposable_da
                 return [(part.source_date,part.source_assignment_identity,part.offset,part.hours,
                          part.payee_assignment_identity,part.payee_staff_id) for part in parts]
             assert identity(moved) == identity(slices)
+            assert load_current_financial_floor_fees(cursor,case,generation,lock=True) == floor
             assert {part.effective_staff_id for part in moved if part.effective_date==d} == {slices[2].effective_staff_id}
             reverse = plan_service_date_adjustment(change.days,D(13),(d,),(),reverse=change)
             save(reverse,4,first)
             restored = load_current_financial_slices(cursor,case,generation,lock=True)
             assert [part.effective_date for part in restored] == [a,b,c]
             assert identity(restored) == identity(slices)
+            assert load_current_financial_floor_fees(cursor,case,generation,lock=True) == floor
         connection.commit()

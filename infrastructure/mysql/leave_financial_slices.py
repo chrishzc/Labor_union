@@ -60,14 +60,19 @@ def slice_snapshot(slices):
 
 
 def _parse_slices(payload):
-    if (not isinstance(payload, dict) or set(payload) != {"version", "slices"}
-            or type(payload["version"]) is not int or payload["version"] != 1
-            or not isinstance(payload["slices"], list) or not payload["slices"]):
+    if (not isinstance(payload, dict) or type(payload.get("version")) is not int
+            or payload["version"] not in (1, 2)
+            or not isinstance(payload.get("slices"), list) or not payload["slices"]):
         raise ValueError(_ERROR)
     rows = tuple(_slice(row) for row in payload["slices"])
     validate_financial_service_slices(rows)
     if rows != tuple(sorted(rows, key=lambda row: (row.effective_date, row.source_date, row.offset))):
         raise ValueError(_ERROR)
+    # Validate the whole envelope before exposing any slices to consumers.
+    # v1 has no allowance authority; consumers may use it only under their
+    # existing explicit zero-fee guard. v2 binds a complete original source map.
+    from infrastructure.mysql.leave_financial_floor_fees import parse_original_assignment_floor_fees
+    parse_original_assignment_floor_fees(payload, source_slices=rows)
     return rows
 
 

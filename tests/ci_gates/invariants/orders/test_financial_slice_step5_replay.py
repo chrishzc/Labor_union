@@ -66,3 +66,35 @@ def test_receipt_versions_are_bound_to_the_generation():
         subsequent_adjustment_receipts(Cursor([earlier,reversal,later]),"SYNTH",22,2,suffix="")
     with pytest.raises(ValueError,match="service_date_adjustment_financial_slice_lineage_invalid"):
         subsequent_adjustment_receipts(Cursor([valid,valid]),"SYNTH",22,2,suffix="")
+
+
+def test_version2_envelope_preserves_original_floor_map_across_merge_and_restore():
+    from infrastructure.mysql.leave_financial_slices import _parse_slices, slice_snapshot
+    from infrastructure.mysql.leave_financial_floor_fees import (
+        floor_fee_snapshot, parse_original_assignment_floor_fees,
+    )
+    from shared_kernel.money import MoneyNTD
+
+    original_map = (("assignment:1", MoneyNTD(1200)),)
+    legacy = slice_snapshot(parts)
+    assert _parse_slices(legacy) == parts
+    assert parse_original_assignment_floor_fees(legacy, source_slices=parts) == ()
+    envelope = {**legacy, "version": 2,
+                "original_assignment_floor_fees": floor_fee_snapshot(parts, original_map)}
+    read = _parse_slices(envelope)
+    merged = replay_slice_date_adjustments(read, (merge,))
+    assert parse_original_assignment_floor_fees(envelope, source_slices=merged) == original_map
+    restored = replay_slice_date_adjustments(read, (merge, restore))
+    assert parse_original_assignment_floor_fees(envelope, source_slices=restored) == original_map
+    assert envelope["original_assignment_floor_fees"] == [["assignment:1", 1200]]
+
+
+@pytest.mark.parametrize("bad_map", [
+    [], [["assignment:3", 1200]], [["assignment:1", -1]],
+    [["assignment:1", 1200], ["assignment:1", 0]], [["assignment:1", True]],
+])
+def test_version2_envelope_rejects_invalid_floor_map_before_readback(bad_map):
+    from infrastructure.mysql.leave_financial_slices import _parse_slices, slice_snapshot
+    envelope = {**slice_snapshot(parts), "version": 2, "original_assignment_floor_fees": bad_map}
+    with pytest.raises(ValueError, match="leave_financial_floor_fee_lineage_invalid"):
+        _parse_slices(envelope)

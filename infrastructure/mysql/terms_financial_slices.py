@@ -82,7 +82,7 @@ def _load_terms_financial_basis(cursor, case_no, generation_id, *, lock):
     retained_payload = entry["retained"]
     if not isinstance(retained_payload, dict):
         raise ValueError(_ERROR)
-    slices = _parse_slices({"version": 1, "slices": retained_payload.get("slices")})
+    slices = _parse_slices(retained_payload)
     from infrastructure.mysql.leave_financial_floor_fees import parse_original_assignment_floor_fees
     floor_fees = parse_original_assignment_floor_fees(entry["retained"], source_slices=slices)
     if retained_payload.get("version") == 2:
