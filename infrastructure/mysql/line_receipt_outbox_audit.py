@@ -275,37 +275,53 @@ class MySqlLineOutboxWriter:
         return int(row["id"]) if row and row["id"] is not None else None
 
     def latest_menu_binding(self, line_user_id: LineUserId) -> LineMenuIntentSnapshot | None:
-        # Callers hold the per-user writer lock. A later menu reset invalidates
-        # the earlier personal binding's verification instead of reviving it.
-        latest_id = self.latest_menu_intent_id(line_user_id)
-        if latest_id is None:
-            return None
+        # Consistent reads can predate the user lock in MySQL REPEATABLE READ.
+        # Both latest intent and proof must reflect the committed state while
+        # this transaction holds the per-user writer lock.
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT CAST(menu.payload_snapshot AS CHAR) AS payload_snapshot,"
-                "menu.idempotency_identity,menu.processing_status,menu.completed_at_utc,"
-                "EXISTS(SELECT 1 FROM line_domain_audit_events audit "
-                "WHERE audit.aggregate_type='line_domain_outbox' "
-                "AND audit.aggregate_identity=CAST(menu.id AS CHAR CHARACTER SET utf8mb4) "
-                "COLLATE utf8mb4_unicode_ci AND audit.action=%s) AS verified "
-                "FROM line_domain_outbox menu WHERE menu.id=%s AND menu.intent_type=%s",
-                (RICH_MENU_BINDING_VERIFIED, latest_id, RICH_MENU_BINDING_INTENT),
+                "SELECT id,CAST(payload_snapshot AS CHAR) AS payload_snapshot,"
+                "idempotency_identity,processing_status,completed_at_utc "
+                "FROM line_domain_outbox WHERE aggregate_type='line_identity' "
+                "AND aggregate_identity=%s AND intent_type=%s "
+                "ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                (line_user_id.value, RICH_MENU_BINDING_INTENT),
             )
             row = optional_row(cursor.fetchone())
-        if row is None:
-            return None
+            if row is None:
+                return None
+            cursor.execute(
+                "SELECT reset.id FROM line_identity_revocation_requests request "
+                "JOIN line_domain_outbox reset ON reset.aggregate_identity="
+                "CAST(request.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+                "AND reset.aggregate_type='line_identity_revocation' AND reset.intent_type=%s "
+                "WHERE request.line_user_id=%s ORDER BY reset.id DESC LIMIT 1 FOR UPDATE",
+                (IDENTITY_MENU_RESET_INTENT, line_user_id.value),
+            )
+            reset = optional_row(cursor.fetchone())
+            if reset is not None and int(reset["id"]) > int(row["id"]):
+                return None
+            verified = False
+            if row["processing_status"] == "completed":
+                cursor.execute(
+                    "SELECT id FROM line_domain_audit_events "
+                    "WHERE aggregate_type='line_domain_outbox' AND aggregate_identity=%s "
+                    "AND action=%s LIMIT 1 FOR UPDATE",
+                    (str(row["id"]), RICH_MENU_BINDING_VERIFIED),
+                )
+                verified = cursor.fetchone() is not None
         return LineMenuIntentSnapshot(
             canonical_json_value(row["payload_snapshot"]),
             str(row["idempotency_identity"]),
             str(row["processing_status"]),
-            bool(row["verified"]),
+            verified,
             aware_utc(row["completed_at_utc"]) if row["completed_at_utc"] else None,
         )
 
     def has_menu_intent(self, idempotency_identity: str) -> bool:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "SELECT id FROM line_domain_outbox WHERE idempotency_identity=%s AND intent_type=%s",
+                "SELECT id FROM line_domain_outbox WHERE idempotency_identity=%s AND intent_type=%s FOR UPDATE",
                 (idempotency_identity, RICH_MENU_BINDING_INTENT),
             )
             return cursor.fetchone() is not None
