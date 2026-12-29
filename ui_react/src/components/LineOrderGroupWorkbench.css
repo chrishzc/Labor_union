@@ -60,7 +60,9 @@
 .order-group-drawer .order-group-button{margin-top:12px}
 .order-group-action-feedback{margin:0 0 16px;padding:10px 12px;border-radius:8px;background:var(--md-sys-color-surface-container-high);font-size:.875rem}
 .order-group-action-feedback[role=alert]{background:var(--md-sys-color-error-container)}
-.order-group-history h3{margin:0 0 12px;font-size:1rem}
+.order-group-drawer-members{padding:0 0 20px;margin-bottom:20px;border-bottom:1px solid var(--line-color-border-subtle)}
+.order-group-drawer-members .order-group-member-list{margin-top:12px}
+.order-group-drawer-members h3,.order-group-history h3{margin:0 0 12px;font-size:1rem}
 .order-group-history>p,.order-group-history>div{font-size:.8125rem;color:var(--line-color-text-muted)}
 .order-group-history ol{list-style:none;margin:14px 0 0;padding:0}
 .order-group-history li{position:relative;border-left:1px solid var(--line-color-border);padding:0 0 21px 18px;margin-left:5px;font-size:.875rem}

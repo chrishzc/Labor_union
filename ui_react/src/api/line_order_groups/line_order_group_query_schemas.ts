@@ -63,6 +63,7 @@ export const LineOrderGroupParticipantSchema = z.strictObject({
   name: z.string().nullable(),
   staff_union_no: z.string().max(50).nullable().optional(),
   membership_status: z.enum(['joined', 'left', 'pending', 'unknown']),
+  line_bound: z.boolean(),
 });
 export const LineOrderGroupWorkspaceEventSchema = z.strictObject({
   event_key: z.string().min(1),
@@ -73,7 +74,7 @@ export const LineOrderGroupWorkspaceEventSchema = z.strictObject({
   participant_name: z.string().nullable(),
   participant_union_no: z.string().nullable().optional(),
 });
-export const LineOrderGroupWorkspaceRecordSchema = z.strictObject({
+const workspaceRecordShape = {
   case_no: z.string().min(1),
   status: LineOrderGroupStatusSchema,
   binding_version: z.number().int().nonnegative(),
@@ -84,9 +85,15 @@ export const LineOrderGroupWorkspaceRecordSchema = z.strictObject({
   last_invitation_at: z.string().datetime({ offset: true }).nullable(),
   members: z.array(LineOrderGroupParticipantSchema),
   latest_event: LineOrderGroupWorkspaceEventSchema.nullable(),
-}).refine(value => value.latest_event === null || value.latest_event.case_no === value.case_no, {
-  message: '最近動態的案件不一致。',
-});
+};
+const eventCaseMatches = (value: { case_no: string; latest_event: { case_no: string } | null }) =>
+  value.latest_event === null || value.latest_event.case_no === value.case_no;
+const eventCaseError = { message: '最近動態的案件不一致。' };
+export const LineOrderGroupWorkspaceRecordSchema = z.strictObject(workspaceRecordShape).refine(eventCaseMatches, eventCaseError);
+export const LineOrderGroupMembersSyncSchema = z.strictObject({
+  ...workspaceRecordShape,
+  unverified_count: z.number().int().nonnegative(),
+}).refine(eventCaseMatches, eventCaseError);
 export const LineOrderGroupWorkspacePageSchema = z.strictObject({
   items: z.array(LineOrderGroupWorkspaceRecordSchema),
   page: z.number().int().positive(),
@@ -107,6 +114,7 @@ export const LineOrderGroupHistoryDeletionSchema = z.strictObject({
 export type LineOrderGroupParticipant = z.infer<typeof LineOrderGroupParticipantSchema>;
 export type LineOrderGroupWorkspaceEvent = z.infer<typeof LineOrderGroupWorkspaceEventSchema>;
 export type LineOrderGroupWorkspaceRecord = z.infer<typeof LineOrderGroupWorkspaceRecordSchema>;
+export type LineOrderGroupMembersSync = z.infer<typeof LineOrderGroupMembersSyncSchema>;
 export type LineOrderGroupWorkspacePage = z.infer<typeof LineOrderGroupWorkspacePageSchema>;
 export type LineOrderGroupWorkspaceEventPage = z.infer<typeof LineOrderGroupWorkspaceEventPageSchema>;
 export type LineOrderGroupHistoryDeletion = z.infer<typeof LineOrderGroupHistoryDeletionSchema>;

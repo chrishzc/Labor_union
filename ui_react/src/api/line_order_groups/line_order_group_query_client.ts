@@ -16,6 +16,7 @@ import {
   LineOrderGroupWorkspaceEventPageSchema, type LineOrderGroupWorkspacePage,
   type LineOrderGroupWorkspaceRecord, type LineOrderGroupWorkspaceEventPage,
   LineOrderGroupHistoryDeletionSchema, type LineOrderGroupHistoryDeletion,
+  LineOrderGroupMembersSyncSchema, type LineOrderGroupMembersSync,
 } from './line_order_group_query_schemas';
 
 export interface LineOrderGroupQueryOptions { signal?: AbortSignal; timeoutMs?: number; baseUrl?: string; }
@@ -58,7 +59,7 @@ function assertCaseIdentity(caseNo: string, actual: string): void {
 }
 
 async function workspaceMutation<T>(
-  caseNo: string, action: 'unbind' | 'delete-history', expectedVersion: number, schema: ZodType<T>,
+  caseNo: string, action: 'unbind' | 'delete-history' | 'sync-members', expectedVersion: number, schema: ZodType<T>,
 ): Promise<T> {
   const canonical = assertCaseNo(caseNo);
   if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
@@ -66,7 +67,7 @@ async function workspaceMutation<T>(
   }
   const raw = await transport.post(
     `/api/v1/line/order-groups/workspace/${encodeURIComponent(canonical)}/${action}`,
-    { expected_version: expectedVersion }, options(),
+    { expected_version: expectedVersion }, options(action === 'sync-members' ? { timeoutMs: 30000 } : undefined),
   );
   return decode(schema, raw);
 }
@@ -110,6 +111,14 @@ export const lineOrderGroupQueryClient = {
   async workspaceUnbind(caseNo: string, expectedVersion: number): Promise<LineOrderGroupWorkspaceRecord> {
     try {
       const data = await workspaceMutation(caseNo, 'unbind', expectedVersion, LineOrderGroupWorkspaceRecordSchema);
+      assertCaseIdentity(caseNo, data.case_no);
+      return data;
+    } catch (error) { throw mapLineOrderGroupQueryError(error); }
+  },
+
+  async workspaceSyncMembers(caseNo: string, expectedVersion: number): Promise<LineOrderGroupMembersSync> {
+    try {
+      const data = await workspaceMutation(caseNo, 'sync-members', expectedVersion, LineOrderGroupMembersSyncSchema);
       assertCaseIdentity(caseNo, data.case_no);
       return data;
     } catch (error) { throw mapLineOrderGroupQueryError(error); }
@@ -193,4 +202,4 @@ function assertWorkspacePage(data: { items: unknown[]; page: number; page_size: 
 }
 
 export type LineOrderGroupWorkspaceClient = Pick<typeof lineOrderGroupQueryClient,
-  'workspaceList' | 'workspaceDetail' | 'workspaceEvents' | 'workspaceUnbind' | 'workspaceDeleteHistory'>;
+  'workspaceList' | 'workspaceDetail' | 'workspaceEvents' | 'workspaceUnbind' | 'workspaceDeleteHistory' | 'workspaceSyncMembers'>;
