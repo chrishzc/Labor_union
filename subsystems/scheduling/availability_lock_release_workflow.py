@@ -479,6 +479,20 @@ def _assert_zero_deposit(deposit_projection: DepositReleaseFacts) -> None:
         raise ValueError("existing deposit net amount must be zero")
 
 
+def _deposit_release_blocker(deposit_projection: DepositReleaseFacts) -> str | None:
+    if isinstance(deposit_projection, UnreceivedDepositConfirmation):
+        return None if deposit_projection.confirmed else "deposit_receipt_unconfirmed"
+    return "deposit_not_zero" if deposit_projection["allocated_net_amount_ntd"] != 0 else None
+
+
+def ordinary_cancellation_deposit_blocker(cursor, connection, case_no: str) -> str | None:
+    """Reuse the release payment gate for the separate subsequent cancel transaction."""
+    deposit = _load_deposit_settlement_projection(
+        cursor, case_no, connection, allow_unconfirmed_missing=True,
+    )
+    return _deposit_release_blocker(deposit)
+
+
 def _release_blockers(
     order_row: dict[str, Any],
     deposit_projection: DepositReleaseFacts,
@@ -488,11 +502,9 @@ def _release_blockers(
     blockers: list[str] = []
     if order_row["status"] != "洽談中":
         blockers.append("case_not_in_negotiation")
-    if isinstance(deposit_projection, UnreceivedDepositConfirmation):
-        if not deposit_projection.confirmed:
-            blockers.append("deposit_receipt_unconfirmed")
-    elif deposit_projection["allocated_net_amount_ntd"] != 0:
-        blockers.append("deposit_not_zero")
+    deposit_blocker = _deposit_release_blocker(deposit_projection)
+    if deposit_blocker:
+        blockers.append(deposit_blocker)
     if lock_row["status"] != "active" or lock_row["is_active"] != 1:
         blockers.append("lock_not_active")
     if plan_row["status"] != "accepted" or plan_row["is_active"] != 1:

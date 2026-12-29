@@ -17,6 +17,7 @@ from domains.line.identities import LineDeliveryTaskId, LineUserId
 from shared_kernel.identities import CorrelationId, IdempotencyKey
 from subsystems.scheduling.ports import unconfigured_connection_factory
 from subsystems.scheduling.matching_plan_protection import ordinary_matching_plan_blocker
+from subsystems.scheduling.availability_lock_release_workflow import ordinary_cancellation_deposit_blocker
 from subsystems.line.delivery_contracts import (
     EnqueueLineDeliveryResult,
     LineDeliveryCommandOutcome,
@@ -481,6 +482,9 @@ def _cancel_matching_plan_in_transaction(
             or plan.get("order_status") not in {"洽談中", "訂單成立"}
         ):
             raise ValueError("only an active proposed negotiation plan can be cancelled")
+        deposit_blocker = ordinary_cancellation_deposit_blocker(cursor, connection, case_no)
+        if deposit_blocker:
+            raise ValueError(deposit_blocker)
         cursor.execute(
             """UPDATE caregiver_matching_plans
                   SET status = 'cancelled', is_active = NULL

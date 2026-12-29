@@ -57,16 +57,21 @@ from domains.scheduling.matching_communication import (
 )
 from infrastructure.mysql.line_unit_of_work import open_line_unit_of_work
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
+from infrastructure.mysql.client_receipt_reconciliation_repository import MySqlClientReceiptReconciliationRepository
 from shared_kernel.fingerprints import PreviewFingerprint
 from infrastructure.mysql.mysql_adapter import get_connection
 from infrastructure.mysql.matching_recommendation_repository import MySqlMatchingRecommendationRepository
 from infrastructure.mysql.segmented_availability_repository import MySqlSegmentedAvailabilityFactsRepository
 from subsystems.scheduling import matching_plan_workflow as _matching_plan_workflow
 from subsystems.scheduling import matching_communication_workflow as _matching_communication_workflow
+from subsystems.scheduling import availability_lock_release_workflow as _lock_release
 
 
 _matching_plan_workflow.get_connection = get_connection
 _matching_communication_workflow.get_connection = get_connection
+_lock_release.get_unreceived_deposit_confirmation = (
+    lambda connection, case_no: MySqlClientReceiptReconciliationRepository(connection).query_unreceived_deposit(case_no)
+)
 _matching_communication_workflow.get_line_delivery_task_repository = (
     MySqlLineDeliveryTaskRepository
 )
@@ -581,6 +586,8 @@ def cancel_matching_plan_route(
         cancellation_errors = {
             "recommendation_stale": ("conflict", "推薦資料已變更，請重新讀取後再確認換人。"),
             "recommendation_lock_release_required": ("domain_blocked", "請先完成檔期釋放的預覽與確認，再重新推薦月嫂。"),
+            "deposit_not_zero": ("domain_blocked", "本案已有已核銷訂金，請使用「服務前更換月嫂」保留訂金並換人。"),
+            "deposit_receipt_unconfirmed": ("domain_blocked", "財務端尚不能確認未收訂金，請先完成財務核對或使用受保護的服務前更換月嫂流程。"),
         }
         cancellation_errors.update({code: ("domain_blocked", message) for code, message in ORDINARY_MATCHING_PLAN_BLOCKER_MESSAGES.items()})
         if str(error) in cancellation_errors:

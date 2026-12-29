@@ -175,3 +175,72 @@ def test_unsigned_ordinary_cancel_retires_only_active_cards_and_replays(configur
                 assert cursor.fetchone() == {"status": "released", "is_active": None}
                 cursor.execute("SELECT COUNT(*) AS active_count FROM caregiver_availability_lock_days WHERE lock_id=%s AND active_marker=1", (lock,))
                 assert cursor.fetchone()["active_count"] == 0
+
+
+def _seed_late_deposit(cursor, case, *, allocated, projected):
+    identity = case + ":deposit"
+    cursor.execute("INSERT INTO client_finance_accounts(case_no,aggregate_version) VALUES (%s,1)", (case,))
+    cursor.execute(
+        "INSERT INTO client_obligation_events(obligation_identity,case_no,obligation_type,direction,event_type,"
+        "before_amount_ntd,after_amount_ntd,after_due_date,source_event_identity,expected_account_version,idempotency_key,actor,reason)"
+        " VALUES (%s,%s,'deposit','receivable_from_client','established',0,1000,'2027-06-27',%s,0,%s,%s,'synthetic fixture')",
+        (identity, case, uuid4().hex, uuid4().hex, _ACTOR),
+    )
+    cursor.execute(
+        "INSERT INTO client_obligations(obligation_identity,case_no,obligation_type,direction,amount_due_ntd,due_date,"
+        "status,current_event_id,projection_version) VALUES (%s,%s,'deposit','receivable_from_client',%s,'2027-06-27',%s,%s,1)",
+        (identity, case, 1000-allocated, "settled" if allocated == 1000 else "open", cursor.lastrowid),
+    )
+    ledger = None
+    if allocated:
+        cursor.execute(
+            "INSERT INTO client_ledger_entries(case_no,entry_type,amount_ntd,occurred_on,reconciliation_reference,idempotency_key,actor,reason)"
+            " VALUES (%s,'receipt',%s,'2027-06-27',%s,%s,%s,'synthetic fixture')",
+            (case, allocated, uuid4().hex, uuid4().hex, _ACTOR),
+        )
+        ledger = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO client_ledger_obligation_allocations(ledger_entry_id,obligation_identity,amount_ntd,allocation_ordinal)"
+            " VALUES (%s,%s,%s,1)", (ledger, identity, allocated),
+        )
+    if projected:
+        cursor.execute(
+            "INSERT INTO client_deposit_settlement_projection(case_no,deposit_obligation_identity,settlement_state,"
+            "contracted_amount_ntd,allocated_net_amount_ntd,settlement_identity,source_fingerprint,projection_version,latest_ledger_entry_id)"
+            " VALUES (%s,%s,%s,1000,%s,%s,%s,1,%s)",
+            (case, identity, "settled" if allocated == 1000 else "unsettled", allocated,
+             "a"*64 if allocated == 1000 else None, "b"*64, ledger),
+        )
+
+
+@pytest.mark.parametrize(("allocated", "projected", "blocker"), [
+    (1000, True, "deposit_not_zero"),
+    (300, True, "deposit_not_zero"),
+    (1000, False, "deposit_receipt_unconfirmed"),
+    (0, True, None),
+])
+def test_real_finance_arriving_between_release_and_cancel_is_rechecked(configured_database, allocated, projected, blocker):
+    with closing(pymysql.connect(**configured_database)) as connection:
+        case, plan, segment, _, lock, version = _seed_case(connection, accepted=True)
+        preview = release.preview_caregiver_availability_lock_release(case, plan, lock)
+        assert preview["apply_allowed"]
+        assert _release(case, plan, lock, preview, uuid4().hex)["result"] == "created"
+        with connection.cursor() as cursor:
+            card = _add_interaction(cursor, plan, segment, "active", "customer_decision")
+            _seed_late_deposit(cursor, case, allocated=allocated, projected=projected)
+        connection.commit()
+        key = uuid4().hex
+        if blocker:
+            with pytest.raises(ValueError, match=blocker):
+                _cancel(case, plan, version, key)
+        else:
+            assert _cancel(case, plan, version, key)["status"] == "cancelled"
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT status,is_active FROM caregiver_matching_plans WHERE id=%s", (plan,))
+            assert cursor.fetchone() == {"status": "proposed" if blocker else "cancelled", "is_active": 1 if blocker else None}
+            cursor.execute("SELECT interaction_status FROM matching_line_interactions WHERE id=%s", (card,))
+            assert cursor.fetchone()["interaction_status"] == ("active" if blocker else "revoked")
+            cursor.execute("SELECT SUM(amount_ntd) AS total FROM client_ledger_entries WHERE case_no=%s", (case,))
+            assert (cursor.fetchone()["total"] or 0) == allocated
+            cursor.execute("SELECT COUNT(*) AS event_count FROM caregiver_matching_plan_events WHERE plan_id=%s AND event_type='plan_cancelled'", (plan,))
+            assert cursor.fetchone()["event_count"] == (0 if blocker else 1)

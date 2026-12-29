@@ -1,12 +1,21 @@
 import pytest
 
 from subsystems.scheduling.matching_communication_workflow import _cancel_matching_plan_in_transaction
+from domains.client_finance.reconciliation import UnreceivedDepositConfirmation
+from subsystems.scheduling import availability_lock_release_workflow as release
+
+
+@pytest.fixture(autouse=True)
+def unreceived_deposit(monkeypatch):
+    monkeypatch.setattr(release, 'get_unreceived_deposit_confirmation', lambda connection, case: UnreceivedDepositConfirmation(case, None, (), (), ()))
+
 
 
 class Cursor:
-    def __init__(self, *, assigned=False, locked=False, version=4, signing=None, started=False, existing=False):
+    def __init__(self, *, assigned=False, locked=False, version=4, signing=None, started=False, existing=False, deposit_projection=None):
         self.assigned, self.locked, self.version = assigned, locked, version
         self.signing, self.started, self.existing = signing, started, existing
+        self.deposit_projection = deposit_projection
         self.row = None
         self.rowcount = 1
         self.lastrowid = 19
@@ -23,6 +32,8 @@ class Cursor:
             self.row = {'case_no': 'CASE-UI'} if self.started else None
         elif 'SELECT assignment.id' in sql:
             self.row = {'id': 1} if self.assigned else None
+        elif 'FROM client_deposit_settlement_projection' in sql:
+            self.row = self.deposit_projection
         elif 'SELECT id FROM caregiver_availability_locks' in sql:
             self.row = {'id': 1} if self.locked else None
         else:
@@ -76,13 +87,18 @@ def test_successful_cancel_replays_without_new_writes_even_after_later_signing()
     assert not cursor.writes
 
 
-def test_cancel_signing_protection_maps_to_a_clear_typed_domain_blocker(monkeypatch):
+@pytest.mark.parametrize(("code", "message"), [
+    ("recommendation_signing_or_commitment_locked", "簽回契約"),
+    ("deposit_not_zero", "服務前更換月嫂"),
+    ("deposit_receipt_unconfirmed", "財務核對"),
+])
+def test_cancel_protection_maps_to_a_clear_typed_domain_blocker(monkeypatch, code, message):
     from fastapi import HTTPException
     from api.routes import matches
     from subsystems.access.authentication_session import AdminPrincipal
 
     def reject(*args):
-        raise ValueError("recommendation_signing_or_commitment_locked")
+        raise ValueError(code)
 
     monkeypatch.setattr(matches, "cancel_matching_plan", reject)
     principal = AdminPrincipal(None, "operator", "UI acceptance", "system_admin")
@@ -92,5 +108,36 @@ def test_cancel_signing_protection_maps_to_a_clear_typed_domain_blocker(monkeypa
     with pytest.raises(HTTPException) as raised:
         matches.cancel_matching_plan_route(request, "CASE-UI", 8, principal)
     assert raised.value.status_code == 409
-    assert raised.value.detail["error"]["code"] == "recommendation_signing_or_commitment_locked"
-    assert "簽回契約" in raised.value.detail["error"]["message"]
+    assert raised.value.detail["error"]["code"] == code
+    assert message in raised.value.detail["error"]["message"]
+
+
+@pytest.mark.parametrize('mode', ['no_finance_roots', 'zero_projection', 'late_paid', 'unconfirmed'])
+def test_release_then_cancel_rechecks_fresh_deposit_without_overwriting_finance(monkeypatch, mode):
+    confirmation = UnreceivedDepositConfirmation('CASE-UI', None, (), (), ()) if mode == 'no_finance_roots' else UnreceivedDepositConfirmation('CASE-UI', 1, ('deposit',), (1,), (2,) if mode in {'late_paid', 'unconfirmed'} else ())
+    monkeypatch.setattr(release, 'get_unreceived_deposit_confirmation', lambda connection, case: confirmation)
+    projection = None if mode in {'no_finance_roots', 'unconfirmed'} else {
+        'case_no': 'CASE-UI', 'deposit_obligation_identity': 'deposit', 'settlement_state': 'settled' if mode == 'late_paid' else 'unsettled',
+        'contracted_amount_ntd': 1000, 'allocated_net_amount_ntd': 1000 if mode == 'late_paid' else 0,
+        'settlement_identity': 'a'*64 if mode == 'late_paid' else None, 'source_fingerprint': 'b'*64,
+        'projection_version': 1, 'latest_ledger_entry_id': 2 if mode == 'late_paid' else None,
+    }
+    cursor = Cursor(deposit_projection=projection)
+    if mode in {'late_paid', 'unconfirmed'}:
+        code = 'deposit_not_zero' if mode == 'late_paid' else 'deposit_receipt_unconfirmed'
+        with pytest.raises(ValueError, match=code):
+            _cancel_matching_plan_in_transaction(object(), cursor, 'CASE-UI', 8, 'original-key', 'operator', '客戶要求換人', 4)
+        assert not cursor.writes
+    else:
+        result = _cancel_matching_plan_in_transaction(object(), cursor, 'CASE-UI', 8, 'original-key', 'operator', '客戶要求換人', 4)
+        assert result['status'] == 'cancelled'
+        assert not any('client_' in sql for sql,_ in cursor.writes)
+
+
+def test_paid_after_successful_cancel_does_not_reject_original_receipt(monkeypatch):
+    def never_call_finance(*args):
+        pytest.fail('a completed command must replay without rereading finance')
+    monkeypatch.setattr(release, 'get_unreceived_deposit_confirmation', never_call_finance)
+    cursor = Cursor(existing=True)
+    assert _cancel_matching_plan_in_transaction(object(), cursor, 'CASE-UI', 8, 'original-key', 'operator', '客戶要求換人', 4)['status'] == 'idempotent_replay'
+    assert not cursor.writes
