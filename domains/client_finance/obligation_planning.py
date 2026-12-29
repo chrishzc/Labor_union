@@ -20,6 +20,7 @@ from domains.client_finance.ordered_service_pricing import (
     EffectivePricingDay, ServicePricingPlan, allocate_ordered_pricing_days, ordered_subsidy_return_amount,
 )
 from domains.orders.service_day_quota import resolve_service_day_quotas
+from domains.orders.financial_service_slices import FinancialServiceSlice, validate_financial_service_slices
 from domains.government_subsidy.ordered_service_projection import project_ordered_subsidy
 from domains.client_finance.subsidy_coverage import (
     DailyScheduleVolume,
@@ -239,6 +240,7 @@ class ClientFinanceTermsSourceFacts:
     ordered_pricing_plans: tuple[ServicePricingPlan, ...] = ()
     confirmed_plan_shortening: bool = False
     allocate_by_hours: bool | None = None
+    financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_identity(self.case_no, "case number")
@@ -1082,9 +1084,20 @@ def _materialize_terms_facts(source_facts, order_terms, scheduling):
 
 
 def _terms_facts_from_service_dates(source_facts, order_terms, service_dates, *, overrides=None):
-    charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
-                                service_hours=(overrides or {}).get(day.service_date))
-                        for day in _charge_days(service_dates))
+    if source_facts.financial_service_slices:
+        if not source_facts.ordered_pricing_plans:
+            raise ValueError("pricing_financial_slice_ordered_plans_required")
+        source_days = validate_financial_service_slices(source_facts.financial_service_slices)
+        charge_days = tuple(ClientChargeDay(
+            day, False,
+            holiday_hours=sum((part.hours for part in parts if part.double_pay), Decimal(0)),
+            holiday_hour_segments=tuple((part.offset, part.hours) for part in parts if part.double_pay),
+            service_hours=parts[0].source_day_hours,
+        ) for day, parts in source_days.items())
+    else:
+        charge_days = tuple(replace(day, is_double_pay=day.service_date in source_facts.double_pay_dates,
+                                    service_hours=(overrides or {}).get(day.service_date))
+                            for day in _charge_days(service_dates))
     client_service_charge_waived = False
     if source_facts.identity_status is not None and source_facts.pricing is None:
         coverage = derive_subsidy_coverage(
