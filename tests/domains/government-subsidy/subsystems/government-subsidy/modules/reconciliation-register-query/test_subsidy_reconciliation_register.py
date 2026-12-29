@@ -1241,6 +1241,10 @@ def test_ordered_subsidy_verified_leave_slices_retain_original_cap_and_period(
     db.create_function("JSON_CONTAINS_PATH", 3,
                        lambda snapshot, mode, path: int(path.removeprefix("$.") in json.loads(snapshot)))
     db.executescript("""
+        ALTER TABLE scheduling_generations ADD COLUMN resulting_aggregate_version INT;
+        UPDATE scheduling_generations SET resulting_aggregate_version=3 WHERE id=1;
+        ALTER TABLE scheduling_aggregates ADD COLUMN aggregate_version INT;
+        UPDATE scheduling_aggregates SET aggregate_version=3 WHERE case_no='115000001';
         CREATE TABLE confirmed_service_date_versions (id INT,case_no TEXT,version INT,scheduling_version INT,is_current INT);
         CREATE TABLE service_date_adjustment_receipts (id INT,case_no TEXT,reverse_receipt_id INT,result_snapshot TEXT);
         CREATE TABLE order_actual_start_apply_receipts (scheduling_command_receipt_id INT,case_no TEXT,result_snapshot TEXT);
