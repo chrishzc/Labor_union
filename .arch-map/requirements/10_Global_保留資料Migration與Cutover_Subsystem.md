@@ -87,6 +87,8 @@
 6. **Engine verification**：實機 MySQL 通過 unit／plan 測試、空白庫 fresh bootstrap 與 source → dump → candidate → apply → verify（無真 MySQL 證據則 `BLOCKED_ENGINE_EVIDENCE`）。
 7. **Developer acceptance**：驗證 launcher 與 source backup、candidate receipt、preservation、exactness 與 rollback evidence。
 
+- **媒合檔期生命週期防護**：`1096_matching_lifecycle_guards.sql` 為 schema-only release，重建方案、鎖頭與鎖日五個觸發器，保留不可變欄位與既有列。Fresh 與保留資料升級共用同一精確定義；前置唯讀檢核若發現孤兒鎖、幽靈鎖日或 superseded 方案的活躍 LINE 互動卡，須先人工核對修復，migration 不自動改寫。既有 predecessor 與 successor 分別認定為 pending 及 current，未知或部分 DDL 拒絕。
+
 - **HCM 審核狀態獨立升級與回填**：`labor_union_2026_11_06_hcm_review_status_v1.json`（`1069_hcm_review_status.sql`）僅新增 nullable 欄位（無 system seed 或自動回填）。具備原始 HCM Excel 之開發環境透過 `python -m scripts.backfill_hcm_review_status <Excel...> [--apply --confirm-database <db>]`（限 localhost `union_db`／`lu_test_*`）預覽 SHA-256 後僅補寫空白欄位，衝突或重複維持原值。
 - **BeClass 多案配對升級**。`labor_union_2026_11_12_client_beclass_query_case_v1.json` 以一個 ALTER 替換 `beclass_records` 的唯一索引，保留既有列、主鍵與查詢索引，無種子或回填。部署與驗證須搭配支援多案配對的 API。一旦同一查詢序號已有多案紀錄，保留新索引及資料，使用相容版本向前修復。
 - **歷史未結案的條款收據升級**。`labor_union_2026_11_12_historical_open_terms_receipts_v1.json` 以 `1074_historical_open_order_terms_receipt_status.sql` 在既有狀態值尾端追加「歷史訂單－未服務」與「歷史訂單－服務中」，保留原狀態順序、收據與案件資料。新建與保留資料升級均採同一欄位契約。

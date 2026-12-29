@@ -1,0 +1,65 @@
+"""Matching lifecycle DB changes have an exact, shared migration and fresh contract."""
+from pathlib import Path
+import re
+
+from scripts import migrate_preserved_database_additive_schema as migration
+from scripts.compact_fresh_schema import load_compact_plan
+from scripts.sql_statements import split_sql
+from scripts.verify_validation_schema_manifest import load_manifest, verify_manifest
+
+ROOT = Path(__file__).resolve().parents[4]
+ARTIFACT = "1096_matching_lifecycle_guards.sql"
+NAMES = {
+    "trg_caregiver_matching_plans_before_update",
+    "trg_caregiver_availability_locks_before_update",
+    "trg_caregiver_availability_locks_before_insert",
+    "trg_caregiver_availability_lock_days_before_update",
+    "trg_caregiver_availability_lock_days_before_insert",
+}
+
+
+def test_guard_contracts_are_identical_in_preserved_and_fresh_schema():
+    def triggers(statements):
+        result = {}
+        for statement in statements:
+            if match := re.fullmatch(
+                r"CREATE TRIGGER `?(\w+)`?\s+(BEFORE|AFTER)\s+(INSERT|UPDATE|DELETE)\s+ON\s+"
+                r"`?(\w+)`?\s+FOR EACH ROW\s+(.+)", statement, re.S | re.I,
+            ):
+                name, timing, event, table, action = match.groups()
+                if name in NAMES:
+                    result[name] = (timing, event, table, migration._normalize_sql_contract(action))
+        return result
+    new = triggers(split_sql((ROOT / "db/schema_parts" / ARTIFACT).read_text()))
+    fresh = triggers(split_sql((ROOT / "db/fresh_schema/labor_union_fresh_current.sql").read_text()))
+    assert set(new) == NAMES
+    assert fresh == new
+    assert not verify_manifest(load_manifest())
+    load_compact_plan()
+
+
+def test_predecessor_successor_and_drift_are_distinct():
+    part = migration._canonical_artifact_descriptor(ARTIFACT)
+    before, after = migration._contract_signback_trigger_contracts(ARTIFACT)
+    def snap(contracts):
+        return {
+            "columns": [{"table_name": table, "column_name": "id"} for table in (
+                "caregiver_matching_plans", "caregiver_availability_locks",
+                "caregiver_availability_lock_days", "matching_line_interactions",
+            )],
+            "triggers": [{"trigger_name": name, **contract} for name, contract in contracts.items()],
+            "indexes": [], "constraints": [], "foreign_keys": [], "key_columns": [],
+            "show_create_tables": {}, "views": [],
+        }
+    state = lambda contracts: migration.local_additive_descriptor_state(snap(contracts), part, ARTIFACT)
+    assert state(before) == "absent"
+    assert state(after) == "exact"
+    missing = dict(after)
+    missing.pop("trg_caregiver_availability_lock_days_before_insert")
+    assert state(missing) == "partial"
+    altered = {**after, "trg_caregiver_availability_lock_days_before_insert": {
+        **after["trg_caregiver_availability_lock_days_before_insert"], "action_statement": "SET NEW.active_marker=1",
+    }}
+    assert state(altered) == "drift"
+    projected = migration._project_contract_signback_guard_predecessor(snap(after), ARTIFACT)
+    assert {row["trigger_name"]: row for row in projected["triggers"]} == {row["trigger_name"]: row for row in snap(before)["triggers"]}

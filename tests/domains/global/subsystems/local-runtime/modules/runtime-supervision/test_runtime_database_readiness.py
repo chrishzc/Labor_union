@@ -116,8 +116,17 @@ def test_current_schema_must_pass_canonical_gate(database_environment, monkeypat
     monkeypatch.setattr(readiness.updater, "build_additive_preview", lambda *args: preview)
     gate = Mock()
     monkeypatch.setattr(readiness.updater, "require_current_database", gate)
-    assert readiness.check_database(require_remote=True)["schema"] == "current"
+    audit = Mock(return_value=[])
+    monkeypatch.setattr(readiness, "read_matching_lifecycle_violations", audit)
+    result = readiness.check_database(require_remote=True)
+    assert result["schema"] == "current"
+    assert result["matching_lifecycle"] == "passed"
+    audit.assert_called_once()
     gate.assert_called_once_with(preview)
+    audit.return_value = [{"violation": "orphan_availability_lock", "case_no": "synthetic", "plan_id": 3, "lock_id": 4}]
+    result = readiness.check_database(require_remote=True)
+    assert result["status"] == "blocked"
+    assert result["violations"] == audit.return_value
     gate.side_effect = RuntimeError("canonical release mismatch")
     with pytest.raises(RuntimeError, match="canonical release mismatch"):
         readiness.check_database(require_remote=True)

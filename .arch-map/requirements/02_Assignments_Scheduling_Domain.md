@@ -64,6 +64,7 @@
 ### 3.2 Waiting Deposit Lock、Assignment Plan 與 Actual Start 重算
 
 - **Waiting Deposit Lock**：支持 Acquire（接受配對＋確認日期齊備時最後條件 Apply 自動執行）、Release-to-unbound、Cancel 與 Convert。沿承諾轉換的首次正式排班須承接有效 waiting lock，缺鎖回 `assignment_plan_bootstrap.waiting_lock_required`；下述訂金條件自動首排不要求先取得此鎖。訂金逾期不自動釋放。鎖保留各服務日實際班次（不含週休，buffer 獨立）；等待訂金保留可與他案檔期並列，保留本身不構成正式排班衝突。
+- **鎖生命週期一致性**：啟用鎖頭必須連至有效的 proposed／accepted 方案，接受交易完成後須為 accepted；啟用鎖日必須連至啟用鎖頭。釋放、轉換、取消、取代時，同一交易先解除逐日鎖，再終止對應鎖頭，最後才將方案移離有效狀態。資料庫以保留不可變欄位的觸發器拒絕反序操作、向失效父項新增或重新啟用鎖頭／鎖日。唯讀巡檢列出違反生命週期的案件、方案、鎖頭及鎖日，不自動修改歷史。
 - **鎖轉換入口**：首次正式排班在 Assignment Plan 內承接有效鎖，不另呼叫舊 Convert 端點；人工解除未收款保留，沿現行解除 Preview／Apply。入口與範圍見 [Scheduling 鎖架構](../domains/scheduling/subsystems/scheduling/modules/waiting-deposit-lock.md#waiting-deposit-lock-lifecycle)。
 - **Assignment Plan Query**：唯讀回傳現行版本與各 owner version（Finance／Payroll 未建立時回 `NULL`，禁止填 0）。
 - **Actual Start 已有有效排班重算**：以現行 effective assignments 之順序、月嫂與每段既有 `official-service-day count` 為不變輸入，從送交的試算起點逐日重算各段。不得平移舊日或重分配天數。保留已核准的請假占用、代班 outcome 與假日事實。檔期衝突或無法承接 lineage 時回 typed conflict、零寫入。Payroll 依 `source_assignment_id` 一對一搬移費率快照。正式首日依 [Orders §3.5](01_Orders_Domain.md#35-actual-start-previewapply)。

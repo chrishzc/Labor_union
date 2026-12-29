@@ -11,6 +11,7 @@ import pymysql
 from infrastructure.mysql.mysql_adapter import _database_config_from_environment
 from scripts.nas_database_maintenance import MaintenanceBlocked, restore_startup_blocked
 from scripts import update_local_database as updater
+from scripts.matching_lifecycle_audit import read_matching_lifecycle_violations
 
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -121,7 +122,14 @@ def check_database(
             "MySQL schema is not current; provision or upgrade the target database separately"
         )
     updater.require_current_database(preview)
-    result = {"status": "passed", "connection": "passed", "schema": "current"}
+    violations = read_matching_lifecycle_violations(config, database)
+    if violations:
+        return {
+            "status": "blocked", "connection": "passed", "schema": "current",
+            "matching_lifecycle": "failed", "violations": violations,
+        }
+    result = {"status": "passed", "connection": "passed", "schema": "current",
+              "matching_lifecycle": "passed"}
     if check_staff_application_intake:
         result["staff_application_intake"] = "configured"
     return result
