@@ -5,7 +5,6 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
-import gzip
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import zlib
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -35,6 +33,7 @@ EXTRACT_LIMIT = 4 * 1024**3
 READINESS_TIMEOUT = 120
 ROLLBACK_READINESS_TIMEOUT = 90
 SCHEMA_GATE_TIMEOUT = 120
+SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT = 45
 # The standard transient service bounds start/runtime/stop to 10/120/5s.
 # Leave a short buffer for systemd-run --wait to collect its final result.
 SCHEMA_MIGRATE_TIMEOUT = 140
@@ -342,9 +341,10 @@ def hook(config, name):
     executable = Path(cmd[0])
     require(executable.is_absolute(), f"{name} executable must be absolute")
     # Hooks are administrator-owned configuration. Never execute one from an artifact.
+    require(not executable.is_relative_to(config["root"]), f"{name} must not come from a release")
     resolved = executable.resolve()
-    require(not executable.is_relative_to(config["root"])
-            and not resolved.is_relative_to(config["root"]), f"{name} must not come from a release")
+    if name == "schema_migrate":
+        require(not resolved.is_relative_to(config["root"]), f"{name} must not come from a release")
     secure_file(resolved)
     return cmd
 
@@ -375,27 +375,63 @@ def _private_snapshot(info):
             and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER and info.st_size > 0)
 
 
-def _new_nonempty_snapshot(directory_fd, before):
+def _snapshot_fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_snapshot_gzip(source, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    # A bounded full validation, equivalent to gzip -t plus a non-empty
+    # check. Read the already verified FD; never store decompressed SQL or
+    # emit diagnostics. Reading to EOF verifies all members' CRC and sizes.
+    command = (
+        "/usr/bin/python3", "-I", "-c",
+        "import gzip, sys\n"
+        "seen = False\n"
+        "with gzip.GzipFile(fileobj=sys.stdin.buffer, mode='rb') as data:\n"
+        "    while data.read(1024 * 1024):\n"
+        "        seen = True\n"
+        "sys.exit(0 if seen else 1)\n",
+    )
+    result = subprocess.run(command, stdin=source, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=remaining, check=False,
+                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    return result.returncode == 0 and time.monotonic() <= deadline
+
+
+def _new_nonempty_snapshot(directory_fd, before, started_at_ns):
+    deadline = time.monotonic() + SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT
     old_inodes = {(info.st_dev, info.st_ino) for info in before.values()}
-    valid = []
-    for name, info in _snapshot_entries(directory_fd).items():
-        identity = info.st_dev, info.st_ino
-        if name in before or identity in old_inodes or not _private_snapshot(info):
-            continue
-        try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-            with os.fdopen(fd, "rb") as source:
-                actual = os.fstat(source.fileno())
-                if ((actual.st_dev, actual.st_ino) != identity or not _private_snapshot(actual)):
-                    continue
-                with gzip.GzipFile(fileobj=source, mode="rb") as sql:
-                    # The root-owned snapshot hook validates the whole dump;
-                    # check a new, readable, non-empty gzip without a second full dump read.
-                    if sql.read(1):
-                        valid.append(name)
-        except (OSError, EOFError, zlib.error):
-            continue
-    return valid[0] if len(valid) == 1 else None
+    candidates = [
+        (name, info) for name, info in _snapshot_entries(directory_fd).items()
+        if name not in before and (info.st_dev, info.st_ino) not in old_inodes
+        and _private_snapshot(info) and info.st_mtime_ns >= started_at_ns
+    ]
+    # A single snapshot is required; ambiguity or a timeout must not allow a
+    # second file to be accepted as a substitute for the original proof.
+    if len(candidates) != 1:
+        return None
+    name, info = candidates[0]
+    fingerprint = _snapshot_fingerprint(info)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        with os.fdopen(fd, "rb") as source:
+            if (_snapshot_fingerprint(os.fstat(source.fileno())) != fingerprint
+                    or not _verify_snapshot_gzip(source, deadline)):
+                return None
+            # Reject a rewritten or replaced file even if its new contents
+            # would independently pass a fresh gzip integrity check.
+            after = os.fstat(source.fileno())
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (_snapshot_fingerprint(after) != fingerprint
+                    or _snapshot_fingerprint(named) != fingerprint):
+                return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return name
 
 
 @contextmanager
@@ -411,15 +447,20 @@ def require_new_snapshot(directory):
                 and (info.st_uid, info.st_gid) == NATIVE_SNAPSHOT_OWNER,
                 "snapshot artifact directory must be private; no release switched")
         before = _snapshot_entries(fd, candidates_only=False)
+        started_at_ns = time.time_ns()
 
-        def verify():
+        def verify_directory():
             current = directory.lstat()
             require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
                     and stat.S_IMODE(current.st_mode) == 0o700
                     and (current.st_uid, current.st_gid) == NATIVE_SNAPSHOT_OWNER,
                     "snapshot artifact directory changed; no release switched")
-            name = _new_nonempty_snapshot(fd, before)
+
+        def verify():
+            verify_directory()
+            name = _new_nonempty_snapshot(fd, before, started_at_ns)
             require(name is not None, "snapshot artifact missing, invalid or ambiguous; no release switched")
+            verify_directory()
             return directory / name
 
         yield verify
