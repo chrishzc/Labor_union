@@ -6,11 +6,11 @@ import { ApiHttpError } from '../../../../../../../api/shared/typed_errors';
 import { sessionClient } from '../../../../../../../api/auth/session_client';
 import type { FormalPlanContactState } from '../../../../../../../api/scheduling/matching_plan_communication_client';
 
-const mocks = vi.hoisted(() => ({ rematchPreview: vi.fn(), rematchApply: vi.fn(), assignment: vi.fn(), terms: vi.fn(), pool: vi.fn(), queryPlan: vi.fn(), contact: vi.fn(), previewRelease: vi.fn(), release: vi.fn(), cancel: vi.fn(), create: vi.fn(), receipt: vi.fn() }));
+const mocks = vi.hoisted(() => ({ rematchPreview: vi.fn(), rematchApply: vi.fn(), rematchResult: vi.fn(), assignment: vi.fn(), terms: vi.fn(), pool: vi.fn(), queryPlan: vi.fn(), contact: vi.fn(), previewRelease: vi.fn(), release: vi.fn(), cancel: vi.fn(), create: vi.fn(), receipt: vi.fn() }));
 vi.mock('../../../../../../../components/ServiceBeforeReplacementActions', () => ({ ServiceBeforeReplacementActions: ({ initialScenario }: { initialScenario: string }) => <p>服務前更換月嫂 {initialScenario}</p> }));
 vi.mock('../../../../../../../api/orders/service_before_rematch_client', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../../../api/orders/service_before_rematch_client')>(),
-  serviceBeforeRematchClient: { preview: mocks.rematchPreview, apply: mocks.rematchApply },
+  serviceBeforeRematchClient: { preview: mocks.rematchPreview, apply: mocks.rematchApply, result: mocks.rematchResult },
 }));
 vi.mock('../../../../../../../api/staff_directory/staff_directory_client', async importOriginal => ({
   ...await importOriginal<typeof import('../../../../../../../api/staff_directory/staff_directory_client')>(),
@@ -161,19 +161,70 @@ describe('推薦頁更換人員沿用原正式操作及收據', () => {
     mocks.previewRelease.mockResolvedValue({ apply_allowed: true, blockers: [], case_no: CASE, plan_id: 51, lock_id: 88, preview_fingerprint: 'a'.repeat(64) });
     mocks.release.mockImplementation(async () => { locked = false; return { case_no: CASE, plan_id: 51, lock_id: 88, lock_status: 'released' }; });
     mocks.cancel.mockRejectedValue(new ApiHttpError(409, 'deposit_not_zero', '已收到訂金'));
-    mocks.rematchPreview.mockResolvedValue({ case_no: CASE, fingerprint: 'preview', order_version: 1, signed_document_count: 2 });
+    mocks.rematchPreview.mockResolvedValue({ case_no: CASE, fingerprint: 'preview', order_version: 1, signed_document_count: 0 });
     mocks.rematchApply.mockResolvedValue({ case_no: CASE, status: 'applied', operation_key: 'rematch', file_cleanup: 'complete' });
     mount(true);
     fireEvent.click(await screen.findByRole('button', { name: '撤銷目前方案（退回重選／改多月嫂）' }));
     fireEvent.click(screen.getByRole('button', { name: '確認撤銷目前方案' }));
-    expect(await screen.findByText(/永久刪除原輪次的 2 份簽回文件/)).toBeInTheDocument();
+    expect(await screen.findByText(/原輪次沒有簽回文件/)).toBeInTheDocument();
+    expect(mocks.rematchPreview).toHaveBeenCalledWith(CASE, expect.any(AbortSignal), true);
     expect(orderMutationFlowStore.getRecommendationReplacement(CASE)).toBeUndefined();
     fireEvent.click(screen.getByRole('button', { name: '確認換人' }));
     await waitFor(() => expect(onReplacementStarted).toHaveBeenCalledOnce());
     expect(mocks.release).toHaveBeenCalledTimes(1);
     expect(mocks.cancel).toHaveBeenCalledTimes(1);
     expect(mocks.rematchApply).toHaveBeenCalledTimes(1);
+    expect(mocks.rematchApply).toHaveBeenCalledWith(expect.any(Object), expect.any(Object), true);
   });
+
+  it('已釋放後進受控重新媒合若發現晚到簽回，不顯示刪除文件或確認操作', async () => {
+    let locked = true;
+    mocks.queryPlan.mockImplementation(async () => ({ ...plan, activeLockId: locked ? 88 : null }));
+    mocks.previewRelease.mockResolvedValue({ apply_allowed: true, blockers: [], case_no: CASE, plan_id: 51, lock_id: 88, preview_fingerprint: 'a'.repeat(64) });
+    mocks.release.mockImplementation(async () => { locked = false; return { case_no: CASE, plan_id: 51, lock_id: 88, lock_status: 'released' }; });
+    mocks.cancel.mockRejectedValue(new ApiHttpError(409, 'deposit_not_zero', '已收到訂金'));
+    mocks.rematchPreview.mockResolvedValue({ case_no: CASE, fingerprint: 'preview', order_version: 1, signed_document_count: 2 });
+    mount(true);
+    fireEvent.click(await screen.findByRole('button', { name: '撤銷目前方案（退回重選／改多月嫂）' }));
+    fireEvent.click(screen.getByRole('button', { name: '確認撤銷目前方案' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/簽署|簽回|承諾/);
+    expect(screen.queryByRole('button', { name: '確認換人' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/永久刪除原輪次/)).not.toBeInTheDocument();
+    expect(mocks.rematchApply).not.toHaveBeenCalled();
+    expect(mocks.release).toHaveBeenCalledOnce();
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+  });
+
+
+  it.each([
+    ['service_before_rematch_signing_protected', '已有正式簽署或服務承諾'],
+    ['service_before_rematch_assignment_present', '已有正式指派'],
+    ['service_before_rematch_recommendation_unavailable', '已無適用的原推薦方案'],
+  ])('預覽後發生 %s 時正式送出仍限定未簽署且明確拒絕，沒有 fallback', async (code, expected) => {
+    mocks.previewRelease.mockResolvedValue({ apply_allowed: false, blockers: ['deposit_not_zero'], case_no: CASE, plan_id: 51, lock_id: 88 });
+    mocks.rematchApply.mockRejectedValue(new ApiHttpError(409, code, 'typed'));
+    mount(true);
+    fireEvent.click(await screen.findByRole('button', { name: '確認換人' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(expected);
+    expect(mocks.rematchApply).toHaveBeenCalledWith(expect.any(Object), expect.any(Object), true);
+    expect(mocks.rematchApply).toHaveBeenCalledTimes(1);
+    expect(onReplacementStarted).not.toHaveBeenCalled();
+    expect(mocks.cancel).not.toHaveBeenCalled();
+    expect(mocks.release).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '確認換人' })).not.toBeInTheDocument();
+  });
+  it('限定未簽署重新媒合的結果未明時僅查原命令收據，不重送或改 mode', async () => {
+    mocks.previewRelease.mockResolvedValue({ apply_allowed: false, blockers: ['deposit_not_zero'], case_no: CASE, plan_id: 51, lock_id: 88 });
+    mocks.rematchApply.mockRejectedValue(new ApiHttpError(409, 'temporarily_retryable', '暫時錯誤', true));
+    mocks.rematchResult.mockImplementation(async (_case, command) => ({ case_no: CASE, status: 'replayed', operation_key: command.idempotencyKey, file_cleanup: 'complete' }));
+    mount(true);
+    fireEvent.click(await screen.findByRole('button', { name: '確認換人' }));
+    fireEvent.click(await screen.findByRole('button', { name: '查核原操作' }));
+    await waitFor(() => expect(onReplacementStarted).toHaveBeenCalledOnce());
+    expect(mocks.rematchApply).toHaveBeenCalledTimes(1);
+    expect(mocks.rematchResult).toHaveBeenCalledWith(CASE, mocks.rematchApply.mock.calls[0][1]);
+  });
+
   it('訂金明確拒絕後回讀斷線只重讀狀態、不重送舊取消或釋放', async () => {
     let locked = true;
     let rejected = false;

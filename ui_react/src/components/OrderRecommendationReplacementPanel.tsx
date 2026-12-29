@@ -328,7 +328,7 @@ export function OrderRecommendationReplacementPanel({ caseNo, plan, contact, onC
   };
   if (!flow && (redirectProtection || (source?.protection && !source.assigned))) return <>
     <p role="status">{redirectProtection || source?.protection}</p>
-    <OrderServiceBeforeRematch caseNo={caseNo} onClose={onClose}
+    <OrderServiceBeforeRematch caseNo={caseNo} requireUnsigned onClose={onClose}
       onBusyChange={value => onEditStateChange({ dirty: false, busy: value })}
       onObserved={async receipt => {
         requireScope();

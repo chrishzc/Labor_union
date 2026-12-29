@@ -1172,6 +1172,7 @@ describe('historical Drawer immutable evidence boundary', () => {
     const dialog = await screen.findByRole('dialog', { name: '服務前更換月嫂' });
     expect(await within(dialog).findByRole('button', { name: '確認換人' })).toBeEnabled();
     expect(within(dialog).getByText(/永久刪除原輪次的 2 份簽回文件/)).toBeInTheDocument();
+    expect(mocks.rematchPreview).toHaveBeenCalledWith('CASE-FUTURE', expect.any(AbortSignal));
     expect(mocks.rematchApply).not.toHaveBeenCalled();
   });
 });
