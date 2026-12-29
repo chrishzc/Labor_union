@@ -18,7 +18,8 @@ from domains.scheduling.leave_substitution import (
     LeaveResolutionType, LeaveSubstitutionBatchIntent, LeaveSubstitutionFacts,
     LeaveSubstitutionItem, OfficialScheduleFact, build_leave_substitution_candidate,
 )
-from infrastructure.mysql.leave_financial_slices import load_initial_ordered_leave_slices
+from infrastructure.mysql.leave_financial_floor_fees import load_initial_ordered_leave_financial_basis
+from shared_kernel.money import MoneyNTD
 from domains.scheduling.service_date_adjustment import ServiceDateAdjustment, ServiceDay
 from infrastructure.mysql.service_date_adjustment_repository import (
     _load_formal_receipts, _write_formal, ordered_leave_transition_requires_restore,
@@ -49,7 +50,7 @@ def test_ordered_leave_source_guard_reads_real_dates_restore_and_receipts(dispos
             cursor.execute(
                 "INSERT INTO orders(case_no,client_id,status,lifecycle_version,start_date,end_date,"
                 "service_days,service_hours_per_day,floor_fee,service_start_time,service_end_time,service_end_day_offset) "
-                "VALUES(%s,%s,'服務中',1,%s,%s,44,%s,0,'08:00:00',%s,0)",
+                "VALUES(%s,%s,'服務中',1,%s,%s,44,%s,4400,'08:00:00',%s,0)",
                 (case, client, start, days[-1], first_hours, "21:00:00" if first_hours == 13 else "16:00:00"),
             )
             cursor.execute("INSERT INTO staff(name,status) VALUES ('Synthetic leave caregiver','active')")
@@ -98,9 +99,13 @@ def test_ordered_leave_source_guard_reads_real_dates_restore_and_receipts(dispos
             assert blocked()  # old restore-only path still refuses unknown financial ownership
             order = SimpleNamespace(case_no=case, terms=SimpleNamespace(
                 service_day_quotas=quotas, service_days=44, service_hours_per_day=first_hours,
+                floor_fee=MoneyNTD(4400), agreed_service_hours=Decimal(472),
             ))
             current = schedule_facts()
-            slices = load_initial_ordered_leave_slices(cursor, order, generation, current, lock=False)
+            slices, floor_fees = load_initial_ordered_leave_financial_basis(
+                cursor, order, generation, current, lock=False,
+            )
+            assert floor_fees == ((f"assignment:{assignment}", MoneyNTD(4400)),)
             original_slices = tuple(row for row in slices if row.source_date == split_day)
             assert [(row.offset, row.hours, row.payee_staff_id) for row in original_slices] == [
                 (Decimal(0), Decimal(4), staff), (Decimal(4), Decimal(4), staff),
