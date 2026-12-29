@@ -206,6 +206,11 @@ def build_case_payroll_candidate(
 
 def _ordered_payroll_allocation(facts, terms):
     if terms.financial_service_slices:
+        allocation, pieces = allocate_financial_service_slices(
+            terms.ordered_pricing_plans, terms.financial_service_slices,
+            terms.pricing_entitlement, confirmed_shortening=terms.confirmed_plan_shortening,
+            allocate_by_hours=terms.allocate_by_hours,
+        )
         by_payee = {item.assignment_identity: item for item in facts}
         actual = {}
         represented: dict[str, set[date]] = {}
@@ -224,11 +229,6 @@ def _ordered_payroll_allocation(facts, terms):
         ):
             raise ValueError("official_service_ownership_conflict")
         days = tuple(sorted(actual))
-        allocation, pieces = allocate_financial_service_slices(
-            terms.ordered_pricing_plans, terms.financial_service_slices,
-            terms.pricing_entitlement, confirmed_shortening=terms.confirmed_plan_shortening,
-            allocate_by_hours=terms.allocate_by_hours,
-        )
         return days, {}, actual, allocation, pieces
     days = tuple(sorted(day for item in facts for day in item.service_dates))
     overrides = {day: Decimal(hours) for item in facts for day, hours in item.service_hours_overrides}
