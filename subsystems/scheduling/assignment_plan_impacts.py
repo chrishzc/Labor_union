@@ -223,6 +223,7 @@ def _staff_payment_due_date(
             confirmed_plan_shortening=facts.payroll.confirmed_plan_shortening,
             allocate_by_hours=facts.payroll.allocate_by_hours,
             financial_service_slices=facts.payroll.financial_service_slices,
+            original_assignment_floor_fees=facts.payroll.original_assignment_floor_fees,
         )
         if tuple(plan.quota for plan in payroll_terms.ordered_pricing_plans) != facts.order_terms.service_day_quotas:
             raise ValueError("payroll_ordered_plan_terms_conflict")

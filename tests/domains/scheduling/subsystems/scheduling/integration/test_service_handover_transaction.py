@@ -359,7 +359,8 @@ def test_ordered_source_requiring_restore_is_typed_and_apply_does_not_commit():
 
 
 @pytest.mark.parametrize("fail", (False, True))
-def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomically(fail):
+@pytest.mark.parametrize("floor", (0, 405))
+def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomically(fail, floor):
     from decimal import Decimal
     from domains.orders.financial_service_slices import FinancialServiceSlice
     from domains.client_finance.ordered_service_pricing import ServicePricingPlan
@@ -380,7 +381,7 @@ def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomi
     payroll = replace(source_facts().impact_facts.payroll, ordered_pricing_plans=plans,
                       pricing_entitlement=citizen, existing_obligations=(replace(
                           source_facts().impact_facts.payroll.existing_obligations[0],
-                          contractual_amount=MoneyNTD(13520), outstanding_amount=MoneyNTD(11520),
+                          contractual_amount=MoneyNTD(13520 + floor), outstanding_amount=MoneyNTD(11520 + floor),
                       ),))
     finance = ClientFinanceTermsSourceFacts("HANDOVER", 1,
         ClientPaymentTerms(2, MoneyNTD(350), days[0] - timedelta(days=2), days[0], None), (), (),
@@ -395,7 +396,7 @@ def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomi
         client_finance: object
         accounting_frozen: bool = False
     owners = Owners(plan, SimpleNamespace(service_data_locked=False), payroll,
-                    OrderTerms(days[0], 4, 13, MoneyNTD(0), ServiceTimeTerms(None, None, None),
+                    OrderTerms(days[0], 4, 13, MoneyNTD(floor), ServiceTimeTerms(None, None, None),
                                service_day_quotas=quotas), finance)
     slices = tuple(FinancialServiceSlice(
         "assignment:1", days[min(i, 3)], Decimal(13 if i < 2 else 8),
@@ -406,6 +407,7 @@ def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomi
         owners, tuple(OfficialScheduleFact(i + 10, 1, 7, day,
                       service_hours_override=4 if i > 2 else None) for i, day in enumerate(days)),
         financial_service_slices=slices,
+        original_assignment_floor_fees=(("assignment:1", MoneyNTD(floor)),),
     )
     intent = LeaveSubstitutionBatchIntent(1, (
         LeaveSubstitutionItem(14, TODAY, LeaveResolutionType.SUBSTITUTE, 8),
@@ -421,6 +423,12 @@ def test_adjusted_handover_replays_original_cap_and_preserves_paid_history_atomi
     assert before.after.salary_ntd == 12120
     assert successor.after.salary_ntd == 1400
     assert before.paid_net_ntd == 2000
+    assert before.before.floor_fee_ntd == floor
+    # An odd original four-day allowance, not 405/42h *4:
+    # 405 * (half original day / four original days) = 50.625 ->51.
+    assert successor.after.floor_fee_ntd == (51 if floor else 0)
+    assert before.after.floor_fee_ntd == (354 if floor else 0)
+    assert preview.candidate.original_assignment_floor_fees == (("assignment:1", MoneyNTD(floor)),)
     request = replace(command(preview), intent=intent)
     if fail:
         with pytest.raises(LeaveSubstitutionWorkflowError):

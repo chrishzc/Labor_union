@@ -26,7 +26,7 @@ def floor_fee_snapshot(slices, fees):
 
 
 def parse_original_assignment_floor_fees(payload, *, source_slices):
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or type(payload.get("version")) is not int:
         raise ValueError(_ERROR)
     if payload.get("version") == 1 and set(payload) == {"version", "slices"}:
         # Legacy zero-fee evidence has no immutable nonzero allocation map.
@@ -116,8 +116,11 @@ def load_initial_ordered_leave_financial_basis(cursor, order, generation_id, sch
         return None, ()
     existing = load_leave_financial_floor_fees(cursor, order.case_no, generation_id, lock=lock)
     if existing is not None:
-        if not existing and not order.terms.floor_fee.is_zero:
-            raise ValueError(_ERROR)
+        if not existing:
+            if not order.terms.floor_fee.is_zero:
+                raise ValueError(_ERROR)
+            existing = tuple((identity, MoneyNTD(0)) for identity in
+                             sorted({row.source_assignment_identity for row in slices}))
         return slices, existing
     suffix = " FOR UPDATE" if lock else ""
     cursor.execute(

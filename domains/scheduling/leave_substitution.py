@@ -20,6 +20,7 @@ from domains.scheduling.generation import (
 )
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.validation import require_positive_integer
+from shared_kernel.money import MoneyNTD
 
 
 _BUFFER_DAY_COUNT = 7
@@ -148,6 +149,7 @@ class LeaveSubstitutionCandidate:
     impacted_staff_ids: tuple[int, ...]
     fingerprint: PreviewFingerprint
     financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

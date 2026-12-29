@@ -15,6 +15,7 @@ from shared_kernel.errors import ErrorCategory, TypedError
 from shared_kernel.fingerprints import PreviewFingerprint, fingerprint_payload
 from shared_kernel.identities import ActorContext, CorrelationId, ExpectedVersion, IdempotencyKey
 from shared_kernel.ports import UnitOfWork
+from shared_kernel.money import MoneyNTD
 from shared_kernel.clock import BusinessClock, SystemBusinessClock
 from shared_kernel.validation import require_canonical_text
 from subsystems.scheduling.assignment_plan_workflow import AssignmentPlanPersistenceContext, AssignmentPlanWorkflowFacts, VersionedImpactCandidate
@@ -39,6 +40,7 @@ class LeaveSubstitutionWorkflowFacts:
     ordered_adjustments_require_restore: bool = False
     financial_service_slices: tuple[FinancialServiceSlice, ...] = ()
     financial_protection_blocker: str | None = None
+    original_assignment_floor_fees: tuple[tuple[str, MoneyNTD], ...] = ()
 
     @property
     def leave_facts(self) -> LeaveSubstitutionFacts:
@@ -401,10 +403,24 @@ class LeaveSubstitutionWorkflow:
             enabled = {row.holiday_date for row in holiday_facts.holidays if row.is_double_pay_default}
             slices = tuple(replace(row, double_pay=row.effective_date in enabled)
                            for row in candidate.financial_service_slices)
+            fees = facts.original_assignment_floor_fees
+            if not fees and facts.impact_facts.order_terms.floor_fee.is_zero:
+                fees = tuple((identity, MoneyNTD(0)) for identity in
+                             sorted({row.source_assignment_identity for row in slices}))
+            ids = {row.source_assignment_identity for row in slices}
+            if (len(dict(fees)) != len(fees) or set(dict(fees)) != ids
+                    or tuple(sorted(fees, key=lambda row: row[0])) != fees
+                    or any(value.amount < 0 for _, value in fees)
+                    or sum(value.amount for _, value in fees) > facts.impact_facts.order_terms.floor_fee.amount):
+                raise _workflow_error(correlation_id, ErrorCategory.CONFLICT,
+                                      "leave_financial_floor_fee_lineage_invalid",
+                                      "原服務日樓層費分配缺乏有效依據，請重新核對帳務資料。")
             candidate = replace(candidate, financial_service_slices=slices,
+                                original_assignment_floor_fees=fees,
                                 fingerprint=fingerprint_payload({
                                     "leave": candidate.fingerprint.value,
                                     "financial_service_slices": [row.canonical_payload() for row in slices],
+                                    "original_assignment_floor_fees": [(identity, value.amount) for identity, value in fees],
                                 }))
         client_finance, payroll, orders = self._build_impacts(facts, candidate, correlation_id, intent)
         result = _preview_result(facts.leave_facts, candidate, client_finance, payroll, orders, calendar_candidate, linked_request)
@@ -414,6 +430,7 @@ class LeaveSubstitutionWorkflow:
                 facts.impact_facts, candidate.scheduling, payroll, client_finance,
                 official_schedules=facts.leave_facts.official_schedules,
                 financial_service_slices=facts.leave_facts.financial_service_slices,
+                original_assignment_floor_fees=candidate.original_assignment_floor_fees,
             ))
         return result
 
@@ -431,7 +448,8 @@ class LeaveSubstitutionWorkflow:
                 client_finance=replace(impact_facts.client_finance,
                                        financial_service_slices=slices, allocate_by_hours=False),
                 payroll=replace(impact_facts.payroll,
-                                financial_service_slices=slices, allocate_by_hours=False))
+                                financial_service_slices=slices, allocate_by_hours=False,
+                                original_assignment_floor_fees=candidate.original_assignment_floor_fees))
         client_finance = _preview_impact(
             lambda: self._client_finance_port.preview_leave_substitution(
                 impact_facts,

@@ -45,7 +45,7 @@ class HandoverAccounting:
 
 
 def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact, *, official_schedules=(),
-                              financial_service_slices=()):
+                              financial_service_slices=(), original_assignment_floor_fees=()):
     if payroll_impact.blockers or finance_impact.blockers:
         return None
     assignments = facts.assignment_plan.effective_assignments
@@ -83,7 +83,8 @@ def build_handover_accounting(facts, scheduling, payroll_impact, finance_impact,
             payee_staff_id=before_owners[row.effective_date].staff_id,
         ) for row in financial_service_slices)
         before_source = replace(before_source, financial_service_slices=before_slices,
-                                allocate_by_hours=False)
+                                allocate_by_hours=False,
+                                original_assignment_floor_fees=original_assignment_floor_fees)
     before = calculate_assignment_payroll(before_source, before_generation, facts.order_terms)
     after = payroll_impact.payload.payroll
     people = sorted({item.staff_id for item in before.assignments + after.assignments}
