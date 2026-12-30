@@ -1,4 +1,5 @@
 import { useUnsavedDraft } from '../UnsavedChanges';
+import { FeedbackBanner } from '../ui/FeedbackBanner';
 /**
  * File: OfficialHolidayCsvImport.tsx
  * Description: Manual upload UI for the official government office-calendar CSV.
@@ -171,8 +172,8 @@ export function OfficialHolidayCsvImport({ disabled = false, onImported }: Offic
         />
       </label>
 
-      {loadingFile && <p role="status">正在解析 CSV…</p>}
-      {error && <p role="alert" style={{ color: '#b91c1c' }}>{error}</p>}
+      {loadingFile && <FeedbackBanner variant="status">正在解析 CSV…</FeedbackBanner>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
 
       {prepared && (
         <section aria-label="國定假日 CSV 匯入設定" style={{ display: 'grid', gap: '8px' }}>
@@ -197,16 +198,17 @@ export function OfficialHolidayCsvImport({ disabled = false, onImported }: Offic
       )}
 
       {unresolved && (
-        <div role="status">
+        <FeedbackBanner variant="warning" role="status">
           <p>本次變更結果尚待確認；確認後可繼續匯入剩餘日期。</p>
           <button type="button" disabled={importing} onClick={() => void retryResult()}>
             {flowStatus === 'observation_failed' ? '重新查詢匯入結果' : '再次確認匯入結果'}
           </button>
-        </div>
+        </FeedbackBanner>
       )}
 
       {summary && (
-        <section aria-label="國定假日 CSV 匯入結果" role="status">
+        <section aria-label="國定假日 CSV 匯入結果" role="status"
+          className={`ui-feedback-banner ui-feedback-banner--${summary.failureCount > 0 ? 'warning' : 'success'}`}>
           <strong>匯入完成</strong>
           <p>
             成功 {summary.successCount} 筆／略過 {summary.skipCount} 筆／失敗 {summary.failureCount} 筆

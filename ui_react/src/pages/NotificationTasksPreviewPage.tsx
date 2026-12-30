@@ -2,6 +2,7 @@
  * File: NotificationTasksPreviewPage.tsx
  * Description: 整合展示各待辦通知來源，支援入帳待辦於列表直接標記已通知消除。
  */
+import { FeedbackBanner, type FeedbackBannerVariant } from '../components/ui/FeedbackBanner';
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
@@ -95,7 +96,7 @@ export function NotificationTasksPage() {
   const legacyTarget = legacyDeliveryTarget(window.location.hash);
   const [group,setGroup]=useState('all');
   const [search,setSearch]=useState('');
-  const [page,setPage]=useState(1);const [selectedId,setSelectedId]=useState('');const [notice,setNotice]=useState('');
+  const [page,setPage]=useState(1);const [selectedId,setSelectedId]=useState('');const [notice,setNotice]=useState<{message:string;variant:FeedbackBannerVariant}|null>(null);
   const [catalog,setCatalog]=useState<NotificationCatalog>(() => views.notifications.snapshot?.catalog ?? []);
   const [pools,setPools]=useState<Partial<Record<NotificationSource,NotificationPage>>>(() => views.notifications.snapshot?.pools ?? {});
   const [sourceReads,setSourceReads]=useState<Partial<Record<NotificationSource,SourceRead>>>(() => {
@@ -359,8 +360,8 @@ export function NotificationTasksPage() {
   const emptyError=queryError || (failedSources.length?'目前分類仍有來源無法讀取，請使用來源旁的重試按鈕。':'');
   const emptyTitle=emptyLoading?'讀取中':emptyError?'目前無法完整讀取事項':search.trim()?'沒有符合搜尋條件的事項':'目前沒有待辦事項';
   const emptyMessage=emptyLoading?'正在背景補完整事項，搜尋結果會自動更新。':emptyError?'無法確認是否還有待辦。請重新整理或重試該來源。':search.trim()?'可清除搜尋條件後查看其他事項。':'此分類目前沒有新事項。可重新整理查看最新結果。';
-  const reset=()=>{setSearch('');setGroup('all');setPage(1);setNotice('');setExpanded('');};
-  const select=(item:Row)=>requestLeave(()=>{setSelectedId(item.id);setNotice('');setExpanded('');if(window.matchMedia('(max-width: 1000px)').matches)window.requestAnimationFrame(()=>detailRef.current?.scrollIntoView({behavior:'smooth',block:'start'}));});
+  const reset=()=>{setSearch('');setGroup('all');setPage(1);setNotice(null);setExpanded('');};
+  const select=(item:Row)=>requestLeave(()=>{setSelectedId(item.id);setNotice(null);setExpanded('');if(window.matchMedia('(max-width: 1000px)').matches)window.requestAnimationFrame(()=>detailRef.current?.scrollIntoView({behavior:'smooth',block:'start'}));});
   const act=async(item:Row)=>{
     if(locked.current)return;
     if (item.source === 'delivery' || item.source === 'notification_failure') {
@@ -370,18 +371,18 @@ export function NotificationTasksPage() {
     if(item.unavailable_reason && ['overdue','deposit'].includes(item.source) && item.tag!=='已核銷待通知')return;
     const href=notificationHref(item);if(href){window.location.hash=href;return;}
     if(item.source==='overdue' || (item.source==='deposit' && item.tag!=='已核銷待通知')) {
-      locked.current=true;setBusy(true);setNotice('');intents.current[item.id] ??= crypto.randomUUID();
-      try {const id=await client.send(item,intents.current[item.id]);setNotice(`已建立寄送工作 #${id}，尚未證明送達。`);delete intents.current[item.id];await refreshAfterCommit();}
-      catch(error){setNotice(notificationFailure(error));}finally{locked.current=false;setBusy(false);}
+      locked.current=true;setBusy(true);setNotice(null);intents.current[item.id] ??= crypto.randomUUID();
+      try {const id=await client.send(item,intents.current[item.id]);setNotice({message:`已建立寄送工作 #${id}，尚未證明送達。`,variant:'warning'});delete intents.current[item.id];await refreshAfterCommit();}
+      catch(error){setNotice({message:notificationFailure(error),variant:'error'});}finally{locked.current=false;setBusy(false);}
     }else if(item.source==='deposit')window.location.hash=`#finance?tab=client-receipts&case_no=${encodeURIComponent(item.case_no!)}`;
     else setExpanded(item.id);
   };
   const secondary=async(item:Row)=>{
     if(item.source==='payment_receipt') {
       if(locked.current)return;
-      locked.current=true;setBusy(true);setNotice('');
-      try {await client.send(item,'');setNotice('已標記入帳通知為已發送，並從待辦清單消除。');await refreshAfterCommit();}
-      catch(error){setNotice(notificationFailure(error));}finally{locked.current=false;setBusy(false);}
+      locked.current=true;setBusy(true);setNotice(null);
+      try {await client.send(item,'');setNotice({message:'已標記入帳通知為已發送，並從待辦清單消除。',variant:'success'});await refreshAfterCommit();}
+      catch(error){setNotice({message:notificationFailure(error),variant:'error'});}finally{locked.current=false;setBusy(false);}
       return;
     }
     window.location.hash=item.secondary==='前往核對款項'?`#finance?tab=client-receipts&case_no=${encodeURIComponent(item.case_no!)}`
@@ -392,22 +393,22 @@ export function NotificationTasksPage() {
     <ManagementPageHeader className="notification-preview-heading" title={<><Bell size={24} aria-hidden="true" />通知事項</>} description="集中查看需要處理的事項，接續原有工作流程。">
       <div className="notification-preview-heading-actions">
         <span className="notification-preview-eyebrow">工會工作</span>
-        <button type="button" className="np-button" disabled={busy} onClick={() => requestLeave(() => { setNotice('');setPage(1);reloadNotifications(); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
+        <button type="button" className="np-button" disabled={busy} onClick={() => requestLeave(() => { setNotice(null);setPage(1);reloadNotifications(); })}><RefreshCw size={16} aria-hidden="true" />重新整理</button>
       </div>
     </ManagementPageHeader>
     <div className="notification-preview-page">
     {legacyTarget && <section className="notification-preview-banner" aria-label="原寄送入口">
-      {legacyTarget.kind === 'invalid' && <p role="alert">此寄送連結無法定位。請在下方通知事項核對目前需要處理的通知。</p>}
+      {legacyTarget.kind === 'invalid' && <FeedbackBanner variant="error">此寄送連結無法定位。請在下方通知事項核對目前需要處理的通知。</FeedbackBanner>}
       {legacyTarget.kind === 'list' && <p>請在下方「通知寄送異常」查看目前需要處理的通知。</p>}
       {legacyTarget.kind === 'task' && <LineDeliveryTaskActions key={legacyTarget.id} id={legacyTarget.id} onCommitted={refreshAfterCommit} />}
       {legacyTarget.kind === 'failure' && <LineNotificationFailureActions key={legacyTarget.issueKey} issueKey={legacyTarget.issueKey} onCommitted={refreshAfterCommit} />}
     </section>}
 
-    {(queryError || failedSources.length>0) && <div className="notification-preview-banner" role="alert"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError} <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重試讀取全部事項</button></p>}{!queryError && failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source,true)}>重試{s.label}</button></p>)}</div>}
-    {emptyLoading && <p role="status">正在背景讀取待處理事項… {backgroundSources.map(s=>s.label).join('、')}</p>}
+    {(queryError || failedSources.length>0) && <FeedbackBanner variant="error"><strong>{queryError || failedSources.length===scopedSources.length?'目前無法讀取事項':'部分事項未能載入'}</strong>{queryError && <p>{queryError} <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重試讀取全部事項</button></p>}{!queryError && failedSources.map(s=><p key={s.source}>{s.label}：{failureMessage(s.source)} <button type="button" className="np-button" onClick={()=>void refreshSource(s.source,true)}>重試{s.label}</button></p>)}</FeedbackBanner>}
+    {emptyLoading && <FeedbackBanner variant="status">正在背景讀取待處理事項… {backgroundSources.map(s=>s.label).join('、')}</FeedbackBanner>}
     <div className="notification-preview-toolbar">
-      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { setGroup(id); setPage(1); setNotice(''); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
-      <div className="notification-preview-searches"><label className="notification-preview-search"><Search size={17} aria-hidden="true" /><input type="search" aria-label="搜尋通知事項" placeholder="搜尋通知事項" value={search} onChange={event => { const value=event.target.value;requestLeave(() => { setSearch(value); setPage(1); setNotice(''); }); }} /></label>
+      <div className="notification-preview-groups" role="group" aria-label="事項分類">{groupOptions.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-pressed={group === id} className={group === id ? 'active' : ''} onClick={() => requestLeave(() => { setGroup(id); setPage(1); setNotice(null); })}><Icon size={15} aria-hidden="true" />{label}<span>{groupCount(id)}</span></button>)}</div>
+      <div className="notification-preview-searches"><label className="notification-preview-search"><Search size={17} aria-hidden="true" /><input type="search" aria-label="搜尋通知事項" placeholder="搜尋通知事項" value={search} onChange={event => { const value=event.target.value;requestLeave(() => { setSearch(value); setPage(1); setNotice(null); }); }} /></label>
       </div>
     </div>
 
@@ -425,9 +426,9 @@ export function NotificationTasksPage() {
         })}</div> : <div className="notification-preview-empty"><Inbox size={34} aria-hidden="true" /><h2>{emptyTitle}</h2><p>{emptyMessage}</p>
           {!emptyLoading && emptyError && <button type="button" className="np-button" onClick={()=>requestLeave(reloadNotifications)}>重新讀取事項</button>}
           {search.trim() && <button type="button" className="np-button" onClick={()=>requestLeave(reset)}>清除篩選</button>}</div>}
-        {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(''); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => {
+        {filtered.length > PAGE_SIZE && <nav className="notification-preview-pagination" aria-label="通知事項分頁"><span>第 {currentPage}／{pages} 頁</span><div><button type="button" aria-label="上一頁" disabled={currentPage <= 1} onClick={() => requestLeave(() => { setPage(currentPage-1); setNotice(null); })}><ChevronLeft size={16} /></button><button type="button" aria-label="下一頁" disabled={currentPage >= pages} onClick={() => requestLeave(() => {
           setPage(currentPage+1);
-          setNotice('');
+          setNotice(null);
         })}><ChevronRight size={16} /></button></div></nav>}
       </section>
 
@@ -468,13 +469,13 @@ export function NotificationTasksPage() {
             <fieldset className="notification-preview-operation-guard" disabled={!!selectedPreviousData}>
               <NotificationTaskActions item={selected} expanded={expanded===selected.id && !selectedPreviousData}
                 onReminderDismissed={() => refreshAfterReminderDismissal(selected.source)} onCommitted={async () => {
-                if (selected.source === 'delivery' || selected.source === 'notification_failure') setNotice('操作已受理。請查看最新通知狀態。');
+                if (selected.source === 'delivery' || selected.source === 'notification_failure') setNotice({message:'操作已受理。請查看最新通知狀態。',variant:'warning'});
                 await refreshAfterCommit();
               }} />
             </fieldset>
           </div>}
           <p className="notification-preview-footnote"><ShieldCheck size={14} aria-hidden="true" />處理完成後，待辦會自動更新。</p>
-          {notice && <div className="notification-preview-notice" role="status"><MessageCircle size={17} aria-hidden="true" /><p>{notice}</p><button type="button" aria-label="關閉操作訊息" onClick={() => setNotice('')}><X size={15} aria-hidden="true" /></button></div>}
+          {notice && <FeedbackBanner className="notification-preview-notice" variant={notice.variant} role="status"><MessageCircle size={17} aria-hidden="true" /><p>{notice.message}</p><button type="button" aria-label="關閉操作訊息" onClick={() => setNotice(null)}><X size={15} aria-hidden="true" /></button></FeedbackBanner>}
         </> : <div className="notification-preview-empty detail-empty"><Check size={28} aria-hidden="true" /><p>選擇事項即可查看明細。</p></div>}
       </aside>
     </div>

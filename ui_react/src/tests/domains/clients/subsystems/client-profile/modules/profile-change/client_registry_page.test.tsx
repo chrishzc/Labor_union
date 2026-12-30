@@ -754,8 +754,33 @@ describe('Client registry owner editing', () => {
     fireEvent.click(within(input.closest('section') as HTMLElement).getByRole('button',{name:'儲存'}));
     const link = await screen.findByRole('link',{name:label});
     expect(link).toHaveAttribute('href',`#order-workbench-v2?case=CASE-OTHER&work=${work}`);
-    expect(link.closest('p')).toHaveTextContent('案件 CASE-OTHER');
-    expect(link.closest('p')).toHaveTextContent(reason);
+    expect(link.closest('[role=alert]')).toHaveTextContent('案件 CASE-OTHER');
+    expect(link.closest('[role=alert]')).toHaveTextContent(reason);
+    expect(link.closest('[role=alert]')).toHaveClass('ui-feedback-banner--warning');
+    expect(mocks.apply).toHaveBeenCalledOnce();
+  });
+
+  it('displays a synced matching-plan receipt as success after profile readback', async () => {
+    const original = ClientRegistryDetailSchema.parse({...detail, client:{...detail.client,
+      values:{...detail.client.values, service_type:'週休1日'},
+      field_capabilities:{...detail.client.field_capabilities, service_type:{owner:'client_profile', editable:true, reason:null, options:null}},
+    }});
+    const updated = ClientRegistryDetailSchema.parse({...original, client:{...original.client, version:3,
+      values:{...original.client.values,service_type:'週休2日'}}});
+    mocks.preview.mockResolvedValue({owner:'client_profile', aggregate_identity:'CASE-001', current_version:2,
+      before:{service_type:'週休1日'},after:{service_type:'週休2日'},preview_fingerprint:'a'.repeat(64)});
+    mocks.apply.mockResolvedValue({matching_plan_synces:[{
+      case_no:'CASE-001', status:'synced', reason:null,
+      expected_service_dates:['2026-11-01','2026-11-02'],matching_service_dates:['2026-11-01','2026-11-02'],
+      can_align:false,plan_id:7,plan_version:2,matching_segment_id:8,
+    }]});
+    render(<ClientRegistryDetailEditor detail={original} onRefresh={async()=>updated} onStateChange={()=>undefined} />);
+    const input = screen.getByRole('textbox',{name:'服務方式（排班參考）'});
+    fireEvent.change(input,{target:{value:'週休2日'}});
+    fireEvent.click(within(input.closest('section') as HTMLElement).getByRole('button',{name:'儲存'}));
+    const notice = await screen.findByText(/案件 CASE-001：已同步更新媒合方案區段/);
+    expect(notice).toHaveClass('ui-feedback-banner--success');
+    expect(notice).toHaveAttribute('role', 'status');
     expect(mocks.apply).toHaveBeenCalledOnce();
   });
 
@@ -1320,10 +1345,10 @@ describe('Client registry owner editing', () => {
     expect(within(profile).queryByRole('button', { name: '確認儲存' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '關閉案件詳細資料' })).toBeDisabled();
     await act(async () => { finish?.(); });
-    expect(await screen.findByText(/已儲存，但最新資料讀取失敗/)).toBeInTheDocument();
+    expect(await screen.findByText(/已儲存，但最新資料讀取失敗/)).toHaveClass('ui-feedback-banner--warning');
     expect(screen.getByRole('button', { name: '關閉案件詳細資料' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '重新讀取已儲存資料' }));
-    await screen.findByText('客戶主檔已儲存。');
+    expect(await screen.findByText('客戶主檔已儲存。')).toHaveClass('ui-feedback-banner--success');
     expect(mocks.apply).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.getByRole('button', { name: '關閉案件詳細資料' })).toBeEnabled());
   });
@@ -1340,6 +1365,7 @@ describe('Client registry owner editing', () => {
     expect(within(profile).getByRole('button', { name: '儲存' })).toBeDisabled();
     expect(within(profile).queryByRole('button', { name: '確認儲存' })).not.toBeInTheDocument();
     await screen.findByRole('button', { name: '確認同一筆儲存結果' });
+    expect(screen.getByText(/請核對結果；重試使用同一筆操作識別/)).toHaveClass('ui-feedback-banner--warning');
     expect(screen.getByRole('button', { name: '關閉案件詳細資料' })).toBeDisabled();
     mocks.query.mockRejectedValueOnce(new Error('回讀中斷'));
     fireEvent.click(screen.getByRole('button', { name: '確認同一筆儲存結果' }));
@@ -1541,7 +1567,7 @@ describe('Client registry owner editing', () => {
     render(<ClientRegistryDetailEditor detail={social} onRefresh={onRefresh} onStateChange={() => undefined} />);
     fireEvent.change(screen.getByLabelText(/補助身分/), { target: { value: '一般市民' } });
     fireEvent.click(within(screen.getByRole('region', { name: '客戶主檔' })).getByRole('button', { name: '儲存' }));
-    expect(await screen.findByText(/身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間/)).toBeInTheDocument();
+    expect(await screen.findByText(/身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間/)).toHaveClass('ui-feedback-banner--warning');
     expect(mocks.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '確認身分轉換並儲存' }));
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));

@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: OrderServiceCompletionActions.tsx
@@ -174,13 +175,13 @@ const ServiceCompletionForCase: React.FC<Props> = ({
       </div>
 
       {orderStatus === '訂單完成' ? (
-        <div role="status" style={{ color: '#166534', fontWeight: 700 }}>
+        <FeedbackBanner variant="success">
           本案已有正式服務完成事件；後續請至客戶帳務與服務人員款項流程處理結算。
-        </div>
+        </FeedbackBanner>
       ) : orderStatus !== '服務中' ? (
-        <div role="status" style={{ color: '#92400e' }}>
+        <FeedbackBanner variant="warning" role="status">
           目前狀態為「{orderStatus}」；只有已確認實際開工且進入服務中的案件，才能儲存服務完成。
-        </div>
+        </FeedbackBanner>
       ) : (
         <>
           <p style={{ margin: '0 0 10px', color: '#57423b', fontSize: '0.86rem' }}>
@@ -236,11 +237,11 @@ const ServiceCompletionForCase: React.FC<Props> = ({
       )}
 
       {receipt && (
-        <div role="status" style={{ color: '#166534', fontWeight: 700, marginTop: '10px' }}>
+        <FeedbackBanner variant="success">
           {status === 'completed' ? '服務完成已登記並完成回讀。' : '服務完成已登記，案件狀態尚未回讀確認，請重新查詢案件。'}
-        </div>
+        </FeedbackBanner>
       )}
-      {error && <div role="alert" style={{ color: '#b91c1c', marginTop: '10px' }}>{error}</div>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
     </div>
   );
 };

@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: StaffOverpaymentRecoveryActions.tsx
@@ -92,7 +93,7 @@ export function StaffOverpaymentRecoveryActions({
   const [evidenceReference, setEvidenceReference] = useState('');
   const [operation, setOperation] = useState<Operation>('query');
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ message: string; variant: 'success' | 'warning' } | null>(null);
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
   const requestGeneration = useRef(0);
   const scopeGeneration = useRef(0);
@@ -209,12 +210,12 @@ export function StaffOverpaymentRecoveryActions({
       const readback = await loadQuery();
       if (scope !== scopeGeneration.current) return;
       if (terminal && (readback.status === 'recovered' || readback.status === 'adjusted') && readback.remaining_amount_ntd === 0) {
-        setNotice('已重新確認追償餘額歸零且完成處理，異常可解除。');
+        setNotice({ message: '已重新確認追償餘額歸零且完成處理，異常可解除。', variant: 'success' });
         await onCommitted?.();
       } else if (terminal) {
-        setNotice(`月嫂超付追償仍在處理中，剩餘 NT$ ${readback.remaining_amount_ntd.toLocaleString('en-US')}；異常保留。`);
+        setNotice({ message: `月嫂超付追償仍在處理中，剩餘 NT$ ${readback.remaining_amount_ntd.toLocaleString('en-US')}；異常保留。`, variant: 'warning' });
       } else {
-        setNotice('入款配對已建立；配對本身不解除異常，請依最新追償資料繼續收款。');
+        setNotice({ message: '入款配對已建立；配對本身不解除異常，請依最新追償資料繼續收款。', variant: 'warning' });
       }
     } catch (cause) {
       if (scope !== scopeGeneration.current) return;
@@ -236,12 +237,12 @@ export function StaffOverpaymentRecoveryActions({
       const readback = await loadQuery();
       if (scope !== scopeGeneration.current) return;
       if (readback.remaining_amount_ntd === 0 && (readback.status === 'recovered' || readback.status === 'adjusted')) {
-        setNotice('已由最新追償資料確認完成，異常可解除；原操作紀錄仍會保留供稽核。');
+        setNotice({ message: '已由最新追償資料確認完成，異常可解除；原操作紀錄仍會保留供稽核。', variant: 'success' });
         setOutcomeUnknown(false);
         await onCommitted?.();
       } else {
         setOutcomeUnknown(true);
-        setNotice('最新追償資料仍未完成；系統不會重複送出操作，異常仍會保留。');
+        setNotice({ message: '最新追償資料仍未完成；系統不會重複送出操作，異常仍會保留。', variant: 'warning' });
       }
     } catch (cause) {
       if (scope === scopeGeneration.current) setError(displayError(cause));
@@ -260,11 +261,11 @@ export function StaffOverpaymentRecoveryActions({
         <h3 style={{ margin: 0 }}>月嫂超額付款追償</h3>
         {query && <p style={{ margin: '6px 0 0' }}>目前狀態：{recoveryStatusLabel(query.status)}｜剩餘 NT$ {query.remaining_amount_ntd.toLocaleString('en-US')}</p>}
       </header>
-      {error && <div role="alert" style={{ color: '#9f1239' }}>{error}</div>}
-      {notice && <div role="status">{notice}</div>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
+      {notice && <FeedbackBanner variant={notice.variant} role="status">{notice.message}</FeedbackBanner>}
       {outcomeUnknown && <button type="button" className="finance-btn-secondary" onClick={() => void reconcileUnknown()} disabled={operation === 'reconcile'}>重新查詢原操作結果</button>}
-      {query && !active && <div role="status">此筆追償已完成；只有最新追償資料確認後才可移除異常。</div>}
-      {query && active && multipleMatchings && <div role="alert">目前有多筆入款配對，收款目標不唯一；請先人工整理配對資料。</div>}
+      {query && !active && <FeedbackBanner variant={query.remaining_amount_ntd === 0 && (query.status === 'recovered' || query.status === 'adjusted') ? "success" : "warning"} role="status">此筆追償已完成；只有最新追償資料確認後才可移除異常。</FeedbackBanner>}
+      {query && active && multipleMatchings && <FeedbackBanner variant="warning" role="alert">目前有多筆入款配對，收款目標不唯一；請先人工整理配對資料。</FeedbackBanner>}
       {query && active && query.matchings.length === 0 && (
         <>
           <fieldset disabled={busy || outcomeUnknown} style={{ display: 'grid', gap: 8 }}>
@@ -282,7 +283,7 @@ export function StaffOverpaymentRecoveryActions({
       {query && active && uniqueMatching && !multipleMatchings && (
         <fieldset disabled={busy || outcomeUnknown} style={{ display: 'grid', gap: 8 }}>
           <legend>核銷已配對退回入款</legend>
-          {collectionRowId === null && <p role="alert">目前配對缺少可提交的銀行流水編號，已停止操作。</p>}
+          {collectionRowId === null && <FeedbackBanner variant="warning" role="alert">目前配對缺少可提交的銀行流水編號，已停止操作。</FeedbackBanner>}
           {collectionRowId !== null && <p>銀行流水編號：{collectionRowId}</p>}
           <button type="button" className="finance-btn-secondary" disabled={!collectionReady} onClick={() => void runPreview('collection')}>儲存收款核銷</button>
         </fieldset>

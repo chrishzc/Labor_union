@@ -19,8 +19,9 @@ from subsystems.line.candidate_contact_postback_application import (
 class _Cursor:
     lastrowid = 44
 
-    def __init__(self, reads, all_reads=()):
+    def __init__(self, reads, all_reads=(), *, blocker=None):
         self._reads = iter(reads)
+        self._blocker = blocker
         self._all_reads = iter(all_reads)
         self.executed = []
         self.writes = []
@@ -37,6 +38,8 @@ class _Cursor:
             self.writes.append((sql, args))
 
     def fetchone(self):
+        if "AS blocker FROM orders WHERE orders.case_no" in self.executed[-1][0]:
+            return {"blocker": self._blocker}
         return next(self._reads)
 
     def fetchall(self):
@@ -288,6 +291,31 @@ def test_uncommitted_willing_reply_does_not_enqueue_an_acknowledgement():
     with pytest.raises(RuntimeError, match="storage unavailable"):
         LineCandidateContactPostbackApplication().handle(
             _inbox(f"candidate-contact:{'a' * 64}:willing"),
-            SimpleNamespace(candidate_contact_pool_replies=Replies(), delivery_tasks=SimpleNamespace(enqueue=requests.append)),
+            SimpleNamespace(candidate_contact_pool_replies=Replies(), delivery_tasks=SimpleNamespace(exists_for_key=lambda _: False, enqueue=requests.append)),
         )
+    assert requests == []
+
+
+@pytest.mark.parametrize("reads,blocker", [
+    ([None], None),
+    ([_binding("U-other-user")], None),
+    ([{**_binding(), "candidate_status": "inactive"}], None),
+    ([_binding()], "candidate_matching_assignment_present"),
+    ([{**_binding(), "period_stale": True}, None], None),
+    ([{**_binding(), "sent_at_utc": None}, None], None),
+])
+def test_rejected_candidate_postback_remains_silent(reads, blocker):
+    cursor = _Cursor(reads, blocker=blocker)
+    requests = []
+    uow = SimpleNamespace(
+        candidate_contact_pool_replies=MySqlCandidateContactPoolLineReplyRepository(_Connection(cursor)),
+        delivery_tasks=SimpleNamespace(
+            exists_for_key=lambda key: any(task.idempotency_key == key for task in requests),
+            enqueue=requests.append,
+        ),
+    )
+    app = LineCandidateContactPostbackApplication()
+    inbox = _inbox(f"candidate-contact:{'a' * 64}:willing")
+    assert app.handle(inbox, uow)
+    assert cursor.writes == []
     assert requests == []

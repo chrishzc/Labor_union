@@ -8,6 +8,7 @@ import {
   ApiHttpError, extractErrorMessage, formatApiMutationError, isDefinitiveApiMutationRejection,
 } from '../api/shared/typed_errors';
 import { useUnsavedChanges } from './UnsavedChanges';
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import './StaffApplicationsReview.css';
 
 const statusLabels = {
@@ -120,11 +121,11 @@ function ReviewDecision({
       <label className="staff-op-field">{recovering ? '原核准工會編號' : '工會編號'}<input required maxLength={50}
         disabled={busy} value={unionNo}
         aria-invalid={duplicate || undefined} onChange={event => setUnionNo(event.target.value)} /></label>
-      {recovering && <p role="status">前次核准尚待確認。請以當時輸入的同一工會編號核對並續辦，不要換號或重建名冊。</p>}
+      {recovering && <FeedbackBanner variant="warning" role="status">前次核准尚待確認。請以當時輸入的同一工會編號核對並續辦，不要換號或重建名冊。</FeedbackBanner>}
       {!recovering && detail.suggested_union_no && <p>可用建議編號：{detail.suggested_union_no}</p>}
-      {duplicate && <p role="alert">此工會編號已使用，包含退役月嫂的編號，請改填其他編號。</p>}
-      {currentCheck?.kind === 'checking' && <p role="status">正在檢查工會編號…</p>}
-      {currentCheck?.kind === 'unknown' && <p role="status">無法預查編號，核准時仍會由系統檢查。</p>}
+      {duplicate && <FeedbackBanner variant="error">此工會編號已使用，包含退役月嫂的編號，請改填其他編號。</FeedbackBanner>}
+      {currentCheck?.kind === 'checking' && <FeedbackBanner variant="status">正在檢查工會編號…</FeedbackBanner>}
+      {currentCheck?.kind === 'unknown' && <FeedbackBanner variant="warning" role="status">無法預查編號，核准時仍會由系統檢查。</FeedbackBanner>}
       <button type="submit" className="staff-primary-btn" disabled={busy || !unionNoValue || duplicate}>{recovering ? '核對並續辦原核准' : '核准申請'}</button>
     </form>
     {!recovering && <div>
@@ -156,7 +157,7 @@ export function StaffApplicationsReview({
   const [reload, setReload] = useState(0);
   const [listError, setListError] = useState('');
   const [detailError, setDetailError] = useState('');
-  const [mutationError, setMutationError] = useState('');
+  const [mutationError, setMutationError] = useState<{ text: string; tone: 'error' | 'warning' } | null>(null);
   const [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false);
   const writePending = useRef(false);
@@ -204,7 +205,7 @@ export function StaffApplicationsReview({
 
   async function decide(command: StaffApplicationDecision) {
     if (!detail || detail.id !== selection || writePending.current) return;
-    writePending.current = true; setBusy(true); setMutationError(''); setSuccess('');
+    writePending.current = true; setBusy(true); setMutationError(null); setSuccess('');
     if (command.type === 'approve') lastApproval.current = { id: detail.id, unionNo: command.union_no };
     try {
       await staffApplicationsClient.decide(detail.id, command);
@@ -217,12 +218,12 @@ export function StaffApplicationsReview({
       refresh();
     } catch (error) {
       if (error instanceof ApiHttpError && error.status === 409) {
-        setMutationError(formatApiMutationError(error) ?? error.message);
+        setMutationError({ text: formatApiMutationError(error) ?? error.message, tone: 'error' });
         refresh();
       } else if (isDefinitiveApiMutationRejection(error)) {
-        setMutationError(formatApiMutationError(error) ?? extractErrorMessage(error));
+        setMutationError({ text: formatApiMutationError(error) ?? extractErrorMessage(error), tone: 'error' });
       } else {
-        setMutationError(`${formatApiMutationError(error) ?? '無法確認審核結果。'}正在重新讀取，不會自動重送。`);
+        setMutationError({ text: `${formatApiMutationError(error) ?? '無法確認審核結果。'}正在重新讀取，不會自動重送。`, tone: 'warning' });
         refresh();
       }
     } finally {
@@ -239,15 +240,15 @@ export function StaffApplicationsReview({
         <button type="button" className="staff-filter-pill" aria-pressed={filter === 'processed'} disabled={busy}
           onClick={() => { if (filter !== 'processed') { setFilter('processed'); setPage(null); setListError(''); } }}>已處理</button>
       </div>
-      {listError && <p role="alert">{listError}</p>}
+      {listError && <FeedbackBanner variant="error">{listError}</FeedbackBanner>}
       <button type="button" className="staff-secondary-btn" disabled={busy} onClick={refresh}>重新讀取申請</button>
-      {!page && !listError && <p role="status">正在載入申請…</p>}
+      {!page && !listError && <FeedbackBanner variant="status">正在載入申請…</FeedbackBanner>}
       {page?.items.length === 0 && <p>{filter === 'pending' ? '目前沒有待審核申請。' : '目前沒有已處理申請。'}</p>}
       {page?.items.map(item => <button type="button" key={item.id} className="staff-application-item"
         aria-pressed={selection === item.id} disabled={busy} onClick={() => {
           if (selection !== item.id) {
             initialLink.current = null;
-            setSelection(item.id); setDetail(null); setDetailError(''); setMutationError(''); setSuccess('');
+            setSelection(item.id); setDetail(null); setDetailError(''); setMutationError(null); setSuccess('');
           }
         }}>
         <strong>#{item.id} {item.name}</strong><span>{statusLabels[item.status]}</span>
@@ -255,11 +256,11 @@ export function StaffApplicationsReview({
       </button>)}
     </div>
     <div className="staff-application-detail" aria-busy={busy}>
-      {mutationError && <p role="alert">{mutationError}</p>}
-      {success && <p role="status">{success}</p>}
-      {detailError && <p role="alert">{detailError}</p>}
+      {mutationError && <FeedbackBanner variant={mutationError.tone} role="alert">{mutationError.text}</FeedbackBanner>}
+      {success && <FeedbackBanner variant="success">{success}</FeedbackBanner>}
+      {detailError && <FeedbackBanner variant="error">{detailError}</FeedbackBanner>}
       {!selection && <p>請從清單選擇一筆申請。</p>}
-      {selection && !detail && !detailError && <p role="status">正在讀取申請詳情…</p>}
+      {selection && !detail && !detailError && <FeedbackBanner variant="status">正在讀取申請詳情…</FeedbackBanner>}
       {detail && <>
         <h3>申請 #{detail.id}</h3>
         <p>{statusLabels[detail.status]}｜{submittedDate(detail.submitted_at)}</p>

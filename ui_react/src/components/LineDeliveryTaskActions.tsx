@@ -7,10 +7,15 @@ import './TaskOperation.css';
 import { lineDeliveryQueryClient } from '../api/line_delivery/line_delivery_query_client';
 import { LineDeliveryStatusSchema, type LineDeliveryDetail } from '../api/line_delivery/line_delivery_query_schemas';
 import { LineNotificationFailureActions } from './LineNotificationFailureActions';
+import { FeedbackBanner, type FeedbackBannerVariant } from './ui/FeedbackBanner';
 import { formatTaipeiDateTime } from '../shared/taipeiTime';
 import { z } from 'zod';
 
 const statusLabel=(status:string)=>({pending:'待寄送',processing:'寄送中',failed:'寄送失敗',retryable_failed:'等待重試',cancelled:'已取消',sent:'已送出'})[status]??status;
+const deliveryTone: Record<LineDeliveryDetail['task']['status'], FeedbackBannerVariant> = {
+  pending: 'warning', processing: 'warning', retryable_failed: 'warning',
+  failed: 'error', cancelled: 'status', sent: 'success',
+};
 const sourceLabel=(source:string)=>({finance:'帳務通知',identity:'身分通知',identity_review:'身分審核',contract:'契約通知',order:'訂單通知',assignment:'排班通知',general_push:'一般通知',matching:'媒合通知',customer_service:'客服通知',group_invitation:'群組邀請',follow_schedule:'追蹤通知',system:'系統通知',webhook_reply:'訊息回覆',rich_menu:'選單設定',rich_menu_link:'選單綁定',rich_menu_unlink:'選單解除'})[source]??source;
 
 const actionResultSchema = z.object({
@@ -117,17 +122,17 @@ export function LineDeliveryTaskActions({id,onCommitted,surface='detail'}:{
   };
   const handling=view?.handling;
   return <section aria-label="寄送工作處理"><h3>{view ? sourceLabel(view.task.source_type) : '核對寄送狀態'}</h3>
-    {error && <p role="alert">{error}</p>}
-    {operationError && <p role="alert">{operationError}</p>}
-    {recoveryError && <p role="alert">{recoveryError}</p>}
-    {notice && <p role="status">{notice}</p>}
+    {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
+    {operationError && <FeedbackBanner variant="error">{operationError}</FeedbackBanner>}
+    {recoveryError && <FeedbackBanner variant="error">{recoveryError}</FeedbackBanner>}
+    {notice && <FeedbackBanner variant="warning" role="status">{notice}</FeedbackBanner>}
     {intent.current?.action==='cancel' && <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>void control('cancel')}>核對前次結清結果</button>}
     {intent.current?.action==='retry' && !canRetry && <button className="np-button" disabled={busy || !!recoveryError} onClick={()=>void control('retry')}>核對前次重送結果</button>}
     <button className="np-button" disabled={busy} onClick={()=>setRevision(value=>value+1)}>重新核對寄送工作</button>
     {view && handling && <>
-      {(!handling.blocked_reason || view.task.status !== 'failed') && <p role="status">{statusLabel(view.task.status)}</p>}
+      {(!handling.blocked_reason || view.task.status !== 'failed') && <FeedbackBanner variant={deliveryTone[view.task.status]} role="status">{statusLabel(view.task.status)}</FeedbackBanner>}
       {surface==='detail' && <p>已嘗試 {view.task.completed_attempts}／{view.task.max_attempts} 次</p>}
-      {handling.blocked_reason && <p role="status">{handling.blocked_reason}</p>}
+      {handling.blocked_reason && <FeedbackBanner variant="warning" role="status">{handling.blocked_reason}</FeedbackBanner>}
       {view.candidate_case_no && <a className="np-button primary" href={`#order-workbench-v2?case=${encodeURIComponent(view.candidate_case_no)}&work=matching`}>
         前往候選卡片核對寄送
       </a>}

@@ -117,3 +117,32 @@ def test_schedule_rejection_postback_uses_the_bound_line_user_and_event_identity
     )
 
     assert schedule_spy.postback_calls == []
+
+@pytest.mark.parametrize("outcome", [False, True])
+def test_service_start_invalid_or_replay_remains_silent(outcome):
+    calls, tasks = [], []
+    def record(*args):
+        calls.append(args)
+        return outcome
+    unit = SimpleNamespace(
+        service_starts=SimpleNamespace(record_willingness=record),
+        delivery_tasks=SimpleNamespace(enqueue=tasks.append),
+    )
+    handler = LineMatchingPostbackApplication(_MatchingApplicationSpy())
+    event = _inbox("service-start:safe-token-12345678901234567890:willing")
+    assert handler.handle(event, unit, reply_only=True)
+    assert handler.handle(event, unit, reply_only=True)
+    assert len(calls) == 2 and not tasks
+
+
+def test_first_stage_occupancy_conflict_is_terminal_and_silent():
+    def acknowledge(*_):
+        raise ValueError("automatic_waiting_deposit_occupancy_conflict")
+    tasks = []
+    unit = SimpleNamespace(delivery_tasks=SimpleNamespace(
+        exists_for_key=lambda _: False, enqueue=tasks.append,
+    ))
+    handler = LineMatchingPostbackApplication(SimpleNamespace(acknowledge_customer_postback=acknowledge))
+    with pytest.raises(TerminalLineEventError, match="automatic_waiting_deposit_occupancy_conflict"):
+        handler.handle(_inbox("matching:safe-token-12345678901234567890:accepted"), unit, reply_only=True)
+    assert not tasks

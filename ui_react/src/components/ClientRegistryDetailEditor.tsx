@@ -14,6 +14,7 @@ import { ClientRegistryAccountingSummary } from './ClientRegistryAccountingSumma
 import { CasePricingAdjustmentPanel } from './CasePricingAdjustmentPanel';
 import { HistoricalAccountingPending, HistoricalCorrectionAccounting } from './HistoricalCorrectionAccounting';
 import { useAdminOperationsViews } from '../pages/admin_operations_view_cache';
+import { FeedbackBanner, type FeedbackBannerVariant } from './ui/FeedbackBanner';
 import '../pages/ClientRegistryPage.css';
 
 const profileLabels: Record<string, string> = { identity_status: '補助身分', name: '姓名', gender: '性別', phone: '電話（手機／市話）', email: 'Email', city: '縣市', district: '區域', address: '地址', due_month: '預產期／預計服務開始月份', reject_reason: '不符合原因', residence_type: '住宅型態', delivery_type: '生產方式', notes: '客戶備註（主檔）', admin_notes: '行政註記（客戶主檔）', service_type: '服務方式（排班參考）' };
@@ -41,8 +42,8 @@ const canConfirmRefundBlank = (detail: ClientRegistryDetail, field: RefundField,
   detail.beclass.status === 'ready' && detail.beclass.source_kind === 'imported' &&
   detail.beclass.field_capabilities[field]?.editable === true && (value === '' || value == null) &&
   (detail.import_field_issues ?? []).some(issue => issue.owner === 'client_beclass' && issue.source === 'client_beclass' && issue.field === field);
-type Action = { preview: RegistryMutationPreview | null; changes: Draft; message: string; loading: boolean; key: string | null; applied: boolean; unknown: boolean; accountingPending: readonly string[]; matchingPlanSynces?: ReadonlyArray<MatchingPlanSync & {case_no:string}> };
-const idle = (): Action => ({ preview: null, changes: {}, message: '', loading: false, key: null, applied: false, unknown: false, accountingPending: [] });
+type Action = { preview: RegistryMutationPreview | null; changes: Draft; message: string; messageTone: FeedbackBannerVariant; loading: boolean; key: string | null; applied: boolean; unknown: boolean; accountingPending: readonly string[]; matchingPlanSynces?: ReadonlyArray<MatchingPlanSync & {case_no:string}> };
+const idle = (): Action => ({ preview: null, changes: {}, message: '', messageTone: 'status', loading: false, key: null, applied: false, unknown: false, accountingPending: [] });
 const labels = { profile: profileLabels, identity: identityLabels, beclass: beclassLabels, care: careLabels };
 const title = { profile: '客戶主檔', identity: '身分證字號', beclass: '報名問卷資料（BeClass）', care: 'BeClass 照護與特殊計費' };
 const owner = (section: Section) => section === 'profile' ? 'profile' : 'beclass';
@@ -150,6 +151,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     const invalidate = (action: Action): Action => action.loading || action.applied || action.unknown ? action : ({
       ...action, preview: null, changes: {}, key: null,
       message: action.preview && !action.loading && !action.applied && !action.unknown ? '資料版本已更新，請重新預覽。' : action.message,
+      messageTone: action.preview ? 'warning' : action.messageTone,
     });
     setActions((current) => ({
       profile: old.client.version === detail.client.version ? current.profile : invalidate(current.profile),
@@ -204,6 +206,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           ...idle(),
           accountingPending: current[section].accountingPending,
           matchingPlanSynces: current[section].matchingPlanSynces,
+          messageTone: historicalBirth === undefined || values.multi_birth_count === historicalBirth ? 'success' : 'warning',
           message: historicalBirth === undefined ? `${title[section]}已儲存。`
             : values.multi_birth_count === historicalBirth ? `正式胎數已更新為${display(values.multi_birth_count)}。`
               : `正式胎數現為${display(values.multi_birth_count)}，請核對最新資料。`,
@@ -211,7 +214,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       }));
       return result;
     } catch (error) {
-      if (alive.current && sequence === request.current) setActions((current) => ({ ...current, [section]: { ...current[section], applied: true, loading: false, message: `已儲存，但最新資料讀取失敗：${errorText(error)}` } }));
+      if (alive.current && sequence === request.current) setActions((current) => ({ ...current, [section]: { ...current[section], applied: true, loading: false, messageTone: 'warning', message: `已儲存，但最新資料讀取失敗：${errorText(error)}` } }));
     }
   };
   const apply = async (section: Section, confirmHistorical = false, currentDetail = detail, reviewTwins = false) => {
@@ -222,7 +225,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       || (approved.preview?.historical_impact && !confirmHistorical && !approved.unknown)) return;
     const sequence = ++request.current;
     let applyStarted = false;
-    setActions((current) => ({ ...current, [section]: { ...approved, loading: true, message: '正在儲存…' } }));
+    setActions((current) => ({ ...current, [section]: { ...approved, loading: true, messageTone: 'status', message: '正在儲存…' } }));
     try {
       if (!approved.preview || !approved.key) {
         const submitted = section === 'profile' ? diff(drafts.profile, currentDetail.client.values, section)
@@ -232,14 +235,14 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
         if (!alive.current || sequence !== request.current) return;
         approved = { ...idle(), preview: result, changes: submitted, key: `client-${owner(section)}-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}` };
         if (section === 'beclass' && (historicalBirthChanged || reviewTwins) && !result.historical_impact) {
-          setActions(current => ({ ...current, [section]: { ...idle(), message: '案件的更正資格已更新，請重新讀取案件資料。' } }));
+          setActions(current => ({ ...current, [section]: { ...idle(), messageTone: 'warning', message: '案件的更正資格已更新，請重新讀取案件資料。' } }));
           return;
         }
         if (result.historical_impact || result.candidate_recontact_required || (submitted as Draft).identity_status === '補助市民') {
           setActions((current) => ({ ...current, [section]: approved }));
           return;
         }
-        setActions((current) => ({ ...current, [section]: { ...approved, loading: true, message: '正在儲存…' } }));
+        setActions((current) => ({ ...current, [section]: { ...approved, loading: true, messageTone: 'status', message: '正在儲存…' } }));
       }
       if (!approved.preview || !approved.key) return;
       applyStarted = true;
@@ -247,7 +250,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
       if (!alive.current || sequence !== request.current) return;
       setActions((current) => ({ ...current, [section]: {
         ...current[section], applied: true, unknown: false,
-        accountingPending: approved.preview?.historical_impact ? receipt.accounting_pending ?? [] : [], matchingPlanSynces: receipt?.matching_plan_synces, message: '已儲存，正在讀取最新資料…',
+        accountingPending: approved.preview?.historical_impact ? receipt.accounting_pending ?? [] : [], matchingPlanSynces: receipt?.matching_plan_synces, messageTone: 'status', message: '已儲存，正在讀取最新資料…',
       } }));
       return await refresh(section, sequence, approved.preview);
     } catch (error) {
@@ -267,13 +270,14 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
           message = '未儲存，草稿已保留。請先重新讀取案件資料。';
           setRefreshError('最新客戶資料暫時無法讀取。');
         }
-        setActions(current => ({ ...current, profile: { ...idle(), message } }));
+        setActions(current => ({ ...current, profile: { ...idle(), messageTone: 'warning', message } }));
         return;
       }
       const uncertain = applyStarted && (!(error instanceof ApiHttpError) || error.status >= 500 || error.status === 408);
       setActions((current) => ({ ...current, [section]: {
         ...((approved.preview?.historical_impact && !uncertain) || (error instanceof ApiHttpError && error.code === 'profile_identity_segmented_plans_require_update') ? idle() : approved),
         loading: false, unknown: uncertain,
+        messageTone: uncertain ? 'warning' : 'error',
         message: uncertain ? `${errorText(error)} 請核對結果；重試使用同一筆操作識別。` : errorText(error),
       } }));
     }
@@ -361,19 +365,19 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
             <div><dt>政府補助</dt><dd>{display(action.preview.identity_pricing_impact.before.subsidy_amount)} → {display(action.preview.identity_pricing_impact.after.subsidy_amount)}</dd></div>
           </dl> : <p>尚未有可計價的服務資料，後續將依補助市民政策計價。</p>}
         </div>}
-        {section === 'profile' && action.preview?.candidate_recontact_required && <p role="alert">本案已有候選月嫂。身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間；原聯絡紀錄保留。</p>}
+        {section === 'profile' && action.preview?.candidate_recontact_required && <FeedbackBanner variant="warning" role="alert">本案已有候選月嫂。身分轉換後請確認是否需重新寄送更新後的案件資訊及詢問期間；原聯絡紀錄保留。</FeedbackBanner>}
         {action.preview?.historical_impact && <HistoricalCorrectionAccounting impact={action.preview.historical_impact} />}
-        {action.message && <p role="status">{action.message}</p>}
+        {action.message && <FeedbackBanner variant={action.messageTone} role="status">{action.message}</FeedbackBanner>}
         {action.matchingPlanSynces?.filter(sync=>matchingPlanSyncResultText(sync)).map(sync=>{
           const nextStep = matchingPlanSyncNextStep(sync);
-          return <p key={sync.case_no} role={sync.status==='synced'?'status':'alert'}>
+          return <FeedbackBanner key={sync.case_no} variant={sync.status==='synced'?'success':'warning'} role={sync.status==='synced'?'status':'alert'}>
             案件 {sync.case_no}：{matchingPlanSyncResultText(sync)}
             {sync.case_no!==detail.case_no && sync.status!=='synced' && <a href={`#order-workbench-v2?case=${encodeURIComponent(sync.case_no)}&work=${nextStep.work}`}>{nextStep.label}</a>}
-          </p>;
+          </FeedbackBanner>;
         })}
         {!action.preview?.historical_impact && <HistoricalAccountingPending pending={action.accountingPending} />}
         {section === 'profile' && <>
-          {actions.identity.message && <p role="status">{actions.identity.message}</p>}
+          {actions.identity.message && <FeedbackBanner variant={actions.identity.messageTone} role="status">{actions.identity.message}</FeedbackBanner>}
           {actions.identity.applied && !actions.identity.loading && <button type="button" onClick={() => { const sequence = ++request.current; setActions(current => ({ ...current, identity: { ...current.identity, loading: true } })); void refresh('identity', sequence); }}>重新讀取已儲存身分證資料</button>}
           {actions.identity.unknown && !actions.identity.loading && <button type="button" onClick={() => void apply('identity')}>確認同一筆身分證儲存結果</button>}
         </>}
@@ -399,7 +403,7 @@ export const ClientRegistryDetailEditor: React.FC<Props> = ({ detail, focusField
     setRefreshError('');
   };
   return <div ref={unsavedRef} className="client-registry-page client-registry-detail-editor" aria-label={`${detail.case_no} 案件資料編輯`}>
-    {refreshError && <p role="alert">{refreshError}<button type="button" onClick={() => void refreshRelated()}>重新讀取案件資料</button></p>}
+    {refreshError && <FeedbackBanner variant="error">{refreshError}<button type="button" onClick={() => void refreshRelated()}>重新讀取案件資料</button></FeedbackBanner>}
     {renderSection('profile')}
     {renderSection('beclass')}{renderSection('care')}
     <section id="registry-order-terms" className="registry-editor"><h3>目前訂單條件</h3><dl className="registry-information-fields">{Object.entries({planned_start_date: '整案預計開始日', planned_end_date: '整案預計結束日', actual_start_date: '整案實際開始日', actual_end_date: '整案實際結束日'}).map(([field, label]) => <div key={field}><dt>{label}</dt><dd>{detail.order_dates?.[field as keyof NonNullable<typeof detail.order_dates>] ?? '尚未登錄'}</dd></div>)}</dl><p>服務方式（排班參考）：{detail.service_type ?? '尚未登錄'}</p>

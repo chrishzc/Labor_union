@@ -127,20 +127,16 @@ def _iso_date_or_none(raw: object) -> date | None:
         return None
 
 
-def _canonical_mode(service_type: str | None) -> str:
-    raw = (service_type or "").strip()
-    if "休假" in raw or "六日" in raw or "二日" in raw or "2日" in raw:
-        return "休六日"
-    return "休周日" if not raw else raw
+def _compute_expected_end_date(
+    connection, start_day: date, service_days: int, service_type: str | None, custom_rest_dates: object,
+) -> date:
+    from infrastructure.mysql.group_service_calendar import calculate_group_service_dates, parse_group_service_calendar
 
-
-def _compute_expected_end_date(start_day: date, service_days: int, service_type: str | None) -> date:
-    from infrastructure.mysql.mysql_adapter import calculate_attendance_schedule
-
-    mode = _canonical_mode(service_type)
-    result = calculate_attendance_schedule(start_day, int(service_days or 20), mode)
-    end_val = _iso_date_or_none(result.get("actual_end_date"))
-    return end_val or (start_day + timedelta(days=max(0, int(service_days or 20) - 1)))
+    mode, special_rest = parse_group_service_calendar(service_type, custom_rest_dates, allow_estimate=True)
+    return calculate_group_service_dates(
+        connection, start_day, int(service_days or 20), mode, special_rest,
+        lock=False, allow_holiday_estimate=True,
+    )[-1]
 
 
 def _default_staff_schedule_url(case_no: str, mode: str) -> str:
@@ -608,7 +604,7 @@ class LineGroupHelperApplication:
         with conn.cursor() as cursor:
             cursor.execute(
                 "SELECT o.case_no,o.status,o.start_date,o.actual_start_date,o.actual_end_date,"
-                "o.service_days,o.lifecycle_version,o.client_id,c.service_type,c.name AS client_name "
+                "o.service_days,o.custom_rest_dates,o.lifecycle_version,o.client_id,c.service_type,c.name AS client_name "
                 "FROM orders o LEFT JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s" + lock,
                 (case_no,),
             )
@@ -745,6 +741,7 @@ class LineGroupHelperApplication:
             "client_name": str(order.get("client_name") or "").strip() or None,
             "service_days": int(order.get("service_days") or 20),
             "service_type": order.get("service_type"),
+            "custom_rest_dates": order.get("custom_rest_dates"),
             "planned_start_date": planned_start,
             "actual_end_date": _iso_date_or_none(order.get("actual_end_date")),
             "staff_id": staff_id,
@@ -827,7 +824,10 @@ class LineGroupHelperApplication:
         if binding is None or binding.group_id is None or binding.group_id.value != group_id:
             return
         proposal_ref = inbox.event.event_id.value
-        end_day = _compute_expected_end_date(picked, ctx["service_days"], ctx.get("service_type"))
+        end_day = _compute_expected_end_date(
+            getattr(unit_of_work, "_connection", None), picked, ctx["service_days"],
+            ctx.get("service_type"), ctx.get("custom_rest_dates"),
+        )
         proposal = {
             "case_no": case_no,
             "proposal_ref": proposal_ref,
@@ -1021,7 +1021,10 @@ class LineGroupHelperApplication:
         actual_start = str(snapshot.get("actual_start_date") or start_day.isoformat())
         actual_end = str(
             snapshot.get("actual_end_date")
-            or _compute_expected_end_date(start_day, ctx["service_days"], ctx.get("service_type")).isoformat()
+            or _compute_expected_end_date(
+                getattr(unit_of_work, "_connection", None), start_day, ctx["service_days"],
+                ctx.get("service_type"), ctx.get("custom_rest_dates"),
+            ).isoformat()
         )
         save_group_helper_proposal(
             unit_of_work, _FAMILY_START_PROPOSAL, ctx["case_no"], inbox.event.event_id.value, {"cleared": True}
@@ -1045,7 +1048,10 @@ class LineGroupHelperApplication:
             planned_end = (
                 _iso_date_or_none(proposal["end_date"])
                 if proposal and proposal.get("end_date")
-                else _compute_expected_end_date(planned_start, ctx["service_days"], ctx.get("service_type"))
+                else _compute_expected_end_date(
+                    getattr(unit_of_work, "_connection", None), planned_start, ctx["service_days"],
+                    ctx.get("service_type"), ctx.get("custom_rest_dates"),
+                )
             )
             payload = configured_payload(
                 unit_of_work,
@@ -1075,6 +1081,8 @@ class LineGroupHelperApplication:
         )
         if card is not None:
             self._reply_flex(inbox, unit_of_work, group_id, card, "case-information")
+        else:
+            self._reply_text(inbox, unit_of_work, group_id, "目前暫時無法讀取案件資訊，請洽工會人員", "case-information-unavailable")
 
     def _handle_mutual_postponement(
         self,

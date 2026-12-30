@@ -2,6 +2,7 @@
  * File: SchedulingPage.tsx
  * Description: 顯示排班甘特月曆、案件檔期排查與國定假日政策。
  */
+import { FeedbackBanner } from '../components/ui/FeedbackBanner';
 import { ServiceStartSubstituteWorkbench } from '../components/ServiceStartSubstituteWorkbench';
 import { serviceStartClient, type ServiceStartView } from '../api/scheduling/service_start_client';
 import { sessionClient } from '../api/auth/session_client';
@@ -2492,9 +2493,9 @@ const SchedulingWorkbench: React.FC = () => {
             <div className="scheduling-status">目前範圍沒有排班資料。</div>
           )}
           {selectedStaffRow?.kind === 'terms_incomplete' && (
-            <div className="scheduling-status error" role="alert" style={{ background: '#fffbeb', borderColor: '#f59e0b', color: '#b45309' }}>
+            <FeedbackBanner variant="warning" role="alert">
               該服務人員所屬訂單的每日服務時段尚未完整。請在「待辦看板」開啟本案，再選「編輯客戶與訂單資料」核對服務時段。
-            </div>
+            </FeedbackBanner>
           )}
           {holidayLoading && <p role="status">{holidays.snapshot ? '正在更新當月國定假日…' : '正在讀取當月國定假日…'}</p>}
           {holidayError && <p role="alert">國定假日標示載入失敗：{holidayError}
@@ -3152,14 +3153,14 @@ const SchedulingWorkbench: React.FC = () => {
                   )}
 
                   {eligibilityState.data.dataNote && (
-                    <p role="status" style={{ fontSize: '0.82rem', color: '#74593f', marginTop: '8px' }}>
+                    <FeedbackBanner variant="status">
                       💡 註記：{eligibilityState.data.dataNote}
-                    </p>
+                    </FeedbackBanner>
                   )}
                   {eligibilityResult.needsCorrection && (
-                    <p role="status" style={{ fontSize: '0.82rem', color: '#b45309', marginTop: '6px' }}>
+                    <FeedbackBanner variant="warning" role="status">
                       資料待補正：請依上方「需補齊」與資格檢查的項目處理。案件資料可在「待辦看板」開啟本案核對，月嫂資料可在月嫂詳情的「完整資格主檔」核對。處理後再點選「重新檢測」。
-                    </p>
+                    </FeedbackBanner>
                   )}
                 </div>
               )}

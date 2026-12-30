@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 /**
@@ -121,8 +122,8 @@ export const CandidateManualInformationActions: React.FC<CandidateManualInformat
 
         </div>
       )}
-      {notice && <span role="status" style={{ color: '#166534', fontSize: '0.78rem' }}>{notice}</span>}
-      {error && <span role="alert" style={{ color: '#991b1b', fontSize: '0.78rem' }}>{error}</span>}
+      {notice && <FeedbackBanner variant="success">{notice}</FeedbackBanner>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
     </div>
   );
 };
@@ -191,8 +192,8 @@ export const CustomerProfilesManualActions: React.FC<CustomerProfilesManualProps
   if (currentStatus !== null) {
     return (
       <div style={{ display: 'grid', gap: '4px' }}>
-        <span role="status" style={{ color: '#166534', fontSize: '0.8rem' }}>履歷傳達根事實：{currentStatus}</span>
-        {notice && <span role="status" style={{ color: '#166534', fontSize: '0.78rem' }}>{notice}</span>}
+        <FeedbackBanner variant="status">履歷傳達根事實：{currentStatus}</FeedbackBanner>
+        {notice && <FeedbackBanner variant="success">{notice}</FeedbackBanner>}
       </div>
     );
   }
@@ -210,8 +211,8 @@ export const CustomerProfilesManualActions: React.FC<CustomerProfilesManualProps
         <span>方案 #{preview.plan_id}／{preview.segment_ids.length} 位月嫂履歷已核對</span>
 
       </div>}
-      {notice && <span role="status" style={{ color: '#166534', fontSize: '0.78rem' }}>{notice}</span>}
-      {error && <span role="alert" style={{ color: '#991b1b', fontSize: '0.78rem' }}>{error}</span>}
+      {notice && <FeedbackBanner variant="success">{notice}</FeedbackBanner>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
     </div>
   );
 };

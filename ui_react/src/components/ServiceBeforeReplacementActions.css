@@ -1,0 +1,35 @@
+.service-before-replacement-actions,
+.service-before-replacement-content,
+.service-before-replacement-form,
+.service-before-replacement-scenario,
+.service-before-replacement-form > label {
+  display: grid;
+  min-width: 0;
+}
+.service-before-replacement-actions { gap: 12px; }
+.service-before-replacement-content { gap: 16px; max-width: 760px; }
+.service-before-replacement-content > header h3 { margin: 0; }
+.service-before-replacement-content > header p { margin: 4px 0 0; }
+.service-before-replacement-scenario { gap: 4px; max-width: 420px; }
+.service-before-replacement-form { gap: 8px; }
+.service-before-replacement-form > label { gap: 4px; }
+.service-before-replacement-card {
+  background: #fcfaf7;
+  border: 1px solid #eee5dc;
+  border-radius: 9px;
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+.service-before-replacement-card > strong { color: #493526; }
+.service-before-replacement-card > dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 10px 0;
+}
+.service-before-replacement-card dd { margin: 0; }
+.service-before-replacement-preview {
+  background: #fffaed;
+  border-color: #ead8b7;
+}
+.service-before-replacement-content > .ui-feedback-banner { margin: 0; }

@@ -1,0 +1,76 @@
+/* Opt-in components and low-risk fallback for native, previously unstyled elements. */
+.ui-feedback-banner,
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="alert"]:not([class]),
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="status"]:not([class]) {
+  border: 1px solid var(--ui-feedback-border, #eee5dc);
+  border-radius: 9px;
+  background: var(--ui-feedback-bg, #fcfaf7);
+  color: var(--ui-feedback-color, #65564b);
+  padding: 12px 14px;
+  margin: 12px 0;
+  font-size: .86rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.ui-feedback-banner--error,
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="alert"]:not([class]) {
+  --ui-feedback-border: #edcbbb;
+  --ui-feedback-bg: #fff3ed;
+  --ui-feedback-color: #914421;
+  border-inline-start: 3px solid #b55a35;
+}
+.ui-feedback-banner--warning {
+  --ui-feedback-border: #ead8b7;
+  --ui-feedback-bg: #fffaed;
+  --ui-feedback-color: #76521e;
+}
+.ui-feedback-banner--status,
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="status"]:not([class]) {
+  --ui-feedback-border: #eee5dc;
+  --ui-feedback-bg: #fcfaf7;
+  --ui-feedback-color: #65564b;
+}
+.ui-feedback-banner--success {
+  --ui-feedback-border: #cfe0cb;
+  --ui-feedback-bg: #f3f8f1;
+  --ui-feedback-color: #355b3b;
+}
+.ui-feedback-banner > p,
+:is(main, .order-case-page, .drawer-body) div:is([role="alert"], [role="status"]):not([class]) > p {
+  margin: 4px 0 0;
+}
+.ui-feedback-banner > button,
+:is(main, .order-case-page, .drawer-body) :is(div, p):is([role="alert"], [role="status"]):not([class]) > button {
+  margin: 10px 8px 0 0;
+  max-width: 100%;
+  white-space: normal;
+}
+.ui-collapsible-section,
+:is(main, .order-case-page, .drawer-body) details:not([class]) {
+  border: 1px solid #eee5dc;
+  border-radius: 9px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  background: #fcfaf7;
+  font-size: .85rem;
+}
+.ui-collapsible-section > summary,
+:is(main, .order-case-page, .drawer-body) details:not([class]) > summary {
+  cursor: pointer;
+  color: #65564b;
+  font-weight: 650;
+}
+.ui-collapsible-section > summary::marker,
+:is(main, .order-case-page, .drawer-body) details:not([class]) > summary::marker {
+  color: #9a5b38;
+}
+.ui-collapsible-section > summary:focus-visible,
+:is(main, .order-case-page, .drawer-body) details:not([class]) > summary:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary, #c2410c);
+  outline-offset: 4px;
+  border-radius: 3px;
+}
+.ui-collapsible-section[open] > summary,
+:is(main, .order-case-page, .drawer-body) details:not([class])[open] > summary {
+  margin-bottom: 12px;
+}

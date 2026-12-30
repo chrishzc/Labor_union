@@ -221,6 +221,7 @@ describe('canonical holiday maintenance CSV', () => {
     expect(apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '匯入國定假日' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('CSV readback unavailable'));
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(preview).toHaveBeenCalledTimes(1);
     expect(apply).toHaveBeenCalledTimes(1);
     expect(screen.queryByText('匯入完成')).not.toBeInTheDocument();
@@ -239,6 +240,26 @@ describe('canonical holiday maintenance CSV', () => {
     expect(imported).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '匯入國定假日' }));
     await screen.findByText('匯入完成');
+    expect(screen.getByRole('status', {name: '國定假日 CSV 匯入結果'})).toHaveClass('ui-feedback-banner--success');
     expect(imported).toHaveBeenCalledWith(2027);
+  });
+
+  it('以警示呈現部分匯入失敗的已確認結果，保留成功數、失敗原因及區段標籤', async () => {
+    vi.spyOn(holidayClient, 'query').mockResolvedValue(HOLIDAY_CALENDAR);
+    vi.mocked(holidayFlow.previewHolidayFlow).mockReset().mockResolvedValue(HOLIDAY_PREVIEW);
+    vi.mocked(holidayFlow.applyHolidayFlow).mockReset()
+      .mockResolvedValueOnce({ ...HOLIDAY_RECEIPT, changed: true })
+      .mockRejectedValueOnce(new Error('該日期版本已過期'));
+    render(<OfficialHolidayCsvImport />);
+    const file = new File([[CSV_HEADER, '2027-01-01,五,2,元旦', '2027-02-28,日,2,和平紀念日'].join('\n')], 'official-2027.csv', { type: 'text/csv' });
+    fireEvent.change(screen.getByLabelText('選擇政府官方國定假日 CSV'), { target: { files: [file] } });
+    await screen.findByText('假日：2');
+    fireEvent.click(screen.getByRole('button', { name: '匯入國定假日' }));
+    const result = await screen.findByRole('status', { name: '國定假日 CSV 匯入結果' });
+    expect(result.tagName).toBe('SECTION');
+    expect(result).toHaveClass('ui-feedback-banner--warning');
+    expect(result).not.toHaveClass('ui-feedback-banner--success');
+    expect(result).toHaveTextContent('成功 1 筆／略過 0 筆／失敗 1 筆');
+    expect(result).toHaveTextContent('2027-02-28：該日期版本已過期');
   });
 });

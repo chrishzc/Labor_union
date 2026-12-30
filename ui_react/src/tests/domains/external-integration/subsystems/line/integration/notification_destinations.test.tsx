@@ -40,6 +40,7 @@ it('入帳待辦帶齊快照欄位時，可直接點選已於官方帳號發送�
   case_no:'116000001',payment_stage:'deposit',settlement_identity:'a'.repeat(64),amount_ntd:12000,source_version:2,source_reference:'src-ref',
  },expect.any(Object)));
  expect(await screen.findByRole('status')).toHaveTextContent('已標記入帳通知為已發送');
+ expect(screen.getByRole('status')).toHaveClass('ui-feedback-banner--success');
 });
 it.each([
  ['registration','查看申請','#clients?tab=applications&registration=73'],

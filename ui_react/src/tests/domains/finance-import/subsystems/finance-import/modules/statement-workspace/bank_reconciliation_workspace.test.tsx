@@ -724,6 +724,7 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
     } }} job={{ kind: 'idle' }} outcome={{ kind: 'idle' }} submitted={false} busy={false}
       onPreview={vi.fn()} onApply={vi.fn()} onObserve={vi.fn()} />);
     expect(screen.getByRole('alert')).toHaveTextContent(expected);
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--warning');
     expect(screen.queryByText('未留存當次未核銷原因，請進入核對確認')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '確認核銷本筆交易' })).not.toBeInTheDocument();
   });
@@ -784,8 +785,8 @@ describe('FinanceBankReconciliationWorkspace (WF-03 / WF-04)', () => {
       expect(readCase).not.toHaveBeenCalled();
       expect(review.queryByText('本筆交易已核銷。')).not.toBeInTheDocument();
       await act(async () => finish());
-      expect(await review.findByText('本筆交易已核銷。')).toBeVisible();
-      expect(await review.findByText('本案補助方案 客戶先墊後退')).toBeVisible();
+      expect(await review.findByText('本筆交易已核銷。')).toHaveClass('ui-feedback-banner--success');
+      expect(await review.findByText('本案補助方案 客戶先墊後退')).toHaveClass('ui-feedback-banner--status');
       expect(readCase).toHaveBeenCalledWith(caseNo, expect.any(AbortSignal));
     } finally {
       [preview, apply, readCase, outcome].forEach(mock => mock.mockRestore());

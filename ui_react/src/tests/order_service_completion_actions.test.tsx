@@ -51,9 +51,17 @@ describe('OrderServiceCompletionActions', () => {
 
   it('keeps non-service cases read-only with business guidance', () => {
     render(<OrderServiceCompletionActions caseNo="115000001" orderStatus="訂單完成" onCompleted={vi.fn()} />);
+    expect(screen.getByRole('status')).toHaveClass('ui-feedback-banner--success');
     expect(screen.getByText(/客戶帳務與服務人員款項流程/)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/Client Finance|Staff Payables|owner|lifecycle controls/i);
     expect(orderServiceCompletionClient.preview).not.toHaveBeenCalled();
+  });
+
+  it('keeps pre-service guidance a warning with status semantics', () => {
+    render(<OrderServiceCompletionActions caseNo="CASE-001" orderStatus="訂單成立" onCompleted={vi.fn()} />);
+    expect(screen.getByRole('status')).toHaveClass('ui-feedback-banner--warning');
+    expect(screen.getByRole('status')).toHaveTextContent('只有已確認實際開工');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('checks the current version before a single save and verifies completion readback', async () => {
@@ -67,7 +75,7 @@ describe('OrderServiceCompletionActions', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '儲存服務完成' }));
 
-    await screen.findByText('服務完成已登記並完成回讀。');
+    expect(await screen.findByText('服務完成已登記並完成回讀。')).toHaveClass('ui-feedback-banner--success');
     expect(screen.queryByRole('button', { name: '確認套用服務完成' })).not.toBeInTheDocument();
     expect(orderServiceCompletionClient.apply).toHaveBeenCalledWith('115000001', preview, '已核對最後服務日', expect.any(String));
     await waitFor(() => expect(onCompleted).toHaveBeenCalledOnce());
@@ -91,6 +99,7 @@ describe('OrderServiceCompletionActions', () => {
     render(<OrderServiceCompletionActions caseNo="CASE-001" orderStatus="服務中" onCompleted={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: '儲存服務完成' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('服務完成處理暫時無法使用');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(screen.getByRole('alert')).not.toHaveTextContent(/orders_backend_failed|raw SQL/i);
   });
 });

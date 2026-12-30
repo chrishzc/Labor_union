@@ -1992,3 +1992,149 @@ def test_non_group_faq_v1_postback_falls_through_to_service_help() -> None:
         ("U-user-1", "faq:v1:question:qa-ingredients"),
         ("U-user-1", "faq:v1:question:qa-ingredients"),
     ]
+
+
+@pytest.mark.parametrize(("service_type", "manual_rest", "holidays", "expected_end"), [
+    ("連續服務", ["2027-01-15"], [], "2027-01-18"),
+    ("週休二日", [], [{"holiday_date": date(2027, 1, 15), "holiday_name": "測試國定假日", "is_double_pay_default": False}], "2027-01-20"),
+    ("週休2日", ["2027-01-18"], [{"holiday_date": date(2027, 1, 15), "holiday_name": "測試國定假日", "is_double_pay_default": False}], "2027-01-21"),
+])
+def test_group_start_expected_dates_match_formal_calendar(monkeypatch, service_type, manual_rest, holidays, expected_end):
+    from domains.orders.terms import canonical_service_mode
+    from infrastructure.mysql.service_start_arrangement import MySqlServiceStartArrangement
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+            self.receipt = None
+
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, params=()):
+            self.queries.append((sql, params))
+            if "FROM holidays" in sql:
+                self.rows = holidays
+            elif "INSERT INTO line_command_receipts" in sql:
+                self.receipt = {"result_snapshot": params[4]}
+                self.rows = []
+            elif "FROM line_command_receipts" in sql:
+                self.rows = [self.receipt] if self.receipt else []
+            else:
+                raise AssertionError(sql)
+
+        def fetchall(self):
+            return self.rows
+
+        def fetchone(self):
+            return next(iter(self.rows), None)
+
+        def close(self):
+            pass
+
+    conn = Connection()
+    # Legacy implementation used a second connection: allow it only against
+    # this fake source for the old-red test, never against an actual database.
+    monkeypatch.setattr("infrastructure.mysql.mysql_adapter.get_connection", lambda: conn)
+    app = _make_app()
+    uow = _FakeGroupHelperUoW()
+    uow._connection = conn
+    original = uow.group_helper_context
+
+    def context(case_no, user_id):
+        return {
+            **original(case_no, user_id), "planned_start_date": date(2027, 1, 14),
+            "service_type": service_type, "service_days": 4, "custom_rest_dates": json.dumps(manual_rest),
+        }
+
+    uow.group_helper_context = context
+    formal = object.__new__(MySqlServiceStartArrangement)
+    formal.connection = conn
+    formal_dates = formal._group_service_dates(
+        date(2027, 1, 14), 4, canonical_service_mode(service_type),
+        tuple(date.fromisoformat(day) for day in manual_rest),
+    )
+    assert formal_dates[-1].isoformat() == expected_end
+
+    assert app.handle_postback(_make_inbox("calendar-before", {"postback": {"data": "group-helper:service-schedule"}}), uow)
+    assert expected_end in json.loads(uow.delivery_tasks.requests[-1].payload_json)["text"]
+    assert app.handle_postback(_make_inbox("calendar-pick", {"postback": {
+        "data": "group-helper:confirm-start-date:C-2026-01", "params": {"date": "2027-01-14"},
+    }}), uow)
+    assert expected_end in uow.delivery_tasks.requests[-1].payload_json
+    assert json.loads(conn.receipt["result_snapshot"])["end_date"] == expected_end
+
+    # The completion notice's fallback must use the same calendar, too.
+    agree, _ = _start_card_actions(uow)
+    uow.service_start_workflow.submit_in_current_unit_of_work = lambda *_a, **_kw: SimpleNamespace(
+        status="applied", result={"actual_start_date": "2027-01-14"},
+    )
+    assert app.handle_postback(_make_inbox("calendar-agree", {"postback": {"data": agree}}, user_id="U-customer-1"), uow)
+    assert expected_end in json.loads(uow.delivery_tasks.requests[-1].payload_json)["text"]
+    holiday_queries = [sql for sql, _ in conn.queries if "FROM holidays" in sql]
+    assert len(holiday_queries) == 4
+    assert holiday_queries[0].endswith(" FOR UPDATE")
+    assert all("FOR UPDATE" not in sql and "BETWEEN %s AND %s" in sql for sql in holiday_queries[1:])
+    _assert_all_reply_only(uow)
+
+
+def test_group_missing_case_information_replies_friendly(monkeypatch):
+    monkeypatch.setattr("subsystems.line.group_helper_application.load_case_information_card", lambda *_a, **_kw: None)
+    uow = _FakeGroupHelperUoW()
+    assert _make_app().handle_postback(
+        _make_inbox("missing-information", {"postback": {"data": "group-helper:case-information"}}), uow,
+    )
+    delivery, = uow.delivery_tasks.requests
+    assert json.loads(delivery.payload_json) == {"type": "text", "text": "目前暫時無法讀取案件資訊，請洽工會人員"}
+    assert delivery.idempotency_key.value.endswith(":case-information-unavailable")
+    _assert_all_reply_only(uow)
+
+
+def test_group_mysql_context_loads_custom_rest_dates():
+    statements = []
+    single_rows = iter((
+        {"status": "訂單成立", "service_type": "週休2日", "service_days": 4,
+         "start_date": date(2027, 1, 14), "custom_rest_dates": '["2027-01-15"]', "client_id": 88},
+        None,
+    ))
+    row_sets = iter(([], [], [], [{"subject_type": "customer", "subject_reference": "88"}]))
+    cursor = SimpleNamespace(
+        execute=lambda sql, _params: statements.append(sql),
+        fetchone=lambda: next(single_rows), fetchall=lambda: next(row_sets),
+    )
+    connection = SimpleNamespace(cursor=lambda: nullcontext(cursor))
+    ctx = _make_app()._load_mysql_context(connection, object(), "C-2026-01", "U-customer-1")
+    assert "o.custom_rest_dates" in statements[0]
+    assert ctx["custom_rest_dates"] == '["2027-01-15"]'
+
+
+def test_group_calendar_only_estimate_allows_unavailable_holiday_source(monkeypatch):
+    from infrastructure.mysql.group_service_calendar import (
+        calculate_group_service_dates, parse_group_service_calendar,
+    )
+    from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
+    from subsystems.line.group_helper_application import _compute_expected_end_date
+    from subsystems.scheduling.holiday_calendar_query import HolidayCalendarUnavailable
+
+    def unavailable(*_args, **_kwargs):
+        raise HolidayCalendarUnavailable("holiday source is unavailable")
+
+    monkeypatch.setattr(MySqlSchedulingHolidayQuery, "query", unavailable)
+    # Keep known rest mode / manual rest days even if the holiday table fails.
+    assert _compute_expected_end_date(
+        object(), date(2027, 1, 14), 4, "週休2日", '["2027-01-15"]',
+    ) == date(2027, 1, 20)
+    assert _compute_expected_end_date(object(), date(2027, 1, 14), 4, "週休2日", "bad json") == date(2027, 1, 19)
+    with pytest.raises(ServiceStartConflict) as strict:
+        calculate_group_service_dates(object(), date(2027, 1, 14), 4, "週休2日", (), lock=True)
+    assert strict.value.code == "holiday_calendar_unavailable"
+    with pytest.raises(ServiceStartConflict) as invalid:
+        parse_group_service_calendar("週休2日", "bad json")
+    assert invalid.value.code == "service_start_calendar_invalid"
+
+    def unexpected(*_args, **_kwargs):
+        raise RuntimeError("unrelated calculation error")
+
+    monkeypatch.setattr("infrastructure.mysql.group_service_calendar.calculate_service_dates", unexpected)
+    with pytest.raises(RuntimeError, match="unrelated calculation error"):
+        _compute_expected_end_date(object(), date(2027, 1, 14), 4, "週休2日", None)

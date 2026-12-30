@@ -73,10 +73,10 @@
 .notification-preview-actions { display: flex; gap: 9px; flex-wrap: wrap; padding-top: 2px; }
 .notification-preview-actions .np-button { flex: 1 1 auto; }
 .notification-preview-footnote { display: flex; align-items: center; gap: 5px; color: #a49282; font-size: .67rem; margin-top: 17px; }
-.notification-preview-notice { display: flex; align-items: flex-start; gap: 7px; padding: 12px; border: 1px solid #dfd8bd; border-radius: 8px; background: #fffdf1; color: #7b7041; font-size: .75rem; margin-top: 16px; line-height: 1.8; }
+.notification-preview-notice { display: flex; align-items: flex-start; gap: 7px; margin-top: 16px; }
 .notification-preview-notice > svg { flex-shrink: 0; margin-top: 3px; }
-.notification-preview-notice p { flex: 1; }
-.notification-preview-notice button { border: 0; background: transparent; padding: 2px; cursor: pointer; color: inherit; }
+.notification-preview-notice > p { flex: 1; min-width: 0; margin: 0; }
+.notification-preview-notice > button { flex-shrink: 0; margin: 0; border: 0; background: transparent; padding: 2px; cursor: pointer; color: inherit; }
 .notification-preview-empty { padding: 55px 20px; display: flex; flex-direction: column; align-items: center; gap: 12px; color: #b29b8d; text-align: center; }
 .notification-preview-empty h2 { font-size: 1rem; color: #826c5f; }
 .notification-preview-empty p { font-size: .8rem; }

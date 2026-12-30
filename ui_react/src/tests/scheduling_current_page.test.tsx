@@ -948,7 +948,7 @@ describe('SchedulingPage query-only presentation', () => {
     render(<SchedulingPage />);
 
     const retry = await screen.findByRole('button', { name: '重試月曆查詢' });
-    expect(screen.getByText(/訂單的每日服務時段尚未完整/)).toBeInTheDocument();
+    expect(screen.getByText(/訂單的每日服務時段尚未完整/)).toHaveClass('ui-feedback-banner--warning');
     fireEvent.click(retry);
     await waitFor(() => expect(screen.queryByText(/訂單的每日服務時段尚未完整/)).not.toBeInTheDocument());
     expect(canonical).toHaveBeenCalledTimes(3);

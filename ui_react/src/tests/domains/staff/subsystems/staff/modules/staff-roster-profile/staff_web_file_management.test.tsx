@@ -58,6 +58,10 @@ it('shows metadata and an empty folder and removes only the confirmed entry', as
   get.mockResolvedValueOnce({ data: { items: [photo, { ...other, count: 0, files: [] }] } });
   fireEvent.click(within(folder).getByRole('button', { name: '確認刪除' }));
   expect(await within(folder).findByText('資料夾內沒有已發布照片。')).toBeInTheDocument();
+  const notice = within(folder).getByRole('status');
+  expect(notice).toHaveTextContent('照片已刪除。');
+  expect(notice).toHaveClass('ui-feedback-banner--success');
+  expect(folder.parentElement).toBe(document.body);
   expect(remove).toHaveBeenCalledWith(`${staffPath}/folders/42/entries/19`,
     expect.objectContaining({ params: { template_version: 2, entry_version: 4 } }));
 });
@@ -109,7 +113,7 @@ it('uses the selected Other folder version and displays no image while choosing 
     ...other, files: [{ ...entry, entry_version: 5, filename: 'phone.jpeg', expiry_date: '2027-04-15' }],
   }] } });
   fireEvent.click(within(dialog).getByRole('button', { name: '確認發布' }));
-  expect(await screen.findByText('照片已發布。')).toBeInTheDocument();
+  expect(await screen.findByText('照片已發布。')).toHaveClass('ui-feedback-banner--success');
   expect(post).toHaveBeenNthCalledWith(2, `${staffPath}/publications`, expect.objectContaining({
     template_item_id: 42,
     template_version: 2,
@@ -174,7 +178,9 @@ it('uploads multi-photo batches with bounded concurrency, preserves order, and s
 
   pendingUploads.find(item => item.name === 'p1.jpg')!.resolve();
   pendingUploads.find(item => item.name === 'p2.jpg')!.resolve();
-  expect(await within(dialog).findByRole('alert')).toHaveTextContent('發布結果未確認');
+  const uploadAlert = await within(dialog).findByRole('alert');
+  expect(uploadAlert).toHaveTextContent('發布結果未確認');
+  expect(uploadAlert).toHaveClass('ui-feedback-banner--warning');
   expect(inFlight).toBe(0);
   pendingUploads.length = 0;
 
@@ -209,4 +215,27 @@ it('uploads multi-photo batches with bounded concurrency, preserves order, and s
     `cf_${'3'.repeat(32)}`,
     `cf_${'4'.repeat(32)}`,
   ]);
+});
+
+it('marks a delete receipt without confirmed removal as warning, not successful deletion', async () => {
+  render(<StaffWebFileManagement staffId={7} staffName="測試月嫂" canWrite />);
+  fireEvent.click(await screen.findByRole('button', { name: '開啟資料夾 健康檢查' }));
+  const folder = await screen.findByRole('dialog', { name: '健康檢查' });
+  fireEvent.click(within(folder).getByRole('button', { name: '刪除照片 IMG_0181.jpg' }));
+  remove.mockResolvedValue({ data: { entry_id: entry.entry_id } });
+  fireEvent.click(within(folder).getByRole('button', { name: '確認刪除' }));
+  const notice = await within(folder).findByRole('status');
+  expect(notice).toHaveTextContent('已收到刪除回條，請核對目前清單。');
+  expect(notice).toHaveClass('ui-feedback-banner--warning');
+});
+
+it('renders invalid upload file feedback in the portal using the error variant', async () => {
+  render(<StaffWebFileManagement staffId={7} staffName="測試月嫂" canWrite />);
+  fireEvent.click(await screen.findByRole('button', { name: '代傳照片' }));
+  const dialog = await screen.findByRole('dialog', { name: '代傳照片' });
+  fireEvent.change(within(dialog).getByLabelText('選擇照片'), { target: { files: [new File(['test'], 'bad.pdf', { type: 'application/pdf' })] } });
+  const alert = within(dialog).getByRole('alert');
+  expect(alert).toHaveTextContent('只接受非空的 JPG、PNG 或 WebP 圖片檔案。');
+  expect(alert).toHaveClass('ui-feedback-banner--error');
+  expect(post).not.toHaveBeenCalled();
 });

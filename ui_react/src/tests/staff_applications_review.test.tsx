@@ -69,6 +69,7 @@ describe('new caregiver application review', () => {
     expect(unionNo).toHaveValue('T010');
     fireEvent.change(unionNo, { target: { value: 'T001' } });
     expect(await screen.findByRole('alert')).toHaveTextContent('此工會編號已使用');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(availability).toHaveBeenCalledWith('T001', expect.any(AbortSignal));
     expect(screen.getByRole('button', { name: '核准申請' })).toBeDisabled();
   });
@@ -82,6 +83,7 @@ describe('new caregiver application review', () => {
     query.mockResolvedValue({ ...detail, status: 'approved', version: 2, approved_union_no: 'T010', application: null });
     fireEvent.click(within(dialog).getByRole('button', { name: '確認送出' }));
     expect(await screen.findByText('核准工會編號：T010')).toBeInTheDocument();
+    expect(screen.getByText('已核准申請並完成月嫂建檔。')).toHaveClass('ui-feedback-banner--success');
     expect(decide).toHaveBeenCalledTimes(1);
     expect(decide).toHaveBeenCalledWith('1042', { type: 'approve', expected_version: 1, union_no: 'T010' });
     expect(onApproved).toHaveBeenCalledTimes(1);
@@ -103,6 +105,7 @@ describe('new caregiver application review', () => {
       .getByRole('button', { name: '確認送出' }));
     expect(await screen.findByText('拒絕原因：已撤回')).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('申請已由其他承辦處理');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(decide).toHaveBeenCalledTimes(1);
     expect(decide).toHaveBeenCalledWith('1042', { type: 'reject', expected_version: 1, reason: '申請人已撤回' });
     expect(screen.queryByRole('button', { name: '核准申請' })).not.toBeInTheDocument();
@@ -119,6 +122,8 @@ describe('new caregiver application review', () => {
     fireEvent.click(within(screen.getByRole('dialog', { name: '確認核准申請' }))
       .getByRole('button', { name: '確認送出' }));
     const retry = await screen.findByRole('button', { name: '核對並續辦原核准' });
+    expect(screen.getByText(/前次核准尚待確認/)).toHaveClass('ui-feedback-banner--warning');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--warning');
     expect(decide).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText('原核准工會編號')).toHaveValue('T010');
     expect(screen.queryByRole('button', { name: '拒絕申請' })).not.toBeInTheDocument();

@@ -8,6 +8,7 @@ import { mapWithConcurrency, optimizeImageForUpload } from '../api/shared/image_
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
 import { LineScopedNotificationStatus } from './LineNotificationWorkStatus';
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import './StaffWebFileManagement.css';
 
 const supportedPhotos = 'image/jpeg,image/png,image/webp';
@@ -19,7 +20,7 @@ type UploadDraft = {
   photos: DraftPhoto[];
   expiry: string;
 };
-type Message = { text: string; error?: boolean };
+type Message = { text: string; error?: boolean; variant: 'success' | 'warning' | 'error' };
 
 function FileDialog({ children, title, owner, busy, onClose }: {
   children: ReactNode; title: string; owner: string; busy: boolean; onClose: () => void;
@@ -71,7 +72,7 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
       items => { if (!controller.signal.aborted) setFolders(items); },
       error => {
         if (!controller.signal.aborted) {
-          setMessage({ text: staffWebFileError(error, '無法讀取照片資料夾。'), error: true });
+          setMessage({ text: staffWebFileError(error, '無法讀取照片資料夾。'), error: true, variant: 'error' });
         }
       },
     ).finally(() => { if (!controller.signal.aborted) setLoading(false); });
@@ -107,7 +108,7 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
     try {
       await refreshFolders(signal);
     } catch (error) {
-      if (!signal.aborted) setMessage({ text: staffWebFileError(error, '無法讀取照片資料夾。'), error: true });
+      if (!signal.aborted) setMessage({ text: staffWebFileError(error, '無法讀取照片資料夾。'), error: true, variant: 'error' });
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -163,11 +164,11 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
         const visible = receipt.files.every(file => current?.files.some(row =>
           row.entry_id === file.entry_id && row.entry_version === file.entry_version));
         closeDialog();
-        setMessage(visible ? { text: '照片已發布。' } : { text: '已收到發布回條，目前清單已有其他變更。' });
+        setMessage(visible ? { text: '照片已發布。', variant: 'success' } : { text: '已收到發布回條，目前清單已有其他變更。', variant: 'warning' });
       } catch {
         if (signal.aborted) return;
         closeDialog();
-        setMessage({ text: '已收到發布回條，請重試讀取以確認目前清單。', error: true });
+        setMessage({ text: '已收到發布回條，請重試讀取以確認目前清單。', error: true, variant: 'warning' });
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -175,10 +176,11 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
         setConfirmed(null);
       }
       if (error instanceof ApiHttpError && error.status === 409) {
-        setDialogMessage({ text: '發布未完成。請關閉代傳視窗並重試讀取清單，再核對最新資料。', error: true });
-        setMessage({ text: '資料已更新，請重試讀取清單。', error: true });
+        setDialogMessage({ text: '發布未完成。請關閉代傳視窗並重試讀取清單，再核對最新資料。', error: true, variant: 'warning' });
+        setMessage({ text: '資料已更新，請重試讀取清單。', error: true, variant: 'warning' });
       } else {
-        setDialogMessage({ text: staffWebFileError(error, '發布結果未確認，請用原操作重試。'), error: true });
+        setDialogMessage({ text: staffWebFileError(error, '發布結果未確認，請用原操作重試。'), error: true,
+          variant: error instanceof ApiHttpError && error.status >= 400 && error.status < 500 ? 'error' : 'warning' });
       }
     } finally {
       if (!signal.aborted) {
@@ -201,14 +203,15 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
       setDeleting(null);
       const removed = !refreshed.find(folder => folder.template_item_id === folderId)?.files
         .some(file => file.entry_id === receipt.entry_id);
-      setDialogMessage(removed ? { text: '照片已刪除。' } : { text: '已收到刪除回條，請核對目前清單。' });
+      setDialogMessage(removed ? { text: '照片已刪除。', variant: 'success' } : { text: '已收到刪除回條，請核對目前清單。', variant: 'warning' });
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ApiHttpError && error.status === 409) {
         setDeleting(null);
-        setMessage({ text: '資料已更新，請重試讀取清單。', error: true });
+        setMessage({ text: '資料已更新，請重試讀取清單。', error: true, variant: 'warning' });
       }
-      setDialogMessage({ text: staffWebFileError(error, '刪除結果未確認，請用原操作重試。'), error: true });
+      setDialogMessage({ text: staffWebFileError(error, '刪除結果未確認，請用原操作重試。'), error: true,
+        variant: error instanceof ApiHttpError && error.status >= 400 && error.status < 500 && error.status !== 409 ? 'error' : 'warning' });
     } finally {
       if (!signal.aborted) {
         setBusy(false);
@@ -228,10 +231,10 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
         {canWrite && <button type="button" className="staff-primary-btn" disabled={!folders?.length || loading} onClick={event => openUpload(event.currentTarget)}>代傳照片</button>}
       </div>
     </div>
-    {loading && <p role="status">正在讀取照片資料夾…</p>}
-    {message && <p role={message.error ? 'alert' : 'status'}>{message.text}
+    {loading && <FeedbackBanner variant="status">正在讀取照片資料夾…</FeedbackBanner>}
+    {message && <FeedbackBanner variant={message.variant} role={message.error ? 'alert' : 'status'}>{message.text}
       {message.error && <button type="button" className="staff-secondary-btn" disabled={loading} onClick={() => void reload()}>重試讀取清單</button>}
-    </p>}
+    </FeedbackBanner>}
     {folders?.length === 0 && <p>目前沒有模板項目。</p>}
     {webProfileCategories.map(category => {
       const items = folders?.filter(folder => folder.category === category);
@@ -267,7 +270,7 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
           <button type="button" className="staff-secondary-btn" disabled={busy} onClick={() => setDeleting(null)}>取消刪除</button>
           <button type="button" className="staff-primary-btn" disabled={busy} onClick={() => void remove()}>{busy ? '正在刪除…' : '確認刪除'}</button>
         </div>}
-        {dialogMessage && <p role={dialogMessage.error ? 'alert' : 'status'}>{dialogMessage.text}</p>}
+        {dialogMessage && <FeedbackBanner variant={dialogMessage.variant} role={dialogMessage.error ? 'alert' : 'status'}>{dialogMessage.text}</FeedbackBanner>}
       </div>
     </FileDialog>}
     {upload && <FileDialog title="代傳照片" owner={staffName} busy={busy} onClose={closeDialog}>
@@ -304,13 +307,13 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
                 const files = Array.from(event.target.files ?? []);
                 if (files.length > (upload.category === 'other' ? 1 : 50)) {
                   event.target.value = '';
-                  setDialogMessage({ text: upload.category === 'other' ? '此項目限選一張照片。' : '每次最多發布 50 張照片。', error: true });
+                  setDialogMessage({ text: upload.category === 'other' ? '此項目限選一張照片。' : '每次最多發布 50 張照片。', error: true, variant: 'error' });
                   setUpload({ ...upload, photos: [] });
                   return;
                 }
                 if (files.some(file => file.size <= 0 || (file.type && !supportedPhotoSet.has(file.type.toLowerCase())))) {
                   event.target.value = '';
-                  setDialogMessage({ text: '只接受非空的 JPG、PNG 或 WebP 圖片檔案。', error: true });
+                  setDialogMessage({ text: '只接受非空的 JPG、PNG 或 WebP 圖片檔案。', error: true, variant: 'error' });
                   setUpload({ ...upload, photos: [] });
                   return;
                 }
@@ -324,7 +327,7 @@ export function StaffWebFileManagement({ staffId, staffName, canWrite }: {
             <ul>{upload.photos.map(photo => <li key={photo.uploadId}>{photo.file.name}</li>)}</ul>
           </div>}
           {upload.category === 'other' && !!uploadFolder?.count && <p>確認發布後會替換目前照片。</p>}
-          {dialogMessage && <p role={dialogMessage.error ? 'alert' : 'status'}>{dialogMessage.text}</p>}
+          {dialogMessage && <FeedbackBanner variant={dialogMessage.variant} role={dialogMessage.error ? 'alert' : 'status'}>{dialogMessage.text}</FeedbackBanner>}
         </div>
         <footer>
           <button type="button" className="staff-secondary-btn" disabled={busy} onClick={closeDialog}>取消</button>

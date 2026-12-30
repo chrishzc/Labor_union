@@ -4,6 +4,7 @@ import { taipeiDate } from '../shared/taipeiTime';
  * File: FinanceImportCorrectionForm.tsx
  * Description: WF-04 銀行流水逐筆人工核對與核銷表單，支援預填已辨識案件或月嫂。
  */
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useUnsavedDraft } from './UnsavedChanges';
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { ordersQueryClient } from '../api/orders/order_query_client';
@@ -397,7 +398,7 @@ export function FinanceImportCorrectionForm({ rowIdentity, sourceLabel, staff, b
           </div>
 
           {subsidyLoading && <p role="status">正在查詢政府補助整期資料…</p>}
-          {subsidyError && <p role="alert" style={{ color: 'red' }}>{subsidyError}</p>}
+          {subsidyError && <FeedbackBanner variant="error">{subsidyError}</FeedbackBanner>}
 
           {subsidyView && (
             <div style={{ background: '#f8fafc', padding: '0.75rem', borderRadius: '4px', border: '1px solid #e2e8f0' }}>

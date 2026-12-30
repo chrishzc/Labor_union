@@ -57,8 +57,11 @@ describe('root registry deletion', () => {
   it('explains a failed authority lookup and allows a fresh retry', async () => {
     vi.mocked(sessionClient.fetchCurrentUser).mockRejectedValueOnce(new ApiNetworkError()).mockResolvedValueOnce(root);
     mount();
-    fireEvent.click(await screen.findByRole('button', { name: '重新確認刪除權限' }));
+    const retry = await screen.findByRole('button', { name: '重新確認刪除權限' });
+    const errorTone = screen.getByRole('alert').classList.contains('ui-feedback-banner--error');
+    fireEvent.click(retry);
     expect(await screen.findByRole('button', { name: '刪除此案件' })).toBeInTheDocument();
+    expect(errorTone).toBe(true);
   });
 
   it('explains signing history deletion and requires explicit confirmation', async () => {
@@ -76,6 +79,8 @@ describe('root registry deletion', () => {
     mount();
     fireEvent.click(await screen.findByRole('button', { name: '刪除此案件' }));
     expect(await screen.findByText('此資料目前無法刪除')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
+    expect(screen.getByRole('alert')).toHaveTextContent('此資料目前無法刪除');
     expect(screen.queryByRole('button', { name: '確認永久刪除' })).not.toBeInTheDocument();
     expect(registryDeletionClient.apply).not.toHaveBeenCalled();
   });
@@ -85,6 +90,7 @@ describe('root registry deletion', () => {
     const { onDeleted } = mount(); await inspect();
     fireEvent.click(screen.getByRole('button', { name: '確認永久刪除' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('資料已變更');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(onDeleted).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '刪除此案件' })).toBeInTheDocument();
   });
@@ -94,12 +100,14 @@ describe('root registry deletion', () => {
     const { onDeleted, onBusyChange } = mount(); await inspect();
     fireEvent.click(screen.getByRole('button', { name: '確認永久刪除' }));
     const retry = await screen.findByRole('button', { name: '重新確認刪除結果' });
+    const warningTone = screen.getByRole('alert').classList.contains('ui-feedback-banner--warning');
     expect(onDeleted).not.toHaveBeenCalled();
     expect(onBusyChange).toHaveBeenLastCalledWith(true);
     expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument();
     fireEvent.click(retry);
     await waitFor(() => expect(onDeleted).toHaveBeenCalledOnce());
     expect(vi.mocked(registryDeletionClient.apply).mock.calls[0]).toEqual(vi.mocked(registryDeletionClient.apply).mock.calls[1]);
+    expect(warningTone).toBe(true);
   });
 
   it('prevents double confirmation while the first request is pending', async () => {

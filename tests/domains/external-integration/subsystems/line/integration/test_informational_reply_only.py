@@ -709,6 +709,7 @@ def test_batch2_postback_acks_use_reply_only_without_push_fallback(monkeypatch):
     assert LineCandidateContactPostbackApplication().handle(postback_inbox(f"candidate-contact:{'a' * 64}:willing", event_id="ev-cand"), unit)
     # 2) Formal matching caregiver willingness & customer acceptance/help acks
     repo = SimpleNamespace(
+        customer_confirmation_snapshot=lambda _plan, reference, _recipient: {"resume_reference": reference, "staff_web_profile_ids": [30]},
         interaction=lambda _token, **_: {"case_no": "CASE-1", "plan_id": 10, "segment_id": None, "recipient_line_user_id": USER.value,
                                     "interaction_status": "active", "expires_at_utc": NOW + timedelta(days=1), "action_scope": "customer_decision"},
         get_contact_state=lambda *_a, **_kw: MatchingContactState(

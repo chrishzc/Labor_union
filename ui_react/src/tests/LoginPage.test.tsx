@@ -98,7 +98,7 @@ describe('LoginPage Component: Phase 2C Two-Step Authentication Flow', () => {
     const submitBtn = screen.getByRole('button', { name: /下一步：雙重驗證/ });
     fireEvent.click(submitBtn);
 
-    expect(screen.getByText(/請輸入帳號/)).toBeInTheDocument();
+    expect(screen.getByText(/請輸入帳號/)).toHaveClass('ui-feedback-banner--error');
     expect(screen.queryByRole('heading', { name: /雙重身分驗證/ })).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -552,7 +552,7 @@ describe('LoginPage Component: Phase 2C Two-Step Authentication Flow', () => {
     fireEvent.click(screen.getByRole('button', { name: /驗證並登入/ }));
 
     await waitFor(() => {
-      expect(screen.getByText(/驗證碼錯誤或無效/)).toBeInTheDocument();
+      expect(screen.getByText(/驗證碼錯誤或無效/)).toHaveClass('ui-feedback-banner--error');
     });
 
     // Still in Stage 2

@@ -1,3 +1,4 @@
+import { CollapsibleSection } from './ui/CollapsibleSection';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useSaveValidation } from './useSaveValidation';
 import { useEffect, useId, useRef, useState, type FC } from 'react';
@@ -990,8 +991,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                   <p>{candidate.service_start_date} ～ {candidate.service_end_date}</p>
                   {candidate.reason && <p>回覆說明：{candidate.reason}</p>}
                   {renderInformation(candidate)}
-                  <details open={focusWillingness || willingnessProtected || willingnessNotices[candidate.id] !== undefined}>
-                    <summary>記錄電話或現場詢問結果</summary>
+                  <CollapsibleSection summary="記錄電話或現場詢問結果" open={focusWillingness || willingnessProtected || willingnessNotices[candidate.id] !== undefined}>
                     <label htmlFor={`candidate-${candidate.id}-willingness-reason`}>
                       詢問結果備註（{staffDisplayLabel(candidate.staff_union_no, candidate.staff_name)}）
                     </label>
@@ -1040,7 +1040,7 @@ export const OrderCandidateContactStatusPanel: FC<OrderCandidateContactStatusPan
                       </p>
                     )}
                     {willingnessNotices[candidate.id] && <p role="status">{willingnessNotices[candidate.id]}</p>}
-                  </details>
+                  </CollapsibleSection>
                 </article>
               );
             })}

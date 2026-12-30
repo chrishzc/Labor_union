@@ -1050,7 +1050,7 @@
 p.staff-op-hint,
 p.staff-op-error,
 p.staff-service-time-rule,
-.staff-drawer-section [role="alert"] {
+.staff-drawer-section [role="alert"]:not(.ui-feedback-banner):not(:is(div, p):not([class])) {
   color: var(--md-sys-color-error);
 }
 
@@ -1225,7 +1225,7 @@ p.staff-service-time-rule,
 }
 
 .staff-drawer-content p.staff-op-error,
-.staff-drawer-content [role="alert"] {
+.staff-drawer-content [role="alert"]:not(.ui-feedback-banner):not(:is(div, p):not([class])) {
   color: var(--md-sys-color-error);
 }
 

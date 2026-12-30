@@ -100,7 +100,7 @@
 .order-case-page button:disabled:not(:where(.service-date-select, .service-date-occupancy-toggle)) { opacity: 1; cursor: not-allowed !important; background: var(--md-sys-color-disabled-container) !important; color: var(--md-sys-color-disabled) !important; border-color: var(--md-sys-color-outline) !important; }
 .order-case-page button:focus-visible, .order-case-page a:focus-visible { outline: 3px solid #b95125; outline-offset: 3px; }
 .order-case-page .order-v2-drawer-section { border: 1px solid #eadfd6; border-radius: 14px; padding: 22px; background: #fff; margin: 0; }
-.order-case-page [role=alert] { border-radius: 9px; padding: 14px; margin: 14px 0; background: #fff3ed; color: #914421; }
+.order-case-page [role=alert]:not(.ui-feedback-banner):not(:is(div, p):not([class])) { border-radius: 9px; padding: 14px; margin: 14px 0; background: #fff3ed; color: #914421; }
 .order-case-page section[aria-label$="多月嫂分段方案"] { margin-top: 24px; padding-top: 20px; border-top: 1px solid #e9ded4; }
 .order-multi-panel > h4 { margin: 0 0 6px; }
 .order-multi-panel > p { margin: 0 0 18px; color: #756358; font-size: .86rem; }
@@ -1403,3 +1403,115 @@
 .matching-plan-sync-notice { margin: 12px 0; padding: 12px 16px; border-radius: 6px; }
 .matching-plan-sync-notice p { margin: 5px 0; }
 .matching-plan-sync-notice .order-case-action-row { margin-top: 8px; }
+
+/* Step 3 confirmation and unstyled state-change notices share the case workspace palette. */
+.formal-recommendation-customer-info > .formal-recommendation-summary h4 {
+  margin: 0;
+}
+.formal-recommendation-status[data-delivery-status="delivered"] {
+  background: #edf4eb;
+  color: #436849;
+}
+.formal-recommendation-status[data-delivery-status="in-progress"] {
+  background: #fff0d9;
+  color: #865321;
+}
+.formal-recommendation-status[data-delivery-status="failed"] {
+  background: #fae6df;
+  color: #8c3925;
+}
+.formal-confirmation-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+  margin: 16px 0;
+}
+.formal-confirmation-installments,
+.formal-confirmation-special-leave {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid #eee5dc;
+  border-radius: 9px;
+  background: #fcfaf7;
+  font-size: .86rem;
+  line-height: 1.65;
+}
+.formal-confirmation-summary-grid h5 {
+  margin: 0 0 10px;
+  color: #493526;
+  font-size: .88rem;
+}
+.formal-confirmation-installments ul,
+.formal-confirmation-special-leave ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 6px;
+}
+.formal-confirmation-installments li {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.formal-confirmation-installments .formal-confirmation-short-label {
+  /* Right-align the shorter Chinese labels without splitting their accessible text. */
+  padding-inline-start: 1em;
+}
+.formal-confirmation-installments-total {
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid #e8ded4;
+  font-weight: 700;
+  color: #493526;
+}
+.formal-confirmation-special-leave li + li {
+  border-top: 1px solid #eee5dc;
+  padding-top: 6px;
+}
+.formal-confirmation-summary-grid .formal-confirmation-empty-note {
+  color: #74645a;
+  margin: 0;
+}
+.formal-recommendation-customer-info .formal-recommendation-inline-details label {
+  display: grid;
+  width: 100%;
+  gap: 7px;
+}
+.formal-recommendation-customer-info .formal-recommendation-inline-details textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.formal-confirmation-actions {
+  gap: 10px;
+  margin: 14px 0;
+}
+.formal-confirmation-actions > button {
+  max-width: 100%;
+  white-space: normal;
+}
+.formal-confirmation-actions .inline-reason {
+  font-size: .8rem;
+  color: #865321;
+}
+.formal-recommendation .formal-recommendation-success {
+  background: #f3f8f1;
+  border: 1px solid #cfe0cb;
+  border-radius: 9px;
+  padding: 16px 18px;
+  color: #355b3b;
+}
+.formal-recommendation-success h4 {
+  margin: 0 0 6px;
+}
+.formal-recommendation-success p {
+  margin: 0 0 12px;
+}
+.formal-recommendation-success > button {
+  margin-top: 4px;
+}
+@media (max-width: 700px) {
+  .formal-confirmation-summary-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .formal-confirmation-actions { align-items: stretch; }
+  .formal-confirmation-actions > button { flex: 0 1 auto; }
+}

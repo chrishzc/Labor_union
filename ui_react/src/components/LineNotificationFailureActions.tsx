@@ -5,6 +5,7 @@ import { transport } from '../api/shared/transport';
 import { useUnsavedDraft } from './UnsavedChanges';
 import './TaskOperation.css';
 import { NotificationHandlingSchema } from '../api/line_delivery/line_delivery_query_schemas';
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { LineDeliveryTaskActions } from './LineDeliveryTaskActions';
 const failureDetailSchema=z.object({handling:NotificationHandlingSchema,case_no:z.string(),notification_reason:z.enum(['recipient_unavailable','template_or_schedule_invalid']),
   related_task_ids:z.array(z.number().int().positive()),
@@ -93,16 +94,16 @@ export function LineNotificationFailureActions({issueKey,onCommitted,showRelated
     }catch(e){if(current.current)setError(notificationFailure(e));}finally{locked.current=false;if(current.current)setBusy(false);}
   };
   return <section aria-label="通知建立異常處理"><h3>{detail ? reasonLabel(detail.notification_reason) : '核對原通知'}</h3>
-    {notice && <p role="status">{notice}</p>}
-    {error && <p role="alert">{error}</p>}{!detail && !error && <p role="status">正在核對通知…</p>}
-    {recoveryError && <p role="alert">{recoveryError}</p>}
+    {notice && <FeedbackBanner variant="warning" role="status">{notice}</FeedbackBanner>}
+    {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}{!detail && !error && <FeedbackBanner variant="status">正在核對通知…</FeedbackBanner>}
+    {recoveryError && <FeedbackBanner variant="error">{recoveryError}</FeedbackBanner>}
     {detail?.notification_reason === 'recipient_unavailable' && <>
       <a className="np-button" href={`#line-management?tab=order_groups&group_q=${encodeURIComponent(detail.case_no)}`}>本案案件群組設定</a>
       <a className="np-button" href="#line-management?tab=binding">LINE 身分綁定</a>
     </>}
     {detail?.notification_reason === 'template_or_schedule_invalid' && <a className="np-button" href="#line-management?tab=push_queue">通知內容與規則設定</a>}
     <button type="button" className="np-button" disabled={busy} onClick={()=>setRevision(v=>v+1)}>重新核對通知</button>
-    {detail?.handling.blocked_reason && <p role="status">{detail.handling.blocked_reason}</p>}
+    {detail?.handling.blocked_reason && <FeedbackBanner variant="warning" role="status">{detail.handling.blocked_reason}</FeedbackBanner>}
     {detail?.handling.allowed_actions.includes('close') && <button className="np-button" disabled={busy || !!recoveryError || closeIntent.current!==null} onClick={()=>void close(false)}>不再寄送／結清</button>}
     {preview && <div aria-label="原通知結清範圍">
       <p>案件 {preview.case_no}，原通知 {reasonLabel(preview.notification_reason)}。停止以下範圍的後續寄送，並留下停止寄送的原因。</p>

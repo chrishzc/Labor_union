@@ -1,6 +1,7 @@
 import { matchingPlanSyncResultText } from '../api/orders/matching_plan_sync_schemas';
 import type { ImportFieldIssue } from '../api/case_import/import_field_issues';
 import { useUnsavedDraft } from './UnsavedChanges';
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   intakeBlockerMessage,
@@ -617,17 +618,17 @@ export function OrderIntakeRepairPanel({
 
       {controlsLocked && <div className="inline-reason is-error" role="status">其他操作進行中，暫時鎖定</div>}
       {loading && <div role="status">正在檢查目前可用的補件流程…</div>}
-      {visibleError && <div role="alert" style={{ color: '#991b1b' }}>{visibleError}</div>}
-      {notice && <div role="status" style={{ color: '#166534' }}>{notice}</div>}
+      {visibleError && <FeedbackBanner variant="error">{visibleError}</FeedbackBanner>}
+      {notice && <FeedbackBanner variant="success">{notice}</FeedbackBanner>}
       {registry && completion && <dl className="registry-intake-current"><div><dt>約定服務開始日</dt><dd>{completion.current_start_date ?? '待補齊'}</dd></div><div><dt>服務天數</dt><dd>{completion.current_service_days == null ? '待補齊' : `${completion.current_service_days} 天`}</dd></div><div><dt>目前狀態</dt><dd>{completion.current_status}</dd></div></dl>}
 
       {completion && !loading && (
         <>
           {sourceReview && (
-            <div role="status" style={{ color: '#9a3412' }}>
+            <FeedbackBanner variant="warning" role="status">
               <strong>原始進件欄位待修正：{sourceReview.fields.join('、')}</strong>
               <p style={{ margin: '4px 0 0' }}>可編輯欄位可在下方直接修正，儲存後會重新確認哪些問題已解除。</p>
-            </div>
+            </FeedbackBanner>
           )}
           {sourceReview && <HcmIntakeProfileRepairPanel
             key={`${caseNo}:${sourceReview.review_identity}`}
@@ -655,18 +656,18 @@ export function OrderIntakeRepairPanel({
           </div>
 
           {visibleCompletionBlockers.length > 0 && (
-            <div role="status" style={{ color: '#991b1b', display: 'grid', gap: '4px' }}>
+            <FeedbackBanner variant="error" role="status" style={{ display: 'grid', gap: '4px' }}>
               <strong>目前不可完成補件</strong>
               <ul style={{ margin: 0, paddingLeft: '20px' }}>
                 {visibleCompletionBlockers.map((blocker) => <li key={blocker}>{intakeBlockerMessage(blocker)}</li>)}
               </ul>
-            </div>
+            </FeedbackBanner>
           )}
 
           {historicalCompleted && completion.blockers.length > 0 && (
-            <div role="status" style={{ color: '#74593f', fontSize: '0.82rem' }}>
+            <FeedbackBanner variant="status" style={{ fontSize: '0.82rem' }}>
               此案已進入歷史完成階段，不提供 intake 或重啟倒退；後續帳務可用性由正式歷史帳務流程處理。
-            </div>
+            </FeedbackBanner>
           )}
 
           {((repairAllowed && (missingName || completion.apply_allowed)) || termsRepairAllowed) && (
@@ -699,7 +700,7 @@ export function OrderIntakeRepairPanel({
               {namePreview && (
                 <div style={{ display: 'grid', gap: '6px' }}>
                   {namePreview.blockers.length > 0
-                    ? <div role="status" style={{ color: '#991b1b' }}>{namePreview.blockers.map(intakeBlockerMessage).join('；')}</div>
+                    ? <FeedbackBanner variant="error" role="status">{namePreview.blockers.map(intakeBlockerMessage).join('；')}</FeedbackBanner>
                     : <div role="status">姓名：{namePreview.before_client_name || '未登錄'} → {namePreview.after_client_name}</div>}
 
                 </div>
@@ -754,7 +755,7 @@ export function OrderIntakeRepairPanel({
               {termsPreview && (
                 <div style={{ display: 'grid', gap: '6px' }}>
                   {termsPreview.blockers.length > 0
-                    ? <div role="status" style={{ color: '#991b1b' }}>{termsPreview.blockers.map(intakeBlockerMessage).join('；')}</div>
+                    ? <FeedbackBanner variant="error" role="status">{termsPreview.blockers.map(intakeBlockerMessage).join('；')}</FeedbackBanner>
                     : <div role="status">約定服務開始日 {termsPreview.after_start_date}；服務天數 {termsPreview.after_service_days} 天。</div>}
                   {registry && <div className="registry-intake-preview" aria-label="確認變更內容"><h4>確認變更內容</h4><dl>
                     {termsPreview.changed_fields.includes('start_date') && <div><dt>約定服務開始日</dt><dd>{termsPreview.before_start_date ?? '未填寫'} → {termsPreview.after_start_date}</dd></div>}

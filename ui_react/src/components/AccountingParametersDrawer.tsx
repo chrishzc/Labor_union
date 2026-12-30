@@ -3,6 +3,7 @@
  * Description: 帳務參數調整抽屜，支援更正正式胎數、補助上限、客戶與月嫂時薪。
  */
 
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import React, { useEffect, useEffectEvent, useRef, useState } from 'react';
 import {
   accountingPricingClient,
@@ -328,13 +329,13 @@ export const AccountingParametersDrawer: React.FC<AccountingParametersDrawerProp
             </span>
           </div>
 
-          {loading && <p style={{ color: 'var(--md-sys-color-secondary)' }}>正在讀取本案最新帳務參數…</p>}
+          {loading && <FeedbackBanner variant="status">正在讀取本案最新帳務參數…</FeedbackBanner>}
           {error && (
-            <div role="alert" style={{ color: 'var(--md-sys-color-error)', background: '#fee2e2', padding: '10px 14px', borderRadius: '8px', fontSize: '0.82rem', marginBottom: '14px' }}>
+            <FeedbackBanner variant="error">
               ⚠️ {error}
-            </div>
+            </FeedbackBanner>
           )}
-          {saveNotice && <p role="status">{saveNotice}</p>}
+          {saveNotice && <FeedbackBanner variant="success">{saveNotice}</FeedbackBanner>}
           <HistoricalAccountingPending pending={pendingSave?.stage === 'readback' ? pendingSave.accountingPending : current?.accounting_pending ?? []} />
           <HistoricalTwinsPayroll people={current?.historical_payroll ?? []} />
           {confirmedBirth && (

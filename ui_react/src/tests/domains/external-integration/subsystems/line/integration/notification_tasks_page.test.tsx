@@ -219,16 +219,32 @@ describe('通知事項實際接線',()=>{
     render(<NotificationTasksPage />);await screen.findByRole('heading',{name:'訂金逾期未清'});
     const button=screen.getByRole('button',{name:'發送提醒'});fireEvent.click(button);fireEvent.click(button);
     expect(send).toHaveBeenCalledTimes(1);fail(new ApiHttpError(409,'payment_overdue_recipient_unavailable','客戶尚未綁定 LINE'));
-    await screen.findByRole('status');await waitFor(()=>expect(button).toBeEnabled());fireEvent.click(button);
+    await waitFor(()=>expect(button).toBeEnabled());
+    expect(screen.getByRole('status')).toHaveClass('ui-feedback-banner--error');
+    fireEvent.click(button);
     await waitFor(()=>expect(send).toHaveBeenCalledTimes(2));
     expect(send.mock.calls[1][1]).toBe(send.mock.calls[0][1]);
     expect(send.mock.calls[0][0].payment).toEqual(item().payment);
+  });
+  it('付款提醒建立寄送工作後以待送達警示顯示，不冒充已送達', async () => {
+    vi.mocked(client.list).mockResolvedValue({items:[item({unavailable_reason:null})],total:1,next_cursor:null});
+    const send=vi.spyOn(client,'send').mockResolvedValue(17);
+    render(<NotificationTasksPage />);
+    const button=await screen.findByRole('button',{name:'發送提醒'});
+    await waitFor(()=>expect(button).toBeEnabled());
+    fireEvent.click(button);
+    const notice=await screen.findByText('已建立寄送工作 #17，尚未證明送達。');
+    expect(notice.closest('[role=status]')).toHaveClass('ui-feedback-banner--warning');
+    expect(send).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'關閉操作訊息'}));
+    expect(screen.queryByText('已建立寄送工作 #17，尚未證明送達。')).not.toBeInTheDocument();
   });
   it('一類讀取失敗不冒充零筆，也不阻斷其他來源；可以重試',async()=>{
     vi.mocked(client.catalog).mockResolvedValue([{source:'overdue',label:'各期款項逾期',group:'reminder'},{source:'identity',label:'身分綁定審核',group:'review'}]);
     vi.mocked(client.list).mockImplementation(async source=>{if(source==='identity')throw new Error('read failed');return {items:[item()],total:1,next_cursor:null};});
     render(<NotificationTasksPage />);await screen.findByRole('heading',{name:'訂金逾期未清'});
     expect(await screen.findByRole('alert')).toHaveTextContent('部分事項未能載入');
+    expect(screen.getByRole('alert')).toHaveClass('ui-feedback-banner--error');
     const retry=screen.getByRole('button',{name:'重試身分綁定審核'});fireEvent.click(retry);
     await waitFor(()=>expect(client.list).toHaveBeenCalledWith('identity',0,expect.any(AbortSignal)));
   });

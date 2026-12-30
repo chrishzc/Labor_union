@@ -30,6 +30,7 @@ from shared_kernel.identities import IdempotencyKey
 from subsystems.line.signing_reminder_dismissal import SIGNING_REMINDER, SIGNING_REMINDER_DISMISSED
 from subsystems.scheduling.matching_notification_contracts import (
     CustomerRecommendationFollowup,
+    CustomerAcceptanceFailure,
     ManualCustomerProfilesEvidence,
     ManualCustomerProfilesReceipt,
     ManualMatchingConfirmationMethod,
@@ -107,6 +108,7 @@ class MySqlMatchingNotificationRepository:
         plan_id: int,
         *,
         lock: bool = False,
+        include_acceptance_failure: bool = False,
     ) -> MatchingContactState | None:
         if lock:
             from subsystems.scheduling.availability_lock_acquisition_workflow import lock_current_matching_staff
@@ -125,7 +127,15 @@ class MySqlMatchingNotificationRepository:
                 history = read_prior_matching_confirmation(cursor, case_no, plan_id, lock=lock)
             plan["matching_blocker"] = candidate_matching_blocker(cursor, case_no)
             plan["replacement_matching_open"] = plan["order_status"] == "訂單成立" and plan["matching_blocker"] is None
-        return _contact_state(plan, segments, responses, deliveries, manual_profiles, history)
+            failure = None
+            if (include_acceptance_failure and not lock and plan["is_active"] and plan["status"] == "proposed"
+                and plan.get("client_line_user_id") and any(
+                    row["notification_kind"] == "customer_profiles" and row["segment_id"] is None
+                    for row in deliveries
+                )
+                and _response_map(responses).get((None, "customer_decision"), "pending") in ("pending", "contact_requested")):
+                failure = _latest_customer_acceptance_failure(cursor, plan_id, plan["client_line_user_id"])
+        return _contact_state(plan, segments, responses, deliveries, manual_profiles, history, failure)
 
     def get_manual_customer_profiles_result(
         self,
@@ -449,28 +459,9 @@ class MySqlMatchingNotificationRepository:
         self, case_no: str, plan_id: int,
     ) -> dict[str, object]:
         """Compose all Stage 5 facts before a delivery intent can be written."""
-        with self._connection.cursor() as cursor:
-            cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
-            segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
-            quotas = _weekly_service_quotas(cursor, segments[0]) if segments else ()
-            cursor.execute(_CUSTOMER_PROFILE_FACTS_SQL, (plan_id,))
-            profiles = tuple(_profile_row(row) for row in (cursor.fetchall() or ()))
-        if not segments:
-            raise LookupError("matching plan segments not found")
-        information = MySqlOrderInformationRepository(self._connection)
-        info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=True)
-        info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=True)
-        weekly = _attach_special_leave_text(
-            _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas),
-            _special_leave_reminders(self._connection, segments),
+        return self._load_customer_confirmation_core(
+            case_no, plan_id, for_update=True, collect_blockers=False,
         )
-        return {
-            "profiles": profiles,
-            "order_information_1": info_1,
-            "order_information_2": info_2,
-            "weekly_service_rows": weekly,
-            "bank_account_info": self._customer_confirmation_bank_account(case_no),
-        }
 
     def _customer_confirmation_bank_account(self, case_no):
         from subsystems.line.service_start_messages import resolve_case_bank_account_info
@@ -552,6 +543,18 @@ class MySqlMatchingNotificationRepository:
         self, case_no: str, plan_id: int,
     ) -> dict[str, object]:
         """Read the same canonical Stage 5 sources without creating an intent."""
+        core = self._load_customer_confirmation_core(
+            case_no, plan_id, for_update=False, collect_blockers=True,
+        )
+        return {
+            **{key: value for key, value in core.items() if key != "profiles"},
+            "caregiver_web_profiles": core["profiles"],
+        }
+
+    def _load_customer_confirmation_core(
+        self, case_no: str, plan_id: int, *, for_update: bool, collect_blockers: bool,
+    ) -> dict[str, object]:
+        """Share the factual package; only Preview may collect readiness blockers."""
         with self._connection.cursor() as cursor:
             cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
             segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
@@ -563,23 +566,29 @@ class MySqlMatchingNotificationRepository:
 
         blockers: list[str] = []
         if not 1 <= len(profiles) <= 4 or len(profiles) != len(segments):
-            blockers.append("正式推薦月嫂資料不完整，請重新讀取目前方案。")
-
+            message = "正式推薦月嫂資料不完整，請重新讀取目前方案。"
+            if not collect_blockers:
+                raise MatchingDecisionNotReadyError(message)
+            blockers.append(message)
 
         information = MySqlOrderInformationRepository(self._connection)
         info_1_ready = True
         info_1 = ()
         try:
-            info_1 = information.preview_matching_plan_information(case_no, plan_id, 1)
+            info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=for_update)
         except (LookupError, ValueError):
+            if not collect_blockers:
+                raise
             info_1_ready = False
             blockers.append("訂單資訊－1 尚未就緒。")
 
         info_2_ready = True
         info_2 = ()
         try:
-            info_2 = information.preview_matching_plan_information(case_no, plan_id, 2)
+            info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=for_update)
         except (LookupError, ValueError):
+            if not collect_blockers:
+                raise
             info_2_ready = False
             blockers.append("訂單資訊－2 尚未就緒。")
 
@@ -601,13 +610,33 @@ class MySqlMatchingNotificationRepository:
             weekly = _attach_special_leave_text(weekly, reminders)
             special_leave_reminders = tuple(text for _day, text in reminders)
         except MatchingDecisionNotReadyError as error:
+            if not collect_blockers:
+                raise
             weekly_ready = False
             blockers.append(str(error))
         except (LookupError, TypeError, ValueError):
+            if not collect_blockers:
+                raise
             weekly_ready = False
             blockers.append("每周服務中說明尚未就緒。")
 
+        result = {
+            "order_information_1": info_1,
+            "order_information_2": info_2,
+            "weekly_service_rows": weekly,
+            "profiles": profiles,
+            "bank_account_info": self._customer_confirmation_bank_account(case_no),
+        }
+        if not collect_blockers:
+            # Reproduce the historical natural-week projection solely to verify
+            # previously sent snapshots, never to render a new card.
+            result["legacy_weekly_service_rows"] = _attach_special_leave_text(
+                _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas, legacy=True),
+                reminders,
+            )
+            return result
         return {
+            **result,
             "order_information_1_ready": info_1_ready,
             "order_information_2_ready": info_2_ready,
             "weekly_service_ready": weekly_ready,
@@ -618,11 +647,6 @@ class MySqlMatchingNotificationRepository:
                 information.contract_payment_preview(case_no) if info_1_ready else None
             ),
             "special_leave_reminders": special_leave_reminders,
-            "order_information_1": info_1,
-            "order_information_2": info_2,
-            "weekly_service_rows": weekly,
-            "caregiver_web_profiles": profiles,
-            "bank_account_info": self._customer_confirmation_bank_account(case_no),
             "blockers": tuple(dict.fromkeys(blockers)),
         }
 
@@ -740,7 +764,7 @@ class MySqlMatchingNotificationRepository:
                 raise MatchingCommunicationConflictError("matching interaction is not active")
 
 
-def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), history=None):
+def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), history=None, failure=None):
     response_map = _response_map(responses)
     delivery_map = _delivery_map(deliveries)
     confirmation_task_id = next(
@@ -771,6 +795,7 @@ def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), hi
         plan.get("matching_blocker"),
         customer_confirmation_task_id=LineDeliveryTaskId(int(confirmation_task_id)) if confirmation_task_id is not None else None,
         prior_matching_confirmation=None if history is None else {key: value for key,value in history.items() if key not in {"responses","legacy_willingness_event_id"}},
+        latest_customer_acceptance_failure=failure,
     )
 
 
@@ -977,7 +1002,7 @@ def _weekly_service_quotas(cursor, order_row):
     return tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order_row))
 
 
-def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=()):
+def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=(), legacy=False):
     """Use saved Orders dates; only multi-caregiver plans allocate by segment."""
     dates = _json_dates(segments[0].get("service_dates"))
     if not dates:
@@ -996,13 +1021,36 @@ def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=()):
             raise MatchingDecisionNotReadyError("推薦月嫂服務區段未完整且唯一涵蓋已保存日期，請重新確認分段。")
         allocated.update(selected)
         start, end = matching_service_date_bounds(selected, len(selected))
+        assigned_start = _date(segment["assigned_start_date"])
+        assigned_end = _date(segment["assigned_end_date"])
+        # A valid segment includes its leading/trailing non-work dates, such as
+        # national holidays. Saved dates still determine workload; preserve the
+        # previous single-caregiver fallback when dates have moved outside it.
+        if not legacy and assigned_start <= start <= end <= assigned_end:
+            start, end = assigned_start, assigned_end
         projected.append({
             **segment, "service_dates": selected,
             "assigned_start_date": start, "assigned_end_date": end,
         })
     if allocated != dates:
         raise MatchingDecisionNotReadyError("推薦月嫂服務區段未完整且唯一涵蓋已保存日期，請重新確認分段。")
-    return _proposed_weekly_rows(projected, include_staff_identity=True, service_day_quotas=service_day_quotas)
+    rows = _proposed_weekly_rows(projected, include_staff_identity=True, service_day_quotas=service_day_quotas)
+    if legacy:
+        return tuple({
+            **row,
+            "week_start_date": _natural_week_start(_date(row["week_start_date"])).isoformat(),
+            "week_end_date": (_natural_week_start(_date(row["week_end_date"])) + timedelta(days=6)).isoformat(),
+        } for row in rows)
+    return rows
+
+
+def _natural_week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _natural_week_number(day: date) -> str:
+    monday = _natural_week_start(day)
+    return f"{monday.month}-{((monday.day - 1) // 7) + 1}"
 
 
 def _proposed_weekly_rows(segments, *, include_staff_identity=False, service_day_quotas=()):
@@ -1021,7 +1069,7 @@ def _proposed_weekly_rows(segments, *, include_staff_identity=False, service_day
     source = {int(item["segment_id"]): item for item in segments}
     return tuple({
         **({"staff_id": int(source[row.segment_id]["staff_id"])} if include_staff_identity else {}),
-        "week_number": f"{row.week_start_date.month}-{((row.week_start_date.day - 1) // 7) + 1}",
+        "week_number": _natural_week_number(row.week_start_date),
         "serial_number": index,
         "case_no": str(source[row.segment_id]["case_no"]),
         "employer_name": str(source[row.segment_id]["client_name"]),
@@ -1217,6 +1265,54 @@ WHERE segment.plan_id=%s ORDER BY segment.segment_order"""
 
 
 __all__ = ["MySqlMatchingNotificationRepository"]
+
+
+# A failure belongs to the current, sent confirmation reference and the latest
+# acceptance event by its bound private LINE recipient. Only a recorded
+# terminal failure qualifies; a silently completed event is not a failure receipt.
+_LATEST_CUSTOMER_ACCEPTANCE_FAILURE_SQL = """
+SELECT inbox.processing_status, inbox.error_message, inbox.occurred_at_utc
+FROM matching_notification_intents intent
+JOIN matching_line_interactions interaction ON interaction.plan_id=intent.plan_id
+ AND interaction.action_scope='customer_decision'
+ AND interaction.interaction_status<>'revoked'
+ AND interaction.token_hash=COALESCE(
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.confirmation_reference')),
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.resume_reference')),
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.staff_web_reference')))
+ AND CAST(interaction.recipient_line_user_id AS BINARY)=CAST(intent.recipient_line_user_id AS BINARY)
+JOIN line_inbox_events inbox ON CAST(inbox.source_user_id AS BINARY)=CAST(interaction.recipient_line_user_id AS BINARY)
+ AND inbox.source_type='user' AND inbox.event_type='postback'
+ AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
+ OR (TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))) REGEXP '^matching:[A-Za-z0-9_-]{20,191}:accepted$'
+ AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))),':',2),':',-1),256)=interaction.token_hash))
+WHERE intent.id=(SELECT latest.id FROM matching_notification_intents latest
+  WHERE latest.plan_id=%s AND latest.notification_kind='customer_profiles'
+  AND latest.segment_id IS NULL ORDER BY latest.created_at_utc DESC, latest.id DESC LIMIT 1)
+ AND CAST(intent.recipient_line_user_id AS BINARY)=CAST(%s AS BINARY)
+ORDER BY inbox.occurred_at_utc DESC, inbox.id DESC LIMIT 1
+"""
+
+
+def _latest_customer_acceptance_failure(cursor, plan_id, recipient):
+    cursor.execute(_LATEST_CUSTOMER_ACCEPTANCE_FAILURE_SQL, (plan_id, recipient))
+    row = cursor.fetchone()
+    if not isinstance(row, Mapping):
+        return None
+    if row["processing_status"] != "terminal_failed":
+        return None
+    message = str(row["error_message"] or "")
+    if message.startswith("LINE responder"):
+        return None
+    if message == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
+        reason = message
+    elif message in ("automatic_waiting_deposit_occupancy_conflict", "月嫂檔期或服務時段需要重新確認，請核對推薦方案。") or message.startswith(("正式方案中的月嫂目前檔期已有衝突", "時段待確認")):
+        reason = "月嫂檔期或服務時段需要重新確認，請核對推薦方案。"
+    elif message in ("all caregivers must be willing", "正式方案日期或分段與目前案件服務日期不一致，請重新確認服務日期與分段。", "客戶確認資訊或服務日期尚未就緒，請重新確認。", "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"):
+        reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
+    else:
+        reason = "客戶回覆未能完成處理，請核對案件與收件紀錄。"
+    return CustomerAcceptanceFailure(aware_utc(row["occurred_at_utc"]), reason) if reason else None
 
 
 _CUSTOMER_FOLLOWUPS_SOURCE_SQL = f"""FROM (
