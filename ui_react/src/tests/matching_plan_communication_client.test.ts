@@ -14,6 +14,26 @@ describe('matchingPlanCommunicationClient', () => {
     vi.spyOn(sessionClient, 'getUser').mockReturnValue({ username: 'operator-1' } as never);
   });
 
+  it('decodes the optional acceptance-failure evidence without loosening the strict contact-state contract', async () => {
+    const contact = {
+      plan: { id: 12, case_no: 'CASE-1', communication_version: 4, status: 'proposed', is_active: 1 },
+      segments: [{ segment_id: 21, willingness: 'willing' }], all_willing: true,
+      customer_decision: 'pending', customer_profiles_status: 'sent', customer_profiles_manual_confirmation: null,
+    };
+    const failure = { occurred_at: '2026-12-29T01:00:00Z', reason: '客戶確認內容已變更' };
+    const envelope = (data: unknown) => ({ success: true, message: 'ok', data, error: null });
+    const get = vi.spyOn(transport, 'get')
+      .mockResolvedValueOnce(envelope(contact))
+      .mockResolvedValueOnce(envelope({ ...contact, latest_customer_acceptance_failure: null }))
+      .mockResolvedValueOnce(envelope({ ...contact, latest_customer_acceptance_failure: failure }))
+      .mockResolvedValueOnce(envelope({ ...contact, latest_customer_acceptance_failure: { ...failure, internal_token: 'not-allowed' } }));
+    await expect(matchingPlanCommunicationClient.queryContactState('CASE-1', 12)).resolves.toMatchObject(contact);
+    await expect(matchingPlanCommunicationClient.queryContactState('CASE-1', 12)).resolves.toMatchObject({ latest_customer_acceptance_failure: null });
+    await expect(matchingPlanCommunicationClient.queryContactState('CASE-1', 12)).resolves.toMatchObject({ latest_customer_acceptance_failure: failure });
+    await expect(matchingPlanCommunicationClient.queryContactState('CASE-1', 12)).rejects.toThrow();
+    expect(get).toHaveBeenCalledWith('/api/v1/orders/CASE-1/matching-plans/12/contact-state', { token: 'volatile-token' });
+  });
+
   it('records an accepted decision with the current communication version', async () => {
     const put = vi.spyOn(transport, 'put').mockResolvedValue({
       success: true,

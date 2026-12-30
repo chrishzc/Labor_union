@@ -224,6 +224,61 @@ describe('待辦看板 Beta 正式方案建立與既有方案續辦', () => {
     });
   });
 
+  it('客戶接受寫入失敗顯示當前確認資訊警示，且既有操作不變', async () => {
+    contact.customer_profiles_status = 'sent';
+    contact.latest_customer_acceptance_failure = {
+      occurred_at: '2026-12-29T01:00:00Z', reason: '客戶確認內容已變更',
+    };
+    await openExisting();
+    const region = within(screen.getByRole('region', { name: '客戶確認資訊' }));
+    expect(await region.findByRole('alert')).toHaveTextContent('客戶曾於 LINE 點選接受配對，但因『客戶確認內容已變更』未能自動寫入；請重新寄送確認資訊，或確認無誤後使用下方『手動記錄客戶決定』。');
+    expect(await region.findByRole('button', { name: '重新寄送確認資訊給客戶' })).toBeInTheDocument();
+    expect(region.getByRole('button', { name: '手動記錄客戶決定' })).toBeInTheDocument();
+    expect(mocks.recordCustomerDecision).not.toHaveBeenCalled();
+    expect(mocks.sendCustomerConfirmation).not.toHaveBeenCalled();
+  });
+
+  it('既有接受方案不顯示歷史客戶接受失敗警示', async () => {
+    contact.customer_decision = 'accepted';
+    contact.plan.status = 'accepted';
+    contact.latest_customer_acceptance_failure = {
+      occurred_at: '2026-12-29T01:00:00Z', reason: '客戶確認內容已變更',
+    };
+    await openExisting();
+    const success = screen.getByRole('region', { name: '方案 51 等待訂金鎖' });
+    expect(success).toHaveClass('formal-recommendation-success');
+    expect(screen.queryByText(/客戶曾於 LINE 點選接受配對/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '客戶確認資訊' })).not.toBeInTheDocument();
+  });
+
+  it.each([null, undefined])('客戶接受失敗欄位缺省或空值 %s 保持既有畫面與操作', async failure => {
+    contact.latest_customer_acceptance_failure = failure;
+    await openExisting();
+    const region = within(screen.getByRole('region', { name: '客戶確認資訊' }));
+    expect(region.queryByText(/客戶曾於 LINE 點選接受配對/)).not.toBeInTheDocument();
+    expect(region.getByRole('button', { name: '手動記錄客戶決定' })).toBeInTheDocument();
+  });
+
+  it.each([['sent', '確認資訊已送達', 'delivered'], ['pending', '等待系統寄送', 'in-progress'], ['failed', '寄送失敗', 'failed']] as const)('確認資訊 %s 使用獨立狀態徽章並保留按鈕語意', async (status, label, variant) => {
+    contact.customer_profiles_status = status;
+    await openExisting();
+    const info = screen.getByRole('region', { name: '客戶確認資訊' });
+    const region = within(info);
+    const badge = region.getByText(label, { exact: true });
+    expect(badge).toHaveClass('formal-recommendation-status');
+    expect(badge).toHaveAttribute('data-delivery-status', variant);
+    const summary = await region.findByRole('region', { name: '預計分期與特殊休假提醒' });
+    expect(summary).toHaveClass('formal-confirmation-summary-grid');
+    expect(within(summary).getByText('合計：NT$ 61,000')).toBeInTheDocument();
+    const view = region.getByRole('button', { name: '查看客戶確認資訊' });
+    const actions = view.parentElement;
+    expect(actions).toHaveClass('formal-confirmation-actions');
+    expect(actions).toContainElement(region.getByRole('button', { name: '重新寄送確認資訊給客戶' }));
+    expect(actions).toContainElement(region.getByRole('button', { name: '手動記錄客戶決定' }));
+    expect(region.getByText('調整寄送訊息').closest('details')).toHaveClass('formal-recommendation-inline-details');
+    expect(view).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('重新讀到已延後的案件期間時，不以舊同意日期建立推薦方案', async () => {
     mocks.getDetail.mockResolvedValue({ case_no: CASE, order_status: '訂單成立',
       start_date: '2026-09-03', end_date: '2026-09-07' });

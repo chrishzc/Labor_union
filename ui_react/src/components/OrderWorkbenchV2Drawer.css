@@ -1403,3 +1403,165 @@
 .matching-plan-sync-notice { margin: 12px 0; padding: 12px 16px; border-radius: 6px; }
 .matching-plan-sync-notice p { margin: 5px 0; }
 .matching-plan-sync-notice .order-case-action-row { margin-top: 8px; }
+
+/* Step 3 confirmation and unstyled state-change notices share the case workspace palette. */
+.formal-recommendation-customer-info > .formal-recommendation-summary h4 {
+  margin: 0;
+}
+.formal-recommendation-status[data-delivery-status="delivered"] {
+  background: #edf4eb;
+  color: #436849;
+}
+.formal-recommendation-status[data-delivery-status="in-progress"] {
+  background: #fff0d9;
+  color: #865321;
+}
+.formal-recommendation-status[data-delivery-status="failed"] {
+  background: #fae6df;
+  color: #8c3925;
+}
+.formal-confirmation-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+  margin: 16px 0;
+}
+.formal-confirmation-installments,
+.formal-confirmation-special-leave {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid #eee5dc;
+  border-radius: 9px;
+  background: #fcfaf7;
+  font-size: .86rem;
+  line-height: 1.65;
+}
+.formal-confirmation-summary-grid h5 {
+  margin: 0 0 10px;
+  color: #493526;
+  font-size: .88rem;
+}
+.formal-confirmation-installments ul,
+.formal-confirmation-special-leave ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 6px;
+}
+.formal-confirmation-installments li {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.formal-confirmation-installments .formal-confirmation-short-label {
+  /* Right-align the shorter Chinese labels without splitting their accessible text. */
+  padding-inline-start: 1em;
+}
+.formal-confirmation-installments-total {
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid #e8ded4;
+  font-weight: 700;
+  color: #493526;
+}
+.formal-confirmation-special-leave li + li {
+  border-top: 1px solid #eee5dc;
+  padding-top: 6px;
+}
+.formal-confirmation-summary-grid .formal-confirmation-empty-note {
+  color: #74645a;
+  margin: 0;
+}
+.formal-recommendation-customer-info .formal-recommendation-inline-details,
+.order-case-page .order-candidate-card > details {
+  border: 1px solid #eee5dc;
+  border-radius: 9px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  background: #fcfaf7;
+  font-size: .85rem;
+}
+.formal-recommendation-customer-info .formal-recommendation-inline-details label {
+  display: grid;
+  width: 100%;
+  gap: 7px;
+}
+.formal-recommendation-customer-info .formal-recommendation-inline-details textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.order-case-page .order-candidate-card > details > summary {
+  font-weight: 650;
+  color: #65564b;
+}
+.formal-confirmation-actions {
+  gap: 10px;
+  margin: 14px 0;
+}
+.formal-confirmation-actions > button {
+  max-width: 100%;
+  white-space: normal;
+}
+.formal-confirmation-actions .inline-reason {
+  font-size: .8rem;
+  color: #865321;
+}
+.formal-recommendation .formal-recommendation-success {
+  background: #f3f8f1;
+  border: 1px solid #cfe0cb;
+  border-radius: 9px;
+  padding: 16px 18px;
+  color: #355b3b;
+}
+.formal-recommendation-success h4 {
+  margin: 0 0 6px;
+}
+.formal-recommendation-success p {
+  margin: 0 0 12px;
+}
+.formal-recommendation-success > button {
+  margin-top: 4px;
+}
+.order-case-page :is(div, p)[role="alert"]:not([class]),
+.formal-recommendation .formal-recommendation-alert,
+.formal-recommendation p[role="alert"]:not([class]) {
+  border: 1px solid #edcbbb;
+  border-inline-start: 3px solid #b55a35;
+  border-radius: 9px;
+  background: #fff3ed;
+  color: #914421;
+  padding: 12px 14px;
+  margin: 12px 0;
+  font-size: .86rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.order-case-page :is(div, p)[role="status"]:not([class]),
+.formal-recommendation .formal-recommendation-status-notice,
+.formal-recommendation p[role="status"]:not([class]) {
+  border: 1px solid #ead8b7;
+  border-radius: 9px;
+  background: #fffaed;
+  color: #76521e;
+  padding: 12px 14px;
+  margin: 12px 0;
+  font-size: .86rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.order-case-page div:is([role="alert"], [role="status"]):not([class]) > p,
+.formal-recommendation :is(.formal-recommendation-alert, .formal-recommendation-status-notice) > p {
+  margin: 4px 0 0;
+}
+.order-case-page div:is([role="alert"], [role="status"]):not([class]) > button,
+.formal-recommendation .formal-recommendation-alert > button {
+  margin: 10px 8px 0 0;
+  max-width: 100%;
+  white-space: normal;
+}
+@media (max-width: 700px) {
+  .formal-confirmation-summary-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .formal-confirmation-actions { align-items: stretch; }
+  .formal-confirmation-actions > button { flex: 0 1 auto; }
+}
