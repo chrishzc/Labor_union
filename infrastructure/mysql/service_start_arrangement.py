@@ -8,8 +8,6 @@ from functools import partial
 from dataclasses import replace
 import json
 
-from domains.orders.actual_start import calculate_service_dates
-from domains.orders.terms import canonical_service_mode
 from domains.orders.service_day_quota import assign_service_day_quotas
 from domains.scheduling.assignment_plan import (
     AssignmentPlanDomainError,
@@ -30,7 +28,7 @@ from domains.scheduling.leave_substitution import LeaveResolutionType, LeaveSubs
 from domains.scheduling.service_start import ServiceStartConflict
 from infrastructure.mysql.accounting_freeze import is_case_accounting_intervened
 from infrastructure.mysql.automatic_client_accounting import synchronize_client_charges
-from infrastructure.mysql.contract_full_preview_repository import _special_holiday_dates
+from infrastructure.mysql.group_service_calendar import calculate_group_service_dates, parse_group_service_calendar
 from infrastructure.mysql.assignment_plan_repository import (
     _locked_waiting_lock_plan_ids, _require_exact_commitment_days, _require_retired_staff_assignment_preservation,
 )
@@ -55,7 +53,6 @@ from infrastructure.mysql.unit_of_work import MySqlUnitOfWork
 from infrastructure.mysql.order_actual_start_repository import MySqlOrderActualStartRepository
 from infrastructure.mysql.matching_schedule_confirmation_repository import MySqlMatchingScheduleConfirmationRepository
 from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
-from infrastructure.mysql.scheduling_holiday_query import MySqlSchedulingHolidayQuery
 from infrastructure.mysql.service_date_adjustment_repository import load_first_schedule_dates
 from subsystems.orders.actual_start_workflow import ActualStartWorkflow
 from subsystems.orders.historical_restart_arrangement import HistoricalRestartArrangementReceipt
@@ -65,7 +62,6 @@ from subsystems.contract_signing.final_document_workflow import (
     ArchivedCommitmentDay, ArchivedCommitmentPort, FinalSigningPrerequisiteCommand,
     GroupStartCommitmentPort, GroupStartCommitmentSegment,
 )
-from subsystems.scheduling.holiday_calendar_query import HolidayCalendarUnavailable
 
 
 class MySqlServiceStartArrangement:
@@ -337,11 +333,7 @@ class MySqlServiceStartArrangement:
         group_mode = None
         special_rest = ()
         if group_confirmation:
-            group_mode = canonical_service_mode(service_type)
-            parsed_rest = _special_holiday_dates(terms['custom_rest_dates'])
-            if group_mode is None or parsed_rest is None:
-                raise ServiceStartConflict('service_start_calendar_invalid', '本案的服務方式或特殊休假資料有誤，請聯繫工會。')
-            special_rest = parsed_rest
+            group_mode, special_rest = parse_group_service_calendar(service_type, terms['custom_rest_dates'])
         intents: list[AssignmentPlanSegmentIntent] = []
         commitment_days = []
         for segment in segments:
@@ -424,16 +416,9 @@ class MySqlServiceStartArrangement:
     def _group_service_dates(
         self, day: date, service_days: int, mode: str, special_rest: tuple[date, ...],
     ) -> tuple[date, ...]:
-        horizon = day + timedelta(days=service_days * 4 + len(special_rest) + 30)
-        try:
-            calendar = MySqlSchedulingHolidayQuery(self.connection).query(day, horizon, lock=True)
-        except HolidayCalendarUnavailable as error:
-            raise ServiceStartConflict('holiday_calendar_unavailable', '目前無法核對國定假日，請稍後再確認。') from error
-        holidays = tuple(item.holiday_date for item in calendar.holidays)
-        dates = calculate_service_dates(day, service_days, mode, holidays, manual_rest_dates=special_rest)
-        if dates[-1] > horizon:
-            raise ServiceStartConflict('service_start_calendar_horizon', '目前無法算出完整服務日期，請聯繫工會。')
-        return dates
+        return calculate_group_service_dates(
+            self.connection, day, service_days, mode, special_rest, lock=True,
+        )
 
 
 def _is_bilateral_group_start(request) -> bool:
