@@ -61,9 +61,37 @@ it('通知事項可直接重送確認失敗的工作，重送只回報受理', a
   fireEvent.click(await screen.findByRole('button', { name: '核對與重送' }));
   fireEvent.click(await screen.findByRole('button', { name: '重送訊息' }));
   expect(await screen.findByText('操作已受理。請查看最新通知狀態。')).toBeVisible();
+  expect(screen.getByText('操作已受理。請查看最新通知狀態。').closest('[role=status]')).toHaveClass('ui-feedback-banner--warning');
   expect(post).toHaveBeenCalledTimes(1);
   expect(post).toHaveBeenCalledWith('/api/v1/line/tasks/7/retry', expect.objectContaining({ idempotency_key: expect.any(String) }), expect.anything());
   expect(screen.queryByRole('button', { name: '寄送與異常' })).not.toBeInTheDocument();
+});
+
+it.each([
+  ['pending','待寄送','warning'], ['processing','寄送中','warning'],
+  ['retryable_failed','等待重試','warning'], ['failed','寄送失敗','error'],
+  ['cancelled','已取消','status'], ['sent','已送出','success'],
+] as const)('寄送狀態 %s 只使用真實讀回對應色調', async (status, label, tone) => {
+  vi.spyOn(lineDeliveryQueryClient, 'detail').mockResolvedValue(taskDetail(status));
+  render(<LineDeliveryTaskActions id={7} onCommitted={vi.fn()} />);
+  expect(await screen.findByText(label)).toHaveClass(`ui-feedback-banner--${tone}`);
+  expect(screen.getByText(label)).toHaveAttribute('role','status');
+});
+
+it('補送異常通知受理後僅提示待核對，不能顯示成功送達', async () => {
+  window.location.hash = '#line-management?tab=delivery&view=failures&issue=' + issueKey;
+  vi.spyOn(transport, 'get').mockResolvedValue({ data: {
+    case_no: '116000001', notification_reason: 'recipient_unavailable',
+    handling: { target_kind: 'notification_failure', target_identity: issueKey, needs_attention: true,
+      allowed_actions: ['replay'], blocked_reason: null },
+    related_task_ids: [], sources: [{ source_event_id: 11, event_code: 'client.second_payment_due',
+      can_replay: true, unavailable_reason: null }],
+  } });
+  vi.spyOn(transport, 'post').mockResolvedValue({data:{source_event_id:11,replayed_source_event_id:12}});
+  render(<NotificationTasksPage />);
+  fireEvent.click(await screen.findByRole('button', {name:'補送通知'}));
+  expect(await screen.findByText('已受理補送，請核對最新寄送狀態。')).toHaveClass('ui-feedback-banner--warning');
+  expect(screen.getByText('已受理補送，請核對最新寄送狀態。')).toHaveAttribute('role','status');
 });
 
 it('重送結果未明時，重新開頁只用原鍵接續', async () => {
@@ -102,6 +130,7 @@ it.each([
   const post = vi.spyOn(transport, 'post');
   render(<NotificationTasksPage />);
   expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.getByText(message)).toHaveClass('ui-feedback-banner--error');
   expect(screen.queryByText('private provider diagnostic')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '重送訊息' })).not.toBeInTheDocument();
   expect(post).not.toHaveBeenCalled();
@@ -184,7 +213,7 @@ it('重送已受理但摘要讀回失敗時，重新核對只讀取、不重送'
   render(<LineDeliveryTaskActions id={7} onCommitted={onCommitted} />);
   fireEvent.click(await screen.findByRole('button', { name: '重送訊息' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('操作已受理，但未能更新相關畫面');
-  expect(screen.getByText(/已受理重送/)).toBeVisible();
+  expect(screen.getByText(/已受理重送/)).toHaveClass('ui-feedback-banner--warning');
   expect(await screen.findByText('待寄送')).toBeVisible();
   expect(sessionStorage.getItem('line-delivery-retry:7')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '重新核對寄送工作' }));
