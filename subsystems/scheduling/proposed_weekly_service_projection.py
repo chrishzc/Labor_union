@@ -161,7 +161,7 @@ def project_order_weekly_service(
         "weekly_work_days": days,
         "weekly_hours": days * hours,
     } for index, (start, end, hours, days) in enumerate(
-        _weekly_hours_rows(start_date, max(service_dates), hours_by_date, default_hours), start=1,
+        _weekly_hours_rows(start_date, max(service_dates), hours_by_date, default_hours, clamp_to_range=False), start=1,
     ))
 
 
