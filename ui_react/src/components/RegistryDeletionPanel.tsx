@@ -4,6 +4,7 @@ import type { AdminPublic } from '../api/auth/two_step_auth_schemas';
 import { registryDeletionClient, type RegistryDeletionKind, type RegistryDeletionPreview } from '../api/registry_deletion_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import { useUnsavedDraft, useUnsavedNavigation } from './UnsavedChanges';
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import './RegistryDeletionPanel.css';
 
 type Phase = 'idle' | 'checking' | 'ready' | 'pending' | 'unknown' | 'error';
@@ -43,8 +44,8 @@ export function RegistryDeletionPanel({ kind, identity, label, disabled = false,
     return () => controller.abort();
   }, [token, authorityRetry]);
 
-  if (authorityStatus === 'checking') return <p role="status">正在確認刪除權限…</p>;
-  if (authorityStatus === 'error') return <p role="alert">無法確認刪除權限。<button type="button" onClick={() => setAuthorityRetry(value => value + 1)}>重新確認刪除權限</button></p>;
+  if (authorityStatus === 'checking') return <FeedbackBanner variant="status">正在確認刪除權限…</FeedbackBanner>;
+  if (authorityStatus === 'error') return <FeedbackBanner variant="error">無法確認刪除權限。<button type="button" onClick={() => setAuthorityRetry(value => value + 1)}>重新確認刪除權限</button></FeedbackBanner>;
   if (!root) return <p className="registry-section-note">目前登入帳號沒有永久刪除權限。</p>;
   const inspect = async () => {
     if (inFlight.current || busy || disabled) return;
@@ -82,14 +83,14 @@ export function RegistryDeletionPanel({ kind, identity, label, disabled = false,
     <h3>永久刪除</h3>
     <p>永久刪除「{label}」後無法復原。案件的配對、排班、帳務、簽約紀錄及其他所屬歷程會一併刪除。相關月嫂和共用客戶資料會保留。</p>
     {(phase === 'idle' || phase === 'error') && <button type="button" disabled={disabled} onClick={() => requestLeave(() => { void inspect(); })}>{deleteLabel}</button>}
-    {phase === 'checking' && <p role="status">正在讀取案件資料…</p>}
+    {phase === 'checking' && <FeedbackBanner variant="status">正在讀取案件資料…</FeedbackBanner>}
     {phase === 'ready' && preview && <>
-      {preview.blockers.length > 0 ? <><p role="alert">此筆資料不可刪除：</p><ul>{preview.blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></>
+      {preview.blockers.length > 0 ? <FeedbackBanner variant="error"><p>此筆資料不可刪除：</p><ul>{preview.blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></FeedbackBanner>
         : <><p>要永久刪除「{label}」及其關聯資料嗎？</p><button type="button" disabled={disabled} onClick={() => requestLeave(() => { void apply(); })}>確認永久刪除</button></>}
       <button type="button" disabled={disabled} onClick={() => { setPreview(null); setPhase('idle'); }}>取消</button>
     </>}
-    {phase === 'pending' && <p role="status">正在確認刪除結果…</p>}
-    {message && <p role="alert">{message}</p>}
+    {phase === 'pending' && <FeedbackBanner variant="status">正在確認刪除結果…</FeedbackBanner>}
+    {message && <FeedbackBanner variant={phase === 'unknown' ? 'warning' : 'error'} role="alert">{message}</FeedbackBanner>}
     {phase === 'unknown' && <button type="button" onClick={() => { void apply(); }}>重新確認刪除結果</button>}
   </section>;
 }
