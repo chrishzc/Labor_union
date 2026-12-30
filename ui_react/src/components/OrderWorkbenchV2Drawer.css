@@ -1472,15 +1472,6 @@
   color: #74645a;
   margin: 0;
 }
-.formal-recommendation-customer-info .formal-recommendation-inline-details,
-.order-case-page .order-candidate-card > details {
-  border: 1px solid #eee5dc;
-  border-radius: 9px;
-  padding: 12px 14px;
-  margin: 12px 0;
-  background: #fcfaf7;
-  font-size: .85rem;
-}
 .formal-recommendation-customer-info .formal-recommendation-inline-details label {
   display: grid;
   width: 100%;
@@ -1490,10 +1481,6 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-}
-.order-case-page .order-candidate-card > details > summary {
-  font-weight: 650;
-  color: #65564b;
 }
 .formal-confirmation-actions {
   gap: 10px;
@@ -1522,43 +1509,6 @@
 }
 .formal-recommendation-success > button {
   margin-top: 4px;
-}
-.order-case-page :is(div, p)[role="alert"]:not([class]),
-.formal-recommendation .formal-recommendation-alert,
-.formal-recommendation p[role="alert"]:not([class]) {
-  border: 1px solid #edcbbb;
-  border-inline-start: 3px solid #b55a35;
-  border-radius: 9px;
-  background: #fff3ed;
-  color: #914421;
-  padding: 12px 14px;
-  margin: 12px 0;
-  font-size: .86rem;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-.order-case-page :is(div, p)[role="status"]:not([class]),
-.formal-recommendation .formal-recommendation-status-notice,
-.formal-recommendation p[role="status"]:not([class]) {
-  border: 1px solid #ead8b7;
-  border-radius: 9px;
-  background: #fffaed;
-  color: #76521e;
-  padding: 12px 14px;
-  margin: 12px 0;
-  font-size: .86rem;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-.order-case-page div:is([role="alert"], [role="status"]):not([class]) > p,
-.formal-recommendation :is(.formal-recommendation-alert, .formal-recommendation-status-notice) > p {
-  margin: 4px 0 0;
-}
-.order-case-page div:is([role="alert"], [role="status"]):not([class]) > button,
-.formal-recommendation .formal-recommendation-alert > button {
-  margin: 10px 8px 0 0;
-  max-width: 100%;
-  white-space: normal;
 }
 @media (max-width: 700px) {
   .formal-confirmation-summary-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }

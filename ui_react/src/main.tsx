@@ -8,6 +8,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { FirstRootSetupGate } from './pages/FirstRootSetup';
 import './styles/design-tokens.css';
+import './components/ui/ui_primitives.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

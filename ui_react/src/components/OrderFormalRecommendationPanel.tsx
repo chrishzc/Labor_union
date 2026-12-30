@@ -1,3 +1,5 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
+import { CollapsibleSection } from './ui/CollapsibleSection';
 import './OrderActionPanels.css';
 import { taipeiDate } from '../shared/taipeiTime';
 import { hasActualServiceRecord } from '../adapters/orders/candidate_matching_service_state';
@@ -852,11 +854,11 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
   return (
     <section className="formal-recommendation" aria-label={`案件 ${caseNo} 正式推薦媒合方案`}>
       {active.status === 'loading' && <p role="status">讀取目前正式方案中…</p>}
-      {active.status === 'error' && <div className="formal-recommendation-alert" role="alert"><strong>目前無法讀取推薦進度</strong><p>{active.message}</p><button type="button" disabled={protectedOperation} onClick={() => void reload()}>再試一次</button></div>}
+      {active.status === 'error' && <FeedbackBanner variant="error"><strong>目前無法讀取推薦進度</strong><p>{active.message}</p><button type="button" disabled={protectedOperation} onClick={() => void reload()}>再試一次</button></FeedbackBanner>}
       <section className="formal-recommendation-customer-info" aria-label="F41 契約備註編輯">
         <div className="formal-recommendation-summary"><div><h4>契約備註（F41）</h4><p>直接讀寫契約 F41 的 clients.notes；保存後第六步列印讀取最新值。</p></div></div>
         {contractNote.status === 'loading' && <p>讀取契約備註中…</p>}
-        {contractNote.status === 'error' && <div className="formal-recommendation-alert" role="alert"><p>目前無法讀取契約備註：{contractNote.message}</p><button className="formal-recommendation-secondary" type="button" disabled={contractNoteBusy} onClick={() => void loadContractNote(false)}>重新載入契約備註</button></div>}
+        {contractNote.status === 'error' && <FeedbackBanner variant="error"><p>目前無法讀取契約備註：{contractNote.message}</p><button className="formal-recommendation-secondary" type="button" disabled={contractNoteBusy} onClick={() => void loadContractNote(false)}>重新載入契約備註</button></FeedbackBanner>}
         {contractNote.status === 'ready' && <>
           <label className="formal-recommendation-note-field">契約備註<textarea rows={4} aria-label="契約備註" value={contractNoteDraft} maxLength={1000} disabled={protectedOperation || !contractNote.data.editable} onChange={event => setContractNoteDraftValue(event.target.value)} /></label>
           {!contractNote.data.editable && <p>{contractNote.data.reason ?? '契約備註目前不可編輯。'}</p>}
@@ -874,7 +876,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
       {active.status === 'ready' && current === null && createBlocker === null && <section className="formal-recommendation-selection">
         <header className="formal-recommendation-summary"><div><h3>選定推薦月嫂</h3><p>只列出已願意承接的人選；選定後即可準備客戶確認資訊。</p></div><button type="button" disabled={protectedOperation || candidates.status === 'loading'} onClick={() => void loadCandidates()}>更新人選</button></header>
         {candidates.status === 'loading' && <p role="status">讀取候選人中…</p>}
-        {candidates.status === 'error' && <div className="formal-recommendation-alert" role="alert">{candidates.message}</div>}
+        {candidates.status === 'error' && <FeedbackBanner variant="error">{candidates.message}</FeedbackBanner>}
         {candidates.status === 'ready' && candidates.data.candidates.filter(candidate => candidate.status === 'active' && candidate.willingness === 'willing').sort((left, right) => compareStaffUnionNumbers({ id: left.staff_id, unionNo: left.staff_union_no }, { id: right.staff_id, unionNo: right.staff_union_no })).map(candidate => {
           const stale = !isCurrentInquiryPeriod(candidate, candidates.data);
           return <article className={`formal-recommendation-candidate${candidate.id === initialCandidateId ? ' highlighted' : ''}`} key={candidate.id}>
@@ -912,10 +914,10 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
           setNotice('換人已啟動，請選定新月嫂並重新交由客戶確認。'); onObserved?.();
         }} onObserved={() => { setReplacementOpen(false); setNotice('新推薦已建立並完成正式回讀，請重新交由客戶確認。'); void reload(); onObserved?.(); }} /> : <>
           {!current.contact.all_willing && <div className="formal-recommendation-blockers" role="alert">{current.contact.segments.some(segment => segment.willingness === 'unwilling') ? <><strong>推薦月嫂已通知不承接</strong><p>請更換推薦人選，再重新交由客戶確認。</p></> : <><strong>仍有月嫂尚未同意本次服務</strong><p>請點擊上方該月嫂右側的「手動修改月嫂意願」記錄本次方案的接案同意，或更換推薦人選。</p></>}</div>}
-          {current.contact.customer_decision === 'declined' && <div className="formal-recommendation-alert" role="alert"><strong>客戶未接受本次推薦</strong><p>請確認客戶需求後，在上方「更換月嫂」選擇新的人選。</p></div>}
-          {current.contact.customer_decision === 'contact_requested' && <div className="formal-recommendation-status-notice" role="status"><strong>客戶希望進一步聯絡</strong><p>請查看客戶留言並回覆；客戶仍可由原 LINE 卡片接受配對，也可由人員記錄決定。</p></div>}
+          {current.contact.customer_decision === 'declined' && <FeedbackBanner variant="error"><strong>客戶未接受本次推薦</strong><p>請確認客戶需求後，在上方「更換月嫂」選擇新的人選。</p></FeedbackBanner>}
+          {current.contact.customer_decision === 'contact_requested' && <FeedbackBanner variant="warning" role="status"><strong>客戶希望進一步聯絡</strong><p>請查看客戶留言並回覆；客戶仍可由原 LINE 卡片接受配對，也可由人員記錄決定。</p></FeedbackBanner>}
           {current.contact.customer_decision !== 'accepted' && <section className="formal-recommendation-customer-info" aria-label="客戶確認資訊"><div className="formal-recommendation-summary"><div><h4>客戶確認資訊</h4><p>本次推薦方案的確認內容與寄送狀態。</p></div><span className="formal-recommendation-status" data-delivery-status={confirmationStatusVariant}>{confirmationStatusLabel}</span></div>
-            {current.contact.latest_customer_acceptance_failure && <div className="formal-recommendation-alert" role="alert">客戶曾於 LINE 點選接受配對，但因『{current.contact.latest_customer_acceptance_failure.reason}』未能自動寫入；請重新寄送確認資訊，或確認無誤後使用下方『手動記錄客戶決定』。</div>}
+            {current.contact.latest_customer_acceptance_failure && <FeedbackBanner variant="warning">客戶曾於 LINE 點選接受配對，但因『{current.contact.latest_customer_acceptance_failure.reason}』未能自動寫入；請重新寄送確認資訊，或確認無誤後使用下方『手動記錄客戶決定』。</FeedbackBanner>}
             <LineNotificationTaskAlert taskId={current.contact.customer_confirmation_task_id}
               status={confirmationDeliveryStatus} title="客戶確認包"
               canRetry={!protectedOperation && current.contact.customer_decision === 'pending'}
@@ -943,7 +945,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
                 : <p className="formal-confirmation-empty-note">服務區間內無特殊休假提醒。</p>}
               </div>
             </section>}
-            {confirmationPreview.status === 'error' && <div className="formal-recommendation-alert" role="alert"><p>目前無法檢查確認資訊：{confirmationPreview.message}</p><button className="formal-recommendation-secondary" type="button" disabled={protectedOperation} onClick={() => setConfirmationPreviewGeneration(value => value + 1)}>重新檢查</button></div>}
+            {confirmationPreview.status === 'error' && <FeedbackBanner variant="error"><p>目前無法檢查確認資訊：{confirmationPreview.message}</p><button className="formal-recommendation-secondary" type="button" disabled={protectedOperation} onClick={() => setConfirmationPreviewGeneration(value => value + 1)}>重新檢查</button></FeedbackBanner>}
             {confirmationPreview.status === 'ready' && canCommunicate && confirmationPreview.data.blockers.length > 0 && <div className="formal-recommendation-blockers" role="alert">
               <strong>尚不能寄送</strong>
               <ul>{confirmationPreview.data.blockers.map(blocker => <li key={blocker}>
@@ -951,7 +953,7 @@ export const OrderFormalRecommendationPanel: FC<OrderFormalRecommendationPanelPr
                 {blocker === '客戶尚未完成 LINE 綁定。' && <a href="#line-management?tab=binding">前往 LINE 身分綁定核對</a>}
               </li>)}</ul>
             </div>}
-            {canCommunicate && current.contact.all_willing && <details className="formal-recommendation-inline-details"><summary>調整寄送訊息{missingResumeNote && <span className="req-pill">必填</span>}</summary><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></details>}
+            {canCommunicate && current.contact.all_willing && <CollapsibleSection className="formal-recommendation-inline-details" summary={<>調整寄送訊息{missingResumeNote && <span className="req-pill">必填</span>}</>}><label>確認資訊備註<textarea aria-label={`方案 ${current.plan.planId} 確認資訊備註`} value={resumeNote} maxLength={1000} disabled={protectedOperation} onChange={event => setResumeNote(event.target.value)} /></label></CollapsibleSection>}
             <div className="formal-recommendation-actions formal-confirmation-actions">
               {confirmationPreview.status === 'ready' && <button className="formal-recommendation-secondary" type="button" aria-controls={informationPreviewId}
               aria-expanded={informationOpen} onClick={event => {
