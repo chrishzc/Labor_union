@@ -193,6 +193,8 @@ describe('ServiceBeforeReplacementActions', () => {
     expect(screen.queryByRole('heading', { name: '服務前更換月嫂', hidden: true })).not.toBeInTheDocument();
     expandReplacementPanel();
     await screen.findByText('可以辦理更換');
+    expect(screen.getByRole('region', { name: '更換條件' })).toHaveClass('service-before-replacement-card');
+    expect(screen.getByRole('region', { name: '更換條件' })).not.toHaveAttribute('role');
     expect(serviceBeforeReplacementClient.query).toHaveBeenCalledWith('CASE-RPRE-001', 'R-02', expect.any(AbortSignal));
     expect(screen.getByText('重新挑選候選月嫂')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('換人原因（選填）'), { target: { value: ' 客戶要求更換月嫂 ' } });
@@ -215,7 +217,7 @@ describe('ServiceBeforeReplacementActions', () => {
     expect(screen.queryByLabelText('我已確認換人原因及影響')).not.toBeInTheDocument();
     await waitFor(() => expect(serviceBeforeReplacementClient.apply).toHaveBeenCalledOnce());
 
-    await screen.findByText(/已完成更換/);
+    expect((await screen.findByText(/已完成更換/)).closest('[role=status]')).toHaveClass('ui-feedback-banner--success');
     expect(serviceBeforeReplacementClient.apply).toHaveBeenCalledWith(
       'CASE-RPRE-001',
       expect.objectContaining({
@@ -285,11 +287,24 @@ describe('ServiceBeforeReplacementActions', () => {
   it('沒有 typed anomaly binding 時不預設猜 R-01，必須由操作者選擇', async () => {
     render(<ServiceBeforeReplacementActions caseNo="CASE-RPRE-001" />);
     expandReplacementPanel();
-    await screen.findByText(/請依案件實際進度選擇/);
+    expect(await screen.findByRole('status')).toHaveClass('ui-feedback-banner--status');
+    expect(screen.getByRole('status')).toHaveTextContent(/請依案件實際進度選擇/);
     expect(serviceBeforeReplacementClient.query).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText('目前進度'), { target: { value: 'R-03' } });
     await screen.findByText('可以辦理更換');
     expect(serviceBeforeReplacementClient.query).toHaveBeenCalledWith('CASE-RPRE-001', 'R-03', expect.any(AbortSignal));
+  });
+
+  it('查詢錯誤保留 alert、重新查詢按鈕及無寫入守門', async () => {
+    vi.mocked(serviceBeforeReplacementClient.query).mockRejectedValueOnce(new Error('測試查詢失敗')).mockResolvedValueOnce(readyQuery);
+    render(<ServiceBeforeReplacementActions caseNo="CASE-RPRE-001" initialScenario="R-02" />);
+    expandReplacementPanel();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveClass('ui-feedback-banner--error');
+    expect(alert).toHaveTextContent('測試查詢失敗');
+    fireEvent.click(screen.getByRole('button', { name: '重新查詢' }));
+    await screen.findByText('可以辦理更換');
+    expect(serviceBeforeReplacementClient.apply).not.toHaveBeenCalled();
   });
 
   it('Apply 結果未明時只使用原 payload 與原 key 對帳，不建立新命令', async () => {
@@ -305,7 +320,7 @@ describe('ServiceBeforeReplacementActions', () => {
     expect(screen.queryByLabelText('我已確認換人原因及影響')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '確認更換' })).not.toBeInTheDocument();
 
-    await screen.findByText(/沿用原操作安全地確認結果，不會重複建立換人/);
+    expect((await screen.findByText(/沿用原操作安全地確認結果，不會重複建立換人/)).closest('[role=alert]')).toHaveClass('ui-feedback-banner--warning');
     const firstCall = vi.mocked(serviceBeforeReplacementClient.apply).mock.calls[0];
     fireEvent.click(screen.getByRole('button', { name: '重新確認原操作結果' }));
     await screen.findByText(/已確認既有結果/);
@@ -408,7 +423,7 @@ describe('ServiceBeforeReplacementActions', () => {
     expect(screen.queryByLabelText('我已確認換人原因及影響')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '確認更換' })).not.toBeInTheDocument();
 
-    await screen.findByText(/目前沒有可用候選月嫂/);
+    expect((await screen.findByText(/目前沒有可用候選月嫂/)).closest('[role=status]')).toHaveClass('ui-feedback-banner--warning');
     expect(screen.queryByText(/blocked_no_candidate/)).not.toBeInTheDocument();
     expect(screen.getByText(/仍需重新尋找合適月嫂；不會自動恢復原月嫂/)).toBeInTheDocument();
     expect(screen.getByText(/可用候選月嫂：.*0/)).toBeInTheDocument();

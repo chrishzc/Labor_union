@@ -322,7 +322,7 @@ describe('Orders intake repair entry', () => {
     fireEvent.change(input, { target: { value: missing === 'start_date' ? '2026-10-15' : '30' } });
     fireEvent.click(screen.getByRole('button', { name: '儲存日期與天數' }));
     await waitFor(() => expect(previewTerms).toHaveBeenCalledWith('CASE-153', '2026-10-15', 30, expect.any(Object)));
-    await screen.findByText('synthetic_terms_owner_blocker');
+    expect((await screen.findByText('synthetic_terms_owner_blocker')).closest('[role=status]')).toHaveClass('ui-feedback-banner--error');
     expect(applyTerms).not.toHaveBeenCalled();
     expect(onChanged).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '儲存日期與天數' })).toBeEnabled();
@@ -450,7 +450,7 @@ describe('Orders intake repair entry', () => {
 
     render(<OrderIntakeRepairPanel caseNo="CASE-153" orderStatus="待補件" />);
 
-    expect(await screen.findByText(`原始進件欄位待修正：${field}`)).toBeInTheDocument();
+    expect((await screen.findByText(`原始進件欄位待修正：${field}`)).closest('[role=status]')).toHaveClass('ui-feedback-banner--warning');
     expect(screen.getByText('尚未補齊的案件資料：約定服務開始日、服務天數')).toBeInTheDocument();
     expect(screen.queryByText('缺少資料：約定服務開始日、服務天數')).not.toBeInTheDocument();
     expect(screen.queryByText(/其他欄位/)).not.toBeInTheDocument();

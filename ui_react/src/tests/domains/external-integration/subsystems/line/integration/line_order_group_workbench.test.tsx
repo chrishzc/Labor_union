@@ -291,7 +291,8 @@ describe('案件群組精簡工作區', () => {
   it('preserves the list summary when history fails and keeps separate history pagination', async () => {
     const api = client(); vi.mocked(api.workspaceEvents).mockRejectedValueOnce(new Error('provider raw detail')).mockResolvedValue({ items: [event], page: 1, page_size: 25, total: 26, total_pages: 2 });
     mount(api); await screen.findByText('CASE-1'); fireEvent.click(screen.getByRole('button', { name: '查看案件 CASE-1 群組歷程' }));
-    await screen.findByRole('button', { name: '重試歷程' });
+    const retry = await screen.findByRole('button', { name: '重試歷程' });
+    expect(retry.closest('[role=alert]')).toHaveClass('ui-feedback-banner--error');
     expect(screen.getByText('已離開')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '重試歷程' })); await screen.findByRole('button', { name: '下一頁群組事件' });
     vi.mocked(api.workspaceEvents).mockResolvedValue({ items: [{ ...event, event_key: 'binding:1', event_type: 'bound' }], page: 2, page_size: 25, total: 26, total_pages: 2 });

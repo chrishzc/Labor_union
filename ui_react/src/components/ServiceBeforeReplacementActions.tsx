@@ -4,6 +4,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useUnsavedDraft } from './UnsavedChanges';
+import { FeedbackBanner } from './ui/FeedbackBanner';
+import './ServiceBeforeReplacementActions.css';
 import {
   createServiceBeforeReplacementCommandIdentity,
   isServiceBeforeReplacementOutcomeUnknown,
@@ -242,7 +244,7 @@ export function ServiceBeforeReplacementActions({
 
 
   return (
-    <section aria-label="服務前換人操作" style={{ display: 'grid', gap: '12px' }}>
+    <section aria-label="服務前換人操作" className="service-before-replacement-actions">
       <button
         type="button"
         aria-expanded={expanded}
@@ -256,13 +258,13 @@ export function ServiceBeforeReplacementActions({
         {expanded ? '收合換人' : '換人'}
       </button>
 
-      {expanded && <div style={{ display: 'grid', gap: '16px', maxWidth: '760px' }}>
+      {expanded && <div className="service-before-replacement-content">
         <header>
-          <h3 style={{ margin: 0 }}>服務前更換月嫂</h3>
-          <p style={{ margin: '4px 0 0' }}>案件 {caseNo}。先確認更換影響；原月嫂的歷史紀錄會保留。</p>
+          <h3>服務前更換月嫂</h3>
+          <p>案件 {caseNo}。先確認更換影響；原月嫂的歷史紀錄會保留。</p>
         </header>
 
-      {hideScenarioPicker ? <p>更換目前正式指派的月嫂；系統會核對是否已有實際服務。</p> : <label style={{ display: 'grid', gap: '4px', maxWidth: '420px' }}>
+      {hideScenarioPicker ? <p>更換目前正式指派的月嫂；系統會核對是否已有實際服務。</p> : <label className="service-before-replacement-scenario">
         目前進度
         <select
           value={scenario}
@@ -274,10 +276,10 @@ export function ServiceBeforeReplacementActions({
         </select>
       </label>}
 
-      {scenario === '' && <div role="status">請依案件實際進度選擇，接著查看可辦理的更換方式。</div>}
+      {scenario === '' && <FeedbackBanner variant="status">請依案件實際進度選擇，接著查看可辦理的更換方式。</FeedbackBanner>}
 
       {query && (
-        <section aria-label="更換條件" style={{ border: '1px solid #dec0b6', borderRadius: '10px', padding: '12px' }}>
+        <section aria-label="更換條件" className="service-before-replacement-card">
           <strong>{query.outcome === 'ready'
             ? '可以辦理更換'
             : query.blockers.includes('replacement_successor_exists')
@@ -285,7 +287,7 @@ export function ServiceBeforeReplacementActions({
               : query.outcome === 'blocked'
                 ? '目前不可換人'
                 : '已有實際服務，必須改走請假代班'}</strong>
-          <dl style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 12px' }}>
+          <dl>
             <dt>更換後下一步</dt><dd>{stepLabels[query.resume_step]}</dd>
             <dt>已服務天數</dt><dd>{query.actual_service_day_count} 日</dd>
           </dl>
@@ -300,8 +302,8 @@ export function ServiceBeforeReplacementActions({
       )}
 
       {query?.outcome === 'ready' && !['observed', 'outcome_unknown'].includes(uiState.type) && (
-        <section aria-label="服務前換人操作資料" style={{ display: 'grid', gap: '8px' }}>
-          <label style={{ display: 'grid', gap: '4px' }}>
+        <section aria-label="服務前換人操作資料" className="service-before-replacement-form">
+          <label>
             換人原因（選填）
             <textarea value={reason} maxLength={500} disabled={busy} onChange={(event) => {
               setReason(event.target.value);
@@ -315,7 +317,7 @@ export function ServiceBeforeReplacementActions({
       )}
 
       {uiState.type === 'preview_ready' && (
-        <section aria-label="服務前換人預覽" style={{ border: '1px solid #f2a27b', borderRadius: '10px', padding: '12px' }}>
+        <section aria-label="服務前換人預覽" className="service-before-replacement-card service-before-replacement-preview">
           <strong>{uiState.preview.outcome === 'ready' ? '更換資料已檢查' : '此預覽不可套用'}</strong>
           <p>更換後下一步：{stepLabels[uiState.preview.resume_step]}</p>
           <p>確認後將依目前進度更新月嫂安排，原有紀錄保留供查閱。</p>
@@ -324,33 +326,33 @@ export function ServiceBeforeReplacementActions({
         </section>
       )}
 
-      {(uiState.type === 'querying' || uiState.type === 'previewing' || uiState.type === 'applying') && <div role="status">正在處理服務前換人資料…</div>}
+      {(uiState.type === 'querying' || uiState.type === 'previewing' || uiState.type === 'applying') && <FeedbackBanner variant="status">正在處理服務前換人資料…</FeedbackBanner>}
       {uiState.type === 'error' && (
-        <div role="alert">
+        <FeedbackBanner variant="error">
           <div>{uiState.message}</div>
           <button type="button" disabled={scenario === ''} onClick={() => scenario !== '' && void runQuery(scenario)}>重新查詢</button>
-        </div>
+        </FeedbackBanner>
       )}
       {uiState.type === 'outcome_unknown' && (
-        <div role="alert">
+        <FeedbackBanner variant="warning" role="alert">
           <div>{uiState.message}</div>
           <button type="button" onClick={() => void apply(uiState.request, uiState.identity)}>重新確認原操作結果</button>
-        </div>
+        </FeedbackBanner>
       )}
       {uiState.type === 'observed' && (
-        <div role="status">
+        <FeedbackBanner variant="success">
           <strong>{completionLabel}（{uiState.result.status === 'replayed' ? '已確認既有結果' : '已套用'}）</strong>
           <div>案件已更新。請依下方下一步繼續處理。</div>
           <div>若本案另有待處理異常，請回到異常處理頁確認。</div>
           <div>下一步：{stepLabels[uiState.result.readback.resume_step]}</div>
           <div>可用候選月嫂：{uiState.result.readback.candidate_count}</div>
           {uiState.result.readback.zero_candidate_disposition === 'blocked_no_candidate' ? (
-            <div role="status">
+            <FeedbackBanner variant="warning" role="status">
               <strong>目前沒有可用候選月嫂</strong>
               <div>更換已登記，仍需重新尋找合適月嫂；不會自動恢復原月嫂。</div>
-            </div>
+            </FeedbackBanner>
           ) : null}
-        </div>
+        </FeedbackBanner>
       )}
       </div>}
     </section>
