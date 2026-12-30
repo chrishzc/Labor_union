@@ -191,7 +191,14 @@ def test_shared_weekly_endpoint_uses_bound_ordered_quota_on_service_days(monkeyp
         float(plan.daily_hours) for plan in plans for _ in range(plan.service_days)
     ]
     if basis != "planned":
-        assert [{k: v for k, v in row.items() if k != "staff_name"} for row in candidate["rows"]] == weekly["rows"]
+        # The recipient's segment dates are clipped; the Orders-wide preview
+        # keeps the natural calendar week. Counts, durations, and reminders
+        # must still be identical for every corresponding row.
+        assert [{k: v for k, v in row.items() if k != "staff_name"} for row in candidate["rows"]] == [
+            {**row, "week_start_date": max(start.isoformat(), row["week_start_date"]),
+             "week_end_date": min(dates[-1].isoformat(), row["week_end_date"])}
+            for row in weekly["rows"]
+        ]
     if basis == "planned":
         assert weekly["rows"] == []
         assert weekly["warnings"]

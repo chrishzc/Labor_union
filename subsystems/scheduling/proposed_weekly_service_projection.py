@@ -1,4 +1,4 @@
-"""Canonical Monday--Sunday projection for a not-yet-effective matching plan.
+"""Calendar-week projection for a not-yet-effective matching plan.
 
 The operations report counts effective ``staff_schedule`` work dates.  Before
 acceptance that table must not be fabricated, so this projection applies the
@@ -122,7 +122,7 @@ def project_proposed_weekly_service(
             hours_by_date = dict.fromkeys(dates, segment.service_hours_per_day)
             default_hours = segment.service_hours_per_day
         for week_start, week_end, hours, days in _weekly_hours_rows(
-            segment.start_date, segment.end_date, hours_by_date, default_hours,
+            segment.start_date, segment.end_date, hours_by_date, default_hours, clamp_to_range=True,
         ):
             rows.append(ProposedWeeklyServiceRow(
                 segment.segment_id, segment.staff_id, week_start, week_end,
@@ -165,15 +165,21 @@ def project_order_weekly_service(
     ))
 
 
-def _weekly_hours_rows(start_date, end_date, hours_by_date, current_hours):
-    """Keep a scalar-hours row per contiguous duration, including empty weeks."""
+def _weekly_hours_rows(start_date, end_date, hours_by_date, current_hours, *, clamp_to_range: bool = False):
+    """Keep a scalar-hours row per contiguous duration, including empty weeks.
+
+    Proposed/recipient rows cannot extend outside their segment; the Orders-wide
+    calendar retains the natural Monday--Sunday display.
+    """
     ordered_dates = sorted(hours_by_date)
     for start in _week_starts(start_date, end_date):
         end = sunday_of(start)
         work_hours = (hours_by_date[day] for day in ordered_dates if start <= day <= end)
         groups = [(hours, sum(1 for _ in members)) for hours, members in groupby(work_hours)]
         for hours, days in groups or [(current_hours, 0)]:
-            yield start, end, hours, days
+            row_start = max(start_date, start) if clamp_to_range else start
+            row_end = min(end_date, end) if clamp_to_range else end
+            yield row_start, row_end, hours, days
             current_hours = hours
 
 
