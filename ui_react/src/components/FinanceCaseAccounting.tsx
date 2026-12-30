@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { fundingPortionPresentation } from './funding_portion_presentation';
 import { useStaffIdentityLabels } from './StaffIdentityProvider';
 import {differenceResolutionClient,type StaffRecoveryView} from '../api/client_finance/difference_resolution_client';
@@ -552,7 +553,7 @@ function CaseBankReconciliation({ row, data, onPosted, onBusyChange, onViewCase,
             );
           })}
         </fieldset>
-        {purposeError && <p role="alert" style={{ color: '#dc2626', margin: '0 0 10px 0' }}>{purposeError}</p>}
+        {purposeError && <FeedbackBanner variant="error">{purposeError}</FeedbackBanner>}
         <div style={{ display: 'flex', gap: '8px' }}>
           <button
             type="button"
@@ -997,15 +998,15 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    {orderStatus&&<span className={orderStatusBadgeClass(orderStatus)}>{orderStatus}</span>}
  </header>}
  {bankReconciliation&&!showFullCase&&<BankTransactionFacts row={freshBankRow??bankReconciliation.row} />}
- {state.error&&<p role="alert">{state.error}</p>}{state.loading&&<p role="status">正在讀取案件資料…</p>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
+ {state.error&&<FeedbackBanner variant="error">{state.error}</FeedbackBanner>}{state.loading&&<FeedbackBanner variant="status">正在讀取案件資料…</FeedbackBanner>}{state.error&&<button type="button" className="finance-btn-secondary finance-case-retry" onClick={()=>setRevision(v=>v+1)}>重新讀取案件</button>}
  {data && !data.historical_marker && (data.ongoing_completed === true || ongoingReasons.length > 0) &&
-  <p role="status">{data.ongoing_completed ? '整案已結清' : '本案尚未結清'}</p>}
+  <FeedbackBanner variant={data.ongoing_completed === true ? "success" : "warning"} role="status">{data.ongoing_completed ? '整案已結清' : '本案尚未結清'}</FeedbackBanner>}
  {data&&!isSubsidyRefundReview&&<div className="finance-case-action-bar" aria-label="案件主要操作">
    <button type="button" className="finance-btn-primary" aria-expanded={editingOpen} disabled={accountingBusy} onClick={()=>editingOpen?requestLeave(()=>setEditingOpen(false)):setEditingOpen(true)}>調整服務與計價參數</button>
    {(!bankReconciliation||showFullCase)&&!settlementFocus&&<button type="button" className="finance-btn-secondary" aria-expanded={showDifferencePanel} onClick={()=>setShowDifferencePanel(open=>!open)}>{showDifferencePanel?'收合差額調整':'差額調整'}</button>}
  </div>}
  {data&&!isSubsidyRefundReview&&displayedMarker?<section className="finance-case-block" aria-label="歷史結案狀態">
-  <p role="status">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為{data.historical_stages?'歷史結案':'帳務結案'}{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</p>
+  <FeedbackBanner variant="success">已由 {displayedMarker.actor} 於 {displayedMarker.created_at} 標記為{data.historical_stages?'歷史結案':'帳務結案'}{displayedMarker.reason?<>，原因：{displayedMarker.reason}</>:null}</FeedbackBanner>
  </section>:null}
  {data&&!isSubsidyRefundReview&&((!bankReconciliation||showFullCase)||(!displayedMarker&&isRoot&&(data.accounting_close_eligible??data.historical_stages)))&&
  <details className="finance-case-block finance-case-advanced-tools" open={showAdvancedTools}>
@@ -1102,8 +1103,8 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
    </div>
  </section>}
  {data&&bankReconciliation&&!showFullCase&&<fieldset style={{border:0,padding:0,margin:0,minWidth:0}} disabled={termsEditState.busy||termsEditState.dirty||pricingEditState.busy||pricingEditState.dirty||(pendingAccountingRefresh&&!reconciliationBusy)}>
-   {cancellationObservedRowId===bankReconciliation.row.row_id&&<p role="status">取消結算已完成，請核對原流水與最新款項。</p>}
-   {bankRefreshError?<p role="alert">{bankRefreshError}<button type="button" className="finance-btn-secondary finance-case-retry" onClick={refresh}>重新查詢原流水</button></p>:!freshBankRow||freshBankRow.row_id!==bankReconciliation.row.row_id||state.loading?<p role="status">正在同步帳務與原流水的核銷款項…</p>:freshBankRow.status==='posted'?<p role="status">原流水已核銷，請查看最新案件帳務。</p>:<CaseBankReconciliation key={`${freshBankRow.row_identity}:${revision}`} data={data} subsidySchemeConfirmed={selected !== undefined} {...bankReconciliation} row={freshBankRow} onPosted={()=>{views.invalidateWorkbench();bankReconciliation.onPosted();}} refundAccountNo={refundAccountNo} refundName={refundName} onBusyChange={reportReconciliationBusy} onViewCase={bankReconciliation.onViewCase??(()=>setShowFullCase(true))} onCancellationObserved={()=>{views.invalidateWorkbench();setCancellationObservedRowId(freshBankRow.row_id);setPendingAccountingRefresh(true);onChanged?.();}}/>}
+   {cancellationObservedRowId===bankReconciliation.row.row_id&&<FeedbackBanner variant="warning" role="status">取消結算已完成，請核對原流水與最新款項。</FeedbackBanner>}
+   {bankRefreshError?<FeedbackBanner variant="error">{bankRefreshError}<button type="button" className="finance-btn-secondary finance-case-retry" onClick={refresh}>重新查詢原流水</button></FeedbackBanner>:!freshBankRow||freshBankRow.row_id!==bankReconciliation.row.row_id||state.loading?<FeedbackBanner variant="status">正在同步帳務與原流水的核銷款項…</FeedbackBanner>:freshBankRow.status==='posted'?<FeedbackBanner variant="success">原流水已核銷，請查看最新案件帳務。</FeedbackBanner>:<CaseBankReconciliation key={`${freshBankRow.row_identity}:${revision}`} data={data} subsidySchemeConfirmed={selected !== undefined} {...bankReconciliation} row={freshBankRow} onPosted={()=>{views.invalidateWorkbench();bankReconciliation.onPosted();}} refundAccountNo={refundAccountNo} refundName={refundName} onBusyChange={reportReconciliationBusy} onViewCase={bankReconciliation.onViewCase??(()=>setShowFullCase(true))} onCancellationObserved={()=>{views.invalidateWorkbench();setCancellationObservedRowId(freshBankRow.row_id);setPendingAccountingRefresh(true);onChanged?.();}}/>}
  </fieldset>}
  {data&&(!bankReconciliation||showFullCase)&&<><div hidden={view!==null}>
  <OrderAttributionFundingReview key={initialCase} caseNo={initialCase} revision={revision} onSaved={refreshAfterAccountingChange} />
@@ -1232,7 +1233,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  {[...new Set([
   ...(data.accounting_pending_reasons??[]).filter(reason=>data.historical_stages||reason==='subsidy_coverage_stage_ambiguous'),
   ...ongoingReasons.filter(reason=>!isStaffSettlementReason(reason)),
- ])].map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
+ ])].map(reason=><FeedbackBanner key={reason} variant="warning" role="status">{formatAccountingReasonForUser(reason)}</FeedbackBanner>)}
  {data.historical_stages&&<>
   {data.full_subsidy&&!data.scheme_conflict&&<p>全額補助／免自備，客戶應付 {money(data.customer_amount_ntd)}</p>}
   {!!data.pending_bank_row_identities?.length&&<section aria-label="本案銀行收付款待核對"><p>原銀行來源待核對，尚未認列本案實收或實付。</p><p>共 {data.pending_bank_row_identities.length} 筆待核對。</p></section>}
@@ -1298,10 +1299,10 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
         <small>本案補助 {data.subsidy_ntd == null ? '金額待確認' : money(data.subsidy_ntd)}</small>
         <strong>{noSubsidy ? noSubsidyLabel : schemeLabel}</strong>
         {selected && <p className="finance-plan-target">{data.full_subsidy && selected === 'direct' ? fullSubsidyDirectTarget : subsidyPlanTargets[selected]}</p>}
-        {data.scheme_pending_reason && <p role="status">{formatAccountingReasonForUser(data.scheme_pending_reason)}</p>}
-        {data.scheme_conflict && !data.scheme_pending_reason && <p role="status">補助安排與收款來源衝突，待核對</p>}
-        {data.subsidy_pending_reason && <p>{formatAccountingReasonForUser(data.subsidy_pending_reason)}</p>}
-        {unpaidRefundAmount != null && <p role="status">未出款補助退款 {money(unpaidRefundAmount)} 與最新補助 {money(data.subsidy_ntd)} 不同，請開啟補助方案預檢並確認是否更新。</p>}
+        {data.scheme_pending_reason && <FeedbackBanner variant="warning" role="status">{formatAccountingReasonForUser(data.scheme_pending_reason)}</FeedbackBanner>}
+        {data.scheme_conflict && !data.scheme_pending_reason && <FeedbackBanner variant="warning" role="status">補助安排與收款來源衝突，待核對</FeedbackBanner>}
+        {data.subsidy_pending_reason && <FeedbackBanner variant="warning" role={null}>{formatAccountingReasonForUser(data.subsidy_pending_reason)}</FeedbackBanner>}
+        {unpaidRefundAmount != null && <FeedbackBanner variant="warning" role="status">未出款補助退款 {money(unpaidRefundAmount)} 與最新補助 {money(data.subsidy_ntd)} 不同，請開啟補助方案預檢並確認是否更新。</FeedbackBanner>}
       </div>
       {!noSubsidy && <div className="finance-plan-summary-actions">
       {onOpenGovernmentList && <button type="button" className="finance-btn-link" disabled={accountingBusy}
@@ -1336,7 +1337,7 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  </details>
  {data.unallocated_service_difference_ntd != null && <p className="finance-unallocated-service-difference">待人工對帳服務費差額 {money(data.unallocated_service_difference_ntd)}，負擔歸屬待確認。</p>}
  <details className="finance-case-block" aria-label="月嫂薪資" open><summary>03　月嫂薪資</summary><div className="finance-case-block-body">
-  {ongoingReasons.filter(isStaffSettlementReason).map(reason=><p key={reason} role="status">{formatAccountingReasonForUser(reason)}</p>)}
+  {ongoingReasons.filter(isStaffSettlementReason).map(reason=><FeedbackBanner key={reason} variant="warning" role="status">{formatAccountingReasonForUser(reason)}</FeedbackBanner>)}
   {payrollNeedsReview && <section aria-label="月嫂薪資待核對">
     <p>{payrollMembersPending ? (staffItems.length
       ? '部分月嫂尚未建立正式應付，請核對排班與薪資來源。'

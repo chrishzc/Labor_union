@@ -1948,7 +1948,10 @@ it.each([false,true])('正式直付且衝突%s時，保留正確工會處理狀�
  vi.mocked(financeAccountingClient.query).mockResolvedValue({...facts(),scheme:'direct',scheme_conflict:conflict,arrangement:{case_no:caseNo,version:1,events:[{version:1,action:'confirm_direct',actor:'synthetic',created_at:'2026-11-01T00:00:00Z',reason:'正式確認'}]},bank_facts:conflict?[{identity:'gov',occurred_on:'2026-11-11',direction:'in',amount_ntd:5000,cases:[caseNo],bank:'taishin',cash_flow:'G'}]:[]});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
  expect(await screen.findByText(conflict?'補助安排與收款來源衝突，待核對':/政府直退／工會不經手/)).toBeVisible();
- if(conflict)expect(screen.queryByText(/政府直退／工會不經手/)).not.toBeInTheDocument();
+ if(conflict){
+  expect(screen.getByText('補助安排與收款來源衝突，待核對')).toHaveClass('ui-feedback-banner--warning');
+  expect(screen.queryByText(/政府直退／工會不經手/)).not.toBeInTheDocument();
+ }
 });
 it('已確認非市民零補助，不提供方案設定或政府補助入口', async () => {
  const base = facts();
@@ -2985,7 +2988,7 @@ it('現行方案二保留原退款，從案件提示預檢後才更新未出款�
   payables:[{identity:refund.identity,recipient:'client',amount_ntd:9600,due_date:refund.due_date}]});
  vi.mocked(financeAccountingClient.saveSubsidyPlan).mockResolvedValue({case_no:caseNo,applied_version:2,plan:{...original,version:2}});
  wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
- expect(await screen.findByText(/未出款補助退款 NT\$ 12,000 與最新補助 NT\$ 9,600 不同/)).toBeInTheDocument();
+ expect(await screen.findByText(/未出款補助退款 NT\$ 12,000 與最新補助 NT\$ 9,600 不同/)).toHaveClass('ui-feedback-banner--warning');
  expect(financeAccountingClient.saveSubsidyPlan).not.toHaveBeenCalled();
  fireEvent.click(screen.getByRole('button',{name:'修改補助方案'}));
  const apply=await screen.findByRole('button',{name:'確認更新未出款補助退款'});
@@ -3027,7 +3030,7 @@ it('月嫂區同時呈現後端逐人未付與多付的結清原因', async () =
   const payroll = within(await screen.findByLabelText('月嫂薪資'));
   expect(await payroll.findByText('仍有月嫂應付尚未結清。')).toBeVisible();
   expect(payroll.getByText('月嫂已出款金額有差額，請核對原出款。')).toBeVisible();
-  expect(screen.getByText('本案尚未結清')).toBeVisible();
+  expect(screen.getByText('本案尚未結清')).toHaveClass('ui-feedback-banner--warning');
   expect(screen.queryByText('整案已結清')).not.toBeInTheDocument();
   expect(payroll.queryByText('仍有客戶退款待出款。')).not.toBeInTheDocument();
   expect(screen.getByText('仍有客戶退款待出款。')).toBeVisible();
@@ -3038,7 +3041,7 @@ it('整案已結清標籤只依後端正式結清結果', async () => {
     ...facts(), ongoing_completed: true, ongoing_blocking_reasons: [],
   });
   wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded />);
-  expect(await screen.findByText('整案已結清')).toBeVisible();
+  expect(await screen.findByText('整案已結清')).toHaveClass('ui-feedback-banner--success');
   expect(screen.queryByText('本案尚未結清')).not.toBeInTheDocument();
 });
 

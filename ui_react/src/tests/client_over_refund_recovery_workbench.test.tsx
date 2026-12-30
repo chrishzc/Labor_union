@@ -58,7 +58,7 @@ describe('ClientOverRefundRecoveryWorkbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
     expect(screen.queryByRole('button', { name: '確認套用' })).not.toBeInTheDocument();
     await waitFor(() => expect(owner.applyAdjustment).toHaveBeenCalledOnce());
-    await waitFor(() => expect(screen.getByText('客戶退款超額追償已解除')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('客戶退款超額追償已解除').closest('.ui-feedback-banner')).toHaveClass('ui-feedback-banner--success'));
   });
 
   it('uses existing owner matching as the collection branch instead of offering a fake resolve', async () => {
@@ -151,6 +151,7 @@ describe('ClientOverRefundRecoveryWorkbench', () => {
     fireEvent.change(screen.getByLabelText(/佐證紀錄/), { target: { value: 'new evidence' } });
     fireEvent.click(screen.getByRole('button', { name: '儲存處理' }));
     await waitFor(() => expect(owner.applyMatching).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/配對已記錄；配對本身不解除異常/)).toHaveClass('ui-feedback-banner--warning');
     expect(owner.previewMatching).toHaveBeenCalledWith('CASE-2', {
       recovery_identity: 'recovery:2', finance_import_row_id: 30, evidence_reference: 'new evidence',
     });

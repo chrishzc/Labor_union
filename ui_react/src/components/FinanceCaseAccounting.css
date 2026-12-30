@@ -60,7 +60,7 @@
 .accounting-difference-panel textarea,.subsidy-period-workbench textarea{width:100%;min-height:84px;box-sizing:border-box;font:inherit;border:1px solid #dec8bd;border-radius:8px;padding:12px}
 .accounting-difference-panel .case-accounting-field,.subsidy-period-workbench .case-accounting-field{margin:14px 0}
 .accounting-difference-panel small{display:block;margin-top:8px;white-space:normal;max-width:300px}
-.accounting-difference-panel [role=alert],.subsidy-period-workbench [role=alert]{color:#a32d19}
+.accounting-difference-panel [role=alert]:not(.ui-feedback-banner):not(:is(div, p):not([class])),.subsidy-period-workbench [role=alert]:not(.ui-feedback-banner):not(:is(div, p):not([class])){color:#a32d19}
 @media(max-width:600px){.accounting-difference-panel .finance-filter-bar label,.subsidy-period-workbench .finance-filter-bar label{display:flex;flex-direction:column;align-items:stretch;flex:1 1 100%;gap:8px;min-width:0}.accounting-difference-panel .finance-select,.subsidy-period-workbench .finance-select{width:100%;max-width:100%}}
 [data-surface-id="finance.page"] .finance-btn-link{appearance:none;background:transparent;border:0;color:var(--md-sys-color-primary,#ab482d);padding:8px;font:inherit;min-height:36px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 [data-surface-id="finance.page"] .finance-btn-link:focus-visible{outline:3px solid #e9b99f;outline-offset:2px}
@@ -144,7 +144,7 @@
 .finance-due-date-dialog form, .finance-due-date-dialog label { display: grid; gap: 10px; }
 .finance-due-date-dialog h3, .finance-due-date-dialog p { margin: 0; line-height: 1.5; }
 .finance-due-date-dialog input, .finance-due-date-dialog textarea { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }
-.finance-due-date-dialog [role=alert] { color: var(--md-sys-color-error, #a32d19); }
+.finance-due-date-dialog [role=alert]:not(.ui-feedback-banner):not(:is(div, p):not([class])) { color: var(--md-sys-color-error, #a32d19); }
 .finance-due-date-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 
 .finance-deposit-reversal-dialog select { box-sizing: border-box; width: 100%; padding: 9px; font: inherit; border: 1px solid var(--md-sys-color-outline-variant, #dec8bd); border-radius: 6px; }

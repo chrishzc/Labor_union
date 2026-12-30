@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 /**
  * File: FinanceBankReconciliationWorkspace.tsx
  * Description: 銀行對帳工作台（WF-03/04），整合雙銀行匯入、待核對與已核銷總表、待核對統計與共用核對入口。
@@ -289,14 +290,14 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
   }, [postedCase]);
 
   if (preview.kind === 'idle' || preview.kind === 'loading') return <p role="status">正在查詢本筆補助出款預檢…</p>;
-  if (preview.kind !== 'ready') return <div role="alert" className="inline-alert-row">
+  if (preview.kind !== 'ready') return <FeedbackBanner variant="error" className="inline-alert-row">
     <span>{preview.kind === 'error' ? preview.message : '查無本筆補助出款預檢。'}</span>
     <button type="button" className="finance-btn-secondary" disabled={busy} onClick={() => onPreview()}>重新查詢本筆預檢</button>
-  </div>;
+  </FeedbackBanner>;
 
   const checked = preview.data;
   const item = rowPreview;
-  if (!item) return <p role="alert">本次預檢未回傳原交易，請重新查詢原流水。</p>;
+  if (!item) return <FeedbackBanner variant="error">本次預檢未回傳原交易，請重新查詢原流水。</FeedbackBanner>;
   const plan = item.subsidy_preflight;
   const verifiedCase = item.verified_subsidy_case_no;
   const canApply = !plan?.confirmation_only && !plan?.blocker && checked.apply_allowed && checked.counts.ready_dispatch > 0 && item.disposition === 'create';
@@ -327,10 +328,10 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
       {plan.confirmation_only ? !plan.blocker && <p>服務尚未結束，補助款仍待核對。</p> : <p>
         本次款項 {financeMoney(plan.payable_amount_ntd)} · 預計付款日 {plan.payable_due_date ?? '待確認'} · 手續費 {financeMoney(plan.transfer_fee_ntd)} · 預計核銷 {financeMoney(plan.settlement_ntd)} · 剩餘 {financeMoney(plan.remaining_ntd)}
       </p>}
-      {plan.blocker && <p role="alert">{financeSubsidyPreflightBlocker(row, plan.blocker)}</p>}
+      {plan.blocker && <FeedbackBanner variant="warning" role="alert">{financeSubsidyPreflightBlocker(row, plan.blocker)}</FeedbackBanner>}
     </>}
     {item.pending_reason && !plan?.blocker && <p>{financeImportReviewReason(row, item)}</p>}
-    {!checked.apply_allowed && !!checked.blocking_codes.length && <p role="alert">{financeImportBlockerMessage(checked.blocking_codes)}</p>}
+    {!checked.apply_allowed && !!checked.blocking_codes.length && <FeedbackBanner variant="warning" role="alert">{financeImportBlockerMessage(checked.blocking_codes)}</FeedbackBanner>}
     {canApply && job.kind === 'idle' && outcome.kind === 'idle' && !submitted && <button type="button"
       className="finance-btn-primary" disabled={busy} onClick={() => onApply(checked)}>
       確認核銷本筆交易
@@ -341,12 +342,12 @@ export function SubsidyBankReview({ row, preview, job, outcome, submitted, busy,
       onClick={() => onObserve(job.data.job_id, { batchIdentity: checked.batch_identity, previewFingerprint: checked.preview_fingerprint })}>
       重新查詢核銷結果
     </button>}
-    {job.kind === 'error' && <p role="alert">{job.message}</p>}
-    {outcome.kind === 'error' && <p role="alert">{outcome.message}</p>}
-    {outcome.kind === 'ready' && (outcome.data.status === 'succeeded' ? <p role="status">{outcome.data.receipt?.reconciled_count
-      ? '本筆交易已核銷。' : '本次處理已完成，請查看案件帳務。'}</p> : <p role="alert">未完成核銷，請重新查詢原流水。</p>)}
-    {postedAccounting.kind === 'ready' && <p role="status">{postedSchemeSummary(postedAccounting.data)}</p>}
-    {postedAccounting.kind === 'error' && <p role="alert">{postedAccounting.message}</p>}
+    {job.kind === 'error' && <FeedbackBanner variant="error">{job.message}</FeedbackBanner>}
+    {outcome.kind === 'error' && <FeedbackBanner variant="error">{outcome.message}</FeedbackBanner>}
+    {outcome.kind === 'ready' && (outcome.data.status === 'succeeded' ? <FeedbackBanner variant={outcome.data.receipt?.reconciled_count ? "success" : "warning"} role="status">{outcome.data.receipt?.reconciled_count
+      ? '本筆交易已核銷。' : '本次處理已完成，請查看案件帳務。'}</FeedbackBanner> : <FeedbackBanner variant="error">未完成核銷，請重新查詢原流水。</FeedbackBanner>)}
+    {postedAccounting.kind === 'ready' && <FeedbackBanner variant={!postedAccounting.data.scheme_pending_reason && !postedAccounting.data.scheme_conflict && ['split', 'advance', 'direct'].includes(postedAccounting.data.scheme ?? '') ? "status" : "warning"} role="status">{postedSchemeSummary(postedAccounting.data)}</FeedbackBanner>}
+    {postedAccounting.kind === 'error' && <FeedbackBanner variant="error">{postedAccounting.message}</FeedbackBanner>}
     {(job.kind === 'loading' || outcome.kind === 'loading') && <p role="status">正在確認本筆核銷結果…</p>}
   </section>;
 }
@@ -808,9 +809,9 @@ export function FinanceBankReconciliationWorkspace({
           </button>
         )}
         {batchOutcome.kind === 'ready' && batchOutcome.data.status !== 'succeeded' && (
-          <p role="alert" style={{ color: '#dc2626', fontWeight: 600, fontSize: '0.82rem', margin: '4px 0 0 0' }}>
+          <FeedbackBanner variant="error">
             未完成銷帳，請查看未銷帳明細與原因。
-          </p>
+          </FeedbackBanner>
         )}
         {(confirmedImportReceipt ||
           (batchPreview.kind === 'ready' && !importBusy) ||

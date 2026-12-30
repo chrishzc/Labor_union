@@ -91,7 +91,7 @@ describe('StaffOverpaymentRecoveryActions', () => {
     fireEvent.click(screen.getByRole('button', { name: '儲存收款核銷' }));
     await waitFor(() => expect(staffOverpaymentRecoveryClient.previewCollection).toHaveBeenCalledOnce());
     expect(screen.queryByRole('button', { name: '確認並提交' })).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText('已重新確認追償餘額歸零且完成處理，異常可解除。')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('已重新確認追償餘額歸零且完成處理，異常可解除。')).toHaveClass('ui-feedback-banner--success'));
     expect(apply).toHaveBeenCalledWith(collectionPreview, expect.objectContaining({ finance_import_row_id: 11, matching_identity: 'staff-recovery-match:1', matching_version: 1 }), expect.anything());
     expect(query).toHaveBeenCalledTimes(2);
     expect(onCommitted).toHaveBeenCalledTimes(1);
@@ -144,12 +144,12 @@ describe('StaffOverpaymentRecoveryActions', () => {
     fillExplanation();
     fireEvent.click(screen.getByRole('button', { name: '儲存精確調整' }));
     fireEvent.click(await screen.findByRole('button', { name: '重新查詢原操作結果' }));
-    await screen.findByText(/最新追償資料仍未完成/);
+    expect(await screen.findByText(/最新追償資料仍未完成/)).toHaveClass('ui-feedback-banner--warning');
     expect(screen.getByRole('button', { name: '儲存精確調整' })).toBeDisabled();
     expect(apply).toHaveBeenCalledOnce();
 
     rerender(<StaffOverpaymentRecoveryActions staffId={8} recoveryIdentity="staff-overpayment-recovery:2" />);
-    await screen.findByRole('alert');
+    expect(await screen.findByRole('alert')).toHaveClass('ui-feedback-banner--error');
     expect(query).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole('button', { name: '重新查詢原操作結果' })).not.toBeInTheDocument();
     expect(apply).toHaveBeenCalledOnce();
@@ -220,7 +220,7 @@ describe('StaffOverpaymentRecoveryActions', () => {
       matchings: [...matchedQuery.matchings, { matching_identity: 'staff-recovery-match:2', matching_version: 1, finance_import_row_identity: 'redacted:incoming-2' }],
     });
     render(<StaffOverpaymentRecoveryActions staffId={7} recoveryIdentity={openQuery.recovery_identity} initialFinanceImportRowId={11} />);
-    await waitFor(() => expect(screen.getByText(/目前有多筆入款配對/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/目前有多筆入款配對/)).toHaveClass('ui-feedback-banner--warning'));
     expect(screen.queryByRole('button', { name: '儲存收款核銷' })).not.toBeInTheDocument();
   });
 });

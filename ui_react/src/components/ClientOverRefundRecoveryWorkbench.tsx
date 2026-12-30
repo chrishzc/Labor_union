@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
  * File: ClientOverRefundRecoveryWorkbench.tsx
@@ -205,9 +206,9 @@ const RecoveryScope: React.FC<ClientOverRefundRecoveryWorkbenchProps> = ({
   useUnsavedDraft('客戶溢退追回', { '處理方式': action, '金額': amount, '原因': reason, '佐證': evidence, '銀行交易資料列': rowId, '核銷紀錄': matchingIdentity, '核銷版本': matchingVersion }, { busy, resetKey: query });
 
   if (loading && !query) return <section aria-label="客戶退款超額追償處理"><p>正在讀取最新客戶追償資料…</p></section>;
-  if (queryError && !query) return <section aria-label="客戶退款超額追償處理"><p role="alert">{queryError}</p><button type="button" className="finance-btn-secondary" onClick={() => void readOwner()}>重新查詢</button></section>;
+  if (queryError && !query) return <section aria-label="客戶退款超額追償處理"><FeedbackBanner variant="error">{queryError}</FeedbackBanner><button type="button" className="finance-btn-secondary" onClick={() => void readOwner()}>重新查詢</button></section>;
   if (!query) return null;
-  if (terminal(query)) return <section aria-label="客戶退款超額追償處理"><h3>客戶退款超額追償已解除</h3><p>目前餘額：0 元｜狀態：{recoveryStatusLabel(query.status)}</p></section>;
+  if (terminal(query)) return <section aria-label="客戶退款超額追償處理"><FeedbackBanner variant="success" role={null}><h3>客戶退款超額追償已解除</h3><p>目前餘額：0 元｜狀態：{recoveryStatusLabel(query.status)}</p></FeedbackBanner></section>;
 
   const chooseAction = (next: Action) => {
     manualSelection.current = { caseNo: query.case_no, recoveryIdentity: query.recovery_identity, action: next };
@@ -229,9 +230,9 @@ const RecoveryScope: React.FC<ClientOverRefundRecoveryWorkbenchProps> = ({
     <label>處理原因（選填）<textarea disabled={busy || applyCommand.current !== null} value={reason} onChange={invalidate(setReason)} /></label>
     <label>佐證紀錄（必填，可填電話／紙本紀錄索引）<input disabled={busy || applyCommand.current !== null} value={evidence} onChange={invalidate(setEvidence)} /></label>
     <div>{applyCommand.current && preview && <button type="button" className="finance-btn-secondary" disabled={busy} onClick={() => void applyAction()}>以原操作確認結果</button>}<button type="button" className="finance-btn-secondary" onClick={() => void previewAction()} disabled={!canPreview}>{busy ? '處理中…' : '儲存處理'}</button></div>
-    {previewCurrent && <p role="status">本次處理已檢核，系統會重新讀取最新追償資料確認結果。</p>}
-    {notice && <p role="status">{notice}</p>}
-    {error && <p role="alert">{error}</p>}
-    {queryError && <p role="alert">{queryError}</p>}
+    {previewCurrent && <FeedbackBanner variant="status">本次處理已檢核，系統會重新讀取最新追償資料確認結果。</FeedbackBanner>}
+    {notice && <FeedbackBanner variant="warning" role="status">{notice}</FeedbackBanner>}
+    {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
+    {queryError && <FeedbackBanner variant="error">{queryError}</FeedbackBanner>}
   </section>;
 };

@@ -564,6 +564,7 @@
 .finance-plan-summary-line,.finance-compact-plan>.finance-plan-summary-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .finance-compact-plan>.finance-plan-summary-line{display:flex;flex-wrap:wrap}
 .finance-plan-summary-line p{margin:0}
+.finance-plan-summary-line > .ui-feedback-banner{flex:1 1 100%;min-width:0}
 .finance-subsidy-refund-row{background:#fff7e9}
 .finance-payroll-owner th{background:#f6f0e9;text-align:left}
 .finance-payroll-owner small{margin-inline-start:8px}
