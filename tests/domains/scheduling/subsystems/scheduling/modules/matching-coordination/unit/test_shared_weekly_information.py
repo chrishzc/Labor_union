@@ -1,5 +1,5 @@
 """Case-shared weekly documents have no invented staff or assignment identity."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 from types import SimpleNamespace
@@ -98,7 +98,7 @@ def test_customer_preview_and_send_use_all_saved_dates_including_weekends(monkey
         assert sum(row[key] for row in preview["weekly_service_rows"]) == sum(row[key] for row in common)
         for week in common:
             assert sum(row[key] for row in preview["weekly_service_rows"]
-                       if row["week_start_date"] == week["week_start_date"]) == week[key]
+                       if week["week_start_date"] <= row["week_start_date"] <= week["week_end_date"]) == week[key]
     assert {row["staff_id"] for row in preview["weekly_service_rows"]} == set(range(1, len(periods) + 1))
 
 
@@ -449,3 +449,77 @@ def test_customer_weekly_projection_allocates_whole_case_before_caregiver_split(
     section, = weekly_document("CASE-1", package["weekly_service_rows"]).sections
     assert sum(float(row[4]) for row in section.rows) == 472
     assert {float(row[2]) for row in section.rows} == {13, 8}
+
+
+def test_confirmation_core_preserves_fields_fingerprint_and_lock_mode(monkeypatch):
+    from subsystems.scheduling.matching_notification_application import _customer_confirmation_fingerprint
+
+    repository = confirmation_repository(
+        monkeypatch,
+        ["2026-10-07", "2026-10-10", "2026-10-12"],
+        [("2026-10-05", "2026-10-12")],
+        installments={"deposit_amount_ntd": 12000},
+    )
+    calls = []
+    original = repository._load_customer_confirmation_core
+
+    def tracked_core(*args, **kwargs):
+        calls.append(("core", kwargs["for_update"], kwargs["collect_blockers"]))
+        return original(*args, **kwargs)
+
+    def information(_self, case_no, plan_id, kind, *, for_update=False):
+        calls.append(("information", kind, for_update))
+        return ({"case_no": case_no, "plan_id": plan_id, "kind": kind},)
+
+    monkeypatch.setattr(repository, "_load_customer_confirmation_core", tracked_core)
+    monkeypatch.setattr(
+        "infrastructure.mysql.matching_notification_repository.MySqlOrderInformationRepository.preview_matching_plan_information",
+        information,
+    )
+    monkeypatch.setattr(repository, "_customer_confirmation_bank_account", lambda _: {"bank_code": "TEST"})
+    preview = repository.customer_confirmation_preview("CASE-1", 1)
+    package = repository.customer_confirmation_package("CASE-1", 1)
+    assert calls == [
+        ("core", False, True), ("information", 1, False), ("information", 2, False),
+        ("core", True, False), ("information", 1, True), ("information", 2, True),
+    ]
+    assert preview["caregiver_web_profiles"] == package["profiles"]
+    assert preview["estimated_installments"] == {"deposit_amount_ntd": 12000}
+    keys = ("order_information_1", "order_information_2", "weekly_service_rows", "bank_account_info")
+    for key in keys:
+        assert package[key] == preview[key]
+
+    def fingerprint(data, profiles):
+        return _customer_confirmation_fingerprint(
+            *(data[key] for key in keys[:3]), [item["id"] for item in profiles], None,
+            bank_account_info=data["bank_account_info"],
+        )
+    assert fingerprint(package, package["profiles"]) == fingerprint(preview, preview["caregiver_web_profiles"])
+    assert package["legacy_weekly_service_rows"][-1]["week_end_date"] == "2026-10-18"
+    assert package["weekly_service_rows"][-1]["week_end_date"] == "2026-10-12"
+    assert "legacy_weekly_service_rows" not in preview
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_confirmation_core_missing_information_preview_collects_send_rejects(monkeypatch, missing):
+    repository = confirmation_repository(
+        monkeypatch, ["2026-10-07"], [("2026-10-07", "2026-10-07")],
+    )
+
+    def information(_self, _case_no, _plan_id, kind, *, for_update=False):
+        if kind == missing:
+            raise ValueError("missing order facts")
+        return ({"kind": kind},)
+
+    monkeypatch.setattr(
+        "infrastructure.mysql.matching_notification_repository.MySqlOrderInformationRepository.preview_matching_plan_information",
+        information,
+    )
+    preview = repository.customer_confirmation_preview("CASE-1", 1)
+    assert not preview[f"order_information_{missing}_ready"]
+    assert preview[f"order_information_{3-missing}_ready"]
+    assert preview["weekly_service_ready"]
+    assert preview[f"order_information_{missing}"] == ()
+    assert preview["blockers"] == (f"訂單資訊－{missing} 尚未就緒。",)
+    with pytest.raises(ValueError, match="missing order facts"):
+        repository.customer_confirmation_package("CASE-1", 1)

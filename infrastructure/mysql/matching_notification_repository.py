@@ -449,28 +449,9 @@ class MySqlMatchingNotificationRepository:
         self, case_no: str, plan_id: int,
     ) -> dict[str, object]:
         """Compose all Stage 5 facts before a delivery intent can be written."""
-        with self._connection.cursor() as cursor:
-            cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
-            segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
-            quotas = _weekly_service_quotas(cursor, segments[0]) if segments else ()
-            cursor.execute(_CUSTOMER_PROFILE_FACTS_SQL, (plan_id,))
-            profiles = tuple(_profile_row(row) for row in (cursor.fetchall() or ()))
-        if not segments:
-            raise LookupError("matching plan segments not found")
-        information = MySqlOrderInformationRepository(self._connection)
-        info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=True)
-        info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=True)
-        weekly = _attach_special_leave_text(
-            _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas),
-            _special_leave_reminders(self._connection, segments),
+        return self._load_customer_confirmation_core(
+            case_no, plan_id, for_update=True, collect_blockers=False,
         )
-        return {
-            "profiles": profiles,
-            "order_information_1": info_1,
-            "order_information_2": info_2,
-            "weekly_service_rows": weekly,
-            "bank_account_info": self._customer_confirmation_bank_account(case_no),
-        }
 
     def _customer_confirmation_bank_account(self, case_no):
         from subsystems.line.service_start_messages import resolve_case_bank_account_info
@@ -552,6 +533,18 @@ class MySqlMatchingNotificationRepository:
         self, case_no: str, plan_id: int,
     ) -> dict[str, object]:
         """Read the same canonical Stage 5 sources without creating an intent."""
+        core = self._load_customer_confirmation_core(
+            case_no, plan_id, for_update=False, collect_blockers=True,
+        )
+        return {
+            **{key: value for key, value in core.items() if key != "profiles"},
+            "caregiver_web_profiles": core["profiles"],
+        }
+
+    def _load_customer_confirmation_core(
+        self, case_no: str, plan_id: int, *, for_update: bool, collect_blockers: bool,
+    ) -> dict[str, object]:
+        """Share the factual package; only Preview may collect readiness blockers."""
         with self._connection.cursor() as cursor:
             cursor.execute(_CONFIRMATION_SCHEDULE_FACTS_SQL, (plan_id, case_no))
             segments = tuple(dict(row) for row in (cursor.fetchall() or ()))
@@ -563,23 +556,29 @@ class MySqlMatchingNotificationRepository:
 
         blockers: list[str] = []
         if not 1 <= len(profiles) <= 4 or len(profiles) != len(segments):
-            blockers.append("正式推薦月嫂資料不完整，請重新讀取目前方案。")
-
+            message = "正式推薦月嫂資料不完整，請重新讀取目前方案。"
+            if not collect_blockers:
+                raise MatchingDecisionNotReadyError(message)
+            blockers.append(message)
 
         information = MySqlOrderInformationRepository(self._connection)
         info_1_ready = True
         info_1 = ()
         try:
-            info_1 = information.preview_matching_plan_information(case_no, plan_id, 1)
+            info_1 = information.preview_matching_plan_information(case_no, plan_id, 1, for_update=for_update)
         except (LookupError, ValueError):
+            if not collect_blockers:
+                raise
             info_1_ready = False
             blockers.append("訂單資訊－1 尚未就緒。")
 
         info_2_ready = True
         info_2 = ()
         try:
-            info_2 = information.preview_matching_plan_information(case_no, plan_id, 2)
+            info_2 = information.preview_matching_plan_information(case_no, plan_id, 2, for_update=for_update)
         except (LookupError, ValueError):
+            if not collect_blockers:
+                raise
             info_2_ready = False
             blockers.append("訂單資訊－2 尚未就緒。")
 
@@ -601,13 +600,33 @@ class MySqlMatchingNotificationRepository:
             weekly = _attach_special_leave_text(weekly, reminders)
             special_leave_reminders = tuple(text for _day, text in reminders)
         except MatchingDecisionNotReadyError as error:
+            if not collect_blockers:
+                raise
             weekly_ready = False
             blockers.append(str(error))
         except (LookupError, TypeError, ValueError):
+            if not collect_blockers:
+                raise
             weekly_ready = False
             blockers.append("每周服務中說明尚未就緒。")
 
+        result = {
+            "order_information_1": info_1,
+            "order_information_2": info_2,
+            "weekly_service_rows": weekly,
+            "profiles": profiles,
+            "bank_account_info": self._customer_confirmation_bank_account(case_no),
+        }
+        if not collect_blockers:
+            # Reproduce the historical natural-week projection solely to verify
+            # previously sent snapshots, never to render a new card.
+            result["legacy_weekly_service_rows"] = _attach_special_leave_text(
+                _customer_confirmation_weekly_rows(segments, service_day_quotas=quotas, legacy=True),
+                reminders,
+            )
+            return result
         return {
+            **result,
             "order_information_1_ready": info_1_ready,
             "order_information_2_ready": info_2_ready,
             "weekly_service_ready": weekly_ready,
@@ -618,11 +637,6 @@ class MySqlMatchingNotificationRepository:
                 information.contract_payment_preview(case_no) if info_1_ready else None
             ),
             "special_leave_reminders": special_leave_reminders,
-            "order_information_1": info_1,
-            "order_information_2": info_2,
-            "weekly_service_rows": weekly,
-            "caregiver_web_profiles": profiles,
-            "bank_account_info": self._customer_confirmation_bank_account(case_no),
             "blockers": tuple(dict.fromkeys(blockers)),
         }
 
@@ -977,7 +991,7 @@ def _weekly_service_quotas(cursor, order_row):
     return tuple(plan.quota for plan in load_case_ordered_service_plans(cursor, order_row))
 
 
-def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=()):
+def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=(), legacy=False):
     """Use saved Orders dates; only multi-caregiver plans allocate by segment."""
     dates = _json_dates(segments[0].get("service_dates"))
     if not dates:
@@ -996,13 +1010,36 @@ def _customer_confirmation_weekly_rows(segments, *, service_day_quotas=()):
             raise MatchingDecisionNotReadyError("推薦月嫂服務區段未完整且唯一涵蓋已保存日期，請重新確認分段。")
         allocated.update(selected)
         start, end = matching_service_date_bounds(selected, len(selected))
+        assigned_start = _date(segment["assigned_start_date"])
+        assigned_end = _date(segment["assigned_end_date"])
+        # A valid segment includes its leading/trailing non-work dates, such as
+        # national holidays. Saved dates still determine workload; preserve the
+        # previous single-caregiver fallback when dates have moved outside it.
+        if not legacy and assigned_start <= start <= end <= assigned_end:
+            start, end = assigned_start, assigned_end
         projected.append({
             **segment, "service_dates": selected,
             "assigned_start_date": start, "assigned_end_date": end,
         })
     if allocated != dates:
         raise MatchingDecisionNotReadyError("推薦月嫂服務區段未完整且唯一涵蓋已保存日期，請重新確認分段。")
-    return _proposed_weekly_rows(projected, include_staff_identity=True, service_day_quotas=service_day_quotas)
+    rows = _proposed_weekly_rows(projected, include_staff_identity=True, service_day_quotas=service_day_quotas)
+    if legacy:
+        return tuple({
+            **row,
+            "week_start_date": _natural_week_start(_date(row["week_start_date"])).isoformat(),
+            "week_end_date": (_natural_week_start(_date(row["week_end_date"])) + timedelta(days=6)).isoformat(),
+        } for row in rows)
+    return rows
+
+
+def _natural_week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _natural_week_number(day: date) -> str:
+    monday = _natural_week_start(day)
+    return f"{monday.month}-{((monday.day - 1) // 7) + 1}"
 
 
 def _proposed_weekly_rows(segments, *, include_staff_identity=False, service_day_quotas=()):
@@ -1021,7 +1058,7 @@ def _proposed_weekly_rows(segments, *, include_staff_identity=False, service_day
     source = {int(item["segment_id"]): item for item in segments}
     return tuple({
         **({"staff_id": int(source[row.segment_id]["staff_id"])} if include_staff_identity else {}),
-        "week_number": f"{row.week_start_date.month}-{((row.week_start_date.day - 1) // 7) + 1}",
+        "week_number": _natural_week_number(row.week_start_date),
         "serial_number": index,
         "case_no": str(source[row.segment_id]["case_no"]),
         "employer_name": str(source[row.segment_id]["client_name"]),
