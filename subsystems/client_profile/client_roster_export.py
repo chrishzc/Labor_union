@@ -52,6 +52,7 @@ PERSONAL_INFO_HEADERS = (
     "報名時間（建檔）",
     "備註",
     "行政備註",
+    "身分證字號",
 )
 
 
@@ -105,6 +106,7 @@ class ClientPersonalInfoExportRow:
     created_at: datetime | date | str | None
     notes: str | None
     admin_notes: str | None
+    id_number: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +199,7 @@ def _populate_personal_info_worksheet(
             created_at,
             row.notes,
             row.admin_notes,
+            row.id_number,
         ))
 
     header_fill = PatternFill(fill_type="solid", fgColor="FCE7D6")
@@ -210,7 +213,7 @@ def _populate_personal_info_worksheet(
     worksheet.sheet_view.showGridLines = False
     worksheet.row_dimensions[1].height = 32
 
-    text_columns = (1, 8, 9, 10, 12, 27, 28)
+    text_columns = (1, 8, 9, 10, 12, 27, 28, 32)
     for row_number in range(2, worksheet.max_row + 1):
         for column in text_columns:
             worksheet.cell(row=row_number, column=column).number_format = "@"
@@ -221,7 +224,7 @@ def _populate_personal_info_worksheet(
 
     widths = (
         16, 14, 16, 18, 8, 14, 8, 15, 15, 10, 24, 10, 10, 10, 32,
-        14, 12, 12, 10, 18, 22, 16, 13, 18, 14, 13, 22, 22, 20, 28, 28,
+        14, 12, 12, 10, 18, 22, 16, 13, 18, 14, 13, 22, 22, 20, 28, 28, 16,
     )
     for column, width in enumerate(widths, start=1):
         worksheet.column_dimensions[get_column_letter(column)].width = width
