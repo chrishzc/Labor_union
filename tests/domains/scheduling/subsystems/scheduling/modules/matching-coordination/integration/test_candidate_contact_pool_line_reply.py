@@ -11,7 +11,6 @@ from infrastructure.mysql.candidate_contact_pool_line_reply_repository import (
 )
 from shared_kernel.identities import IdempotencyKey
 from subsystems.line.delivery_contracts import REPLY_ONLY_WEBHOOK_SOURCE
-from subsystems.line.postback_reply_helpers import ALREADY_DECIDED_OR_EXPIRED, enqueue_reply_only_text
 from subsystems.line.candidate_contact_postback_application import (
     LineCandidateContactPostbackApplication,
 )
@@ -274,9 +273,11 @@ def test_both_choices_only_acknowledge_success_once(willingness, rejection):
     inbox = _inbox(f"candidate-contact:{'a' * 64}:{willingness}")
     assert application.handle(inbox, unit_of_work) is True
     assert application.handle(inbox, unit_of_work) is True
+    if rejection is not None:
+        assert requests == []
+        return
     (request,) = requests
-    expected = ALREADY_DECIDED_OR_EXPIRED if rejection is not None else "感謝回復!!已記錄"
-    assert json.loads(request.payload_json) == {"type": "text", "text": expected}
+    assert json.loads(request.payload_json) == {"type": "text", "text": "感謝回復!!已記錄"}
     assert request.recipient.identity == LineUserId("U-caregiver")
     assert request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     assert request.source_aggregate_identity == "webhook-event-1"
@@ -295,39 +296,6 @@ def test_uncommitted_willing_reply_does_not_enqueue_an_acknowledgement():
     assert requests == []
 
 
-def test_same_event_is_not_reprocessed_after_rejection_or_acknowledgement():
-    requests = []
-    replies = _ReplySpy()
-    uow = SimpleNamespace(
-        candidate_contact_pool_replies=replies,
-        delivery_tasks=SimpleNamespace(
-            exists_for_key=lambda key: any(task.idempotency_key == key for task in requests),
-            enqueue=requests.append,
-        ),
-    )
-    app = LineCandidateContactPostbackApplication()
-    inbox = _inbox(f"candidate-contact:{'a' * 64}:willing")
-    assert app.handle(inbox, uow)
-    assert app.handle(inbox, uow)
-    assert len(requests) == len(replies.calls) == 1
-
-
-def test_shared_helper_accepts_plain_user_id_and_deduplicates():
-    requests = []
-    uow = SimpleNamespace(delivery_tasks=SimpleNamespace(
-        exists_for_key=lambda key: any(task.idempotency_key == key for task in requests),
-        enqueue=requests.append,
-    ))
-    event = _inbox("").event
-    for _ in range(2):
-        enqueue_reply_only_text(uow, "U-test", ALREADY_DECIDED_OR_EXPIRED, event, key_prefix="test")
-    (request,) = requests
-    assert request.recipient.identity == LineUserId("U-test")
-    assert request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
-    assert request.source_aggregate_identity == "webhook-event-1"
-    assert request.idempotency_key.value == "test:" + hashlib.sha256(b"webhook-event-1").hexdigest()
-
-
 @pytest.mark.parametrize("reads,blocker", [
     ([None], None),
     ([_binding("U-other-user")], None),
@@ -336,7 +304,7 @@ def test_shared_helper_accepts_plain_user_id_and_deduplicates():
     ([{**_binding(), "period_stale": True}, None], None),
     ([{**_binding(), "sent_at_utc": None}, None], None),
 ])
-def test_rejected_candidate_postback_queues_only_friendly_reply(reads, blocker):
+def test_rejected_candidate_postback_remains_silent(reads, blocker):
     cursor = _Cursor(reads, blocker=blocker)
     requests = []
     uow = SimpleNamespace(
@@ -349,8 +317,5 @@ def test_rejected_candidate_postback_queues_only_friendly_reply(reads, blocker):
     app = LineCandidateContactPostbackApplication()
     inbox = _inbox(f"candidate-contact:{'a' * 64}:willing")
     assert app.handle(inbox, uow)
-    assert app.handle(inbox, uow)
     assert cursor.writes == []
-    (request,) = requests
-    assert json.loads(request.payload_json)["text"] == ALREADY_DECIDED_OR_EXPIRED
-    assert request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
+    assert requests == []

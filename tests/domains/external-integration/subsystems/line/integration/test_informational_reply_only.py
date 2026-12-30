@@ -709,7 +709,7 @@ def test_batch2_postback_acks_use_reply_only_without_push_fallback(monkeypatch):
     assert LineCandidateContactPostbackApplication().handle(postback_inbox(f"candidate-contact:{'a' * 64}:willing", event_id="ev-cand"), unit)
     # 2) Formal matching caregiver willingness & customer acceptance/help acks
     repo = SimpleNamespace(
-        customer_confirmation_snapshot=lambda *_: None,
+        customer_confirmation_snapshot=lambda _plan, reference, _recipient: {"resume_reference": reference, "staff_web_profile_ids": [30]},
         interaction=lambda _token, **_: {"case_no": "CASE-1", "plan_id": 10, "segment_id": None, "recipient_line_user_id": USER.value,
                                     "interaction_status": "active", "expires_at_utc": NOW + timedelta(days=1), "action_scope": "customer_decision"},
         get_contact_state=lambda *_a, **_kw: MatchingContactState(
@@ -775,8 +775,7 @@ def test_substitute_willingness_postback_uses_reply_only_for_active_handover(exe
         def execute(self, sql, _params):
             if "FROM scheduling_service_start_candidates c " in sql:
                 self.row = {"id": 9, "request_id": 4, "staff_id": 12, "willingness": "pending",
-                            "case_no": "CASE-1", "status": "substitute_required", "selected_candidate_id": 9,
-                            "order_status": "服務中"}
+                            "case_no": "CASE-1", "status": "substitute_required", "selected_candidate_id": 9}
             elif "FROM scheduling_service_start_requests WHERE id=" in sql:
                 self.row = {"id": 4, "execution_dates": execution_dates}
             elif "FROM line_identity_role_bindings b " in sql:
@@ -800,44 +799,3 @@ def test_substitute_willingness_postback_uses_reply_only_for_active_handover(exe
     assert task.request.source_aggregate_type == REPLY_ONLY_WEBHOOK_SOURCE
     assert task.request.source_aggregate_identity == "ev-sub-1"
     assert task.request.correlation_id.value == "line-event:ev-sub-1"
-
-
-@pytest.mark.parametrize(
-    "overrides,bound,decision,event,expected",
-    [
-        (None, True, "willing", "same", False),  # missing/expired token
-        ({"status": "applied"}, True, "willing", "same", False),
-        ({"selected_candidate_id": 10}, True, "willing", "same", False),
-        ({"order_status": "訂單完成"}, True, "willing", "same", False),
-        ({}, False, "willing", "same", False),
-        ({"willingness": "willing", "response_event_key": "service-start-reply:same"}, True, "willing", "new", False),
-        ({"willingness": "willing", "response_event_key": "service-start-reply:same"}, True, "unwilling", "same", False),
-        ({"willingness": "willing", "response_event_key": "service-start-reply:same"}, True, "willing", "same", True),
-        ({"willingness": "willing", "response_event_key": "service-start-reply:same", "status": "applied", "order_status": "訂單完成", "selected_candidate_id": 10}, True, "willing", "same", True),
-    ],
-)
-def test_substitute_rejection_and_exact_replay_never_write_or_enqueue(overrides, bound, decision, event, expected):
-    from infrastructure.mysql.service_start_repository import MySqlServiceStartRepository
-    writes = []
-    class FakeCursor:
-        def __enter__(self): return self
-        def __exit__(self, *_): return False
-        def execute(self, sql, _params):
-            if "FROM scheduling_service_start_candidates c " in sql:
-                self.row = None if overrides is None else {
-                    "id": 9, "request_id": 4, "staff_id": 12,
-                    "willingness": "pending", "case_no": "CASE-1",
-                    "status": "substitute_required", "selected_candidate_id": 9,
-                    "order_status": "服務中", **overrides,
-                }
-            elif "FROM line_identity_role_bindings b " in sql:
-                self.row = {"ok": 1} if bound else None
-            else:
-                writes.append(sql)
-                raise AssertionError("Unexpected write or query: " + sql)
-        def fetchone(self): return self.row
-    unit = Unit()
-    repo = MySqlServiceStartRepository(SimpleNamespace(cursor=FakeCursor), deliveries=unit.delivery_tasks)
-    assert repo.record_willingness("tok-12345678901234567890", USER.value, decision, f"service-start-reply:{event}") is expected
-    assert not writes
-    assert not unit.delivery_tasks.tasks

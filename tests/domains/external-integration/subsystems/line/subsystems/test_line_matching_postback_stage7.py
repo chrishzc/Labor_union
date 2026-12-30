@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-import json
 
 from domains.line.identities import LineSourceType, LineUserId
 from domains.scheduling.matching_communication import CandidateMatchingError
@@ -120,30 +119,30 @@ def test_schedule_rejection_postback_uses_the_bound_line_user_and_event_identity
     assert schedule_spy.postback_calls == []
 
 @pytest.mark.parametrize("outcome", [False, True])
-def test_service_start_invalid_or_replay_does_not_change_state_or_repeat_reply(outcome):
-    from shared_kernel.identities import IdempotencyKey
-    calls, tasks = [], {}
+def test_service_start_invalid_or_replay_remains_silent(outcome):
+    calls, tasks = [], []
     def record(*args):
         calls.append(args)
         return outcome
     unit = SimpleNamespace(
         service_starts=SimpleNamespace(record_willingness=record),
-        delivery_tasks=SimpleNamespace(
-            exists_for_key=lambda key: key.value in tasks,
-            enqueue=lambda request: tasks.setdefault(request.idempotency_key.value, request),
-        ),
+        delivery_tasks=SimpleNamespace(enqueue=tasks.append),
     )
     handler = LineMatchingPostbackApplication(_MatchingApplicationSpy())
     event = _inbox("service-start:safe-token-12345678901234567890:willing")
     assert handler.handle(event, unit, reply_only=True)
-    if outcome:
-        assert not tasks
-        # A previously committed successful response must not create a
-        # rejection when replayed after the assignment lifecycle has changed.
-        tasks["reply:service-start-reply:webhook-event-1"] = object()
     assert handler.handle(event, unit, reply_only=True)
-    assert len(calls) == 1 and len(tasks) == 1
-    if not outcome:
-        reply = next(iter(tasks.values()))
-        assert reply.source_aggregate_type == "line_webhook_reply"
-        assert "已失效" in json.loads(reply.payload_json)["text"]
+    assert len(calls) == 2 and not tasks
+
+
+def test_first_stage_occupancy_conflict_is_terminal_and_silent():
+    def acknowledge(*_):
+        raise ValueError("automatic_waiting_deposit_occupancy_conflict")
+    tasks = []
+    unit = SimpleNamespace(delivery_tasks=SimpleNamespace(
+        exists_for_key=lambda _: False, enqueue=tasks.append,
+    ))
+    handler = LineMatchingPostbackApplication(SimpleNamespace(acknowledge_customer_postback=acknowledge))
+    with pytest.raises(TerminalLineEventError, match="automatic_waiting_deposit_occupancy_conflict"):
+        handler.handle(_inbox("matching:safe-token-12345678901234567890:accepted"), unit, reply_only=True)
+    assert not tasks

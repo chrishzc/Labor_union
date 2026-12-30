@@ -56,8 +56,8 @@ class _Repository:
     def pending_customer_assistance(self, *_args):
         return False
 
-    def customer_confirmation_snapshot(self, *_args):
-        return None
+    def customer_confirmation_snapshot(self, _plan_id, reference, _recipient):
+        return {"resume_reference": reference, "caregiver_resumes": [{"staff_id": 30}]}
 
     def append_response(self, **args):
         key = args["idempotency_key"].value
@@ -195,12 +195,12 @@ def test_background_cannot_accept_a_package_after_its_customer_terms_changed():
 
 
 @pytest.mark.parametrize("scenario,expected", [
-    ("changed", "內容已更新"), ("unwilling", "無法直接完成確認"), ("occupied", "無法直接完成確認"),
+    ("changed", "內容已變更"), ("unwilling", "配對尚未就緒"), ("occupied", "檔期或服務時段"), ("missing_snapshot", "配對尚未就緒"),
 ])
-def test_reject_before_ack_is_reply_only_idempotent_and_never_accepts(scenario, expected):
+def test_reject_before_ack_is_terminal_silent_and_never_accepts(scenario, expected):
     uow = _Uow()
     original = {"order_information_1": ({"payment": 48000},), "order_information_2": (), "weekly_service_rows": ()}
-    uow.matching_notifications.customer_confirmation_snapshot = lambda *_: original
+    uow.matching_notifications.customer_confirmation_snapshot = lambda *_: None if scenario == "missing_snapshot" else original
     uow.matching_notifications.customer_confirmation_package = lambda *_: (
         {**original, "order_information_1": ({"payment": 52000},)} if scenario == "changed" else original
     )
@@ -212,14 +212,35 @@ def test_reject_before_ack_is_reply_only_idempotent_and_never_accepts(scenario, 
             raise MatchingOccupancyConflictError("正式方案中的月嫂目前檔期已有衝突：私人姓名")
     handler = LineMatchingPostbackApplication(MatchingNotificationApplication(lambda: uow, lambda: NOW, availability_validator=validate))
     event = _postback("accepted")
-    assert handler.handle(event, uow, reply_only=True) is True
-    assert handler.handle(event, uow, reply_only=True) is True
+    with pytest.raises(TerminalLineEventError, match=expected) as exc:
+        handler.handle(event, uow, reply_only=True)
+    assert "私人姓名" not in str(exc.value)
     assert uow.matching_notifications.state.customer_decision is CustomerMatchingDecision.PENDING
-    assert not uow.matching_notifications.events
-    [reply] = uow.deliveries.values()
-    assert reply.source_aggregate_type == "line_webhook_reply"
-    assert expected in json.loads(reply.payload_json)["text"]
-    assert "私人姓名" not in reply.payload_json and "後續由工會安排簽約" not in reply.payload_json
+    assert not uow.matching_notifications.events and not uow.deliveries
+
+
+@pytest.mark.parametrize("reference", ["resume_reference", "staff_web_reference", "confirmation_reference"])
+def test_explicit_legacy_resume_only_card_remains_accepted(reference):
+    uow = _Uow()
+    uow.matching_notifications.customer_confirmation_snapshot = lambda _plan, token_hash, _recipient: {
+        reference: token_hash, "caregiver_resumes": [{"staff_id": 30}]
+    }
+    handler = LineMatchingPostbackApplication(_app(uow))
+    event = _postback("accepted")
+    assert handler.handle(event, uow, reply_only=True) is False
+    assert handler.handle(event, uow) is True
+    assert uow.matching_notifications.state.customer_decision is CustomerMatchingDecision.ACCEPTED
+
+
+def test_partial_modern_package_cannot_fall_back_to_resume_only():
+    uow = _Uow()
+    uow.matching_notifications.customer_confirmation_snapshot = lambda _plan, token_hash, _recipient: {
+        "confirmation_reference": token_hash, "caregiver_resumes": [{"staff_id": 30}], "weekly_service_rows": (),
+    }
+    uow.matching_notifications.customer_confirmation_package = lambda *_: {"order_information_1": (), "order_information_2": (), "weekly_service_rows": ()}
+    with pytest.raises(TerminalLineEventError, match="內容已變更"):
+        LineMatchingPostbackApplication(_app(uow)).handle(_postback("accepted"), uow, reply_only=True)
+    assert not uow.deliveries and not uow.matching_notifications.events
 
 
 def test_incomplete_current_package_is_rejected_and_registered_event_is_not_deferred():
@@ -240,28 +261,27 @@ def test_incomplete_current_package_is_rejected_and_registered_event_is_not_defe
     event.max_attempts = 5
     completions = []
     uow.webhook_inbox = SimpleNamespace(complete=completions.append, defer=lambda *_: pytest.fail("must not defer"))
-    uow.delivery_tasks.new_reply_task_ids = lambda: (1,)
-    uow.delivery_tasks.claim_webhook_reply = lambda *_: next(iter(uow.deliveries.values()))
+    uow.delivery_tasks.new_reply_task_ids = lambda: pytest.fail("no reply attempt after terminal validation")
+    uow.delivery_tasks.claim_webhook_reply = lambda *_: pytest.fail("no reply claim")
     consumer = LineWebhookEventConsumer(lambda: uow, None, "test", lambda: NOW)
     result = consumer.consume_registered(event, lambda *args: handler.handle(*args, reply_only=True))
-    assert result.deferred_event is None and len(result.tasks) == 1
-    assert len(completions) == 1 and completions[0].target_status is LineWebhookProcessingStatus.PROCESSED
-    assert "private internal detail" not in result.tasks[0].payload_json
-    assert not uow.matching_notifications.events
+    assert result.deferred_event is None and not result.tasks
+    assert len(completions) == 1 and completions[0].target_status is LineWebhookProcessingStatus.TERMINAL_FAILED
+    assert "private internal detail" not in completions[0].error_message
+    assert "配對尚未就緒" in completions[0].error_message
+    assert not uow.matching_notifications.events and not uow.deliveries
     assert uow.commits == 1
 
 
 @pytest.mark.parametrize("scope,decision", [("customer_decision", "declined"), ("caregiver_willingness", "willing")])
-def test_stale_synchronous_card_gives_one_safe_reply(scope, decision):
+def test_stale_synchronous_card_remains_silent(scope, decision):
     uow = _Uow()
     uow.matching_notifications.action.update(action_scope=scope, interaction_status="revoked")
     handler = LineMatchingPostbackApplication(_app(uow))
     event = _postback(decision)
     assert handler.handle(event, uow, reply_only=True)
     assert handler.handle(event, uow, reply_only=True)
-    [reply] = uow.deliveries.values()
-    assert "失效" in json.loads(reply.payload_json)["text"]
-    assert not uow.matching_notifications.events
+    assert not uow.deliveries and not uow.matching_notifications.events
 
 
 def test_legacy_natural_week_snapshot_equivalence_does_not_ignore_other_changes():
@@ -373,12 +393,11 @@ def test_revoked_package_cannot_acknowledge_or_commit_acceptance():
     uow.matching_notifications.action["interaction_status"] = "revoked"
     handler = LineMatchingPostbackApplication(_app(uow))
     event = _postback("accepted")
-    assert handler.handle(event, uow, reply_only=True) is True
+    with pytest.raises(TerminalLineEventError):
+        handler.handle(event, uow, reply_only=True)
     with pytest.raises(TerminalLineEventError, match="no longer active"):
         handler.handle(event, uow)
-    [reply] = uow.deliveries.values()
-    assert "失效" in json.loads(reply.payload_json)["text"]
-    assert not uow.matching_notifications.events
+    assert not uow.deliveries and not uow.matching_notifications.events
 
 
 def test_resend_uses_current_snapshot_and_replay_does_not_revoke_again(monkeypatch):
@@ -540,8 +559,6 @@ def acceptance_failures():
     CREATE TABLE matching_line_interactions(plan_id INTEGER,recipient_line_user_id TEXT,token_hash TEXT,action_scope TEXT,interaction_status TEXT);
     CREATE TABLE line_inbox_events(id INTEGER,event_identity TEXT,source_user_id TEXT,source_type TEXT,event_type TEXT,
        payload_snapshot TEXT,processing_status TEXT,error_message TEXT,occurred_at_utc TEXT);
-    CREATE TABLE line_delivery_tasks(idempotency_key TEXT,source_aggregate_type TEXT,source_aggregate_identity TEXT,
-       recipient_type TEXT,recipient_identity TEXT);
     """)
     current = "current-confirmation-token"
     old = "previous-confirmation-token"
@@ -557,7 +574,7 @@ def acceptance_failures():
     intent(2, 10, current)
     intent(3, 99, other)
     def record(id, token, *, status="terminal_failed", user=CUSTOMER.value, action="accepted", source="user", error="raw secret name",
-               retained=False, rejection=None, rejection_user=None, rejection_source_event=None):
+               retained=False):
         timestamp = (NOW + timedelta(seconds=id)).replace(tzinfo=None).isoformat(" ")
         payload = {"_webhook_receipt": {"matching_accepted_token_sha256": token_hash(token)}} if retained else {
             "postback": {"data": f"matching:{token}:{action}"}
@@ -565,9 +582,6 @@ def acceptance_failures():
         event = f"event-{id}"
         db.execute("INSERT INTO line_inbox_events VALUES(?,?,?,?,?,?,?,?,?)",
             (id, event, user, source, "postback", json.dumps(payload), status, error, timestamp))
-        if rejection:
-            db.execute("INSERT INTO line_delivery_tasks VALUES(?,'line_webhook_reply',?,'user',?)",
-                (f"matching-postback-rejected:{rejection}:{sha256(event.encode()).hexdigest()}", rejection_source_event or event, rejection_user or user))
     from infrastructure.mysql.matching_notification_repository import _latest_customer_acceptance_failure
     class Cursor(_Cursor):
         def execute(self, sql, args):
@@ -596,27 +610,17 @@ def test_current_customer_acceptance_failure_is_scoped_to_latest_exact_action_an
     assert query() is None  # latest action is still in progress, never show older failure
 
 
-@pytest.mark.parametrize("category,expected", [("content","內容已變更"), ("not_ready","配對尚未就緒"), ("inactive",None)])
-def test_processed_acceptance_retains_rejection_task_evidence(acceptance_failures, category, expected):
+@pytest.mark.parametrize("status", ["processed", "pending", "retryable_failed", "ignored"])
+def test_only_terminal_failed_acceptance_creates_warning(acceptance_failures, status):
     _, record, query, current, *_ = acceptance_failures
-    record(1, current, status="processed", retained=True, rejection=category)
-    if expected:
-        result = query()
-        assert expected in result.reason
-        assert result.occurred_at == NOW + timedelta(seconds=1)
-    else:
-        assert query() is None
+    record(1, current, status=status, retained=True)
+    assert query() is None
 
 
-@pytest.mark.parametrize("mismatch", ["recipient","event", "revoked", "new_intent"])
-def test_failure_does_not_use_unrelated_reply_or_revoked_confirmation(acceptance_failures, mismatch):
+@pytest.mark.parametrize("mismatch", ["recipient", "revoked", "new_intent"])
+def test_failure_does_not_use_unrelated_or_revoked_confirmation(acceptance_failures, mismatch):
     db, record, query, current, *_ = acceptance_failures
-    kwargs = {}
-    if mismatch == "recipient":
-        kwargs["rejection_user"] = "U-other"
-    if mismatch == "event":
-        kwargs["rejection_source_event"] = "different-event"
-    record(1, current, status="processed", retained=True, rejection="content", **kwargs)
+    record(1, current, user="U-other" if mismatch == "recipient" else CUSTOMER.value)
     if mismatch == "revoked":
         db.execute("UPDATE matching_line_interactions SET interaction_status='revoked' WHERE token_hash=?",
             (sha256(current.encode()).hexdigest(),))

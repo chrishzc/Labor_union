@@ -9,10 +9,6 @@ import json
 import re
 
 from domains.line.identities import LineSourceType
-from domains.line.delivery import LineRecipient, LineRecipientType
-from subsystems.line.postback_reply_helpers import (
-    enqueue_reply_only_text, reply_only_event_key, CONTENT_STALE, NOT_READY_OR_CONFLICT, ALREADY_DECIDED_OR_EXPIRED,
-)
 from domains.scheduling.matching_communication import (
     MatchingCommunicationConflictError,
     MatchingCommunicationStaleError,
@@ -49,18 +45,8 @@ class LineMatchingPostbackApplication:
             return False
         service_start_match = re.fullmatch(r"service-start:([A-Za-z0-9_-]{20,191}):(willing|unwilling)",postback_data)
         if service_start_match is not None:
-            event_key = f"service-start-reply:{event.event_id.value}"
-            if (unit_of_work.delivery_tasks.exists_for_key(IdempotencyKey(f"reply:{event_key}"))
-                or unit_of_work.delivery_tasks.exists_for_key(reply_only_event_key(event, key_prefix="service-start-rejected"))):
-                return True
-            recorded = unit_of_work.service_starts.record_willingness(
-                service_start_match.group(1), line_user_id.value, service_start_match.group(2), event_key,
-            )
-            if recorded is False:
-                enqueue_reply_only_text(
-                    unit_of_work, LineRecipient(LineRecipientType.USER, line_user_id),
-                    ALREADY_DECIDED_OR_EXPIRED, event, key_prefix="service-start-rejected",
-                )
+            unit_of_work.service_starts.record_willingness(service_start_match.group(1),line_user_id.value,
+                service_start_match.group(2),f"service-start-reply:{event.event_id.value}")
             return True
 
         match = _MATCHING_POSTBACK.fullmatch(postback_data)
@@ -73,14 +59,11 @@ class LineMatchingPostbackApplication:
                 return True
             deferred = match.group(2) == "accepted"
             if deferred and reply_only:
-                if _has_rejected_reply(unit_of_work, event):
-                    return True
                 if unit_of_work.delivery_tasks.exists_for_key(
                     IdempotencyKey(f"matching-customer-receipt:{event.event_id.value}")
                 ):
-                    # This event was acknowledged earlier. Preserve the
-                    # background validation/terminal failure path, without
-                    # sending a second, contradictory acknowledgement.
+                    # An already acknowledged event must still finish through
+                    # the background validator, without a duplicate receipt.
                     return False
                 try:
                     self._matching_application.acknowledge_customer_postback(
@@ -88,11 +71,15 @@ class LineMatchingPostbackApplication:
                     )
                 except (LookupError, MatchingCommunicationConflictError, MatchingCommunicationStaleError,
                         MatchingRecipientMismatchError, MatchingDecisionNotReadyError) as error:
-                    _enqueue_rejected_reply(unit_of_work, line_user_id, event, error)
-                    return True
+                    # Terminal here is an internal inbox outcome, not a LINE
+                    # message. The registered consumer rolls back and records
+                    # the failure without deferring to the worker.
+                    raise TerminalLineEventError(_safe_acceptance_failure_reason(error)) from error
+                except ValueError as error:
+                    if str(error) == "automatic_waiting_deposit_occupancy_conflict":
+                        raise TerminalLineEventError("automatic_waiting_deposit_occupancy_conflict") from error
+                    raise
                 return False
-            if reply_only and _has_rejected_reply(unit_of_work, event):
-                return True
             self._handle_matching_postback(match, line_user_id, event, unit_of_work, deferred=deferred)
             return True
         # Retired date-confirmation cards cannot authorize any new arrangement.
@@ -122,45 +109,23 @@ class LineMatchingPostbackApplication:
         ) as error:
             if deferred:
                 raise TerminalLineEventError(str(error)) from error
-            _enqueue_rejected_reply(unit_of_work, line_user_id, event, error)
         except ValueError as error:
             if deferred and str(error) == "automatic_waiting_deposit_occupancy_conflict":
                 raise TerminalLineEventError("automatic_waiting_deposit_occupancy_conflict") from error
             raise
 
 
-_REJECTION_TEXT = {
-    "content": CONTENT_STALE,
-    "not_ready": NOT_READY_OR_CONFLICT,
-    "inactive": ALREADY_DECIDED_OR_EXPIRED,
-    "conflict": ALREADY_DECIDED_OR_EXPIRED,
-}
-
-
-def _has_rejected_reply(unit_of_work, event):
-    return any(
-        unit_of_work.delivery_tasks.exists_for_key(reply_only_event_key(event, key_prefix=f"matching-postback-rejected:{kind}"))
-        for kind in _REJECTION_TEXT
-    )
-
-
-def _enqueue_rejected_reply(unit_of_work, line_user_id, event, error):
-    if _has_rejected_reply(unit_of_work, event) or unit_of_work.delivery_tasks.exists_for_key(
-        IdempotencyKey(f"matching-customer-receipt:{event.event_id.value}")
-    ):
-        return
+def _safe_acceptance_failure_reason(error):
+    if isinstance(error, MatchingRecipientMismatchError):
+        return "LINE responder does not match the recipient"
     if isinstance(error, MatchingDecisionNotReadyError):
-        category = "not_ready"
-    elif isinstance(error, MatchingCommunicationStaleError) and str(error) == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
-        category = "content"
-    elif isinstance(error, MatchingCommunicationConflictError):
-        category = "conflict"
-    else:
-        category = "inactive"
-    enqueue_reply_only_text(
-        unit_of_work, LineRecipient(LineRecipientType.USER, line_user_id),
-        _REJECTION_TEXT[category], event, key_prefix=f"matching-postback-rejected:{category}",
-    )
+        detail = str(error)
+        if detail.startswith(("正式方案中的月嫂目前檔期已有衝突", "時段待確認")):
+            return "月嫂檔期或服務時段需要重新確認，請核對推薦方案。"
+        return "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
+    if isinstance(error, MatchingCommunicationStaleError) and str(error) == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
+        return "客戶確認內容已變更，請重新寄送後再請客戶確認。"
+    return "客戶回覆未能完成處理，請核對案件與收件紀錄。"
 
 
 def _postback_data(inbox) -> str:

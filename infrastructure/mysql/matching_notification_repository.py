@@ -1268,11 +1268,10 @@ __all__ = ["MySqlMatchingNotificationRepository"]
 
 
 # A failure belongs to the current, sent confirmation reference and the latest
-# acceptance event by its bound private LINE recipient. A reply-only rejection
-# is durable even after LINE payload retention scrubs the message body.
+# acceptance event by its bound private LINE recipient. Only a recorded
+# terminal failure qualifies; a silently completed event is not a failure receipt.
 _LATEST_CUSTOMER_ACCEPTANCE_FAILURE_SQL = """
-SELECT inbox.processing_status, inbox.error_message, inbox.occurred_at_utc,
-       rejection.idempotency_key AS rejection_key
+SELECT inbox.processing_status, inbox.error_message, inbox.occurred_at_utc
 FROM matching_notification_intents intent
 JOIN matching_line_interactions interaction ON interaction.plan_id=intent.plan_id
  AND interaction.action_scope='customer_decision'
@@ -1287,13 +1286,6 @@ JOIN line_inbox_events inbox ON CAST(inbox.source_user_id AS BINARY)=CAST(intera
  AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
  OR (TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))) REGEXP '^matching:[A-Za-z0-9_-]{20,191}:accepted$'
  AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))),':',2),':',-1),256)=interaction.token_hash))
-LEFT JOIN line_delivery_tasks rejection ON rejection.idempotency_key IN (
- CONCAT('matching-postback-rejected:content:',SHA2(inbox.event_identity,256)),
- CONCAT('matching-postback-rejected:not_ready:',SHA2(inbox.event_identity,256)))
- AND rejection.source_aggregate_type='line_webhook_reply'
- AND CAST(rejection.source_aggregate_identity AS BINARY)=CAST(inbox.event_identity AS BINARY)
- AND rejection.recipient_type='user'
- AND CAST(rejection.recipient_identity AS BINARY)=CAST(inbox.source_user_id AS BINARY)
 WHERE intent.id=(SELECT latest.id FROM matching_notification_intents latest
   WHERE latest.plan_id=%s AND latest.notification_kind='customer_profiles'
   AND latest.segment_id IS NULL ORDER BY latest.created_at_utc DESC, latest.id DESC LIMIT 1)
@@ -1307,25 +1299,19 @@ def _latest_customer_acceptance_failure(cursor, plan_id, recipient):
     row = cursor.fetchone()
     if not isinstance(row, Mapping):
         return None
-    reason = None
-    if row["processing_status"] == "processed":
-        key = str(row.get("rejection_key") or "")
-        if key.startswith("matching-postback-rejected:content:"):
-            reason = "客戶確認內容已變更，請重新寄送後再請客戶確認。"
-        elif key.startswith("matching-postback-rejected:not_ready:"):
-            reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
-    elif row["processing_status"] == "terminal_failed":
-        message = str(row["error_message"] or "")
-        if message.startswith("LINE responder"):
-            return None
-        if message == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
-            reason = message
-        elif message == "automatic_waiting_deposit_occupancy_conflict" or message.startswith(("正式方案中的月嫂目前檔期已有衝突", "時段待確認")):
-            reason = "月嫂檔期或服務時段需要重新確認，請核對推薦方案。"
-        elif message in ("all caregivers must be willing", "正式方案日期或分段與目前案件服務日期不一致，請重新確認服務日期與分段。"):
-            reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
-        else:
-            reason = "客戶回覆未能完成處理，請核對案件與收件紀錄。"
+    if row["processing_status"] != "terminal_failed":
+        return None
+    message = str(row["error_message"] or "")
+    if message.startswith("LINE responder"):
+        return None
+    if message == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
+        reason = message
+    elif message in ("automatic_waiting_deposit_occupancy_conflict", "月嫂檔期或服務時段需要重新確認，請核對推薦方案。") or message.startswith(("正式方案中的月嫂目前檔期已有衝突", "時段待確認")):
+        reason = "月嫂檔期或服務時段需要重新確認，請核對推薦方案。"
+    elif message in ("all caregivers must be willing", "正式方案日期或分段與目前案件服務日期不一致，請重新確認服務日期與分段。", "客戶確認資訊或服務日期尚未就緒，請重新確認。", "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"):
+        reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
+    else:
+        reason = "客戶回覆未能完成處理，請核對案件與收件紀錄。"
     return CustomerAcceptanceFailure(aware_utc(row["occurred_at_utc"]), reason) if reason else None
 
 

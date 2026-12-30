@@ -716,9 +716,11 @@ class MatchingNotificationApplication:
             raise MatchingDecisionNotReadyError(_availability_blocker(error)) from error
         if check_snapshot:
             snapshot = repository.customer_confirmation_snapshot(state.plan.plan_id, token_hash, line_user_id)
-            if snapshot is not None and (
-                "order_information_1" in snapshot
-                or "weekly_service_projection" in snapshot
+            if not snapshot:
+                raise MatchingDecisionNotReadyError("客戶確認資訊或服務日期尚未就緒，請重新確認。")
+            if (
+                any(key in snapshot for key in ("order_information_1", "order_information_2",
+                                                "weekly_service_rows", "weekly_service_projection"))
                 or snapshot.get("package_type") == "customer_confirmation"
             ):
                 try:
@@ -727,6 +729,12 @@ class MatchingNotificationApplication:
                     raise MatchingDecisionNotReadyError("客戶確認資訊或服務日期尚未就緒，請重新確認。") from error
                 if not _customer_confirmation_content_matches(snapshot, current):
                     raise MatchingCommunicationStaleError("客戶確認內容已變更，請重新寄送後再請客戶確認。")
+            elif not (
+                any(snapshot.get(key) == token_hash for key in
+                    ("resume_reference", "staff_web_reference", "confirmation_reference"))
+                and (snapshot.get("caregiver_resumes") or snapshot.get("staff_web_profile_ids"))
+            ):
+                raise MatchingDecisionNotReadyError("客戶確認資訊或服務日期尚未就緒，請重新確認。")
 
 
 def _customer_confirmation_content_matches(
