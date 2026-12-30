@@ -381,7 +381,7 @@ export function NotificationTasksPage() {
     if(item.source==='payment_receipt') {
       if(locked.current)return;
       locked.current=true;setBusy(true);setNotice(null);
-      try {await client.send(item,'');setNotice({message:'已標記入帳通知為已發送，並從待辦清單消除。',variant:'status'});await refreshAfterCommit();}
+      try {await client.send(item,'');setNotice({message:'已標記入帳通知為已發送，並從待辦清單消除。',variant:'success'});await refreshAfterCommit();}
       catch(error){setNotice({message:notificationFailure(error),variant:'error'});}finally{locked.current=false;setBusy(false);}
       return;
     }

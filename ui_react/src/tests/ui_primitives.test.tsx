@@ -91,4 +91,24 @@ describe('共用狀態橫幅／折疊區', () => {
     }
   });
 
+  it.each([
+    ['pages/StaffPage.css', 'staff-drawer-section'],
+    ['pages/StaffPage.css', 'staff-drawer-content'],
+    ['pages/ClientRosterPage.css', 'client-roster-column-panel'],
+    ['components/ServiceStartSubstituteWorkbench.css', 'service-start-workbench'],
+  ])('%s 的舊 %s 警示保留自訂樣式而不覆蓋共用配色', (file, scope) => {
+    const { container } = render(<main><div className={scope}>
+      <FeedbackBanner variant="warning">待確認</FeedbackBanner>
+      <FeedbackBanner variant="error">失敗</FeedbackBanner>
+      <p role="alert">裸錯誤</p>
+      <div role="alert" className="custom-alert" data-legacy="true">自訂錯誤</div>
+    </div></main>);
+    const css = readFileSync('src/' + file, 'utf8');
+    const selectors = [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)]
+      .flatMap(([, selector]) => selector.split(/,\s*\n/).map(s => s.trim()))
+      .filter(selector => selector.startsWith('.' + scope + ' [role='));
+    expect(selectors.length).toBeGreaterThan(0);
+    expect(selectors.flatMap(selector => [...container.querySelectorAll(selector)]))
+      .toEqual([container.querySelector('[data-legacy]')]);
+  });
 });
