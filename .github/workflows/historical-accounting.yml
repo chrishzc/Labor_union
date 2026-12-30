@@ -69,6 +69,7 @@ jobs:
           tests/domains/orders/subsystems/orders/modules/historical-precision-restart/unit/test_historical_precision_restart_repository_contract.py
           tests/domains/case-import/subsystems/case-import/modules/pairing-current-facts/test_beclass_correction_workflow.py
           tests/domains/clients/subsystems/client-profile/modules/profile-change/contract/test_client_registry_query.py
+          tests/domains/clients/subsystems/client-profile/modules/profile-change/contract/test_client_roster_export.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_service_accounting_workflow.py
           tests/domains/orders/subsystems/orders/modules/historical-adoption/unit/test_historical_order_adoption.py
