@@ -157,13 +157,13 @@ def test_early_completion_refund_persists_once_and_keeps_cash(
     db.execute("CREATE TABLE client_over_refund_recoveries(case_no TEXT)")
     case_no = "SYNTHETIC-END"
     try:
+        db.execute("INSERT INTO clients(id,case_no,identity_status) VALUES (1,?,?)",
+                   (case_no, "非市民" if scheme is None else "補助市民"))
         db.execute(
-            "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,service_days,service_hours_per_day) "
-            "VALUES(?, '訂單完成','2026-11-01','2026-11-10',?,10,8)",
+            "INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,service_days,service_hours_per_day) "
+            "VALUES(?,1, '訂單完成','2026-11-01','2026-11-10',?,10,8)",
             (case_no, "2026-11-20" if shortened else "2026-11-10"),
         )
-        db.execute("INSERT INTO clients(case_no,identity_status) VALUES (?,?)",
-                   (case_no, "非市民" if scheme is None else "補助市民"))
         db.execute("INSERT INTO client_finance_accounts VALUES (?,?)", (case_no, 1))
         if scheme is not None:
             db.execute("INSERT INTO finance_case_subsidy_plan_events(case_no,version,scheme) VALUES(?,1,?)",
@@ -324,12 +324,12 @@ def test_deferred_split_uses_only_the_current_verified_receipt_and_replays(monke
         if stale == "receipt":
             snapshot["order_version"] = 4
     try:
+        db.execute("INSERT INTO clients(id,case_no,identity_status) VALUES(1,?,'補助市民')", (case_no,))
         db.execute(
-            "INSERT INTO orders(case_no,status,actual_start_date,actual_end_date,end_date,service_days,"
-            "service_hours_per_day,lifecycle_version) VALUES(?,'訂單完成','2026-11-01','2026-11-10',"
+            "INSERT INTO orders(case_no,client_id,status,actual_start_date,actual_end_date,end_date,service_days,"
+            "service_hours_per_day,lifecycle_version) VALUES(?,1,'訂單完成','2026-11-01','2026-11-10',"
             "'2026-11-10',2,8,6)", (case_no,),
         )
-        db.execute("INSERT INTO clients(case_no,identity_status) VALUES(?,'補助市民')", (case_no,))
         db.execute("INSERT INTO client_finance_accounts VALUES(?,1)", (case_no,))
         helpers["_seed_stage"](db, case_no, "deposit", 6000, 6000)
         helpers["_seed_stage"](db, case_no, "first", 6000, 2000 if stale == "no_surplus" else 4000 if rule == "citizen" else 8000)

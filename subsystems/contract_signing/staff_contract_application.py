@@ -389,7 +389,7 @@ def _staff_template_facts(connection, case_no: str, segment: dict[str, object]) 
             "SELECT order_row.case_no,order_row.start_date,order_row.end_date,order_row.service_days,"
             "client.name AS client_name,client.city,client.address,client.service_time,client.service_type,"
             "staff.name AS staff_name,staff.phone AS staff_phone "
-            "FROM orders order_row JOIN clients client ON client.case_no=order_row.case_no "
+            "FROM orders order_row JOIN clients client ON client.id=order_row.client_id "
             "JOIN staff ON staff.id=%s WHERE order_row.case_no=%s FOR UPDATE",
             (segment["staff_id"], case_no),
         )
@@ -635,20 +635,57 @@ def _commitment_service_days(connection, case_no, segments):
             (case_no,),
         )
         terms = cursor.fetchone()
+        if terms is None:
+            raise ValueError("contract_signing_case_facts_not_found")
+        cursor.execute(
+            "SELECT id,service_day_count FROM confirmed_service_date_versions "
+            "WHERE case_no=%s AND is_current=1 FOR UPDATE",
+            (case_no,),
+        )
+        version = cursor.fetchone()
+        if version is not None:
+            target_days = int(terms["service_days"] or 0)
+            if version["service_day_count"] != target_days:
+                raise ValueError("precontract_service_days_mismatch")
+            cursor.execute(
+                "SELECT service_date FROM confirmed_service_date_days "
+                "WHERE confirmed_version_id=%s ORDER BY ordinal FOR UPDATE",
+                (version["id"],),
+            )
+            confirmed_dates = tuple(row["service_date"] for row in cursor.fetchall())
+            return _allocate_commitment_service_days(
+                terms, segments, set(), planned_dates=confirmed_dates,
+            )
+
+        # Only never-confirmed cases may reconstruct dates from legacy terms.
+        # An invalidated confirmation needs reconfirmation, not a new silently
+        # computed commitment that discards the customer's confirmed choices.
+        cursor.execute(
+            "SELECT id FROM confirmed_service_date_versions "
+            "WHERE case_no=%s ORDER BY version DESC LIMIT 1 FOR UPDATE",
+            (case_no,),
+        )
+        if cursor.fetchone() is not None:
+            raise ValueError("precontract_service_days_mismatch")
         cursor.execute("SELECT holiday_date FROM holidays")
         holiday_dates = {row["holiday_date"] for row in cursor.fetchall()}
-    if terms is None:
-        raise ValueError("contract_signing_case_facts_not_found")
     return _allocate_commitment_service_days(terms, segments, holiday_dates)
 
 
-def _allocate_commitment_service_days(terms, segments, holiday_dates):
+def _allocate_commitment_service_days(terms, segments, holiday_dates, *, planned_dates=None):
     start_date = terms["start_date"]
     target_days = int(terms["service_days"] or 0)
     if start_date is None or target_days <= 0:
         raise ValueError("precontract_service_dates_incomplete")
-    rest_weekdays = _rest_weekdays(terms["service_type"])
-    planned_dates = _planned_service_dates(start_date, target_days, rest_weekdays, holiday_dates)
+    if planned_dates is None:
+        rest_weekdays = _rest_weekdays(terms["service_type"])
+        planned_dates = _planned_service_dates(start_date, target_days, rest_weekdays, holiday_dates)
+    if (
+        len(planned_dates) != target_days
+        or any(type(day) is not date for day in planned_dates)
+        or len(set(planned_dates)) != target_days
+    ):
+        raise ValueError("precontract_service_days_mismatch")
     allocations = []
     for service_date in planned_dates:
         owners = [

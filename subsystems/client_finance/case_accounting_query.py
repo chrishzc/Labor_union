@@ -16,9 +16,14 @@ class ClientCaseFunding:
     total_ntd: int
     has_subsidy_return: bool = False
     floor_fee_ntd: int | None = None
+    # Ordered plans can include self-pay days even when the aggregate hours
+    # fit inside the entitlement. A proved schedule result takes precedence.
+    schedule_full_subsidy: bool | None = None
 
     @property
     def full_subsidy(self) -> bool:
+        if self.schedule_full_subsidy is not None:
+            return self.schedule_full_subsidy
         return is_full_subsidy_case(
             self.identity_status, self.service_hours, self.subsidy_limit,
             floor_fee=self.floor_fee_ntd,

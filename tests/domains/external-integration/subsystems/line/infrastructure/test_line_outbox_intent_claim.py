@@ -115,7 +115,7 @@ class MenuLeaseCursor(RecordingCursor):
             "id": 7, "aggregate_type": "line_identity", "aggregate_identity": "U-1",
             "intent_type": "line.rich_menu.bind", "payload_snapshot": "{}",
             "idempotency_identity": "test-menu-work", "attempt_count": attempts,
-            "max_attempts": 5, "created_at_utc": created_at,
+            "max_attempts": 5, "created_at_utc": created_at, "processing_status": "pending",
         }
 
     def execute(self, statement, parameters=None):
@@ -124,6 +124,7 @@ class MenuLeaseCursor(RecordingCursor):
         self.parameters = parameters
         if "attempt_count=attempt_count+1" in statement:
             self.row["attempt_count"] += 1
+            self.row["processing_status"] = "processing"
         if "processing_status='dead'" in statement:
             self.row = None
 
@@ -136,7 +137,7 @@ class MenuLeaseCursor(RecordingCursor):
                 or self.row["created_at_utc"] <= self.parameters[-1]
             )
             return (self.row,) if exhausted else ()
-        return (self.row,) if self.row else ()
+        return (dict(self.row),) if self.row else ()
 
 
 def test_expired_leases_consume_the_same_persisted_attempt_budget():
@@ -407,3 +408,21 @@ def test_apply_replacement_manual_complete_retirement_and_sweep_trigger_wakeup(m
     conn.close = lambda: None
     monkeypatch.setattr("infrastructure.mysql.mysql_adapter.get_connection", lambda: conn)
     assert registration_runtime.has_due_menu_outbox_work() is True
+
+@pytest.mark.parametrize("prior_status,expected", [
+    ("pending", "rich_menu_binding_no_personal_menu_readback"),
+    ("processing", None),
+])
+def test_claim_only_carries_completed_pending_retry_evidence(prior_status, expected):
+    connection = RecordingConnection()
+    cursor = connection.cursor_instance = MenuLeaseCursor(2, NOW.replace(tzinfo=None))
+    cursor.row.update(processing_status=prior_status,
+                      error_code="rich_menu_binding_no_personal_menu_readback")
+    item, = MySqlLineOutboxWriter(connection).claim(
+        ClaimLineOutboxQuery("worker", NOW, 1, "line.rich_menu.bind")
+    )
+    assert item.previous_error_code == expected
+    assert item.attempt_count == 3
+    # Claim metadata changes, but never erase the persisted previous error.
+    assert cursor.row["error_code"] == "rich_menu_binding_no_personal_menu_readback"
+    assert "processing_status" in next(sql for sql, _ in cursor.calls if "SKIP LOCKED" in sql and "payload_snapshot" in sql)

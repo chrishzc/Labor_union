@@ -6,6 +6,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from domains.line.identity_binding import LineBindingSubjectType, LineIdentityBindingStatus
+from domains.line.platform_user import LineFriendStatus
 from subsystems.line.outbox_contracts import LineRichMenuSyncStatus
 from subsystems.line.identity_management_contracts import (
     LineIdentityCurrentFactFinding,
@@ -39,6 +40,7 @@ class LineIdentityBindingView(_StrictViewModel):
     rich_menu_sync_error_code: str | None = None
     rich_menu_sync_stale: bool = False
     questionnaire_backfill_warning: str | None = None
+    friend_status: LineFriendStatus = LineFriendStatus.UNKNOWN
 
 
 class LineIdentityRoleCountsView(_StrictViewModel):

@@ -118,6 +118,90 @@ class LineMessagingApiAdapter:
             future.cancel()
         return values
 
+    def get_group_member_presence(
+        self, group_id: str, line_user_id: str, *, timeout_seconds: float = 5.0,
+    ) -> str:
+        """Only a definitive 200/404 establishes presence/absence; do not log identities."""
+        try:
+            response = self._session.get(
+                "https://api.line.me/v2/bot/group/"
+                f"{quote(group_id, safe='')}/member/{quote(line_user_id, safe='')}",
+                headers={"Authorization": f"Bearer {self._access_token}"},
+                timeout=min(self._timeout_seconds, timeout_seconds),
+            )
+        except (requests.RequestException, ValueError):
+            return "unknown"
+        return {200: "present", 404: "absent"}.get(response.status_code, "unknown")
+
+    def group_member_presences(self, group_id: str, user_ids: tuple[str, ...]) -> dict[str, str]:
+        """A shared bounded lookup budget, including when invoked during binding."""
+        deadline = time.monotonic() + min(5.0, self._timeout_seconds)
+        remaining = iter(dict.fromkeys(user_ids))
+        values = {user_id: "unknown" for user_id in user_ids}
+        pending: dict[Future[str], str] = {}
+
+        def read(user_id: str) -> str:
+            try:
+                budget = deadline - time.monotonic()
+                return self.get_group_member_presence(
+                    group_id, user_id, timeout_seconds=budget,
+                ) if budget > 0 else "unknown"
+            finally:
+                _PROFILE_SLOTS.release()
+
+        def submit_next() -> bool:
+            if time.monotonic() >= deadline or not _PROFILE_SLOTS.acquire(blocking=False):
+                return False
+            user_id = next(remaining, None)
+            if user_id is None:
+                _PROFILE_SLOTS.release()
+                return False
+            try:
+                future = _PROFILE_EXECUTOR.submit(read, user_id)
+            except RuntimeError:
+                _PROFILE_SLOTS.release()
+                return False
+
+            def release_if_cancelled(completed: Future[str]) -> None:
+                if completed.cancelled():
+                    _PROFILE_SLOTS.release()
+
+            future.add_done_callback(release_if_cancelled)
+            pending[future] = user_id
+            return True
+
+        for _ in range(_PROFILE_MAX_WORKERS):
+            if not submit_next():
+                break
+        while pending and time.monotonic() < deadline:
+            done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for future in done:
+                values[pending.pop(future)] = future.result()
+                submit_next()
+        for future in pending:
+            future.cancel()
+        # LINE's profile 404 alone cannot distinguish a missing user from
+        # the bot no longer belonging to the group. Before marking anyone
+        # absent, verify that the bot can still read this exact group.
+        if "absent" in values.values():
+            summary_ok = False
+            budget = deadline - time.monotonic()
+            if budget > 0:
+                try:
+                    response = self._session.get(
+                        f"https://api.line.me/v2/bot/group/{quote(group_id, safe='')}/summary",
+                        headers={"Authorization": f"Bearer {self._access_token}"},
+                        timeout=budget,
+                    )
+                    summary_ok = response.status_code == 200
+                except (requests.RequestException, ValueError):
+                    pass
+            if not summary_ok:
+                values = {user_id: "unknown" if value == "absent" else value for user_id, value in values.items()}
+        return values
+
     def send(self, request: LineDeliveryRequest) -> LineProviderOutcome:
         try:
             response = self._session.post(

@@ -49,7 +49,7 @@ def load_case_accounting_source_with_cursor(cursor: Any, case_no: str) -> dict[s
                b.refund_account_no, b.survey_details,
                terms.deposit_service_days, terms.deposit_due_date
         FROM orders o
-        JOIN clients c ON c.case_no = o.case_no
+        JOIN clients c ON c.id = o.client_id
         LEFT JOIN beclass_records b ON b.bound_case_no = o.case_no
             OR (b.bound_case_no IS NULL AND b.query_no = o.case_no)
         LEFT JOIN client_payment_terms terms ON terms.case_no = o.case_no

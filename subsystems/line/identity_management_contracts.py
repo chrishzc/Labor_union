@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from domains.line.identities import LineUserId
+from domains.line.platform_user import LineFriendStatus
 from domains.line.identity_binding import (
     LineBindingSubjectType,
     LineIdentityBindingStatus,
@@ -164,6 +165,7 @@ class LineIdentityBindingManagementView:
     rich_menu_sync_error_code: str | None = None
     rich_menu_sync_stale: bool = False
     questionnaire_backfill_warning: str | None = None
+    friend_status: LineFriendStatus = LineFriendStatus.UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)

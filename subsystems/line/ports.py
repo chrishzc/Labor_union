@@ -124,6 +124,7 @@ from subsystems.line.outbox_contracts import (
     ClaimLineOutboxQuery,
     CompleteLineOutboxCommand,
     LineOutboxWorkItem,
+    LineMenuIntentSnapshot,
 )
 from subsystems.line.feedback_contracts import LineFeedbackRepository
 from subsystems.line.order_group_contracts import (
@@ -144,6 +145,7 @@ from subsystems.line.order_group_contracts import (
     OrderLineAudience,
     LineOrderGroupWorkspacePage,
     LineOrderGroupWorkspaceRecord,
+    LineOrderGroupMembershipTarget,
     LineOrderGroupWorkspaceEventPage,
 )
 from subsystems.line.notification_failure_current_fact import (
@@ -553,6 +555,8 @@ class LinePlatformUserRepositoryPort(Protocol):
 
     def apply_friend_event(self, event: LineFriendEvent) -> LinePlatformUserSnapshot: ...
 
+    def was_unblocked_by(self, event: LineFriendEvent) -> bool: ...
+
 
 class LineIdentityFlowRepositoryPort(Protocol):
     def open(self, command: OpenLineIdentityFlowCommand) -> OpenLineIdentityFlowResult: ...
@@ -784,6 +788,8 @@ class LineRichMenuPublicationRepositoryPort(Protocol):
         self, menu_definition_id: str, *, before_publication_id: int | None = None,
     ) -> str | None: ...
 
+    def current_provider_menu_id_for_follow(self, menu_definition_id: str) -> str | None: ...
+
     def queue(
         self,
         command: QueueLineRichMenuPublicationCommand,
@@ -914,6 +920,12 @@ class LineOrderGroupBindingRepositoryPort(Protocol):
 
     def sync_participants(self, audience: OrderLineAudience) -> None: ...
 
+    def membership_targets(self, case_no: str) -> tuple[LineOrderGroupMembershipTarget, ...]: ...
+
+    def sync_membership_targets(self, case_no: str, targets: tuple[LineOrderGroupMembershipTarget, ...]) -> None: ...
+
+    def refresh_membership_status(self, case_no: str) -> None: ...
+
     def record_invitation_relay(
         self,
         relay,
@@ -928,6 +940,10 @@ class LineOrderGroupBindingRepositoryPort(Protocol):
         event_type: str,
         idempotency_key: IdempotencyKey,
         occurred_at: datetime,
+        expected_version: ExpectedVersion | None = None,
+        only_if_changed: bool = False,
+        known_only: bool = False,
+        require_joined: bool = False,
     ) -> bool: ...
 
 
@@ -947,6 +963,10 @@ class LineOutboxRepositoryPort(OutboxWriter, Protocol):
     def lock_menu_lease(self, item: LineOutboxWorkItem, now: datetime) -> bool: ...
 
     def latest_menu_intent_id(self, line_user_id: LineUserId) -> int | None: ...
+
+    def latest_menu_binding(self, line_user_id: LineUserId) -> LineMenuIntentSnapshot | None: ...
+
+    def has_menu_intent(self, idempotency_identity: str) -> bool: ...
 
     def menu_reset_pending(self, line_user_id: LineUserId) -> bool: ...
 

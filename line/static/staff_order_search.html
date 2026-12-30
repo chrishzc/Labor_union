@@ -121,6 +121,18 @@ function requireStaffOrderItem(value) {
   if (typeof value.case_no !== "string" || typeof value.client_name !== "string") {
     throw new Error("訂單資料缺少必要欄位");
   }
+  if (value.service_plan_segments != null) {
+    if (!Array.isArray(value.service_plan_segments) || value.service_plan_segments.length < 2 ||
+        !value.service_plan_segments.every(plan => plan && Number.isInteger(plan.service_days) &&
+          plan.service_days > 0 && Number.isFinite(plan.daily_hours) && plan.daily_hours > 0 &&
+          plan.daily_hours <= 24 && Number.isInteger(plan.daily_hours * 2)) ||
+        value.total_service_hours !== value.service_plan_segments.reduce(
+          (total, plan) => total + plan.service_days * plan.daily_hours, 0)) {
+      throw new Error("分段服務時數資料格式錯誤");
+    }
+  } else if (value.total_service_hours != null) {
+    throw new Error("分段服務時數資料格式錯誤");
+  }
   return value;
 }
 
@@ -158,6 +170,8 @@ function buildOrderDetailsGrid(item) {
     (item.start_date || item.end_date) &&
     (effectiveStart !== item.start_date || effectiveEnd !== item.end_date)
   );
+  const plans = item.service_plan_segments;
+  const segmented = Array.isArray(plans) && plans.length > 1;
   const rows = [
     ["案件編號", item.case_no],
     ["客戶姓名", item.client_name],
@@ -167,7 +181,10 @@ function buildOrderDetailsGrid(item) {
     ["服務期間", `${valueText(effectiveStart)} 至 ${valueText(effectiveEnd)}`],
     ...(hasActualDiff ? [["原預定期間", `${valueText(item.start_date)} 至 ${valueText(item.end_date)}`]] : []),
     ["服務天數", item.service_days],
-    ["每日時數", item.service_hours_per_day],
+    ["每日時數", segmented
+      ? plans.map(plan => `${plan.service_days} 天 × ${plan.daily_hours} 小時`).join(" + ")
+      : item.service_hours_per_day],
+    ...(segmented ? [["約定總時數", `${item.total_service_hours} 小時`]] : []),
     ["預產期/預計月份", item.due_month],
     ["預計服務日期", item.service_start_date],
     ["服務時間", item.service_time],

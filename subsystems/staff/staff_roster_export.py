@@ -19,7 +19,7 @@ from subsystems.client_profile.order_accounting_export import XLSX_MEDIA_TYPE
 
 
 STAFF_ROSTER_HEADERS = (
-    "公會編號",
+    "工會編號",
     "姓名",
     "任職狀態",
     "身分證字號",

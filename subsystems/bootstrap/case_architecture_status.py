@@ -47,7 +47,7 @@ class CaseArchitectureBootstrapStatusService:
                 "pca.case_no AS payroll_account_case,cps.case_no AS payroll_policy_case,"
                 "cae.case_no AS bootstrap_event_case,sag.case_no AS scheduling_case,"
                 "sag.aggregate_version AS scheduling_version,sag.generation_counter AS scheduling_generation "
-                "FROM orders o JOIN clients c ON c.id=o.client_id AND c.case_no=o.case_no "
+                "FROM orders o JOIN clients c ON c.id=o.client_id "
                 "LEFT JOIN client_finance_accounts cfa ON cfa.case_no=o.case_no "
                 "LEFT JOIN client_payment_terms cpt ON cpt.case_no=o.case_no "
                 "LEFT JOIN payroll_case_accounts pca ON pca.case_no=o.case_no "

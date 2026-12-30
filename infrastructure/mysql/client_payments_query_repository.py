@@ -216,7 +216,7 @@ def _current_terms_from_facts(
     cash: FullSubsidyClientCash | None = None,
 ) -> ClientCasePaymentTerms:
     from domains.client_finance.obligation_planning import confirmed_zero_payment_stages
-    from domains.client_finance.pricing_policy import calculate_case_total_amount
+    from domains.client_finance.pricing_policy import calculate_case_total_amount, whole_ntd
     from subsystems.client_finance.case_accounting_query import ClientCaseFunding
 
     if facts is None or not facts.charge_days:
@@ -224,21 +224,46 @@ def _current_terms_from_facts(
     pricing = facts.pricing
     funding = None
     eligibility = None
+    # Both the individual and batch readers materialize the bound event's
+    # ordered plans on these facts. Never infer the agreed quantity from the
+    # actual schedule (including formally shortened service).
+    plans = facts.ordered_pricing_plans
     if pricing is not None:
-        funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, facts.total_charge_hours,
-            pricing.subsidy_hours, calculate_case_total_amount(pricing,
-                tuple((day.hours(facts.service_hours_per_day), False) for day in facts.charge_days), facts.floor_fee.amount),
-            facts.existing_subsidy_return_count > 0, facts.floor_fee.amount)
-        if any(day.service_hours is not None for day in facts.charge_days):
-            eligibility = pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount)
+        if plans:
+            # Use the same plan membership, explicit hours and remaining
+            # subsidy budget as the stage planner. The existing funding total
+            # is a base charge (holiday premiums remain separate).
+            allocated = facts.ordered_allocations
+            total_hours = sum((row.hours for row in allocated), Decimal(0))
+            total_ntd = whole_ntd(Decimal(facts.floor_fee.amount) + sum(
+                (row.covered_hours * row.terms.client.covered + row.excess_hours * row.terms.client.excess
+                 for row in allocated), Decimal(0),
+            ))
+            eligibility = pricing.is_full_subsidy(
+                total_hours, floor_fee=facts.floor_fee.amount,
+                customer_self_pay_ntd=int(any(row.excess_hours > 0 for row in allocated)),
+            )
+            funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, total_hours,
+                pricing.subsidy_hours, total_ntd, facts.existing_subsidy_return_count > 0, facts.floor_fee.amount,
+                schedule_full_subsidy=eligibility)
         else:
-            eligibility = pricing.is_full_subsidy(funding.service_hours, floor_fee=facts.floor_fee.amount)
+            funding = ClientCaseFunding(str(order["case_no"]), facts.identity_status, facts.total_charge_hours,
+                pricing.subsidy_hours, calculate_case_total_amount(pricing,
+                    tuple((day.hours(facts.service_hours_per_day), False) for day in facts.charge_days), facts.floor_fee.amount),
+                facts.existing_subsidy_return_count > 0, facts.floor_fee.amount)
+            if any(day.service_hours is not None for day in facts.charge_days):
+                eligibility = pricing.is_full_subsidy_for_schedule(facts.charge_volume, floor_fee=facts.floor_fee.amount)
+            else:
+                eligibility = pricing.is_full_subsidy(funding.service_hours, floor_fee=facts.floor_fee.amount)
 
     cash = cash if cash is not None else facts.full_subsidy_client_cash
 
     # Only completed orders use actual-only schedule facts to prove an hours mismatch.
     # Cancellation and unserved termination keep their own settlement rules.
-    agreed_hours = Decimal(str(order["service_hours_per_day"])) * int(order["service_days"])
+    agreed_hours = (
+        sum((plan.service_days * plan.daily_hours for plan in plans), Decimal(0))
+        if plans else Decimal(str(order["service_hours_per_day"])) * int(order["service_days"])
+    )
     status = str(order["status"])
     different_hours = facts.total_charge_hours != agreed_hours
     if status in ('訂單取消', '成立後未服務') or (different_hours and status != '訂單完成'):

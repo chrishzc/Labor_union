@@ -12,6 +12,7 @@ import { financeContractBindings } from './openapi_finance_bindings';
 import { staffApplicationContractBindings } from './openapi_staff_application_bindings';
 import { clientRegistryContractBindings } from './openapi_client_registry_bindings';
 import { lineIdentityContractBindings } from './openapi_line_identity_bindings';
+import { LineOrderGroupWorkspacePageSchema, LineOrderGroupWorkspaceRecordSchema, LineOrderGroupMembersSyncSchema } from '../../api/line_order_groups/line_order_group_query_schemas';
 import { registrationApplicationContractBindings } from './openapi_registration_applications_bindings';
 import { schedulingContractBindings } from './openapi_scheduling_bindings';
 import { LineIdentityRuntimeConfigSchema } from '../../api/line_identity/line_identity_runtime_config_client';
@@ -44,6 +45,9 @@ const bindings: readonly Binding[] = [
   ...staffApplicationContractBindings,
   ...clientRegistryContractBindings,
   ...lineIdentityContractBindings,
+  { method: 'get', path: '/api/v1/line/order-groups/workspace/numbered', status: '200', schemaName: 'LineOrderGroupWorkspacePageSchema', schema: LineOrderGroupWorkspacePageSchema, envelope: 'whole' },
+  { method: 'get', path: '/api/v1/line/order-groups/workspace/{case_no}', status: '200', schemaName: 'LineOrderGroupWorkspaceRecordSchema', schema: LineOrderGroupWorkspaceRecordSchema, envelope: 'whole' },
+  { method: 'post', path: '/api/v1/line/order-groups/workspace/{case_no}/sync-members', status: '200', schemaName: 'LineOrderGroupMembersSyncSchema', schema: LineOrderGroupMembersSyncSchema, envelope: 'whole' },
   ...registrationApplicationContractBindings,
   ...schedulingContractBindings,
   {

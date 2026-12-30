@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from api.schemas.staff_availability import StaffUnavailabilityBlockView
 
@@ -54,6 +54,12 @@ class StaffOrderSearchRequest(StaffLiffRequest):
     closure_filter: Literal["all", "open", "closed"] = "all"
 
 
+class StaffOrderServicePlanView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service_days: int = Field(gt=0)
+    daily_hours: float = Field(gt=0, le=24, multiple_of=0.5)
+
+
 class StaffOrderView(BaseModel):
     model_config = ConfigDict(extra="forbid")
     case_no: str
@@ -68,6 +74,8 @@ class StaffOrderView(BaseModel):
     actual_end_date: date | None = None
     service_days: int | None = None
     service_hours_per_day: float | None = Field(default=None, gt=0, le=24, multiple_of=0.5)
+    service_plan_segments: list[StaffOrderServicePlanView] | None = Field(default=None, min_length=2)
+    total_service_hours: float | None = Field(default=None, gt=0, multiple_of=0.5)
     due_month: str | None = None
     service_start_date: str | None = None
     service_time: str | None = None
@@ -76,6 +84,15 @@ class StaffOrderView(BaseModel):
     service_type: str | None = None
     multi_birth_count: str | None = None
     notes: str | None = None
+
+    @model_validator(mode="after")
+    def validate_service_plan_volume(self) -> StaffOrderView:
+        if self.service_plan_segments is None:
+            if self.total_service_hours is not None:
+                raise ValueError("staff_order_service_plan_volume_inconsistent")
+        elif self.total_service_hours != sum(plan.service_days * plan.daily_hours for plan in self.service_plan_segments):
+            raise ValueError("staff_order_service_plan_volume_inconsistent")
+        return self
 
 
 class StaffOrderPageView(BaseModel):

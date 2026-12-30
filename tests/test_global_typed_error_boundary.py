@@ -640,3 +640,22 @@ def test_finance_report_500_joins_response_and_traceback(caplog, correlation_id,
     assert records[0].exc_info
     assert "RuntimeError: fixture report dependency failed" in caplog.text
     _assert_no_sensitive_values(response.json(), ("fixture report dependency failed", "Traceback"))
+
+
+def test_historical_lookup_validation_uses_union_term():
+    class InvalidLookup:
+        def query_historical_cases(self, *_args):
+            raise ValueError("fixture ambiguous lookup")
+
+    app = _admin_app()
+    app.include_router(finance_reports.router)
+    app.dependency_overrides[finance_reports.require_admin] = lambda: PRINCIPAL
+    app.dependency_overrides[finance_reports.get_accounts_payable_export_application] = InvalidLookup
+    response = TestClient(app).get(
+        "/api/v1/finance-reports/accounts-payable/historical-lookup",
+        params={"keyword": "測試", "target_month": "2026-12"},
+    )
+    assert response.status_code == 400
+    error = _error(response)
+    assert error["code"] == "historical_payable_lookup_invalid"
+    assert error["message"] == "請確認案號或月嫂完整姓名。若結果過多，請改用案號或工會編號。"

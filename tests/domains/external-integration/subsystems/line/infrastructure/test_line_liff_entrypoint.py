@@ -1248,3 +1248,9 @@ evaluate(`
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """.replace("SOURCE", json.dumps(script))
     subprocess.run(["node"], input=runner, text=True, encoding="utf-8", check=True, timeout=10)
+
+
+def test_staff_gateway_uses_current_union_number_term():
+    html = (ROOT / "line/static/staff_gateway.html").read_text(encoding="utf-8")
+    assert "配發工會編號" in html
+    assert "公會" not in html

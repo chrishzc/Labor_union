@@ -186,7 +186,7 @@ def query_historical_staff_payables(
     except ValueError as exc:
         raise typed_http_error(
             400, "validation", "historical_payable_lookup_invalid",
-            "請確認案號或月嫂完整姓名。若結果過多，請改用案號或公會編號。", query_correlation_id(request),
+            "請確認案號或月嫂完整姓名。若結果過多，請改用案號或工會編號。", query_correlation_id(request),
         ) from exc
     except Exception as exc:
         raise internal_query_error(
@@ -399,7 +399,7 @@ def _subsidy_report_row(row: dict[str, object]) -> GovernmentSubsidyReportRowVie
         unit_price_ntd=int(Decimal(row["單價"])),
         employer_name=_canonical_name(row.get("雇主")),
         staff_name=_canonical_name(row.get("服務人員")),
-        staff_union_no=row.get("公會編號"),
+        staff_union_no=row.get("工會編號"),
         identity_card=_canonical_identity_card(row.get("身分證字號")),
         address=_canonical_address(row.get("地址")),
     )

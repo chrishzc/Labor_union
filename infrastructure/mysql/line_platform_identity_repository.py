@@ -57,7 +57,9 @@ class MySqlLinePlatformUserRepository:
             existing = optional_row(cursor.fetchone())
             if existing is not None:
                 _require_same_friend_event(existing, event)
-                snapshot = self.get(event.line_user_id)
+                cursor.execute(_PLATFORM_USER_SELECT_SQL + " FOR UPDATE", (event.line_user_id.value,))
+                row = optional_row(cursor.fetchone())
+                snapshot = None if row is None else _platform_user_snapshot(row)
                 if snapshot is None:
                     raise RuntimeError("line_platform_user_missing")
                 return snapshot
@@ -67,6 +69,15 @@ class MySqlLinePlatformUserRepository:
             if snapshot.last_event_at is None or event.occurred_at >= snapshot.last_event_at:
                 _update_legacy_line_user_projection(cursor, event)
         return resulting
+
+    def was_unblocked_by(self, event: LineFriendEvent) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(_FRIEND_EVENT_SELECT_SQL, (event.event_id.value,))
+            row = optional_row(cursor.fetchone())
+        if row is None:
+            return False
+        _require_same_friend_event(row, event)
+        return row["before_status"] == "blocked" and row["after_status"] == "active"
 
     def _locked_or_initial(self, cursor, line_user_id):
         cursor.execute(_PLATFORM_USER_SELECT_SQL + " FOR UPDATE", (line_user_id.value,))
@@ -327,7 +338,7 @@ _PLATFORM_USER_UPDATE_SQL = (
     "aggregate_version=%s WHERE line_user_id=%s AND aggregate_version=%s"
 )
 _FRIEND_EVENT_SELECT_SQL = (
-    "SELECT event_identity,line_user_id,event_type FROM line_friend_state_events "
+    "SELECT event_identity,line_user_id,event_type,before_status,after_status FROM line_friend_state_events "
     "WHERE event_identity=%s"
 )
 _FRIEND_EVENT_INSERT_SQL = (

@@ -1,3 +1,9 @@
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
 from subsystems.client_finance import accounting_source_query as projection
 
 
@@ -133,3 +139,79 @@ def test_cursor_core_reuses_caller_transaction_without_owning_lifecycle(monkeypa
 
     assert result["case_no"] == "115000001"
     assert len(cursor.calls) == 3
+
+
+class _SqliteCursor:
+    def __init__(self, db):
+        self.cursor = db.cursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.cursor.close()
+
+    def execute(self, sql, params=()):
+        self.cursor.execute(sql.replace("%s", "?").removesuffix(" FOR UPDATE"), params)
+
+    def fetchone(self):
+        row = self.cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self):
+        return [dict(row) for row in self.cursor.fetchall()]
+
+
+@pytest.mark.parametrize("owner_case_no", [None, "SYNTH-OLDER-CASE"])
+@pytest.mark.parametrize("reader", ["source", "deposit"])
+def test_accounting_source_and_deposit_skip_use_order_client_id(owner_case_no, reader):
+    from infrastructure.mysql.client_deposit_skip_repository import MySqlClientDepositSkipRepository
+    from subsystems.client_finance.deposit_skip_workflow import DepositSkipSelection
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE clients(id INTEGER PRIMARY KEY,case_no TEXT,name TEXT,identity_status TEXT,
+                phone TEXT,city TEXT,address TEXT,service_time TEXT,service_type TEXT);
+            CREATE TABLE orders(case_no TEXT PRIMARY KEY,client_id INTEGER,status TEXT,service_days INTEGER,
+                service_hours_per_day INTEGER,floor_fee INTEGER,start_date TEXT,end_date TEXT,
+                actual_start_date TEXT,actual_end_date TEXT);
+            CREATE TABLE beclass_records(bound_case_no TEXT,query_no TEXT,refund_bank_code TEXT,
+                refund_account_no TEXT,survey_details TEXT);
+            CREATE TABLE client_payment_terms(case_no TEXT,deposit_service_days INTEGER,
+                deposit_due_date TEXT,current_event_id INTEGER);
+            CREATE TABLE client_finance_accounts(case_no TEXT,aggregate_version INTEGER);
+            CREATE TABLE client_payment_terms_events(id INTEGER,case_no TEXT,source_event_identity TEXT);
+            CREATE TABLE client_obligations(case_no TEXT,obligation_identity TEXT,obligation_type TEXT,current_event_id INTEGER);
+            CREATE TABLE client_obligation_events(id INTEGER,after_amount_ntd INTEGER);
+            CREATE TABLE client_ledger_obligation_allocations(obligation_identity TEXT,ledger_entry_id INTEGER,amount_ntd INTEGER);
+            CREATE TABLE client_ledger_entries(id INTEGER,entry_type TEXT);
+            CREATE TABLE staff(id INTEGER,name TEXT,identity_card TEXT,phone TEXT,city TEXT,address TEXT);
+            CREATE TABLE case_staff_assignments(id INTEGER,case_no TEXT,staff_id INTEGER,assignment_sequence INTEGER,
+                assigned_start_date TEXT,assigned_end_date TEXT,planned_hours INTEGER,actual_hours INTEGER,
+                hourly_rate INTEGER,floor_fee_allocated INTEGER,status TEXT);
+            CREATE TABLE staff_bank_accounts(id INTEGER,staff_id INTEGER,bank_code TEXT,branch_code TEXT,account_no TEXT,is_primary INTEGER);
+            INSERT INTO clients(id,case_no,name,identity_status) VALUES(1,'SYNTH-NEW','Wrong legacy owner','未分類');
+            INSERT INTO orders(case_no,client_id,status,service_days,service_hours_per_day,floor_fee)
+                VALUES('SYNTH-NEW',2,'訂單成立',20,8,0);
+            INSERT INTO client_payment_terms VALUES('SYNTH-NEW',5,'2027-01-01',1);
+            INSERT INTO client_finance_accounts VALUES('SYNTH-NEW',3);
+            INSERT INTO client_payment_terms_events VALUES(1,'SYNTH-NEW','deposit-gate-override:synthetic');
+            INSERT INTO client_obligations VALUES('SYNTH-NEW','SYNTH-NEW:deposit','deposit',1);
+            INSERT INTO client_obligation_events VALUES(1,12000);
+        """)
+        db.execute("INSERT INTO clients(id,case_no,name,identity_status) VALUES(2,?,'Canonical owner','補助市民')",
+                   (owner_case_no,))
+        connection = SimpleNamespace(cursor=lambda: _SqliteCursor(db))
+        if reader == "source":
+            with connection.cursor() as cursor:
+                result = projection.load_case_accounting_source_with_cursor(cursor, "SYNTH-NEW")
+            assert result["client"]["client_id"] == 2
+            assert result["client"]["client_name"] == "Canonical owner"
+            assert result["client"]["identity_status"] == "補助市民"
+        else:
+            deposit = MySqlClientDepositSkipRepository(connection).load(DepositSkipSelection("SYNTH-NEW"), for_update=False)
+            assert deposit.identity_status == "補助市民"
+            assert deposit.account_version == 3
+            assert deposit.deposit_required_ntd == 12_000
+            assert deposit.override_active is True

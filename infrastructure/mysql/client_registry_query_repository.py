@@ -201,7 +201,11 @@ class MySqlClientRegistryQueryRepository:
             cursor.execute(f"SELECT COUNT(*) AS total FROM clients c WHERE {where_sql}", tuple(parameters))
             total = int((cursor.fetchone() or {}).get("total") or 0)
             cursor.execute(
-                "SELECT c.id AS client_id, c.name, c.phone, c.identity_status, c.created_at, c.line_user_id, "
+                "SELECT c.id AS client_id, c.name, c.phone, c.identity_status, c.created_at, "
+                "EXISTS(SELECT 1 FROM line_identity_role_bindings b WHERE b.subject_type='customer' "
+                "AND b.binding_status='bound' "
+                "AND b.subject_reference=CAST(c.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+                "AND b.line_user_id=c.line_user_id) AS line_bound, "
                 "(SELECT MAX(p.id) FROM provisional_client_registrations p WHERE p.client_id=c.id) AS registration_id, "
                 "(SELECT MAX(p.approved_at_utc) FROM provisional_client_registrations p WHERE p.client_id=c.id) AS approved_at_utc, "
                 "EXISTS(SELECT 1 FROM beclass_records b WHERE b.client_id=c.id) AS has_questionnaire "
@@ -219,7 +223,7 @@ class MySqlClientRegistryQueryRepository:
                 "created_at": row.get("created_at"),
                 "approved_at": row.get("approved_at_utc"),
                 "has_questionnaire": bool(row.get("has_questionnaire")),
-                "line_bound": bool(str(row.get("line_user_id") or "").strip()),
+                "line_bound": bool(row["line_bound"]),
             }
             for row in rows[:limit]
         )

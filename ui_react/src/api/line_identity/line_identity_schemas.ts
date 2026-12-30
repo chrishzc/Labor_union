@@ -68,6 +68,7 @@ export const LineIdentityBindingViewSchema = z
   .object({
     line_user_id: z.string(),
     line_display_name: z.string().nullable().optional(),
+    friend_status: z.enum(['unknown', 'active', 'blocked']).optional(),
     status: LineIdentityBindingStatusSchema,
     version: z.number().int(),
     subject_type: LineBindingSubjectTypeSchema,

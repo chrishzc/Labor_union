@@ -15,6 +15,7 @@ import pytest
 from domains.line.canonical_payload import canonical_line_payload_json
 from domains.line.delivery import (LineDeliveryLease, LineDeliveryRequest, LineDeliveryStatus,
     LineDeliveryTaskSnapshot, LineMessageKind, LineRecipient, LineRecipientType)
+from domains.line.platform_user import LineFriendStatus
 from domains.line.identities import LineDeliveryTaskId, LineGroupId, LineRoomId, LineProviderMessageId, LineSourceType, LineUserId, LineWebhookEventId
 from infrastructure.mysql.line_delivery_task_repository import MySqlLineDeliveryTaskRepository
 from infrastructure.mysql.line_notification_repository import MySqlLineNotificationRepository
@@ -92,6 +93,7 @@ class Deliveries:
 class Unit:
     def __init__(self):
         self.delivery_tasks = Deliveries()
+        self.order_groups = SimpleNamespace(record_membership_event=Mock(return_value=False))
         self.audit = []
         self._receipts = {}
         self.receipts = SimpleNamespace(
@@ -103,7 +105,9 @@ class Unit:
             latest_client_case=Mock(return_value=None),
         )
         self.identity_flows = SimpleNamespace(open=Mock(return_value=SimpleNamespace(flow_id=SimpleNamespace(value="synthetic-flow"))))
-        self.platform_users = SimpleNamespace(apply_friend_event=lambda event: SimpleNamespace(last_event_at=NOW))
+        self.platform_users = SimpleNamespace(apply_friend_event=lambda event: SimpleNamespace(last_event_at=NOW, friend_status=LineFriendStatus.ACTIVE))
+        self.outbox = SimpleNamespace(lock_menu_user=Mock())
+        self.identities = SimpleNamespace(list_by_user=lambda *args, **kwargs: ())
 
     def __enter__(self):
         return self

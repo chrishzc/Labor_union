@@ -34,6 +34,7 @@ class Groups:
         self.binds = []
         self.relays = []
         self.member_history = ['joined']
+        self.membership_calls = []
 
     def get(self, case_no):
         return self.settings.binding if self.settings and self.settings.binding.case_no == case_no else None
@@ -56,6 +57,10 @@ class Groups:
 
     def sync_participants(self, audience):
         pass
+
+    def record_membership_event(self, **kwargs):
+        self.membership_calls.append(kwargs)
+        return False
 
     def record_invitation_relay(self, relay, key):
         self.relays.append(relay)
@@ -453,3 +458,32 @@ def test_oversize_group_reply_expansion_uses_sendable_default(monkeypatch):
     command(uow, f'{alias} {CASE}', 'long-alias')
     assert replies(uow)[-1] == order_group_application.GROUP_OPERATOR_REPLY_COPY[key].format(command='綁定訂單')
     assert not uow.order_groups.binds and not invitations(uow)
+
+
+def test_binding_checks_already_present_members_and_ordinary_message_is_not_consumed():
+    uow = Uow()
+    checked = []
+    def presence(group, users):
+        checked.append((group, users))
+        return {"U-customer":"unknown", "U-staff":"present"}
+    app = LineOrderGroupApplication(lambda: NOW, member_presence_checker=presence)
+    assert app.handle_message(inbox(f"綁定訂單 {CASE} {URL}"), uow)
+    assert checked == [("C-group", ("U-customer", "U-staff"))]
+    synced = [call for call in uow.order_groups.membership_calls if call.get("expected_version") is not None]
+    assert len(synced) == 1 and synced[0]["line_user_id"] == LineUserId("U-staff")
+    assert synced[0]["event_type"] == "member_joined"
+    message = inbox("一般發言", "ordinary-event")
+    message.event.source.user_id = LineUserId("U-customer")
+    assert not app.handle_message(message, uow)
+    assert uow.order_groups.membership_calls[-1]["known_only"] is True
+    assert uow.order_groups.membership_calls[-1]["only_if_changed"] is True
+
+
+def test_binding_provider_timeout_does_not_break_existing_command():
+    uow = Uow()
+    def presence(*_):
+        raise TimeoutError("synthetic transport")
+    app = LineOrderGroupApplication(lambda: NOW, member_presence_checker=presence)
+    assert app.handle_message(inbox(f"綁定訂單 {CASE} {URL}"), uow)
+    assert uow.order_groups.get(CASE) is not None
+    assert not any(call.get("expected_version") is not None for call in uow.order_groups.membership_calls)

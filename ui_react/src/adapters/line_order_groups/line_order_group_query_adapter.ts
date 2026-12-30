@@ -5,7 +5,7 @@
 import { staffDisplayLabel } from '../staff/staff_directory_adapter';
 import type {
   LineOrderGroupEvent, LineOrderGroupRecord, LineOrderGroupStatus,
-  LineOrderGroupWorkspaceEvent, LineOrderGroupWorkspaceRecord,
+  LineOrderGroupWorkspaceEvent, LineOrderGroupWorkspaceRecord, LineOrderGroupParticipant,
 } from '../../api/line_order_groups/line_order_group_query_schemas';
 
 const STATUS_LABELS: Record<LineOrderGroupStatus, string> = {
@@ -27,6 +27,13 @@ export function lineOrderGroupEventLabel(event: LineOrderGroupWorkspaceEvent): s
   return labels[event.event_type] ?? '群組紀錄已更新';
 }
 
+export function lineOrderGroupMemberStatusLabel(member: LineOrderGroupParticipant): string {
+  if (member.membership_status === 'unknown') {
+    return member.line_bound ? '加入狀況尚待核對' : '未綁定 LINE，無法確認加入狀態';
+  }
+  return { joined: '已加入', left: '已離開', pending: '尚未確認加入' }[member.membership_status];
+}
+
 export function lineOrderGroupReason(record: LineOrderGroupWorkspaceRecord): string {
   if (record.status === 'released') return '綁定已解除';
   if (record.status === 'unbound') return '尚無群組綁定';
@@ -35,6 +42,7 @@ export function lineOrderGroupReason(record: LineOrderGroupWorkspaceRecord): str
     return [roles.has('customer') ? '客戶' : '', roles.has('staff') ? '月嫂' : ''].filter(Boolean).join('與');
   };
   if (affected('left')) return `${affected('left')}已離開群組`;
+  if (record.members.some(member => member.membership_status === 'unknown' && !member.line_bound)) return '有成員尚未完成 LINE 身分綁定';
   if (record.members.length === 0 || record.members.some(member => member.membership_status === 'unknown')) return '加入狀況待確認';
   if (record.status === 'bound' && !record.last_invitation_at) return '尚無邀請紀錄';
   if (affected('pending')) return `${affected('pending')}尚未確認加入`;

@@ -80,6 +80,13 @@ const menuSyncErrors: Record<string, string> = {
   rich_menu_binding_attempts_exhausted: '已達重試上限',
   rich_menu_binding_deadline_exhausted: '已超過重試時限',
   rich_menu_binding_payload_invalid: '圖文選單工作資料無效',
+  rich_menu_binding_user_not_reachable: '暫無法套用專屬選單，可能尚未加入官方帳號好友或已封鎖，請用戶確認；加入好友或解除封鎖後將自動同步',
+  rich_menu_binding_readback_mismatch: '選單設定與 LINE 讀回結果不一致，請確認官方帳號選單及用戶好友狀態後重試',
+};
+const friendStatusLabels = {
+  active: '已加入官方帳號好友',
+  blocked: '已封鎖官方帳號',
+  unknown: '好友狀態尚未確認',
 };
 function Status({ item }: { item: LineIdentityBindingView }) {
   const disabled = item.status === 'revocation_pending' || item.status === 'revoked';
@@ -91,6 +98,9 @@ function Status({ item }: { item: LineIdentityBindingView }) {
   const syncLabel = sync === 'pending' && item.rich_menu_sync_stale ? '選單同步逾時' : sync ? menuSyncLabels[sync] : null;
   return <>
     <span className={`identity-status ${item.status === 'bound' ? 'good' : 'muted'}`}>{label}</span>
+    <small className={`identity-secondary${item.friend_status === 'blocked' ? ' identity-warning-text' : ''}`}>
+      {friendStatusLabels[item.friend_status ?? 'unknown']}
+    </small>
     {syncLabel && <small className={`identity-secondary${sync === 'failed' || (sync === 'pending' && item.rich_menu_sync_stale) ? ' identity-warning-text' : ''}`}>
       {syncLabel}{reason && `（${reason}）`}
     </small>}

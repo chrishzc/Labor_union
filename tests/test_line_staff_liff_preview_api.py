@@ -74,6 +74,11 @@ class _FakeCustomerService:
                 "actual_end_date": date(2026, 4, 17),
                 "service_days": 15,
                 "service_hours_per_day": 8.0,
+                "service_plan_segments": [
+                    {"service_days": 10, "daily_hours": 8.0},
+                    {"service_days": 5, "daily_hours": 4.5},
+                ],
+                "total_service_hours": 102.5,
                 "due_month": "2026-04",
                 "service_start_date": "2026-04-01",
                 "service_time": "09:00-17:00",
@@ -433,9 +438,16 @@ def test_preview_routes_match_self_service_schemas_and_include_actual_dates(monk
     first_order = preview_orders.json()["data"]["items"][0]
     assert first_order["actual_start_date"] == "2026-04-03"
     assert first_order["actual_end_date"] == "2026-04-17"
+    assert first_order["service_plan_segments"] == [
+        {"service_days": 10, "daily_hours": 8.0},
+        {"service_days": 5, "daily_hours": 4.5},
+    ]
+    assert first_order["total_service_hours"] == 102.5
     second_order = preview_orders.json()["data"]["items"][1]
     assert second_order["actual_start_date"] is None
     assert second_order["actual_end_date"] is None
+    assert second_order["service_plan_segments"] is None
+    assert second_order["total_service_hours"] is None
 
     preview_payouts = client.get("/api/v1/line/admin/staff-liff-preview/42/payouts?year=2026&month=4")
     self_payouts = client.post(
@@ -761,7 +773,9 @@ vm.runInContext(SOURCE, context);
   const diffGrid = flatten(vm.runInContext('buildOrderDetailsGrid({case_no:"115000118",client_name:"王小美",start_date:"2026-04-01",end_date:"2026-04-15",actual_start_date:"2026-04-03",actual_end_date:"2026-04-17"})', context));
   const sameGrid = flatten(vm.runInContext('buildOrderDetailsGrid({case_no:"115000120",client_name:"李小花",start_date:"2026-06-01",end_date:"2026-06-10",actual_start_date:"2026-06-01",actual_end_date:"2026-06-10"})', context));
   const noActualGrid = flatten(vm.runInContext('buildOrderDetailsGrid({case_no:"115000119",client_name:"陳大華",start_date:"2026-05-01",end_date:"2026-05-10",actual_start_date:null,actual_end_date:null})', context));
-  process.stdout.write(JSON.stringify({ liffInitCalls, requests, actualSummary, fallbackSummary, diffGrid, sameGrid, noActualGrid }));
+  const segmentedGrid = flatten(vm.runInContext('buildOrderDetailsGrid({case_no:"SYNTH-SEGMENTED",client_name:"測試客戶",service_days:44,service_hours_per_day:13,service_plan_segments:[{service_days:24,daily_hours:13},{service_days:20,daily_hours:8}],total_service_hours:472})', context));
+  const scalarGrid = flatten(vm.runInContext('buildOrderDetailsGrid({case_no:"SYNTH-SCALAR",client_name:"測試客戶",service_days:12,service_hours_per_day:4})', context));
+  process.stdout.write(JSON.stringify({ liffInitCalls, requests, actualSummary, fallbackSummary, diffGrid, sameGrid, noActualGrid, segmentedGrid, scalarGrid }));
 })().catch(err => { console.error(err); process.exitCode = 1; });
 """.replace("SOURCE", json.dumps(source))
     proc = subprocess.run(["node"], input=harness, text=True, encoding="utf-8", capture_output=True, timeout=10, cwd=ROOT)
@@ -782,6 +796,11 @@ vm.runInContext(SOURCE, context);
     assert "原預定期間" not in out["sameGrid"]
     assert "服務期間|2026-05-01 至 2026-05-10" in out["noActualGrid"]
     assert "原預定期間" not in out["noActualGrid"]
+    assert "每日時數|24 天 × 13 小時 + 20 天 × 8 小時" in out["segmentedGrid"]
+    assert "約定總時數|472 小時" in out["segmentedGrid"]
+    assert "每日時數|13" not in out["segmentedGrid"]
+    assert "每日時數|4" in out["scalarGrid"]
+    assert "約定總時數" not in out["scalarGrid"]
 
 
 def test_static_staff_payout_admin_preview_ignores_foreign_origin_and_loads_with_token() -> None:

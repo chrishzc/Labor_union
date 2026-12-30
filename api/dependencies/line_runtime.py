@@ -132,7 +132,14 @@ def get_line_order_group_query_application() -> LineOrderGroupQueryApplication:
 
 @lru_cache(maxsize=1)
 def get_line_order_group_admin_application() -> LineOrderGroupAdminApplication:
-    return LineOrderGroupAdminApplication(open_line_unit_of_work)
+    from infrastructure.line.messaging_api_adapter import LineMessagingApiAdapter
+
+    token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    provider = LineMessagingApiAdapter(token) if token else None
+    return LineOrderGroupAdminApplication(
+        open_line_unit_of_work,
+        member_presence_checker=provider.group_member_presences if provider else None,
+    )
 
 
 @lru_cache(maxsize=1)

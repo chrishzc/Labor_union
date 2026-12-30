@@ -7,15 +7,19 @@ from __future__ import annotations
 
 import json
 import unittest
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from domains.line.identities import LineIdentityFlowId, LineSourceType, LineUserId, LineWebhookEventId
+from domains.line.identity_binding import LineIdentityBindingSnapshot, LineBindingSubjectType, LineIdentityBindingStatus
 from domains.line.platform_user import LineFriendStatus, LinePlatformUserSnapshot
 from domains.line.webhook import LineWebhookProcessingStatus
 from infrastructure.mysql.line_platform_identity_repository import _friend_event_result
 from shared_kernel.identities import ExpectedVersion
+from subsystems.line.outbox_contracts import LineMenuIntentSnapshot
 from subsystems.line.event_dispatcher import LineEventDispatcher
 from subsystems.line.webhook_event_consumer import LineWebhookEventConsumer
 from subsystems.line.webhook_identity_handlers import LineWebhookIdentityHandlers
@@ -47,12 +51,23 @@ def _friend_unit(status):
         blocked_at=NOW if status is LineFriendStatus.BLOCKED else None,
     )]
 
+    transitions = {}
+
     def apply(event):
-        state[0] = _friend_event_result(state[0], event)
+        key = (event.event_id, event.event_type, event.occurred_at)
+        if key not in transitions:
+            before = state[0]
+            state[0] = _friend_event_result(before, event)
+            transitions[key] = (before.friend_status, state[0].friend_status)
         return state[0]
 
+    def was_unblocked_by(event):
+        return transitions.get((event.event_id, event.event_type, event.occurred_at)) == (LineFriendStatus.BLOCKED, LineFriendStatus.ACTIVE)
+
     unit = SimpleNamespace(
-        platform_users=SimpleNamespace(apply_friend_event=apply),
+        platform_users=SimpleNamespace(apply_friend_event=apply, was_unblocked_by=was_unblocked_by),
+        outbox=SimpleNamespace(lock_menu_user=Mock()),
+        identities=SimpleNamespace(list_by_user=lambda *args, **kwargs: ()),
         identity_flows=SimpleNamespace(open=Mock(return_value=SimpleNamespace(
             flow_id=LineIdentityFlowId("regression-flow"),
         ))),
@@ -129,6 +144,110 @@ class FriendHandlerRegressionTests(unittest.TestCase):
         self.assertIs(state[0].friend_status, LineFriendStatus.BLOCKED)
         unit.customer_service.create_or_append.assert_not_called()
         unit.delivery_tasks.enqueue.assert_called_once()
+
+
+def _bound_menu_follow_unit(status, *, latest=None, roles=None, selected=None):
+    unit, state = _friend_unit(status)
+    roles = roles or (LineBindingSubjectType.CUSTOMER,)
+    bindings = tuple(LineIdentityBindingSnapshot(
+        USER, LineIdentityBindingStatus.BOUND, ExpectedVersion(4), role, "12",
+    ) for role in roles)
+    appended = {}
+    unit.identities = SimpleNamespace(
+        list_by_user=lambda line_user_id, **kwargs: bindings,
+        selected_role=lambda line_user_id, **kwargs: (selected, ExpectedVersion(2)),
+    )
+    unit.outbox = SimpleNamespace(
+        lock_menu_user=Mock(),
+        has_menu_intent=lambda key: key in appended,
+        latest_menu_binding=lambda user: latest,
+        append=lambda intent: appended.setdefault(intent.idempotency_identity, intent),
+    )
+    unit.rich_menu_publications = SimpleNamespace(
+        published_provider_menu_id=lambda _: "old-snapshot-menu",
+        current_provider_menu_id_for_follow=lambda _: "current-menu",
+    )
+    return unit, state, appended
+
+
+def _latest_menu(status, verified=False, *, target="customer_menu", provider_menu_id=None, completed_at=None):
+    payload = {"line_user_id": USER.value, "menu_definition_id": target}
+    if provider_menu_id:
+        payload["provider_menu_id"] = provider_menu_id
+    return LineMenuIntentSnapshot(json.dumps(payload), f"rich-menu-bind:{USER.value}:4", status, verified, completed_at)
+
+
+def test_refollow_recovers_failed_menu_binding_once_using_existing_outbox():
+    unit, state, appended = _bound_menu_follow_unit(LineFriendStatus.BLOCKED, latest=_latest_menu("dead"))
+    inbox = _inbox("follow")
+    _handler().handle_follow(inbox, unit)
+    _handler().handle_follow(inbox, unit)
+    assert state[0].friend_status is LineFriendStatus.ACTIVE
+    assert len(appended) == 1
+    intent = next(iter(appended.values()))
+    assert intent.intent_type == "line.rich_menu.bind"
+    assert intent.aggregate_identity == USER.value
+    assert intent.idempotency_identity.startswith("follow-resync:")
+    assert json.loads(intent.payload_json)["binding_version"] == 4
+    assert json.loads(intent.payload_json)["menu_definition_id"] == "customer_menu"
+    unit.delivery_tasks.enqueue.assert_not_called()
+
+
+def test_refollow_does_not_duplicate_verified_or_inflight_current_menu():
+    for latest in (
+        _latest_menu("completed", True),
+        _latest_menu("pending"),
+        _latest_menu("processing"),
+    ):
+        unit, _, appended = _bound_menu_follow_unit(LineFriendStatus.BLOCKED, latest=latest)
+        _handler().handle_follow(_inbox("follow"), unit)
+        assert not appended
+
+
+@pytest.mark.parametrize("prior_status,completed_at,expected_count", [
+    (LineFriendStatus.BLOCKED, NOW - timedelta(seconds=1), 1),
+    (LineFriendStatus.BLOCKED, NOW, 0),
+    (LineFriendStatus.BLOCKED, NOW + timedelta(seconds=1), 0),
+    (LineFriendStatus.ACTIVE, NOW - timedelta(seconds=1), 0),
+    (LineFriendStatus.UNKNOWN, NOW - timedelta(seconds=1), 0),
+])
+def test_only_persisted_unblock_invalidates_older_menu_proof(prior_status, completed_at, expected_count):
+    unit, _, appended = _bound_menu_follow_unit(
+        prior_status, latest=_latest_menu("completed", True, completed_at=completed_at),
+    )
+    inbox = _inbox("follow")
+    _handler().handle_follow(inbox, unit)
+    _handler().handle_follow(inbox, unit)
+    assert len(appended) == expected_count
+
+
+def test_refollow_requeues_unverified_or_non_target_menu_for_resolved_role():
+    for latest in (
+        _latest_menu("completed", False, target="staff_menu"),
+        _latest_menu("completed", True, target="customer_menu"),
+        _latest_menu("completed", True, target="staff_menu", provider_menu_id="old-menu"),
+    ):
+        unit, _, appended = _bound_menu_follow_unit(
+            LineFriendStatus.BLOCKED,
+            latest=latest,
+            roles=(LineBindingSubjectType.CUSTOMER, LineBindingSubjectType.STAFF),
+            selected=LineBindingSubjectType.STAFF,
+        )
+        _handler().handle_follow(_inbox("follow"), unit)
+        assert len(appended) == 1
+        assert json.loads(next(iter(appended.values())).payload_json)["menu_definition_id"] == "staff_menu"
+
+
+def test_late_follow_does_not_enqueue_for_stale_friend_event_and_ambiguous_role():
+    unit, _, appended = _bound_menu_follow_unit(LineFriendStatus.BLOCKED, latest=_latest_menu("dead"))
+    _handler().handle_follow(_inbox("follow", occurred_at=NOW - timedelta(seconds=1)), unit)
+    assert not appended
+    unit, _, appended = _bound_menu_follow_unit(
+        LineFriendStatus.BLOCKED,
+        roles=(LineBindingSubjectType.CUSTOMER, LineBindingSubjectType.STAFF),
+    )
+    _handler().handle_follow(_inbox("follow"), unit)
+    assert not appended
 
 
 class FeedbackHandlerRegressionTests(unittest.TestCase):
@@ -332,3 +451,18 @@ class CanonicalWelcomeRegressionTests(unittest.TestCase):
         self.assertIn("https://example.test/identity", text)
         self.assertNotIn("歡迎加入", text)
         self.assertEqual(delivery.source_aggregate_type, REPLY_ONLY_WEBHOOK_SOURCE)
+
+
+@pytest.mark.parametrize("status,pinned_menu,expected", [
+    ("pending", "current-menu", 0),
+    ("processing", "current-menu", 0),
+    ("completed", "current-menu", 0),
+    ("completed", "old-snapshot-menu", 1),
+])
+def test_follow_uses_current_publication_not_transaction_snapshot(status, pinned_menu, expected):
+    unit, _, appended = _bound_menu_follow_unit(
+        LineFriendStatus.ACTIVE,
+        latest=_latest_menu(status, verified=True, provider_menu_id=pinned_menu),
+    )
+    _handler().handle_follow(_inbox("follow"), unit)
+    assert len(appended) == expected

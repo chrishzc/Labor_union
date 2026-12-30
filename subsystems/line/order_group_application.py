@@ -54,6 +54,7 @@ from subsystems.line.order_group_contracts import (
     LineOrderGroupWorkspaceRecord,
     LineOrderGroupWorkspaceEventPage,
     UnbindLineOrderGroupCommand,
+    SyncLineOrderGroupMembersCommand,
     DeleteLineOrderGroupHistoryCommand,
     group_binding_reply_key,
 )
@@ -139,9 +140,11 @@ class LineOrderGroupApplication:
         self,
         now: Callable[[], datetime],
         alert_group_registrar: Callable[[object, object, object], bool] | None = None,
+        member_presence_checker: Callable[[str, tuple[str, ...]], dict[str, str]] | None = None,
     ) -> None:
         self._now = now
         self._alert_group_registrar = alert_group_registrar
+        self._member_presence_checker = member_presence_checker
 
     def handle_reply(self, inbox, unit_of_work) -> bool:
         return self.handle_message(inbox, unit_of_work)
@@ -150,6 +153,7 @@ class LineOrderGroupApplication:
         event = inbox.event
         if event.source.source_type is not LineSourceType.GROUP:
             return False
+        self.recognize_group_message(inbox, unit_of_work)
         text = _message_text(event)
         if text is None:
             return False
@@ -194,6 +198,25 @@ class LineOrderGroupApplication:
                 message = _configured_operator_reply(unit_of_work, error.copy_key, error.variables)
             self._reply_to_group(inbox, unit_of_work, message, "error")
         return True
+
+    @staticmethod
+    def recognize_group_message(inbox, unit_of_work) -> None:
+        event = inbox.event
+        if event.source.source_type is not LineSourceType.GROUP or event.source.user_id is None:
+            return
+        user = event.source.user_id
+        key = _membership_key("group-member-msg", event.event_id.value, user)
+        # Presence is supplementary; do not consume the event. The same
+        # message remains available for the original command/helper handlers.
+        unit_of_work.order_groups.record_membership_event(
+            group_id=event.source.source_id,
+            line_user_id=user,
+            event_type="member_joined",
+            idempotency_key=key,
+            occurred_at=event.occurred_at,
+            only_if_changed=True,
+            known_only=True,
+        )
 
     def _continue_binding(self, inbox, unit_of_work, text: str) -> bool:
         event = inbox.event
@@ -279,6 +302,26 @@ class LineOrderGroupApplication:
         binding = unit_of_work.order_groups.get(case_no)
         unit_of_work.order_groups.save_invitation_url(binding, invitation_url)
         unit_of_work.order_groups.sync_participants(audience)
+        if self._member_presence_checker is not None:
+            # Adapter bounds the total observation window. Membership evidence
+            # must be recorded for this binding, not for a later replacement.
+            checked_at = self._now()
+            participants = tuple(sorted(
+                {audience.customer_line_user_id.value, *(user.value for user in audience.staff_line_user_ids)},
+            ))
+            presences = _check_member_presences(self._member_presence_checker, group_id.value, participants)
+            for user_id in participants:
+                if presences.get(user_id) == "present":
+                    user = LineUserId(user_id)
+                    unit_of_work.order_groups.record_membership_event(
+                        group_id=group_id.value, line_user_id=user, event_type="member_joined",
+                        idempotency_key=_membership_key(
+                            "group-member-sync",
+                            f"{case_no}:{binding.version.value}:{inbox.event.event_id.value}", user,
+                        ),
+                        occurred_at=checked_at, expected_version=binding.version,
+                        only_if_changed=True, known_only=True,
+                    )
         unit_of_work.audit.append(
             LineAuditIntent("order_group.bind", actor.actor_id, "order", case_no)
         )
@@ -385,12 +428,76 @@ class LineOrderGroupApplication:
         )
 
 
+def _check_member_presences(checker, group_id, users):
+    if checker is None:
+        return {}
+    try:
+        return checker(group_id, users)
+    except (TimeoutError, OSError):
+        # Transport failures are not membership evidence. Binding and the
+        # existing command/reply path must still complete.
+        return {}
+
+
+def _membership_key(prefix, scope, user: LineUserId) -> IdempotencyKey:
+    digest = fingerprint_payload({"scope": scope, "user": user.value}).value
+    return IdempotencyKey(f"{prefix}:{digest}")
+
+
 class LineOrderGroupAdminApplication:
     def __init__(
         self, unit_of_work_factory, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        member_presence_checker: Callable[[str, tuple[str, ...]], dict[str, str]] | None = None,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._clock = clock
+        self._member_presence_checker = member_presence_checker
+
+    def sync_members(self, command: SyncLineOrderGroupMembersCommand) -> tuple[LineOrderGroupWorkspaceRecord, int]:
+        require_line_capability(command.actor, LineCapability.ORDER_GROUP_BIND)
+        with self._unit_of_work_factory() as unit:
+            binding = unit.order_groups.get(command.case_no)
+            if binding is None or binding.group_id is None:
+                raise LineOrderGroupBindingNotFound(command.case_no)
+            if binding.version != command.expected_version:
+                raise LineOrderGroupBindingConflict("LINE order-group binding is stale")
+            targets = unit.order_groups.membership_targets(command.case_no)
+        # No database locks held while contacting LINE.
+        checked_at = self._clock()
+        users = tuple(sorted({target.line_user_id.value for target in targets}))
+        presences = _check_member_presences(self._member_presence_checker, binding.group_id.value, users)
+        unknown = sum(presences.get(user) not in {"present", "absent"} for user in users)
+        with self._unit_of_work_factory() as unit:
+            current = unit.order_groups.get_invitation(command.case_no, lock=True)
+            if current is None or current.binding.group_id is None:
+                raise LineOrderGroupBindingConflict("LINE order-group binding is stale")
+            if current.binding.group_id != binding.group_id or current.binding.version != command.expected_version:
+                raise LineOrderGroupBindingConflict("LINE order-group binding is stale")
+            if unit.order_groups.membership_targets(command.case_no) != targets:
+                raise LineOrderGroupBindingConflict("LINE order-group participants changed")
+            if unknown < len(users):
+                unit.order_groups.sync_membership_targets(command.case_no, targets)
+                for user_id in users:
+                    presence = presences.get(user_id)
+                    if presence not in {"present", "absent"}:
+                        continue
+                    user = LineUserId(user_id)
+                    unit.order_groups.record_membership_event(
+                        group_id=binding.group_id.value, line_user_id=user,
+                        event_type="member_joined" if presence == "present" else "member_left",
+                        idempotency_key=_membership_key(
+                            "group-member-manual-sync", command.correlation_id.value, user,
+                        ),
+                        occurred_at=checked_at, expected_version=binding.version,
+                        only_if_changed=True, known_only=True, require_joined=presence == "absent",
+                    )
+                unit.order_groups.refresh_membership_status(command.case_no)
+                unit.audit.append(LineAuditIntent("order_group.members_sync", command.actor.actor_id, "order", command.case_no))
+            result = unit.order_groups.workspace_get(command.case_no)
+            if result is None:
+                raise LineOrderGroupBindingNotFound(command.case_no)
+            unit.commit()
+        return result, unknown
 
     def resend_invitation(
         self, case_no: str, original_id: LineDeliveryTaskId, actor: ActorContext,

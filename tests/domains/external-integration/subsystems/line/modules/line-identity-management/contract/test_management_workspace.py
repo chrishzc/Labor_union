@@ -67,7 +67,8 @@ def repository():
       CREATE TABLE line_identity_role_bindings(line_user_id TEXT,subject_type TEXT,subject_reference TEXT,binding_status TEXT,aggregate_version INTEGER,updated_at_utc TEXT);
       CREATE TABLE line_identity_role_binding_events(line_user_id TEXT,subject_type TEXT,action TEXT,occurred_at_utc TEXT);
       CREATE TABLE line_identity_revocation_requests(id INTEGER,line_user_id TEXT,subject_type TEXT,active_marker INTEGER,request_status TEXT);
-      CREATE TABLE line_platform_users(line_user_id TEXT,selected_identity_role TEXT);
+      CREATE TABLE line_platform_users(line_user_id TEXT PRIMARY KEY,selected_identity_role TEXT,friend_status TEXT);
+      INSERT INTO line_platform_users VALUES('U-shared',NULL,'blocked');
       CREATE TABLE line_domain_outbox(id INTEGER,aggregate_type TEXT,aggregate_identity TEXT,intent_type TEXT,processing_status TEXT,error_code TEXT,created_at_utc TEXT);
       CREATE TABLE line_domain_audit_events(action TEXT,aggregate_type TEXT,aggregate_identity TEXT);
       INSERT INTO clients VALUES(1,'已綁客戶','U-shared'),(2,'可選客戶',NULL),(3,'根事實已有綁定',NULL);
@@ -105,6 +106,10 @@ def test_menu_sync_requires_verified_completion_and_uses_latest_job(repository):
     assert failed.rich_menu_sync_status == 'failed'
     assert failed.rich_menu_sync_error_code == 'line_http_401'
     assert verified.rich_menu_sync_status == 'synced'
+    assert failed.friend_status == 'blocked'
+    assert verified.friend_status == 'unknown'
+    assert repository.detail(LineUserId('U-shared'), Role.CUSTOMER).friend_status == 'blocked'
+    assert repository.detail(LineUserId('U-other'), Role.CUSTOMER).friend_status == 'unknown'
 
 
 def test_delete_revoked_binding_removes_role_records_in_foreign_key_order():
@@ -378,6 +383,7 @@ def test_list_supports_natural_code_and_time_sorts_cross_page_and_role_counts(mo
       CREATE TABLE line_identity_revocation_requests(id INTEGER,line_user_id TEXT,subject_type TEXT,active_marker INTEGER,request_status TEXT);
       CREATE TABLE line_domain_outbox(id INTEGER,aggregate_type TEXT,aggregate_identity TEXT,intent_type TEXT,processing_status TEXT,error_code TEXT,created_at_utc TEXT);
       CREATE TABLE line_domain_audit_events(action TEXT,aggregate_type TEXT,aggregate_identity TEXT);
+      CREATE TABLE line_platform_users(line_user_id TEXT PRIMARY KEY,friend_status TEXT);
       INSERT INTO staff(id,name,line_user_id,union_no) VALUES
         (10,'林一','U-s-10','E010'),
         (2,'林二','U-s-2','E002'),

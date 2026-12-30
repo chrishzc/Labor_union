@@ -71,7 +71,7 @@ def _load(cursor, case_no, *, lock, prefer_confirmed_dates=True):
     cursor.execute(
         "SELECT o.case_no,o.status,o.lifecycle_version,o.start_date,o.end_date,o.actual_start_date,"
         "o.contract_signing_date,o.service_days,o.custom_rest_dates,c.service_type "
-        "FROM orders o JOIN clients c ON c.case_no=o.case_no WHERE o.case_no=%s" + suffix,
+        "FROM orders o JOIN clients c ON c.id=o.client_id WHERE o.case_no=%s" + suffix,
         (case_no,),
     )
     order = cursor.fetchone()

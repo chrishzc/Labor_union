@@ -25,6 +25,8 @@ from subsystems.line.outbox_contracts import (
     IDENTITY_MENU_RESET_INTENT,
     RICH_MENU_BINDING_INTENT,
     RICH_MENU_BINDING_MAX_ATTEMPTS,
+    RICH_MENU_BINDING_VERIFIED,
+    LineMenuIntentSnapshot,
     RICH_MENU_BINDING_WINDOW,
     ClaimLineOutboxQuery,
     CompleteLineOutboxCommand,
@@ -172,6 +174,11 @@ class MySqlLineOutboxWriter:
                     row = dict(row, lease_owner=query.lease_owner,
                                lease_expires_at_utc=lease_expires_at,
                                attempt_count=attempts + 1)
+                    # A reclaimed processing lease represents an interrupted,
+                    # unobserved attempt. Retain persisted history, but do not
+                    # treat its earlier pending error as consecutive evidence.
+                    if row.get("processing_status") != "pending":
+                        row["error_code"] = None
                     result.append(_outbox_work_item(row, deadline))
                     continue
                 cursor.execute(
@@ -272,6 +279,58 @@ class MySqlLineOutboxWriter:
             row = optional_row(cursor.fetchone())
         return int(row["id"]) if row and row["id"] is not None else None
 
+    def latest_menu_binding(self, line_user_id: LineUserId) -> LineMenuIntentSnapshot | None:
+        # Consistent reads can predate the user lock in MySQL REPEATABLE READ.
+        # Both latest intent and proof must reflect the committed state while
+        # this transaction holds the per-user writer lock.
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id,CAST(payload_snapshot AS CHAR) AS payload_snapshot,"
+                "idempotency_identity,processing_status,completed_at_utc "
+                "FROM line_domain_outbox WHERE aggregate_type='line_identity' "
+                "AND aggregate_identity=%s AND intent_type=%s "
+                "ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                (line_user_id.value, RICH_MENU_BINDING_INTENT),
+            )
+            row = optional_row(cursor.fetchone())
+            if row is None:
+                return None
+            cursor.execute(
+                "SELECT reset.id FROM line_identity_revocation_requests request "
+                "JOIN line_domain_outbox reset ON reset.aggregate_identity="
+                "CAST(request.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+                "AND reset.aggregate_type='line_identity_revocation' AND reset.intent_type=%s "
+                "WHERE request.line_user_id=%s ORDER BY reset.id DESC LIMIT 1 FOR UPDATE",
+                (IDENTITY_MENU_RESET_INTENT, line_user_id.value),
+            )
+            reset = optional_row(cursor.fetchone())
+            if reset is not None and int(reset["id"]) > int(row["id"]):
+                return None
+            verified = False
+            if row["processing_status"] == "completed":
+                cursor.execute(
+                    "SELECT id FROM line_domain_audit_events "
+                    "WHERE aggregate_type='line_domain_outbox' AND aggregate_identity=%s "
+                    "AND action=%s LIMIT 1 FOR UPDATE",
+                    (str(row["id"]), RICH_MENU_BINDING_VERIFIED),
+                )
+                verified = cursor.fetchone() is not None
+        return LineMenuIntentSnapshot(
+            canonical_json_value(row["payload_snapshot"]),
+            str(row["idempotency_identity"]),
+            str(row["processing_status"]),
+            verified,
+            aware_utc(row["completed_at_utc"]) if row["completed_at_utc"] else None,
+        )
+
+    def has_menu_intent(self, idempotency_identity: str) -> bool:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM line_domain_outbox WHERE idempotency_identity=%s AND intent_type=%s FOR UPDATE",
+                (idempotency_identity, RICH_MENU_BINDING_INTENT),
+            )
+            return cursor.fetchone() is not None
+
     def menu_reset_pending(self, line_user_id: LineUserId) -> bool:
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -347,7 +406,7 @@ _OUTBOX_SELECT_SQL = (
 _OUTBOX_WORK_COLUMNS = (
     "id,aggregate_type,aggregate_identity,intent_type,"
     "CAST(payload_snapshot AS CHAR) AS payload_snapshot,attempt_count,max_attempts,"
-    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity"
+    "lease_owner,lease_expires_at_utc,created_at_utc,idempotency_identity,error_code,processing_status"
 )
 _OUTBOX_WORK_SELECT_SQL = (
     f"SELECT {_OUTBOX_WORK_COLUMNS} FROM line_domain_outbox WHERE id=%s"
@@ -425,6 +484,7 @@ def _outbox_work_item(row, deadline=None):
         deadline,
         deadline is not None,
         str(row["idempotency_identity"]),
+        row.get("error_code"),
     )
 
 

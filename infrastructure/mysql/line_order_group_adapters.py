@@ -94,7 +94,7 @@ ORDER_GROUP_STAFF_CTES = f"""
     order_group_staff AS (
         SELECT case_no, staff_id FROM formal_staff
         UNION ALL
-        SELECT p.case_no, segment.staff_id
+        SELECT DISTINCT p.case_no, segment.staff_id
         FROM first_schedule_orders o
         JOIN caregiver_matching_plans p ON p.case_no=o.case_no
         JOIN caregiver_matching_plan_segments segment ON segment.plan_id=p.id
