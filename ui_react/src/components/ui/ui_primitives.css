@@ -1,13 +1,11 @@
 /* Opt-in components and low-risk fallback for native, previously unstyled elements. */
 .ui-feedback-banner,
-:is(main, .order-case-page, .drawer-body) div[role="alert"]:not([class]),
-.order-case-page p[role="alert"]:not([class]),
-:is(main, .order-case-page, .drawer-body) div[role="status"]:not([class]),
-.order-case-page p[role="status"]:not([class]) {
-  border: 1px solid var(--ui-feedback-border, #ead8b7);
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="alert"]:not([class]),
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="status"]:not([class]) {
+  border: 1px solid var(--ui-feedback-border, #eee5dc);
   border-radius: 9px;
-  background: var(--ui-feedback-bg, #fffaed);
-  color: var(--ui-feedback-color, #76521e);
+  background: var(--ui-feedback-bg, #fcfaf7);
+  color: var(--ui-feedback-color, #65564b);
   padding: 12px 14px;
   margin: 12px 0;
   font-size: .86rem;
@@ -15,21 +13,19 @@
   overflow-wrap: anywhere;
 }
 .ui-feedback-banner--error,
-:is(main, .order-case-page, .drawer-body) div[role="alert"]:not([class]),
-.order-case-page p[role="alert"]:not([class]) {
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="alert"]:not([class]) {
   --ui-feedback-border: #edcbbb;
   --ui-feedback-bg: #fff3ed;
   --ui-feedback-color: #914421;
   border-inline-start: 3px solid #b55a35;
 }
-.ui-feedback-banner--warning,
-:is(main, .order-case-page, .drawer-body) div[role="status"]:not([class]),
-.order-case-page p[role="status"]:not([class]) {
+.ui-feedback-banner--warning {
   --ui-feedback-border: #ead8b7;
   --ui-feedback-bg: #fffaed;
   --ui-feedback-color: #76521e;
 }
-.ui-feedback-banner--status {
+.ui-feedback-banner--status,
+:is(main, .order-case-page, .drawer-body) :is(div, p)[role="status"]:not([class]) {
   --ui-feedback-border: #eee5dc;
   --ui-feedback-bg: #fcfaf7;
   --ui-feedback-color: #65564b;
@@ -44,8 +40,7 @@
   margin: 4px 0 0;
 }
 .ui-feedback-banner > button,
-:is(main, .order-case-page, .drawer-body) div:is([role="alert"], [role="status"]):not([class]) > button,
-.order-case-page p:is([role="alert"], [role="status"]):not([class]) > button {
+:is(main, .order-case-page, .drawer-body) :is(div, p):is([role="alert"], [role="status"]):not([class]) > button {
   margin: 10px 8px 0 0;
   max-width: 100%;
   white-space: normal;

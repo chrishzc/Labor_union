@@ -481,7 +481,7 @@ describe('Orders intake repair entry', () => {
     expect(screen.getByText('客戶姓名', { selector: 'li' })).toBeInTheDocument();
     expect(screen.getByText('約定服務開始日', { selector: 'li' })).toBeInTheDocument();
     expect(screen.getByText('服務天數', { selector: 'li' })).toBeInTheDocument();
-    expect(await screen.findByText('服務資料已鎖定，目前不能完成進件補齊。')).toBeInTheDocument();
+    expect((await screen.findByText('服務資料已鎖定，目前不能完成進件補齊。')).closest('[role=status]')).toHaveClass('ui-feedback-banner--warning');
     expect(screen.getByRole('button', { name: '儲存服務資料補件' })).toBeDisabled();
     expect(screen.queryByText('CASE-OK')).not.toBeInTheDocument();
   });
@@ -585,6 +585,7 @@ describe('Orders intake repair entry', () => {
       expect.stringContaining('orders-intake-complete-CASE-153-'),
     ));
     await waitFor(() => expect(applyCompletion).toHaveBeenCalled());
+    expect(await screen.findByText(/已重新判定完整並恢復為洽談中/)).toHaveClass('ui-feedback-banner--success');
   });
 
   it.each([true, false])('one-click name repair preserves owner Preview facts and honors apply_allowed=%s', async (allowed) => {

@@ -87,7 +87,10 @@ describe('GovernmentOverpaymentRecoveryWorkbench', () => {
       evidence_reference: 'phone-call:case-11',
     }), expect.any(Object));
     await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
-    expect(screen.getByText(/已從最新問題清單解除/)).toBeInTheDocument();
+    expect(screen.getByText(/已從最新問題清單解除/)).toHaveClass('ui-feedback-banner--success');
+    const readback = document.querySelector('[data-surface-id="government-overpayment-recovery-readback"]');
+    expect(readback).toHaveClass('ui-feedback-banner--success');
+    expect(readback).toHaveAttribute('role', 'status');
   });
 
   it('owner query 沒有合法標的時顯示 blocker，不產生假 action', async () => {
@@ -178,6 +181,9 @@ describe('GovernmentOverpaymentRecoveryWorkbench', () => {
     await waitFor(() => expect(client.apply).toHaveBeenCalledTimes(1));
     expect(onResolved).not.toHaveBeenCalled();
     expect(screen.getAllByText(/最新資料與問題清單尚未完成雙重確認/).length).toBeGreaterThan(0);
+    const readback = document.querySelector('[data-surface-id="government-overpayment-recovery-readback"]');
+    expect(readback).toHaveAttribute('role', 'status');
+    expect(readback).toHaveClass('ui-feedback-banner--warning');
   });
 
   it('receipt 後 owner readback 暫時失敗可恢復，且只重做 GET', async () => {

@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import './FinanceRemediationForms.css';
 import { useUnsavedDraft } from './UnsavedChanges';
 /**
@@ -332,9 +333,9 @@ export const GovernmentOverpaymentRecoveryWorkbench: React.FC<Props> = ({
       </div>
 
       {status === 'completed' && completionVerified ? (
-        <div role="status" style={{ color: '#166534', fontWeight: 700, marginTop: 12 }}>處置已完成，重新查詢也確認這筆提醒已從最新問題清單解除。</div>
+        <FeedbackBanner variant="success">處置已完成，重新查詢也確認這筆提醒已從最新問題清單解除。</FeedbackBanner>
       ) : terminalPredicate(query) && !receipt ? (
-        <div role="status" style={{ color: '#166534', fontWeight: 700, marginTop: 12 }}>政府溢撥已離開待人工判定狀態，最新資料已重新查詢確認。</div>
+        <FeedbackBanner variant="success">政府溢撥已離開待人工判定狀態，最新資料已重新查詢確認。</FeedbackBanner>
       ) : (
         <>
           <fieldset disabled={busy || commandLocked}>
@@ -372,10 +373,10 @@ export const GovernmentOverpaymentRecoveryWorkbench: React.FC<Props> = ({
       {readbackUnavailable && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料或問題清單暫時無法確認；提醒仍保留。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
       {staleOwnerRefreshRequired && <div role="alert" style={{ marginTop: 12 }}>資料版本已更新；舊預覽已清除，請取得最新資料後重新檢查處置影響。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reload()}>重新查詢最新資料</button></div>}
       {needsRecheck && !outcomeUnknown && !readbackUnavailable && !completionVerified && <div role="alert" style={{ marginTop: 12 }}>處置已受理，但最新資料與問題清單尚未完成雙重確認；提醒仍保留。<button className="finance-btn-secondary remediation-action" type="button" disabled={busy} onClick={() => void reconcileOutcome()}>重新查詢結果</button></div>}
-      {effectiveReadback && receipt && <div role="status" data-surface-id="government-overpayment-recovery-readback" style={{ marginTop: 8, color: completionVerified ? '#166534' : '#92400e', fontWeight: 700 }}>
+      {effectiveReadback && receipt && <FeedbackBanner variant={completionVerified ? 'success' : 'warning'} role="status" data-surface-id="government-overpayment-recovery-readback">
         最新狀態：{statusLabel(effectiveReadback.status)}；剩餘 {effectiveReadback.remaining_amount_ntd.toLocaleString('zh-TW')} 元。{completionVerified ? '最新問題清單已確認解除這筆提醒。' : '最新資料與問題清單尚未完成雙重確認，提醒保留。'}
-      </div>}
-      {error && <div role="alert" style={{ color: '#b91c1c', marginTop: 8 }}>{error}</div>}
+      </FeedbackBanner>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
     </section>
   );
 };

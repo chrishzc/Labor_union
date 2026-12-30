@@ -100,7 +100,7 @@
 .order-case-page button:disabled:not(:where(.service-date-select, .service-date-occupancy-toggle)) { opacity: 1; cursor: not-allowed !important; background: var(--md-sys-color-disabled-container) !important; color: var(--md-sys-color-disabled) !important; border-color: var(--md-sys-color-outline) !important; }
 .order-case-page button:focus-visible, .order-case-page a:focus-visible { outline: 3px solid #b95125; outline-offset: 3px; }
 .order-case-page .order-v2-drawer-section { border: 1px solid #eadfd6; border-radius: 14px; padding: 22px; background: #fff; margin: 0; }
-.order-case-page [role=alert] { border-radius: 9px; padding: 14px; margin: 14px 0; background: #fff3ed; color: #914421; }
+.order-case-page [role=alert]:not(.ui-feedback-banner):not(:is(div, p):not([class])) { border-radius: 9px; padding: 14px; margin: 14px 0; background: #fff3ed; color: #914421; }
 .order-case-page section[aria-label$="多月嫂分段方案"] { margin-top: 24px; padding-top: 20px; border-top: 1px solid #e9ded4; }
 .order-multi-panel > h4 { margin: 0 0 6px; }
 .order-multi-panel > p { margin: 0 0 18px; color: #756358; font-size: .86rem; }

@@ -35,11 +35,11 @@ describe('共用狀態橫幅／折疊區', () => {
   });
   it('全站裸元素兜底只命中指定容器且不覆寫任一自訂 class', () => {
     const { container } = render(<>
-      <div role="alert" data-outside="true">外部</div><details data-outside="true"><summary>外部</summary></details>
+      <div role="alert" data-outside="true">外部</div><p role="alert" data-outside="true">外部</p><p role="status" data-outside="true">外部狀態</p><details data-outside="true"><summary>外部</summary></details>
       {[<main key="main" />, <div key="order" className="order-case-page" />, <div key="drawer" className="drawer-body" />].map(wrapper => {
         // Render the same native element shapes in all three production scopes.
-        const children = <><div role="alert" data-expected="true">錯誤</div><div role="status" data-expected="true">狀態</div><details data-expected="true"><summary>折疊</summary></details>
-          <div role="alert" className="custom" data-excluded="true">既有錯誤</div><div role="status" className="custom" data-excluded="true">既有狀態</div><details className="custom" data-excluded="true"><summary>既有折疊</summary></details></>;
+        const children = <><div role="alert" data-expected="true">錯誤</div><div role="status" data-expected="true">狀態</div><p role="alert" data-expected="true">錯誤段落</p><p role="status" data-expected="true">狀態段落</p><details data-expected="true"><summary>折疊</summary></details>
+          <div role="alert" className="custom" data-excluded="true">既有錯誤</div><div role="status" className="custom" data-excluded="true">既有狀態</div><p role="alert" className="custom" data-excluded="true">既有錯誤段落</p><p role="status" className="custom" data-excluded="true">既有狀態段落</p><details className="custom" data-excluded="true"><summary>既有折疊</summary></details></>;
         return wrapper.type === 'main' ? <main key={wrapper.key}>{children}</main> : <div key={wrapper.key} className={wrapper.props.className}>{children}</div>;
       })}
     </>);
@@ -48,7 +48,47 @@ describe('共用狀態橫幅／折疊區', () => {
     const matches = new Set(selectors.flatMap(selector => [...container.querySelectorAll(selector)]));
     expect(readFileSync('src/main.tsx', 'utf8')).toContain("import './components/ui/ui_primitives.css';");
     expect(selectors.length).toBeGreaterThanOrEqual(3);
-    expect(matches.size).toBe(9);
+    expect(matches.size).toBe(15);
     expect([...matches].every(element => element.getAttribute('data-expected') === 'true')).toBe(true);
   });
+  it('裸 status 是中性色，只有明確 warning 才使用暖黃色；裸 alert 保留左側紅橘邊條', () => {
+    const rules = [...styles.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
+    const neutral = rules.find(([_, selectors]) => selectors.includes('.ui-feedback-banner--status'));
+    const warning = rules.find(([_, selectors]) => selectors.includes('.ui-feedback-banner--warning'));
+    const error = rules.find(([_, selectors]) => selectors.includes('.ui-feedback-banner--error'));
+    const scope = ':is(main, .order-case-page, .drawer-body) :is(div, p)';
+    expect(neutral?.[1]).toContain(scope + '[role="status"]:not([class])');
+    expect(neutral?.[2]).toContain('--ui-feedback-bg: #fcfaf7');
+    expect(neutral?.[2]).toContain('--ui-feedback-border: #eee5dc');
+    expect(neutral?.[2]).toContain('--ui-feedback-color: #65564b');
+    expect(warning?.[1]).not.toContain('[role="status"]');
+    expect(warning?.[2]).toContain('--ui-feedback-bg: #fffaed');
+    expect(error?.[1]).toContain(scope + '[role="alert"]:not([class])');
+    expect(error?.[2]).toContain('--ui-feedback-bg: #fff3ed');
+    expect(error?.[2]).toContain('border-inline-start: 3px solid #b55a35');
+  });
+
+  it('舊全站 alert 強制紅字不覆蓋共用元件與裸 div/p，保留既有其他警示規則', () => {
+    const { container } = render(<main className="main-workspace"><div className="order-case-page">
+      <FeedbackBanner variant="warning">暖黃警告</FeedbackBanner>
+      <FeedbackBanner variant="error">共用錯誤</FeedbackBanner>
+      <div role="alert">裸錯誤</div><p role="alert">裸錯誤段落</p>
+      <div role="alert" className="legacy-validation" data-legacy="true">既有驗證</div>
+      <section role="alert" data-legacy="true">非兜底元素</section>
+    </div></main>);
+    const master = readFileSync('src/components/MasterLayout.css', 'utf8');
+    const legacyRule = [...master.matchAll(/([^{}]+)\{([^{}]+)\}/g)].find(([_, selector, body]) =>
+      selector.includes('.main-workspace [role="alert"]') && body.includes('!important'));
+    expect(legacyRule).toBeDefined();
+    const drawer = readFileSync('src/components/OrderWorkbenchV2Drawer.css', 'utf8');
+    const drawerRule = [...drawer.matchAll(/([^{}]+)\{([^{}]+)\}/g)].find(([_, selector, body]) =>
+      selector.includes('.order-case-page [role=alert]') && body.includes('background: #fff3ed'));
+    expect(drawerRule).toBeDefined();
+    for (const rule of [legacyRule, drawerRule]) {
+      const affected = [...container.querySelectorAll(rule![1].trim())];
+      expect(affected).toHaveLength(2);
+      expect(affected.every(element => element.hasAttribute('data-legacy'))).toBe(true);
+    }
+  });
+
 });

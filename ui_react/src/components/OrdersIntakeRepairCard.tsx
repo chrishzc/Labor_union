@@ -1,3 +1,4 @@
+import { FeedbackBanner } from './ui/FeedbackBanner';
 import React, { useCallback, useEffect, useState } from 'react';
 import type { OrderSummaryItem } from '../api/orders/order_query_schemas';
 import {
@@ -215,12 +216,12 @@ export const OrdersIntakeRepairCard: React.FC<OrdersIntakeRepairCardProps> = ({ 
 
       {completionLoading && <div role="status">正在檢查服務資料鎖與版本限制…</div>}
       {completion && completion.blockers.length > 0 && (
-        <section role="status" style={{ border: '1px solid #f0b37e', background: '#fff7ed', borderRadius: 8, padding: 10 }}>
+        <FeedbackBanner variant="warning" role="status">
           <strong>目前不可完成補件</strong>
           <ul style={{ margin: '6px 0 0', paddingLeft: 22 }}>
             {completion.blockers.map((blocker) => <li key={blocker}>{intakeBlockerMessage(blocker)}</li>)}
           </ul>
-        </section>
+        </FeedbackBanner>
       )}
 
       <label style={{ display: 'grid', gap: 4, fontWeight: 600 }}>
@@ -336,8 +337,8 @@ export const OrdersIntakeRepairCard: React.FC<OrdersIntakeRepairCardProps> = ({ 
         </section>
       )}
 
-      {notice && <div role="status" style={{ color: '#166534', fontWeight: 600 }}>{notice}</div>}
-      {error && <div role="alert" style={{ color: '#991b1b', fontWeight: 600 }}>{error}</div>}
+      {notice && <FeedbackBanner variant="success">{notice}</FeedbackBanner>}
+      {error && <FeedbackBanner variant="error">{error}</FeedbackBanner>}
     </article>
   );
 };
