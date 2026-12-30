@@ -415,7 +415,7 @@ describe('AccountingParametersDrawer component', () => {
     fireEvent.click(screen.getByRole('button', { name: '儲存本案帳務參數並重算' }));
     fireEvent.click(await screen.findByRole('button', { name: '確認胎數並儲存' }));
 
-    expect(await screen.findByText(/胎數已儲存為雙胞胎/)).toBeVisible();
+    expect(await screen.findByText(/胎數已儲存為雙胞胎/)).toHaveClass('ui-feedback-banner--success');
     expect(handleClose).not.toHaveBeenCalled();
     expect(screen.getByLabelText('補助用盡後月嫂時薪')).toHaveValue(420);
     fireEvent.click(screen.getByRole('button', { name: '儲存本案帳務參數並重算' }));
@@ -621,6 +621,7 @@ describe('AccountingParametersDrawer component', () => {
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('目前無法取得本案計價資料，請重新查詢。');
+    expect(alert).toHaveClass('ui-feedback-banner--error');
     expect(screen.getByRole('button', { name: '儲存本案帳務參數並重算' })).toBeDisabled();
   });
 });

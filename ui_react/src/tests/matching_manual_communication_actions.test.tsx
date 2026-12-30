@@ -38,7 +38,7 @@ describe('MatchingManualCommunicationActions', () => {
     expect(candidateContactPoolClient.applyManualInformation).toHaveBeenCalledOnce();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
 
-    await screen.findByText('人工確認紀錄已留存。');
+    expect(await screen.findByText('人工確認紀錄已留存。')).toHaveClass('ui-feedback-banner--success');
     expect(onCommitted).toHaveBeenCalledTimes(1);
   });
 
@@ -73,8 +73,8 @@ describe('MatchingManualCommunicationActions', () => {
     await screen.findByText('客戶履歷人工送達紀錄已留存。');
     await waitFor(() => expect(onCommitted).toHaveBeenCalledTimes(1));
     view.rerender(<CustomerProfilesManualActions caseNo="CASE-1" planId={12} currentStatus="manually_confirmed" onCommitted={onCommitted} />);
-    expect(screen.getByText('履歷傳達根事實：manually_confirmed')).toBeInTheDocument();
-    expect(screen.getByText('客戶履歷人工送達紀錄已留存。')).toBeInTheDocument();
+    expect(screen.getByText('履歷傳達根事實：manually_confirmed')).toHaveClass('ui-feedback-banner--status');
+    expect(screen.getByText('客戶履歷人工送達紀錄已留存。')).toHaveClass('ui-feedback-banner--success');
     expect(screen.queryByText(/LINE.*成功|LINE sent/i)).not.toBeInTheDocument();
   });
 });

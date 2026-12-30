@@ -210,7 +210,7 @@ export const OrdersIntakeRepairCard: React.FC<OrdersIntakeRepairCardProps> = ({ 
             {missingFields.map((field) => <li key={field}>{FIELD_LABELS[field]}</li>)}
           </ul>
         ) : (
-          <div style={{ marginTop: 6, color: '#166534' }}>必填進件資料已齊全，待重新判定訂單狀態。</div>
+          <FeedbackBanner variant="warning" role={null}>必填進件資料已齊全，待重新判定訂單狀態。</FeedbackBanner>
         )}
       </section>
 

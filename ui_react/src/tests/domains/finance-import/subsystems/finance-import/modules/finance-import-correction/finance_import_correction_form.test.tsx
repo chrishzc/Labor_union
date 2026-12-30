@@ -433,7 +433,7 @@ it('reuses the subsidy command key after an unknown result but rotates on a defi
   fireEvent.click(button);
   await screen.findByText('timeout');
   fireEvent.click(button);
-  await screen.findByText('invalid command');
+  expect(await screen.findByText('invalid command')).toHaveClass('ui-feedback-banner--error');
   const calls = vi.mocked(subsidyPeriodClient.difference).mock.calls;
   expect(calls[1][0].key).toBe(calls[0][0].key);
   fireEvent.click(button);
