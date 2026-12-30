@@ -31,7 +31,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.database == 'true' && needs.changes.outputs.mysql_contracts == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       mysql:
         image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
