@@ -333,13 +333,11 @@ class MySqlServiceStartRepository:
         if willingness not in ('willing','unwilling'):
             return False
         with self.connection.cursor() as c:
-            c.execute('SELECT c.*,r.case_no,r.status,r.selected_candidate_id FROM scheduling_service_start_candidates c '
-                "JOIN scheduling_service_start_requests r ON r.id=c.request_id JOIN orders o ON o.case_no=r.case_no AND o.status IN ('洽談中','訂單成立','服務中') "
+            c.execute('SELECT c.*,r.case_no,r.status,r.selected_candidate_id,o.status AS order_status FROM scheduling_service_start_candidates c '
+                "JOIN scheduling_service_start_requests r ON r.id=c.request_id JOIN orders o ON o.case_no=r.case_no "
                 'WHERE c.interaction_hash=%s FOR UPDATE', (hashlib.sha256(token.encode()).hexdigest(),))
             row = c.fetchone()
-            if not row or row['selected_candidate_id'] != row['id'] or row['status'] != 'substitute_required':
-                return False
-            if not handover_context(self.request(row['request_id'], lock=True)):
+            if not row:
                 return False
             c.execute("SELECT 1 FROM line_identity_role_bindings b JOIN staff s ON s.id=%s AND b.line_user_id=s.line_user_id "
                 "WHERE b.subject_type='staff' AND b.subject_reference=CAST(s.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
@@ -348,7 +346,14 @@ class MySqlServiceStartRepository:
             if c.fetchone() is None:
                 return False
             if row['willingness'] != 'pending':
-                return row['response_event_key'] == event_key
+                # Same webhook and decision is a replay, not a new rejection.
+                # Its original acknowledgement remains authoritative.
+                return row['response_event_key'] == event_key and row['willingness'] == willingness
+            if (row['selected_candidate_id'] != row['id'] or row['status'] != 'substitute_required'
+                    or row['order_status'] not in ('洽談中', '訂單成立', '服務中')):
+                return False
+            if not handover_context(self.request(row['request_id'], lock=True)):
+                return False
             c.execute('UPDATE scheduling_service_start_candidates SET willingness=%s,response_event_key=%s WHERE id=%s', (willingness,event_key,row['id']))
             c.execute('UPDATE scheduling_service_start_requests SET aggregate_version=aggregate_version+1 WHERE id=%s',(row['request_id'],))
         text = '已收到您願意承接的回覆，後續由工會安排媒合。' if willingness=='willing' else '已收到您無法代班的回覆，謝謝您。'
