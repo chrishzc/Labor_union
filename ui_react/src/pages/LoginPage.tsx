@@ -5,6 +5,8 @@
 import React, { useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import './LoginPage.css';
+import { FeedbackBanner } from '../components/ui/FeedbackBanner';
+import { CollapsibleSection } from '../components/ui/CollapsibleSection';
 import { sessionClient } from '../api/auth/session_client';
 import type { AdminPasswordChallengeResponse } from '../api/auth/two_step_auth_schemas';
 import {
@@ -338,7 +340,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess, initialEnr
       <div className="login-top-brand">🤱 月子工會管理系統</div>
 
       <div className="login-card-container">
-        {authStage === 'setup-expired' && <section role="alert">
+        {authStage === 'setup-expired' && <section role="alert" className="ui-feedback-banner ui-feedback-banner--error">
           <h1 className="login-main-title">初始設定已逾時</h1>
           <p>請先停止網站，執行「重置未完成 root」工具，再重新開啟網站，從建立帳號開始設定。</p>
         </section>}
@@ -350,19 +352,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess, initialEnr
             <p className="login-desc-subtitle">請輸入您的帳號密碼以登入後台</p>
 
             {errorMessage && (
-              <div
-                style={{
-                  padding: '10px 14px',
-                  borderRadius: '10px',
-                  backgroundColor: '#ffe4e6',
-                  color: '#9f1239',
-                  fontSize: '0.85rem',
-                  marginBottom: '16px',
-                  fontWeight: 600,
-                }}
-              >
+              <FeedbackBanner variant="error" role={null}>
                 ⚠️ {errorMessage}
-              </div>
+              </FeedbackBanner>
             )}
 
             <form onSubmit={handleStage1Submit}>
@@ -455,29 +447,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess, initialEnr
                 <QRCodeSVG value={provisioningUri} size={220} level="M" marginSize={4} title="驗證器綁定 QR Code" role="img" aria-label="驗證器綁定 QR Code" />
               </div>
               <p>帳戶名稱：{username}</p>
-              <details>
-              <summary>無法掃描？手動輸入設定金鑰</summary>
-              <p>在驗證器選擇手動新增，類型選擇「以時間為基準」。</p>
-              <label htmlFor="totp-setup-key">設定金鑰（請勿分享）</label>
-              <input id="totp-setup-key" className="login-text-input" readOnly value={new URL(provisioningUri).searchParams.get('secret') || ''} />
-              </details>
+              <CollapsibleSection summary="無法掃描？手動輸入設定金鑰">
+                <p>在驗證器選擇手動新增，類型選擇「以時間為基準」。</p>
+                <label htmlFor="totp-setup-key">設定金鑰（請勿分享）</label>
+                <input id="totp-setup-key" className="login-text-input" readOnly value={new URL(provisioningUri).searchParams.get('secret') || ''} />
+              </CollapsibleSection>
             </section>}
             <p className="login-desc-subtitle">開啟驗證器，輸入 6 位動態碼。</p>
 
             {errorMessage && (
-              <div
-                style={{
-                  padding: '10px 14px',
-                  borderRadius: '10px',
-                  backgroundColor: '#ffe4e6',
-                  color: '#9f1239',
-                  fontSize: '0.85rem',
-                  marginBottom: '16px',
-                  fontWeight: 600,
-                }}
-              >
+              <FeedbackBanner variant="error" role={null}>
                 ⚠️ {errorMessage}
-              </div>
+              </FeedbackBanner>
             )}
 
             <form onSubmit={handleStage2Submit}>

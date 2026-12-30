@@ -39,7 +39,10 @@ describe('入帳通知由人員發送',()=>{
     const button=within(await screen.findByRole('dialog')).getByRole('button',{name:'已於官方帳號發送／標記已通知'});
     fireEvent.click(button);fireEvent.click(button);expect(api.send).toHaveBeenCalledExactlyOnceWith(todo);
     finish({task_id:1,status:'completed'});
-    expect(await screen.findByRole('status')).toHaveTextContent('已於官方帳號發送，待辦已消除');
+    const notice=await screen.findByRole('status');
+    expect(notice).toHaveTextContent('已於官方帳號發送，待辦已消除');
+    expect(notice).toHaveClass('ui-feedback-banner--success');
+    expect(notice.closest('dialog')?.parentElement).toBe(document.body);
   });
   it('核銷完成刷新後才跳出新入帳提示，沒有待辦不彈窗',async()=>{
     const api=client();vi.mocked(api.list).mockResolvedValueOnce({items:[],total:0,page:1,page_size:25});
@@ -61,4 +64,27 @@ describe('入帳通知由人員發送',()=>{
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button',{name:'已於官方帳號發送／標記已通知'}));
     await waitFor(()=>expect(api.list).toHaveBeenCalledTimes(2));expect(api.send).toHaveBeenCalledTimes(1);expect(document.body).not.toHaveTextContent('private detail');
   });
+});
+
+it('在 Portal 對話框顯示共享錯誤樣式，403 不會自行重送',async()=>{
+  const api=client();vi.mocked(api.send).mockRejectedValue(new ApiHttpError(403,'forbidden','private detail'));
+  render(<PaymentReceiptNoticeWorkbench revision={0} client={api}/>);
+  const dialog=await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button',{name:'已於官方帳號發送／標記已通知'}));
+  const alert=await within(dialog).findByRole('alert');
+  expect(alert).toHaveTextContent('目前帳號沒有標記入帳通知的權限。');
+  expect(alert).toHaveClass('ui-feedback-banner--error');
+  expect(api.send).toHaveBeenCalledTimes(1);
+});
+
+it('未確認標記結果維持原 alert 並使用警示樣式，不顯示成功',async()=>{
+  const api=client();vi.mocked(api.send).mockRejectedValue(new Error('network'));
+  render(<PaymentReceiptNoticeWorkbench revision={0} client={api}/>);
+  const dialog=await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button',{name:'已於官方帳號發送／標記已通知'}));
+  const warning=await within(dialog).findByRole('alert');
+  expect(warning).toHaveTextContent('標記結果尚未確認');
+  expect(warning).toHaveClass('ui-feedback-banner--warning');
+  expect(within(dialog).queryByRole('status')).not.toBeInTheDocument();
+  expect(api.send).toHaveBeenCalledTimes(1);
 });
