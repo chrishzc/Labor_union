@@ -30,6 +30,7 @@ from shared_kernel.identities import IdempotencyKey
 from subsystems.line.signing_reminder_dismissal import SIGNING_REMINDER, SIGNING_REMINDER_DISMISSED
 from subsystems.scheduling.matching_notification_contracts import (
     CustomerRecommendationFollowup,
+    CustomerAcceptanceFailure,
     ManualCustomerProfilesEvidence,
     ManualCustomerProfilesReceipt,
     ManualMatchingConfirmationMethod,
@@ -107,6 +108,7 @@ class MySqlMatchingNotificationRepository:
         plan_id: int,
         *,
         lock: bool = False,
+        include_acceptance_failure: bool = False,
     ) -> MatchingContactState | None:
         if lock:
             from subsystems.scheduling.availability_lock_acquisition_workflow import lock_current_matching_staff
@@ -125,7 +127,15 @@ class MySqlMatchingNotificationRepository:
                 history = read_prior_matching_confirmation(cursor, case_no, plan_id, lock=lock)
             plan["matching_blocker"] = candidate_matching_blocker(cursor, case_no)
             plan["replacement_matching_open"] = plan["order_status"] == "訂單成立" and plan["matching_blocker"] is None
-        return _contact_state(plan, segments, responses, deliveries, manual_profiles, history)
+            failure = None
+            if (include_acceptance_failure and not lock and plan["is_active"] and plan["status"] == "proposed"
+                and plan.get("client_line_user_id") and any(
+                    row["notification_kind"] == "customer_profiles" and row["segment_id"] is None
+                    for row in deliveries
+                )
+                and _response_map(responses).get((None, "customer_decision"), "pending") in ("pending", "contact_requested")):
+                failure = _latest_customer_acceptance_failure(cursor, plan_id, plan["client_line_user_id"])
+        return _contact_state(plan, segments, responses, deliveries, manual_profiles, history, failure)
 
     def get_manual_customer_profiles_result(
         self,
@@ -754,7 +764,7 @@ class MySqlMatchingNotificationRepository:
                 raise MatchingCommunicationConflictError("matching interaction is not active")
 
 
-def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), history=None):
+def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), history=None, failure=None):
     response_map = _response_map(responses)
     delivery_map = _delivery_map(deliveries)
     confirmation_task_id = next(
@@ -785,6 +795,7 @@ def _contact_state(plan, segments, responses, deliveries, manual_profiles=(), hi
         plan.get("matching_blocker"),
         customer_confirmation_task_id=LineDeliveryTaskId(int(confirmation_task_id)) if confirmation_task_id is not None else None,
         prior_matching_confirmation=None if history is None else {key: value for key,value in history.items() if key not in {"responses","legacy_willingness_event_id"}},
+        latest_customer_acceptance_failure=failure,
     )
 
 
@@ -1254,6 +1265,68 @@ WHERE segment.plan_id=%s ORDER BY segment.segment_order"""
 
 
 __all__ = ["MySqlMatchingNotificationRepository"]
+
+
+# A failure belongs to the current, sent confirmation reference and the latest
+# acceptance event by its bound private LINE recipient. A reply-only rejection
+# is durable even after LINE payload retention scrubs the message body.
+_LATEST_CUSTOMER_ACCEPTANCE_FAILURE_SQL = """
+SELECT inbox.processing_status, inbox.error_message, inbox.occurred_at_utc,
+       rejection.idempotency_key AS rejection_key
+FROM matching_notification_intents intent
+JOIN matching_line_interactions interaction ON interaction.plan_id=intent.plan_id
+ AND interaction.action_scope='customer_decision'
+ AND interaction.interaction_status<>'revoked'
+ AND interaction.token_hash=COALESCE(
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.confirmation_reference')),
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.resume_reference')),
+       JSON_UNQUOTE(JSON_EXTRACT(intent.payload_snapshot,'$.staff_web_reference')))
+ AND CAST(interaction.recipient_line_user_id AS BINARY)=CAST(intent.recipient_line_user_id AS BINARY)
+JOIN line_inbox_events inbox ON CAST(inbox.source_user_id AS BINARY)=CAST(interaction.recipient_line_user_id AS BINARY)
+ AND inbox.source_type='user' AND inbox.event_type='postback'
+ AND (JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$._webhook_receipt.matching_accepted_token_sha256'))=interaction.token_hash
+ OR (TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))) REGEXP '^matching:[A-Za-z0-9_-]{20,191}:accepted$'
+ AND SHA2(SUBSTRING_INDEX(SUBSTRING_INDEX(TRIM(JSON_UNQUOTE(JSON_EXTRACT(inbox.payload_snapshot,'$.postback.data'))),':',2),':',-1),256)=interaction.token_hash))
+LEFT JOIN line_delivery_tasks rejection ON rejection.idempotency_key IN (
+ CONCAT('matching-postback-rejected:content:',SHA2(inbox.event_identity,256)),
+ CONCAT('matching-postback-rejected:not_ready:',SHA2(inbox.event_identity,256)))
+ AND rejection.source_aggregate_type='line_webhook_reply'
+ AND CAST(rejection.source_aggregate_identity AS BINARY)=CAST(inbox.event_identity AS BINARY)
+ AND rejection.recipient_type='user'
+ AND CAST(rejection.recipient_identity AS BINARY)=CAST(inbox.source_user_id AS BINARY)
+WHERE intent.id=(SELECT latest.id FROM matching_notification_intents latest
+  WHERE latest.plan_id=%s AND latest.notification_kind='customer_profiles'
+  AND latest.segment_id IS NULL ORDER BY latest.created_at_utc DESC, latest.id DESC LIMIT 1)
+ AND CAST(intent.recipient_line_user_id AS BINARY)=CAST(%s AS BINARY)
+ORDER BY inbox.occurred_at_utc DESC, inbox.id DESC LIMIT 1
+"""
+
+
+def _latest_customer_acceptance_failure(cursor, plan_id, recipient):
+    cursor.execute(_LATEST_CUSTOMER_ACCEPTANCE_FAILURE_SQL, (plan_id, recipient))
+    row = cursor.fetchone()
+    if not isinstance(row, Mapping):
+        return None
+    reason = None
+    if row["processing_status"] == "processed":
+        key = str(row.get("rejection_key") or "")
+        if key.startswith("matching-postback-rejected:content:"):
+            reason = "客戶確認內容已變更，請重新寄送後再請客戶確認。"
+        elif key.startswith("matching-postback-rejected:not_ready:"):
+            reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
+    elif row["processing_status"] == "terminal_failed":
+        message = str(row["error_message"] or "")
+        if message.startswith("LINE responder"):
+            return None
+        if message == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
+            reason = message
+        elif message == "automatic_waiting_deposit_occupancy_conflict" or message.startswith(("正式方案中的月嫂目前檔期已有衝突", "時段待確認")):
+            reason = "月嫂檔期或服務時段需要重新確認，請核對推薦方案。"
+        elif message in ("all caregivers must be willing", "正式方案日期或分段與目前案件服務日期不一致，請重新確認服務日期與分段。"):
+            reason = "配對尚未就緒，請核對月嫂意願、檔期與服務日期後重新確認。"
+        else:
+            reason = "客戶回覆未能完成處理，請核對案件與收件紀錄。"
+    return CustomerAcceptanceFailure(aware_utc(row["occurred_at_utc"]), reason) if reason else None
 
 
 _CUSTOMER_FOLLOWUPS_SOURCE_SQL = f"""FROM (

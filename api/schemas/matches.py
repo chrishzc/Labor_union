@@ -136,6 +136,11 @@ class PriorMatchingConfirmationView(_ClosedModel):
     prior_caregiver_willingness: Literal["willing", "unwilling"] | None
 
 
+class CustomerAcceptanceFailureView(_ClosedModel):
+    occurred_at: datetime
+    reason: str
+
+
 class FormalPlanContactStateView(_ClosedModel):
     plan: ContactMatchingPlanView
     segments: list[ContactMatchingSegmentView] = Field(min_length=1, max_length=4)
@@ -146,6 +151,7 @@ class FormalPlanContactStateView(_ClosedModel):
     customer_confirmation_task_id: PositiveInt | None = None
     customer_profiles_manual_confirmation: ManualProfilesEvidenceView | None
     prior_matching_confirmation: PriorMatchingConfirmationView | None = None
+    latest_customer_acceptance_failure: CustomerAcceptanceFailureView | None = None
 
 
 class CustomerConfirmationWebProfilePreviewView(_ClosedModel):

@@ -746,7 +746,11 @@ def recommend_staff(
         ) from error
 
 def _contact_state_data(state) -> dict[str, Any]:
+    failure = getattr(state, "latest_customer_acceptance_failure", None)
     return {
+        "latest_customer_acceptance_failure": (
+            {"occurred_at": failure.occurred_at, "reason": failure.reason} if failure else None
+        ),
         "plan": {
             "id": state.plan.plan_id,
             "case_no": state.plan.case_no,

@@ -9,6 +9,10 @@ import json
 import re
 
 from domains.line.identities import LineSourceType
+from domains.line.delivery import LineRecipient, LineRecipientType
+from subsystems.line.postback_reply_helpers import (
+    enqueue_reply_only_text, reply_only_event_key, CONTENT_STALE, NOT_READY_OR_CONFLICT, ALREADY_DECIDED_OR_EXPIRED,
+)
 from domains.scheduling.matching_communication import (
     MatchingCommunicationConflictError,
     MatchingCommunicationStaleError,
@@ -45,8 +49,18 @@ class LineMatchingPostbackApplication:
             return False
         service_start_match = re.fullmatch(r"service-start:([A-Za-z0-9_-]{20,191}):(willing|unwilling)",postback_data)
         if service_start_match is not None:
-            unit_of_work.service_starts.record_willingness(service_start_match.group(1),line_user_id.value,
-                service_start_match.group(2),f"service-start-reply:{event.event_id.value}")
+            event_key = f"service-start-reply:{event.event_id.value}"
+            if (unit_of_work.delivery_tasks.exists_for_key(IdempotencyKey(f"reply:{event_key}"))
+                or unit_of_work.delivery_tasks.exists_for_key(reply_only_event_key(event, key_prefix="service-start-rejected"))):
+                return True
+            recorded = unit_of_work.service_starts.record_willingness(
+                service_start_match.group(1), line_user_id.value, service_start_match.group(2), event_key,
+            )
+            if recorded is False:
+                enqueue_reply_only_text(
+                    unit_of_work, LineRecipient(LineRecipientType.USER, line_user_id),
+                    ALREADY_DECIDED_OR_EXPIRED, event, key_prefix="service-start-rejected",
+                )
             return True
 
         match = _MATCHING_POSTBACK.fullmatch(postback_data)
@@ -59,14 +73,26 @@ class LineMatchingPostbackApplication:
                 return True
             deferred = match.group(2) == "accepted"
             if deferred and reply_only:
+                if _has_rejected_reply(unit_of_work, event):
+                    return True
+                if unit_of_work.delivery_tasks.exists_for_key(
+                    IdempotencyKey(f"matching-customer-receipt:{event.event_id.value}")
+                ):
+                    # This event was acknowledged earlier. Preserve the
+                    # background validation/terminal failure path, without
+                    # sending a second, contradictory acknowledgement.
+                    return False
                 try:
                     self._matching_application.acknowledge_customer_postback(
                         unit_of_work, match.group(1), match.group(2), line_user_id, event,
                     )
                 except (LookupError, MatchingCommunicationConflictError, MatchingCommunicationStaleError,
-                        MatchingRecipientMismatchError):
+                        MatchingRecipientMismatchError, MatchingDecisionNotReadyError) as error:
+                    _enqueue_rejected_reply(unit_of_work, line_user_id, event, error)
                     return True
                 return False
+            if reply_only and _has_rejected_reply(unit_of_work, event):
+                return True
             self._handle_matching_postback(match, line_user_id, event, unit_of_work, deferred=deferred)
             return True
         # Retired date-confirmation cards cannot authorize any new arrangement.
@@ -96,10 +122,45 @@ class LineMatchingPostbackApplication:
         ) as error:
             if deferred:
                 raise TerminalLineEventError(str(error)) from error
+            _enqueue_rejected_reply(unit_of_work, line_user_id, event, error)
         except ValueError as error:
             if deferred and str(error) == "automatic_waiting_deposit_occupancy_conflict":
                 raise TerminalLineEventError("automatic_waiting_deposit_occupancy_conflict") from error
             raise
+
+
+_REJECTION_TEXT = {
+    "content": CONTENT_STALE,
+    "not_ready": NOT_READY_OR_CONFLICT,
+    "inactive": ALREADY_DECIDED_OR_EXPIRED,
+    "conflict": ALREADY_DECIDED_OR_EXPIRED,
+}
+
+
+def _has_rejected_reply(unit_of_work, event):
+    return any(
+        unit_of_work.delivery_tasks.exists_for_key(reply_only_event_key(event, key_prefix=f"matching-postback-rejected:{kind}"))
+        for kind in _REJECTION_TEXT
+    )
+
+
+def _enqueue_rejected_reply(unit_of_work, line_user_id, event, error):
+    if _has_rejected_reply(unit_of_work, event) or unit_of_work.delivery_tasks.exists_for_key(
+        IdempotencyKey(f"matching-customer-receipt:{event.event_id.value}")
+    ):
+        return
+    if isinstance(error, MatchingDecisionNotReadyError):
+        category = "not_ready"
+    elif isinstance(error, MatchingCommunicationStaleError) and str(error) == "客戶確認內容已變更，請重新寄送後再請客戶確認。":
+        category = "content"
+    elif isinstance(error, MatchingCommunicationConflictError):
+        category = "conflict"
+    else:
+        category = "inactive"
+    enqueue_reply_only_text(
+        unit_of_work, LineRecipient(LineRecipientType.USER, line_user_id),
+        _REJECTION_TEXT[category], event, key_prefix=f"matching-postback-rejected:{category}",
+    )
 
 
 def _postback_data(inbox) -> str:

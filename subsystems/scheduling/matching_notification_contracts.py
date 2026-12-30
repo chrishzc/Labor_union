@@ -347,6 +347,12 @@ class CustomerRecommendationFollowup:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomerAcceptanceFailure:
+    occurred_at: datetime
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class MatchingContactState:
     plan: MatchingPlanReference
     plan_status: str
@@ -361,6 +367,7 @@ class MatchingContactState:
     matching_blocker: str | None = None
     customer_confirmation_task_id: LineDeliveryTaskId | None = None
     prior_matching_confirmation: dict | None = None
+    latest_customer_acceptance_failure: CustomerAcceptanceFailure | None = None
 
     @property
     def all_willing(self) -> bool:

@@ -134,7 +134,7 @@ class MatchingNotificationApplication:
     ) -> MatchingContactState:
         require_line_capability(actor, LineCapability.MATCHING_READ)
         with self._unit_of_work_factory() as unit_of_work:
-            state = unit_of_work.matching_notifications.get_contact_state(case_no, plan_id)
+            state = unit_of_work.matching_notifications.get_contact_state(case_no, plan_id, include_acceptance_failure=True)
         if state is None:
             raise LookupError("matching plan not found")
         return state
@@ -393,10 +393,10 @@ class MatchingNotificationApplication:
             if interaction is None or interaction.get("action_scope") != "customer_decision":
                 raise LookupError("customer matching interaction not found")
             state = _required_state(unit_of_work, str(interaction["case_no"]), int(interaction["plan_id"]), False)
-            _require_active_interaction(interaction, line_user_id, event.occurred_at, state)
-            _require_customer_response_pending(state)
-            if state.customer_line_user_id != line_user_id:
-                raise MatchingRecipientMismatchError("LINE responder is no longer bound to the case")
+            self._validate_customer_decision_readiness(
+                unit_of_work.matching_notifications, interaction, state, decision,
+                line_user_id, event.occurred_at, check_snapshot=True, token_hash=_token_hash(token),
+            )
         event_id = event.event_id.value
         text = matching_response_text(None, CustomerMatchingDecision(decision))
         reply_key = "matching-assistance-directions" if decision == "contact_requested" else "matching-customer-receipt"
@@ -570,6 +570,7 @@ class MatchingNotificationApplication:
             "order_information_1": package["order_information_1"],
             "order_information_2": package["order_information_2"],
             "weekly_service_rows": package["weekly_service_rows"],
+            "weekly_service_projection": "segment_clamped_v1",
             "bank_account_info": package.get("bank_account_info"),
             "staff_web_profile_ids": [profile["id"] for profile in profiles],
             "confirmation_reference": _token_hash(token),
@@ -678,22 +679,13 @@ class MatchingNotificationApplication:
         interaction = repository.interaction(token_hash)
         if interaction is None:
             raise LookupError("matching interaction not found")
-        _require_active_interaction(interaction, line_user_id, occurred_at, state)
         if interaction.get("action_scope") == "customer_decision":
-            _require_customer_response_pending(state)
-            if decision == "accepted" and not state.all_willing:
-                raise MatchingDecisionNotReadyError("all caregivers must be willing")
-            if decision == "accepted":
-                try:
-                    self._availability_validator(state)
-                except ValueError as error:
-                    raise MatchingDecisionNotReadyError(_availability_blocker(error)) from error
-                if check_snapshot:
-                    snapshot = repository.customer_confirmation_snapshot(state.plan.plan_id, token_hash, line_user_id)
-                    if snapshot is not None and "order_information_1" in snapshot:
-                        current = repository.customer_confirmation_package(state.plan.case_no, state.plan.plan_id)
-                        if not _customer_confirmation_content_matches(snapshot, current):
-                            raise MatchingCommunicationStaleError("客戶確認內容已變更，請重新寄送後再請客戶確認。")
+            self._validate_customer_decision_readiness(
+                repository, interaction, state, decision, line_user_id, occurred_at,
+                check_snapshot=check_snapshot, token_hash=token_hash,
+            )
+        else:
+            _require_active_interaction(interaction, line_user_id, occurred_at, state)
         return _append_line_response(
             unit_of_work,
             interaction,
@@ -706,19 +698,56 @@ class MatchingNotificationApplication:
         )
 
 
+    def _validate_customer_decision_readiness(
+        self, repository, interaction, state, decision, line_user_id, occurred_at,
+        *, check_snapshot: bool, token_hash: str,
+    ):
+        _require_active_interaction(interaction, line_user_id, occurred_at, state)
+        _require_customer_response_pending(state)
+        if state.customer_line_user_id != line_user_id:
+            raise MatchingRecipientMismatchError("LINE responder is no longer bound to the case")
+        if decision != "accepted":
+            return
+        if not state.all_willing:
+            raise MatchingDecisionNotReadyError("all caregivers must be willing")
+        try:
+            self._availability_validator(state)
+        except ValueError as error:
+            raise MatchingDecisionNotReadyError(_availability_blocker(error)) from error
+        if check_snapshot:
+            snapshot = repository.customer_confirmation_snapshot(state.plan.plan_id, token_hash, line_user_id)
+            if snapshot is not None and (
+                "order_information_1" in snapshot
+                or "weekly_service_projection" in snapshot
+                or snapshot.get("package_type") == "customer_confirmation"
+            ):
+                try:
+                    current = repository.customer_confirmation_package(state.plan.case_no, state.plan.plan_id)
+                except (LookupError, ValueError) as error:
+                    raise MatchingDecisionNotReadyError("客戶確認資訊或服務日期尚未就緒，請重新確認。") from error
+                if not _customer_confirmation_content_matches(snapshot, current):
+                    raise MatchingCommunicationStaleError("客戶確認內容已變更，請重新寄送後再請客戶確認。")
+
+
 def _customer_confirmation_content_matches(
     snapshot: Mapping[str, Any], current: Mapping[str, Any],
 ) -> bool:
     info_two = "order_information_2"
     content_keys = ("order_information_1", info_two, "weekly_service_rows")
+    modern = "weekly_service_projection" in snapshot
+    if modern:
+        content_keys = (*content_keys, "bank_account_info")
+    if any(key not in snapshot or key not in current for key in content_keys):
+        return False
     sent_content = {key: snapshot[key] for key in content_keys}
     current_content = {key: current[key] for key in content_keys}
-    if snapshot.get("bank_account_info") is not None:
+    if not modern and snapshot.get("bank_account_info") is not None:
         sent_content["bank_account_info"] = snapshot["bank_account_info"]
         current_content["bank_account_info"] = current.get("bank_account_info")
     sent_info_two = sent_content[info_two]
     if (
-        sent_info_two
+        not modern
+        and sent_info_two
         and all(item.get("line_sections") for item in sent_info_two)
         and not any(
             label == INGREDIENT_PURCHASE_SURVEY_FIELD
@@ -730,7 +759,14 @@ def _customer_confirmation_content_matches(
         # Older table images disclosed only the rows that existed when they were sent.
         sent_content[info_two] = _legacy_information_two(sent_info_two)
         current_content[info_two] = _legacy_information_two(current_content[info_two])
-    return fingerprint_payload(sent_content) == fingerprint_payload(current_content)
+    if fingerprint_payload(sent_content) == fingerprint_payload(current_content):
+        return True
+    # Before segment clamping, the same service dates were rendered as whole
+    # natural weeks. Compare the complete legacy projection, not just totals.
+    if not modern and "legacy_weekly_service_rows" in current:
+        legacy_content = {**current_content, "weekly_service_rows": current["legacy_weekly_service_rows"]}
+        return fingerprint_payload(sent_content) == fingerprint_payload(legacy_content)
+    return False
 
 
 def _legacy_information_two(items: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
