@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 import pytest
 
-from api.dependencies.admin_auth import require_registry_reader
+from api.dependencies.admin_auth import require_admin
 from api.dependencies.client_registry import get_client_registry_roster_export_application
 from api.exception_handlers import CorrelationBoundaryMiddleware, install_typed_error_handlers
 from api.routes.client_registry import router
@@ -154,7 +154,10 @@ def test_workbook_structure_headers_formats_and_formula_guard():
     personal = wb["個人資料"]
     order_info = wb["訂單資訊"]
     assert tuple(cell.value for cell in personal[1]) == PERSONAL_INFO_HEADERS
-    assert len(PERSONAL_INFO_HEADERS) == 31
+    assert len(PERSONAL_INFO_HEADERS) == 32
+    assert PERSONAL_INFO_HEADERS[-1] == "身分證字號"
+    assert personal["AF2"].number_format == "@"
+    assert personal["AF3"].value is None
     assert tuple(cell.value for cell in order_info[1]) == ORDER_HEADERS
     assert len(ORDER_HEADERS) == 38
 
@@ -282,18 +285,21 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
             (
                 101, "CASE-1", "單綁王", "beclass@test", "1992-03-10", "0911111111", "035550000", "88",
                 "新竹市", "300", "中華路1號", "0040001", "999888777666",
-                json.dumps({"特殊計費:胎數": "單胞胎"}, ensure_ascii=False), "BeClass原始註記",
+                json.dumps({"特殊計費:胎數": "單胞胎", "身分證字號": "Z000000001"}, ensure_ascii=False), "BeClass原始註記",
             ),
             (
                 201, "CASE-3", "重複陳", "dup1@test", "1991-01-01", "0933333333", "035551111", "11",
                 "新竹市", "300", "北大路3號", "8120001", "111111111111",
-                json.dumps({"特殊計費:胎數": "雙胞胎"}, ensure_ascii=False), "重複1",
+                json.dumps({"特殊計費:胎數": "雙胞胎", "身分證字號": "Z000000004"}, ensure_ascii=False), "重複1",
             ),
             (
                 202, "CASE-3", "重複陳", "dup2@test", "1991-02-02", "0933333333", "035552222", "22",
                 "新竹市", "300", "北大路3號", "8120002", "222222222222",
-                json.dumps({"特殊計費:胎數": "單胞胎"}, ensure_ascii=False), "重複2",
+                json.dumps({"特殊計費:胎數": "單胞胎", "身分證字號": "Z000000005"}, ensure_ascii=False), "重複2",
             ),
+            (301, "CASE-4", "歷史林", None, None, None, None, None,
+             None, None, None, None, None,
+             json.dumps({"身分證字號": "ｚ００００００００３"}, ensure_ascii=False), None),
         ],
     )
     sqlite_conn.execute(
@@ -302,6 +308,7 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
             101,
             json.dumps(
                 {
+                    "id_number": "Z000000002",
                     "birth_date": "1980-01-01",  # corrected birth_date overrides beclass_records.birth_date
                     "tel": "035559999",
                     "refund_account_no": "000111222333",
@@ -332,6 +339,10 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
     c1, c2, c3, c4 = data.personal_rows
     assert c1.assigned_staff_names == ("月嫂甲", "月嫂乙")
     assert c4.assigned_staff_names == ("歷史月嫂",)
+    assert c1.id_number == "Z000000002"
+    assert c4.id_number == "Z000000003"
+    assert c2.id_number is None
+    assert c3.id_number is None
     assert c1.birth_date == "1980-01-01"
     assert c1.tel == "035559999"
     assert c1.ext == "88"
@@ -365,6 +376,24 @@ def test_sqlite_repository_enforces_single_beclass_binding_unmasked_pii_and_staf
     assert wb["個人資料"]["G4"].value is None
     assert wb["個人資料"]["AB2"].value == "000111222333"
     assert wb["個人資料"]["D5"].value == "歷史月嫂"
+    personal = wb["個人資料"]
+    assert personal["AF2"].value == "Z000000002"
+    assert personal["AF2"].data_type == "s"
+    assert personal["AF2"].number_format == "@"
+    assert personal["AF3"].value is None
+    assert personal["AF4"].value is None
+    assert personal["AF5"].value == "Z000000003"
+
+    # Clearing the effective field must not resurrect the raw survey. Invalid raw
+    # values are blank rather than guessed or interpreted as spreadsheet formulas.
+    sqlite_conn.execute("UPDATE beclass_record_correction_states SET effective_values_json=? WHERE beclass_record_id=101", (json.dumps({"id_number": None}),))
+    sqlite_conn.execute("UPDATE beclass_records SET survey_details=? WHERE id=301", (json.dumps({"身分證字號": "=1+1"}),))
+    cleared = repo.query_client_roster_export()
+    assert cleared.personal_rows[0].id_number is None
+    assert cleared.personal_rows[3].id_number is None
+    cleared_sheet = load_workbook(BytesIO(build_client_roster_workbook(cleared)))["個人資料"]
+    assert cleared_sheet["AF2"].value is None
+    assert cleared_sheet["AF5"].value is None
 
 
 def test_route_requires_auth_returns_headers_and_removes_legacy_exports(monkeypatch):
@@ -373,7 +402,7 @@ def test_route_requires_auth_returns_headers_and_removes_legacy_exports(monkeypa
     class _Repo:
         def query_client_roster_export(self):
             return ClientRosterExportData(
-                personal_rows=(_personal_row("00115000001"),),
+                personal_rows=(_personal_row("00115000001", id_number="Z000000002"),),
                 order_accounting_rows=(_order_row("00115000001"),),
             )
 
@@ -388,7 +417,12 @@ def test_route_requires_auth_returns_headers_and_removes_legacy_exports(monkeypa
 
     assert client.get("/api/v1/admin/registries/clients/export/roster").status_code == 401
 
-    app.dependency_overrides[require_registry_reader] = lambda: AdminPrincipal(
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(
+        8, "no-registry", "No Registry", "unknown-role"
+    )
+    assert client.get("/api/v1/admin/registries/clients/export/roster").status_code == 403
+
+    app.dependency_overrides[require_admin] = lambda: AdminPrincipal(
         9, "registry-reader", "Registry Reader", "system_admin"
     )
     response = client.get("/api/v1/admin/registries/clients/export/roster")
@@ -399,6 +433,9 @@ def test_route_requires_auth_returns_headers_and_removes_legacy_exports(monkeypa
     wb = load_workbook(BytesIO(response.content))
     assert wb.sheetnames == ["個人資料", "訂單資訊"]
 
+    assert wb["個人資料"]["AF1"].value == "身分證字號"
+    assert wb["個人資料"]["AF2"].value == "Z000000002"
+    assert wb["個人資料"]["AF2"].data_type == "s"
     # Old endpoints removed
     assert client.get("/api/v1/admin/registries/clients/export/order-accounting").status_code == 404
     assert client.get("/api/v1/admin/registries/clients/export/case-inspection").status_code == 404

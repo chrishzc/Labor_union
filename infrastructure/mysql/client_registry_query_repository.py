@@ -4,7 +4,12 @@ Description: 提供案件中心客戶名冊查詢、訂單條件與歷史帳務�
 """
 
 from __future__ import annotations
-from domains.case_import.registration_details import REGISTRATION_DETAIL_FIELDS, project_birth_order, project_registration_details
+from domains.case_import.registration_details import (
+    REGISTRATION_DETAIL_FIELDS,
+    normalize_id_number,
+    project_birth_order,
+    project_registration_details,
+)
 
 import json
 import re
@@ -488,6 +493,7 @@ class MySqlClientRegistryQueryRepository:
             )
             beclass_values: dict[str, Any] = {}
             multi_birth_count: str | None = None
+            id_number: str | None = None
             if beclass_record is not None:
                 beclass_values = {field: beclass_record.get(field) for field in _BECLASS_FIELDS}
                 beclass_values.update({
@@ -501,6 +507,11 @@ class MySqlClientRegistryQueryRepository:
                 )
                 raw_birth_count = projected.values.get("multi_birth_count")
                 multi_birth_count = _clean_text(raw_birth_count)
+                registration = project_registration_details(beclass_record.get("survey_details"))
+                try:
+                    id_number = normalize_id_number(effective_values.get("id_number", registration["id_number"]))
+                except ValueError:
+                    id_number = None
 
             desired_service_days = client_row.get("client_service_days")
             if desired_service_days is None:
@@ -537,6 +548,7 @@ class MySqlClientRegistryQueryRepository:
                 created_at=client_row.get("created_at"),
                 notes=_clean_text(client_row.get("notes")),
                 admin_notes=_merge_notes(client_row.get("admin_notes"), beclass_values.get("admin_notes")),
+                id_number=id_number,
             ))
 
         return ClientRosterExportData(
