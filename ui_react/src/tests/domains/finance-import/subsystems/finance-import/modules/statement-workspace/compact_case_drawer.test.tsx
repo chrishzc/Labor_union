@@ -3492,3 +3492,23 @@ it('現行案件若無額外應收仍僅三期，歷史未分期仍保留原提�
  expect(history.getAllByRole('row')).toHaveLength(2);
  expect(history.getByRole('row',{name:/歷史應收/})).toHaveTextContent('期別待確認');
 });
+
+it('現行案件尚未核銷的 4,800 元更正差額完整顯示逾期，而應退款不混入收款列', async () => {
+ const base=facts();
+ const adjustment={...base.client_items[0],identity:'client-correction:unpaid',label:'更正差額',payment_stage:null,
+  obligation_type:'adjustment',expected_ntd:4800,actual_ntd:0,remaining_ntd:4800,has_payment:false,due_date:'2000-01-01'};
+ const refund={...adjustment,identity:'client-correction:refund',label:'一般退款',direction:'payable' as const,
+  obligation_type:'refund',expected_ntd:500,remaining_ntd:500};
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,historical_stages:false,client_items:[...base.client_items,adjustment,refund]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const collection=within(await screen.findByRole('region',{name:'客戶收款與補助退款明細'}));
+ const rows=collection.getAllByRole('row').slice(1);expect(rows).toHaveLength(4);
+ const unpaid=rows[3];expect(unpaid).toHaveAttribute('data-payment-identity',adjustment.identity);
+ expect(unpaid).not.toHaveAttribute('data-payment-stage');expect(unpaid).toHaveTextContent('更正差額');
+ expect(unpaid).not.toHaveTextContent('期別待確認');
+ expect(unpaid).toHaveTextContent('待收 NT$ 4,800');expect(unpaid).toHaveTextContent('逾期');
+ expect(unpaid).toHaveTextContent('尚無已核銷入帳');
+ expect(collection.queryByRole('row',{name:/一般退款/})).not.toBeInTheDocument();
+ const refunds=within(await screen.findByRole('region',{name:'一般退款明細，可左右捲動'}));
+ expect(refunds.getByRole('row',{name:/客戶退款.*一般退款/})).toHaveTextContent('NT$ 500');
+});
