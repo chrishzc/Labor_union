@@ -3,7 +3,7 @@
 
 import argparse
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -563,7 +564,7 @@ def switch_and_check(root, current, previous, candidate, commands, *,
         raise HealthyRollback("candidate failed; previous release restored and healthy") from exc
 
 
-def execute(args, config):
+def execute(args, config, *, config_raw=None, automatic_operation=None):
     root = Path(args.root).resolve()
     config["root"] = root
     timeouts = {
@@ -600,6 +601,14 @@ def execute(args, config):
             return ("available", target, current.name)
 
     with exclusive_lock(root):
+        if args.auto and config_raw is not None:
+            # The scheduled command may have downloaded metadata while an admin
+            # disabled automatic installation. Read back the config under the
+            # same lock used by the settings writer before any release change.
+            path = Path(args.config)
+            secure_file(path)
+            require(read_small(path, MANIFEST_LIMIT) == config_raw,
+                    "updater configuration changed; no release switched")
         operation_id = getattr(args, "operation_id", None)
         expected_current = getattr(args, "expected_current", None)
         if root == NATIVE_ROOT:
@@ -615,8 +624,15 @@ def execute(args, config):
             installed = parse_version(current.name)
             if version <= installed:
                 print("no newer signed release")
-                return
+                return ("current", None, current.name)
             require(installed >= parse_version(data["min_compatible_version"]), "installed release is below compatibility floor")
+            if args.auto and automatic_operation is not None:
+                automatic_operation.update({
+                    "operation_id": uuid.uuid4().hex,
+                    "target_version": version_name(data["version"]),
+                    "expected_current_version": current.name,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                })
         else:
             require(previous is not None and previous != current, "no distinct previous release")
 
@@ -679,6 +695,8 @@ def execute(args, config):
                 raise SchemaGateFailed("schema gate failed; no release switched")
             switch_and_check(root, current, previous, candidate, commands, **timeouts)
         print(f"release active and healthy: {candidate.name}")
+        if args.auto:
+            return ("current", None, candidate.name)
 
 
 def verify_offline(args):
@@ -725,6 +743,8 @@ def main():
     args = parser.parse_args()
     ops_outcome = None
     ops_raw = None
+    automatic_operation = {}
+    automatic_status, automatic_error = "failed", "update_failed"
     try:
         verify_args = (args.manifest, args.signature, args.artifact, args.public_key)
         if args.action == "verify":
@@ -736,8 +756,20 @@ def main():
             config = Path(args.config)
             secure_file(config)
             ops_raw = read_small(config, MANIFEST_LIMIT)
-            ops_outcome = execute(args, load_json(ops_raw))
+            configuration = load_json(ops_raw)
+            if args.auto:
+                ops_outcome = execute(args, configuration, config_raw=ops_raw,
+                                      automatic_operation=automatic_operation)
+                automatic_status, automatic_error = "succeeded", None
+            else:
+                ops_outcome = execute(args, configuration)
     except UpdateError as exc:
+        if isinstance(exc, HealthyRollback):
+            automatic_status, automatic_error = "rolled_back", "candidate_health_failed"
+        elif isinstance(exc, SchemaGateFailed):
+            automatic_error = "schema_gate_failed"
+        elif isinstance(exc, SchemaMigrateFailed):
+            automatic_error = "schema_migrate_failed"
         print(f"union-update: {exc}", file=sys.stderr)
         if args.operation_id is not None:
             if isinstance(exc, HealthyRollback):
@@ -760,7 +792,18 @@ def main():
             # API-driven checks already hold the status lock while their worker
             # runs. Publishing here is for direct operator execution only.
             from native_ops import refresh_cli
-            refresh_cli("updater", result=ops_outcome, config=ops_raw, checked=args.check or (args.auto and ops_outcome is not None))
+            if automatic_operation:
+                automatic_operation.update({
+                    "status": automatic_status, "error": automatic_error,
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+                # A verified newer manifest is still available if installation
+                # failed before switching or returned to the healthy old release.
+                if automatic_status != "succeeded":
+                    ops_outcome = ("available", automatic_operation["target_version"],
+                                   automatic_operation["expected_current_version"])
+            refresh_cli("updater", result=ops_outcome, config=ops_raw, checked=args.check or args.auto,
+                        automatic_operation=automatic_operation or None)
     return 0
 
 

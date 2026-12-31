@@ -7,7 +7,7 @@ import { sessionClient } from '../api/auth/session_client';
 import { UnsavedChangesProvider } from '../components/UnsavedChanges';
 
 vi.mock('../api/ubuntu_ops_client', () => ({
-  ubuntuOpsClient: { backup: vi.fn(), drive: vi.fn(), updater: vi.fn(), apply: vi.fn(), checkUpdate: vi.fn(), run: vi.fn(), saveDrive: vi.fn() },
+  ubuntuOpsClient: { backup: vi.fn(), drive: vi.fn(), updater: vi.fn(), apply: vi.fn(), checkUpdate: vi.fn(), run: vi.fn(), saveDrive: vi.fn(), schedule: vi.fn() },
 }));
 vi.mock('../api/auth/session_client', () => ({
   getAdminSessionScopeRevision: () => 0,
@@ -17,7 +17,7 @@ vi.mock('../api/auth/session_client', () => ({
 
 const updater: Updater = {
   enabled: true, time: '02:00', version: 1, current: '1.0.0', previous: null, configured: true,
-  base_url: 'https://example.test', channel: 'stable', mode: 'manual', public_key_ready: true,
+  base_url: 'https://example.test', channel: 'stable', mode: 'notify', public_key_ready: true,
   download_key_ready: false, hooks_ready: true, check_fresh: true, missing_hooks: [],
   last_check: { status: 'available', target_version: '1.1.0', checked_at: '2026-01-01T00:00:00Z' }, operation: null,
 };
@@ -64,6 +64,50 @@ describe('Ubuntu 維運', () => {
     fireEvent.click(screen.getByRole('button', { name: '儲存雲端設定' }));
     await waitFor(() => expect(api.saveDrive).toHaveBeenCalledExactlyOnceWith({ drive_id: 'test-drive-id', folder_id: 'test-folder-id', expected_version: 1 }));
     expect(screen.getByLabelText('上傳 Service Account JSON')).toBeEnabled();
+  });
+
+  it('已設定 notify 的每日排程可明確切為 auto 並讀回，不會觸發手動更新', async () => {
+    const updated = { ...updater, mode: 'auto', version: 2 };
+    vi.mocked(api.updater).mockResolvedValueOnce(updater).mockResolvedValueOnce(updated);
+    vi.mocked(api.schedule).mockResolvedValue(updated);
+    await open();
+    expect(screen.getByLabelText('更新模式')).toHaveValue('notify');
+    expect(screen.getByText(/排程只檢查，不安裝/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('更新模式'), { target: { value: 'auto' } });
+    expect(screen.getByText(/更新期間可能短暫中斷服務/)).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '儲存每日檢查更新排程' })); });
+    expect(api.schedule).toHaveBeenCalledExactlyOnceWith('updater', {
+      enabled: true, time: '02:00', expected_version: 1, mode: 'auto',
+    });
+    await waitFor(() => expect(screen.getByText(/排程發現新版時自動安裝/)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '手動更新至 1.1.0' })).toBeEnabled();
+    expect(api.apply).not.toHaveBeenCalled();
+    expect(api.checkUpdate).not.toHaveBeenCalled();
+  });
+
+  it('自動模式的排程可切回只通知，備份排程不帶更新模式', async () => {
+    vi.mocked(api.updater).mockResolvedValueOnce({ ...updater, mode: 'auto' }).mockResolvedValueOnce(updater);
+    vi.mocked(api.schedule).mockResolvedValue({});
+    await open();
+    expect(screen.getByLabelText('更新模式')).toHaveValue('auto');
+    fireEvent.change(screen.getByLabelText('更新模式'), { target: { value: 'notify' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '儲存每日檢查更新排程' })); });
+    expect(api.schedule).toHaveBeenCalledWith('updater', {
+      enabled: true, time: '02:00', expected_version: 1, mode: 'notify',
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '儲存每日自動備份排程' })); });
+    expect(api.schedule).toHaveBeenCalledWith('backup', { enabled: true, time: '03:00', expected_version: 1 });
+  });
+
+  it('缺安全步驟時禁止啟用 auto，仍可只檢查', async () => {
+    vi.mocked(api.updater).mockResolvedValue({ ...updater, hooks_ready: false, missing_hooks: ['snapshot'] });
+    await open();
+    fireEvent.change(screen.getByLabelText('更新模式'), { target: { value: 'auto' } });
+    expect(screen.getByRole('button', { name: '儲存每日檢查更新排程' })).toBeDisabled();
+    expect(screen.getByText(/無法啟用自動安裝/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('更新模式'), { target: { value: 'notify' } });
+    expect(screen.getByRole('button', { name: '儲存每日檢查更新排程' })).toBeEnabled();
+    expect(api.apply).not.toHaveBeenCalled();
   });
 
   it('一般管理員在原區塊展開內嵌確認並可直接更新，遇到 502 和其他操作不誤判，僅同一操作且實際版本相符才成功', async () => {

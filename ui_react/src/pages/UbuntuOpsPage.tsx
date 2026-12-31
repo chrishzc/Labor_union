@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ManagementPageHeader } from '../components/ManagementPageHeader';
 import { useUnsavedDraft } from '../components/UnsavedChanges';
-import { ubuntuOpsClient as api, type Backup, type Drive, type Operation, type Schedule, type Updater } from '../api/ubuntu_ops_client';
+import { ubuntuOpsClient as api, type Backup, type Drive, type Operation, type Schedule, type UpdateMode, type Updater } from '../api/ubuntu_ops_client';
 import { ApiHttpError } from '../api/shared/typed_errors';
 import './UbuntuOpsPage.css';
 
@@ -48,21 +48,28 @@ function useMutation() {
   return { busy, notice, error, perform };
 }
 
-function ScheduleForm({ area, status, reload, disabled }: {
-  area: 'backup' | 'updater'; status: Schedule; reload: () => Promise<void>; disabled?: boolean;
-}) {
+function ScheduleForm(props: (
+  { area: 'backup'; status: Schedule } | { area: 'updater'; status: Updater }
+) & { reload: () => Promise<void>; disabled?: boolean }) {
+  const { area, status, reload, disabled } = props;
+  const configuredMode: UpdateMode = props.area === 'updater' && props.status.mode === 'auto' ? 'auto' : 'notify';
+  const [mode, setMode] = useState<UpdateMode>(configuredMode);
   const [enabled, setEnabled] = useState(status.enabled);
   const [time, setTime] = useState(status.time);
   const [stale, setStale] = useState(false);
   const m = useMutation();
   const label = area === 'backup' ? '每日自動備份' : '每日檢查更新';
-  useUnsavedDraft(label, { enabled, time }, { baseline: { enabled: status.enabled, time: status.time }, busy: m.busy });
+  const draft = { enabled, time, ...(area === 'updater' ? { mode } : {}) };
+  const baseline = { enabled: status.enabled, time: status.time, ...(area === 'updater' ? { mode: configuredMode } : {}) };
+  useUnsavedDraft(label, draft, { baseline, busy: m.busy });
+  const autoBlocked = props.area === 'updater' && enabled && mode === 'auto'
+    && (!props.status.configured || !props.status.hooks_ready);
   return <form onSubmit={event => {
     event.preventDefault();
-    if (stale || disabled) return;
+    if (stale || disabled || autoBlocked) return;
     void m.perform(async () => {
       try {
-        await api.schedule(area, { enabled, time, expected_version: status.version });
+        await api.schedule(area, { ...draft, expected_version: status.version });
         await reload();
       } catch (cause) {
         setStale(true);
@@ -73,9 +80,17 @@ function ScheduleForm({ area, status, reload, disabled }: {
     <div className="ubuntu-ops-form-row">
       <label className="ubuntu-ops-toggle"><input className="ubuntu-ops-checkbox" type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} disabled={m.busy || disabled} /> 啟用{label}</label>
       <label className="ubuntu-ops-field">{label}時間（台北） <input className="ubuntu-ops-input" type="time" required value={time} onChange={e => setTime(e.target.value)} disabled={m.busy || disabled} /></label>
-      <button className="ubuntu-ops-primary" disabled={m.busy || stale || disabled || !time}>儲存{label}排程</button>
+      {area === 'updater' && <label className="ubuntu-ops-field">更新模式
+        <select className="ubuntu-ops-input" value={mode} onChange={e => setMode(e.target.value === 'auto' ? 'auto' : 'notify')} disabled={m.busy || disabled}>
+          <option value="notify">只檢查，不安裝</option>
+          <option value="auto">發現新版時自動安裝</option>
+        </select>
+      </label>}
+      <button className="ubuntu-ops-primary" disabled={m.busy || stale || disabled || !time || autoBlocked}>儲存{label}排程</button>
       {stale && <button className="ubuntu-ops-secondary" type="button" disabled={m.busy} onClick={() => void m.perform(async () => { await reload(); setStale(false); }, '已讀取最新排程。原輸入已保留。')}>重新載入{label}排程</button>}
     </div>
+    {area === 'updater' && mode === 'auto' && <p>自動安裝僅套用已驗證簽章的新版，更新期間可能短暫中斷服務；備份與資料庫檢查未通過時停止，啟動失敗時嘗試回滾。</p>}
+    {autoBlocked && <p role="alert">更新來源或安全步驟尚未就緒，無法啟用自動安裝。</p>}
     {m.error && <p role="alert">{m.error}</p>}{m.notice && <p role="status">{m.notice}</p>}
   </form>;
 }
@@ -305,7 +320,7 @@ function UpdaterCard() {
   return <Card title="系統版本與更新檢查" error={error}>
     {status && <>
       <p>目前版本：{status.current ?? '未知'}；上一版：{status.previous ?? '無'}</p>
-      <p>{status.enabled ? `每日 ${status.time}（台北）檢查新版` : '每日檢查未啟用'}。排程只檢查，不安裝。</p>
+      <p>{status.enabled ? `每日 ${status.time}（台北）檢查新版` : '每日檢查未啟用'}。{status.mode === 'auto' ? '排程發現新版時自動安裝。' : status.mode === 'notify' ? '排程只檢查，不安裝。' : '更新模式未知，請核對設定。'}</p>
       <p>{status.configured ? `來源：${status.base_url ?? '未知'}；通道：${status.channel ?? '未知'}；模式：${status.mode ?? '未知'}` : '更新來源未就緒'}</p>
       <p>公鑰：{status.public_key_ready ? '已設定' : '未設定'}；下載金鑰：{status.download_key_ready ? '已設定' : '未設定'}</p>
       {!status.check_fresh && target && <p>新版檢查結果已過期，請重新檢查。</p>}

@@ -46,6 +46,11 @@ class ScheduleInput(StrictInput):
     expected_version: int = Field(ge=0, le=(1 << 52) - 1)
 
 
+class UpdaterScheduleInput(ScheduleInput):
+    # Older clients can still save the timer without changing the configured mode.
+    mode: Literal["notify", "auto"] | None = None
+
+
 class DriveInput(StrictInput):
     drive_id: DriveId
     folder_id: DriveId
@@ -270,9 +275,9 @@ def read_updater(_: AdminPrincipal = Depends(require_admin)):
 
 
 @router.put("/updater", response_model=UpdaterStatus)
-def save_updater(body: ScheduleInput, _: AdminPrincipal = Depends(require_persisted_admin)):
+def save_updater(body: UpdaterScheduleInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
-    command("updater.schedule", body.model_dump())
+    command("updater.schedule", body.model_dump(exclude_none=True))
     return snapshot("updater")
 
 

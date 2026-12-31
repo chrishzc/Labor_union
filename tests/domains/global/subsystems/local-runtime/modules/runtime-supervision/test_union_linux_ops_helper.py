@@ -308,3 +308,164 @@ def test_direct_native_check_records_only_current_generation(native, monkeypatch
     ops.refresh_cli("updater", result=("available", "v1.1.0", "v0.9.0"), config=b"trusted-config", checked=True)
     assert records[".update-check.json"]["target_version"] is None
     assert records[".update-check.json"]["status"] == "failed"
+
+
+def test_updater_schedule_accepts_only_the_mode_enum_and_preserves_legacy_request():
+    payload = {"enabled": True, "time": "06:00", "expected_version": 3}
+    for accepted in (payload, payload | {"mode": "notify"}, payload | {"mode": "auto"}):
+        assert ops.validate({"action": "updater.schedule", "payload": accepted}) == ("updater.schedule", accepted)
+    for bad in (None, True, {}, "latest", "auto\n"):
+        with pytest.raises(ops.OpsError, match="invalid_request"):
+            ops.validate({"action": "updater.schedule", "payload": payload | {"mode": bad}})
+    for action, extra in (("backup.schedule", {"mode": "auto"}), ("updater.schedule", {"snapshot": ["/tmp/unsafe"]})):
+        with pytest.raises(ops.OpsError, match="invalid_request"):
+            ops.validate({"action": action, "payload": payload | extra})
+
+
+@pytest.fixture
+def schedule_updater(native, monkeypatch):
+    import runpy
+    module = runpy.run_path(str(LINUX / "bin/union-update"))
+    monkeypatch.setattr(native, "entry", lambda _: module)
+    monkeypatch.setattr(native, "active", lambda _module, name: "v1.0.0" if name == "current" else None)
+    monkeypatch.setattr(native, "busy", lambda _: False)
+    monkeypatch.setattr(ops, "reserved_operation", lambda: None)
+    pub = native.etc / "public.pem"
+    pub.write_text("synthetic fixture")
+    source = native.etc / "source"
+    source.mkdir(mode=0o700)
+    cfg = {"public_key": str(pub), "source_directory": str(source), "channel": "stable", "mode": "notify"}
+    for name in ops.HOOKS:
+        hook = native.etc / name
+        hook.write_text("synthetic hook")
+        hook.chmod(0o700)
+        cfg[name] = [str(hook)]
+    config = native.etc / "updater.conf"
+    original_bytes = json.dumps(cfg, indent=2).encode() + b"\n"
+    config.write_bytes(original_bytes)
+    config.chmod(0o600)
+    folder = native.timers / "union-updater.timer.d"
+    folder.mkdir()
+    state = {"enabled": True, "time": "06:00"}
+    monkeypatch.setattr(native, "timer", lambda _: ("union-updater.timer", folder, b"", state["enabled"], state["time"]))
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        assert args == (str(native.control), "update", "--check")
+        return SimpleNamespace(returncode=0, stdout="signed release available: v1.1.0")
+
+    monkeypatch.setattr(ops, "run", run)
+    monkeypatch.setattr(ops, "ctl", lambda *args, **kwargs: pytest.fail(f"unexpected systemctl: {args}"))
+    return config, original_bytes, cfg, state, calls
+
+
+def test_save_auto_mode_round_trip_changes_only_mode_and_validates_signed_check(native, schedule_updater):
+    path, raw, cfg, state, calls = schedule_updater
+    initial = native.updater_status()
+    assert initial["mode"] == "notify"
+    payload = {"enabled": True, "time": "06:00", "expected_version": initial["version"], "mode": "auto"}
+    result = native.dispatch("updater.schedule", payload)
+    assert result["mode"] == "auto" and result["version"] != initial["version"]
+    assert result["enabled"] and result["time"] == "06:00"
+    assert result["last_check"]["status"] == "available" and result["check_fresh"]
+    assert json.loads(path.read_bytes()) == cfg | {"mode": "auto"}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads((native.status / "updater-status.json").read_text()) == result
+    assert calls == [(str(native.control), "update", "--check")]
+    with pytest.raises(ops.OpsError, match="stale_version"):
+        native.dispatch("updater.schedule", payload | {"mode": "notify"})
+    # Old clients save schedules without changing auto mode.
+    saved_bytes = path.read_bytes()
+    native.dispatch("updater.schedule", {k: v for k, v in (payload | {"expected_version": result["version"]}).items() if k != "mode"})
+    assert path.read_bytes() == saved_bytes
+    result = native.dispatch("updater.schedule", payload | {"expected_version": result["version"], "mode": "notify"})
+    assert result["mode"] == "notify" and json.loads(path.read_bytes()) == cfg
+    assert len(calls) == 1  # No network dependency for switching back to notify.
+
+
+def test_enabling_auto_rejects_missing_hook_or_failed_check_without_writing(native, schedule_updater, monkeypatch):
+    path, raw, cfg, state, calls = schedule_updater
+    # The mode is not applied while the mandatory or configured optional hook is missing.
+    Path(cfg["schema_migrate"][0]).unlink()
+    version = native.updater_status()["version"]
+    payload = {"enabled": True, "time": "06:00", "expected_version": version, "mode": "auto"}
+    with pytest.raises(ops.OpsError, match="updater_not_configured"):
+        native.dispatch("updater.schedule", payload)
+    assert path.read_bytes() == raw and calls == []
+    Path(cfg["schema_migrate"][0]).write_text("synthetic hook")
+    Path(cfg["schema_migrate"][0]).chmod(0o700)
+    monkeypatch.setattr(ops, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout=""))
+    with pytest.raises(ops.OpsError, match="updater_not_configured"):
+        native.dispatch("updater.schedule", payload)
+    assert path.read_bytes() == raw
+    assert native.updater_status()["version"] == version
+
+
+def test_mode_and_timer_rollback_together_if_enable_fails(native, schedule_updater, monkeypatch):
+    path, raw, cfg, state, calls = schedule_updater
+    state["enabled"] = False
+    attempts = []
+
+    def ctl(*args, **kwargs):
+        attempts.append(args)
+        if args[0] == "enable":
+            # The selected mode must be persisted before systemd can run a timer.
+            assert json.loads(path.read_bytes())["mode"] == "auto"
+            raise ops.OpsError("service_command_failed")
+        assert args[0] == "disable"
+
+    monkeypatch.setattr(ops, "ctl", ctl)
+    version = native.updater_status()["version"]
+    with pytest.raises(ops.OpsError, match="service_command_failed"):
+        native.dispatch("updater.schedule", {"enabled": True, "time": "06:00", "expected_version": version, "mode": "auto"})
+    assert path.read_bytes() == raw
+    assert native.updater_status()["version"] == version
+    assert attempts == [("enable", "--now", "union-updater.timer"), ("disable", "--now", "union-updater.timer")]
+
+
+def test_running_updater_prevents_schedule_mutation(native, schedule_updater, monkeypatch):
+    path, raw, cfg, state, calls = schedule_updater
+    version = native.updater_status()["version"]
+    payload = {"enabled": True, "time": "06:00", "expected_version": version, "mode": "auto"}
+    monkeypatch.setattr(native, "busy", lambda unit: unit == ops.UPDATER)
+    with pytest.raises(ops.OpsError, match="conflict"):
+        native.dispatch("updater.schedule", payload)
+    assert path.read_bytes() == raw and calls == []
+
+
+@pytest.mark.parametrize(("outcome", "current", "error"), [
+    ("succeeded", "v1.1.0", None),
+    ("failed", "v1.0.0", "schema_gate_failed"),
+    ("rolled_back", "v1.0.0", "candidate_health_failed"),
+])
+def test_scheduled_attempt_status_is_read_back_and_notify_does_not_overwrite_it(
+        native, schedule_updater, monkeypatch, outcome, current, error):
+    path, raw, cfg, state, calls = schedule_updater
+    monkeypatch.setattr(native, "active", lambda _module, role: current if role == "current" else None)
+    report = {"operation_id": "a" * 32, "status": outcome, "target_version": "v1.1.0",
+              "expected_current_version": "v1.0.0", "started_at": "2026-12-31T00:00:00+00:00",
+              "finished_at": "2026-12-31T00:01:00+00:00", "error": error}
+    check = ("current", None, current) if outcome == "succeeded" else ("available", "v1.1.0", current)
+    native.refresh_updater_cli(result=check, config=raw, checked=True, automatic_operation=report)
+    assert native.private_state(".operation.json") == report
+    assert json.loads((native.status / "updater-status.json").read_text())["operation"] == report
+    native.refresh_updater_cli(result=check, config=raw, checked=True, automatic_operation=None)
+    assert native.private_state(".operation.json") == report
+
+@pytest.mark.parametrize("prior_status", ["running", "succeeded"])
+def test_scheduled_receipt_cannot_overwrite_newer_manual_operation(
+        native, schedule_updater, monkeypatch, prior_status):
+    path, raw, _, _, _ = schedule_updater
+    monkeypatch.setattr(native, "active", lambda _module, role: "v1.1.0" if role == "current" else "v1.0.0")
+    report = {"operation_id": "a" * 32, "status": "succeeded", "target_version": "v1.1.0",
+              "expected_current_version": "v1.0.0", "started_at": "2026-12-31T00:00:00+00:00",
+              "finished_at": "2026-12-31T00:01:00+00:00", "error": None}
+    manual = report | {"operation_id": "b" * 32, "status": prior_status,
+                       "started_at": "2026-12-31T00:02:00+00:00",
+                       "finished_at": None if prior_status == "running" else "2026-12-31T00:03:00+00:00",
+                       "boot_id": ops.boot_id()}
+    native.save_state(".operation.json", manual)
+    native.refresh_updater_cli(result=("current", None, "v1.1.0"), config=raw, checked=True,
+                               automatic_operation=report)
+    assert native.private_state(".operation.json") == manual

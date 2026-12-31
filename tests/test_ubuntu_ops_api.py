@@ -54,6 +54,8 @@ WRITE_ROUTES = [
     ("POST", BASE + "/drive/credentials", CREDENTIALS, "drive.credentials", 200),
     ("POST", BASE + "/drive/check", None, "drive.check", 200),
     ("PUT", BASE + "/updater", SCHEDULE, "updater.schedule", 200),
+    ("PUT", BASE + "/updater", SCHEDULE | {"mode": "auto"}, "updater.schedule", 200),
+    ("PUT", BASE + "/updater", SCHEDULE | {"mode": "notify"}, "updater.schedule", 200),
     ("POST", BASE + "/updater/check", None, "updater.check", 200),
     ("POST", BASE + "/updater/apply", APPLY, "updater.apply", 202),
     ("PUT", "/api/v1/system/database-backup/schedule",
@@ -150,3 +152,13 @@ def test_legacy_totp_field_is_rejected_without_echo(fixture, monkeypatch):
     response = client.post(f"{BASE}/updater/apply", json={**APPLY, "totp_code": "123456"})
     assert response.status_code == 422
     assert "123456" not in response.text
+
+
+@pytest.mark.parametrize(("path", "mode"), [
+    ("/updater", "latest"), ("/updater", True), ("/updater", []), ("/backup", "auto"),
+])
+def test_update_mode_is_only_allowed_for_updater_and_only_supported_values(fixture, monkeypatch, path, mode):
+    _, client = fixture
+    monkeypatch.setattr(ubuntu_ops.ops, "invoke", lambda *_: pytest.fail("invalid mode reached helper"))
+    response = client.put(BASE + path, json=SCHEDULE | {"mode": mode})
+    assert response.status_code == 422
