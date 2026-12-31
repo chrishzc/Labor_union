@@ -155,10 +155,22 @@ def test_legacy_totp_field_is_rejected_without_echo(fixture, monkeypatch):
 
 
 @pytest.mark.parametrize(("path", "mode"), [
-    ("/updater", "latest"), ("/updater", True), ("/updater", []), ("/backup", "auto"),
+    ("/updater", "latest"), ("/updater", True), ("/updater", []), ("/updater", None), ("/backup", "auto"),
 ])
 def test_update_mode_is_only_allowed_for_updater_and_only_supported_values(fixture, monkeypatch, path, mode):
     _, client = fixture
     monkeypatch.setattr(ubuntu_ops.ops, "invoke", lambda *_: pytest.fail("invalid mode reached helper"))
     response = client.put(BASE + path, json=SCHEDULE | {"mode": mode})
     assert response.status_code == 422
+
+
+def test_external_token_without_internal_session_cannot_enable_auto_update(fixture, monkeypatch):
+    from api.dependencies import admin_auth
+    app, client = fixture
+    del app.dependency_overrides[require_admin]
+    app.dependency_overrides[get_access_control_connection_factory] = lambda: lambda: None
+    monkeypatch.setattr(admin_auth, "get_admin_session", lambda *a, **kw: None)
+    monkeypatch.setattr(ubuntu_ops.ops, "invoke", lambda *_: pytest.fail("external token reached helper"))
+    response = client.put(BASE + "/updater", json=SCHEDULE | {"mode": "auto"},
+                          headers={"Authorization": "Bearer synthetic-external-token"})
+    assert response.status_code == 401

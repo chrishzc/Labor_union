@@ -48,7 +48,7 @@ class ScheduleInput(StrictInput):
 
 class UpdaterScheduleInput(ScheduleInput):
     # Older clients can still save the timer without changing the configured mode.
-    mode: Literal["notify", "auto"] | None = None
+    mode: Literal["notify", "auto"] = Field(default="notify", description="Omit to preserve the configured mode.")
 
 
 class DriveInput(StrictInput):
@@ -277,7 +277,7 @@ def read_updater(_: AdminPrincipal = Depends(require_admin)):
 @router.put("/updater", response_model=UpdaterStatus)
 def save_updater(body: UpdaterScheduleInput, _: AdminPrincipal = Depends(require_persisted_admin)):
     require_native()
-    command("updater.schedule", body.model_dump(exclude_none=True))
+    command("updater.schedule", body.model_dump(exclude_unset=True))
     return snapshot("updater")
 
 

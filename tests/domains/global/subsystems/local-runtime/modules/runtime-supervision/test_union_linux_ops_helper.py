@@ -384,17 +384,18 @@ def test_save_auto_mode_round_trip_changes_only_mode_and_validates_signed_check(
     assert len(calls) == 1  # No network dependency for switching back to notify.
 
 
-def test_enabling_auto_rejects_missing_hook_or_failed_check_without_writing(native, schedule_updater, monkeypatch):
+@pytest.mark.parametrize("missing_hook", ops.HOOKS)
+def test_enabling_auto_rejects_missing_hook_or_failed_check_without_writing(native, schedule_updater, monkeypatch, missing_hook):
     path, raw, cfg, state, calls = schedule_updater
     # The mode is not applied while the mandatory or configured optional hook is missing.
-    Path(cfg["schema_migrate"][0]).unlink()
+    Path(cfg[missing_hook][0]).unlink()
     version = native.updater_status()["version"]
     payload = {"enabled": True, "time": "06:00", "expected_version": version, "mode": "auto"}
     with pytest.raises(ops.OpsError, match="updater_not_configured"):
         native.dispatch("updater.schedule", payload)
     assert path.read_bytes() == raw and calls == []
-    Path(cfg["schema_migrate"][0]).write_text("synthetic hook")
-    Path(cfg["schema_migrate"][0]).chmod(0o700)
+    Path(cfg[missing_hook][0]).write_text("synthetic hook")
+    Path(cfg[missing_hook][0]).chmod(0o700)
     monkeypatch.setattr(ops, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout=""))
     with pytest.raises(ops.OpsError, match="updater_not_configured"):
         native.dispatch("updater.schedule", payload)
@@ -469,3 +470,15 @@ def test_scheduled_receipt_cannot_overwrite_newer_manual_operation(
     native.refresh_updater_cli(result=("current", None, "v1.1.0"), config=raw, checked=True,
                                automatic_operation=report)
     assert native.private_state(".operation.json") == manual
+
+
+def test_enabling_auto_does_not_enable_optional_schema_migration(native, schedule_updater):
+    path, _, cfg, _, calls = schedule_updater
+    del cfg["schema_migrate"]
+    path.write_text(json.dumps(cfg))
+    version = native.updater_status()["version"]
+    result = native.dispatch("updater.schedule", {"enabled": True, "time": "06:00",
+                                                   "expected_version": version, "mode": "auto"})
+    assert result["mode"] == "auto" and result["hooks_ready"]
+    assert json.loads(path.read_text()) == cfg | {"mode": "auto"}
+    assert calls == [(str(native.control), "update", "--check")]
