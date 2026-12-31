@@ -145,6 +145,7 @@ def _row(case_no: str = "CASE-001") -> dict[str, object]:
         "service_completed_at": NOW,
         "client_obligation_count": 2,
         "client_open_count": 0,
+        "client_open_refund_count": 0,
         "client_updated_at": NOW,
         "staff_obligation_count": 2,
         "staff_open_count": 0,
@@ -765,7 +766,7 @@ def test_rootless_historical_order_is_isolated_without_guessing_a_business_stage
         "matching_segment_count", "staff_contract_document_count", "staff_contract_sent_count", "staff_contract_signed_count",
         "client_contract_sent_count", "client_contract_signed_count", "deposit_obligation_count",
         "deposit_open_count", "assignment_count", "assignment_active_count",
-        "assignment_completed_count", "client_obligation_count", "client_open_count",
+        "assignment_completed_count", "client_obligation_count", "client_open_count", "client_open_refund_count",
         "staff_obligation_count", "staff_open_count",
     ):
         row[field] = 0
@@ -801,6 +802,7 @@ def test_mysql_aggregate_decimals_and_blocked_settlement_keep_typed_owner() -> N
         "assignment_completed_count",
         "client_obligation_count",
         "client_open_count",
+        "client_open_refund_count",
         "staff_obligation_count",
         "staff_open_count",
     ):
@@ -900,6 +902,7 @@ def test_out_of_order_service_dates_do_not_skip_the_missing_matching_stage() -> 
         "service_completed_at": None,
         "client_obligation_count": 0,
         "client_open_count": 0,
+        "client_open_refund_count": 0,
         "client_updated_at": None,
         "staff_obligation_count": 0,
         "staff_open_count": 0,
@@ -1330,3 +1333,32 @@ def test_staff_payout_not_due_warnings_and_core_stage_routing():
     assert staff_core_overdue.status == "blocked"
     assert staff_core_overdue.warnings == ()
     assert any("已逾期" in b.message for b in staff_core_overdue.blockers)
+
+@pytest.mark.parametrize("open_count,refund_count,code,message,substatus", [
+    (1, 1, "client_refund_pending", "本案有客戶退款待出款", "client_refund_pending"),
+    (2, 1, "client_settlement_not_complete", "本案尚有客戶應收款與待退款未結清", "client_balance_open"),
+    (1, 0, "client_settlement_not_complete", "本案有客戶款項尚未結清", "client_balance_open"),
+])
+def test_client_settlement_notice_projects_refund_receivable_and_mixed_counts(
+    open_count, refund_count, code, message, substatus,
+):
+    row = _row("CASE-SYNTHETIC")
+    row.update(lifecycle_status=OrderLifecycleStatus.COMPLETED.value,
+               client_open_count=open_count, client_open_refund_count=refund_count)
+    service = OrderStageProjectionQueryService(_Repository((row,)), BUSINESS_CLOCK)
+    item = service.query(StageProjectionQuery(50)).items[0]
+    settlement = item.stages[-1]
+    assert settlement.settlement[1].status == "blocked"
+    assert [(n.code, n.message) for n in settlement.blockers] == [(code, message)]
+    page = query_core_stage_page(service, CoreStageProjectionFilterQuery(50, workbench_scope="in_progress", stage="client_settlement"))
+    assert page.stage_counts["client_settlement"] == 1
+    assert page.substatus_counts[substatus] == 1
+    assert page.items[0].current_core_stage_ordinal == 12
+    core = page.items[0].core_stages[11]
+    assert core.substatus_code == substatus
+    assert [(n.code, n.message) for n in core.blockers] == [(code, message)]
+    filtered = query_core_stage_page(service, CoreStageProjectionFilterQuery(
+        50, workbench_scope="in_progress", stage="client_settlement", substatus_code=substatus,
+    ))
+    assert [item.case_no for item in filtered.items] == ["CASE-SYNTHETIC"]
+    assert OrderCoreStageTimelinePageView.model_validate(filtered, from_attributes=True).items[0].core_stages[11].substatus_code == substatus

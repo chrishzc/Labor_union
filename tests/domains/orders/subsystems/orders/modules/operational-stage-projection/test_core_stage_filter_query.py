@@ -519,3 +519,11 @@ def test_exact_case_query_passes_only_the_selected_case_to_the_source():
     page = query_core_stage_page(source, CoreStageProjectionFilterQuery(page_size=1, case_no="CASE-1"))
     assert [item.case_no for item in page.items] == ["CASE-1"]
     assert len(source.requests) == 1 and page.next_cursor is None
+
+
+def test_refund_substatus_is_only_allowed_for_client_settlement():
+    with pytest.raises(ValueError, match="does not belong to stage"):
+        CoreStageProjectionFilterQuery(50, stage="staff_payout", substatus_code="client_refund_pending")
+    assert CoreStageProjectionFilterQuery(
+        50, stage="client_settlement", substatus_code="client_refund_pending",
+    ).substatus_code == "client_refund_pending"

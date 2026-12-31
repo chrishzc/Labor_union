@@ -681,7 +681,6 @@ def _apply_subsidy_client_settlement(
         ):
             row["client_open_count"] = 0
         for helper_key in (
-            "client_open_refund_count",
             "client_has_open_recovery",
             "client_subsidy_candidate",
         ):

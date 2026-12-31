@@ -21,6 +21,7 @@ from subsystems.orders.stage_projection_query import (
     SopStepProjection,
     StageProjection,
     StageProjectionQuery,
+    settlement_notice_belongs_to_part,
 )
 
 
@@ -273,7 +274,7 @@ def _settlement_incomplete_reason(
     if part.availability_reason is not None:
         return part.availability_reason
     blocker = next(
-        (notice for notice in stage.blockers if notice.code.startswith(f"{part.code}_")),
+        (notice for notice in stage.blockers if settlement_notice_belongs_to_part(notice, part.code)),
         None,
     )
     if blocker is not None:

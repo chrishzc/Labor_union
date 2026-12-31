@@ -22,6 +22,7 @@ from subsystems.orders.historical_stage_baseline_overlay import (
 from subsystems.orders.stage_projection_query import (
     OrderOperationalTimeline,
     OrderOperationalTimelinePage,
+    ProjectionNotice,
     SettlementProjection,
     SopStepProjection,
     SourceLineage,
@@ -527,13 +528,17 @@ def test_historical_cancel_preserves_settlement_owner_projection() -> None:
     assert result.stages[-1].settlement == settlement
 
 
-@pytest.mark.parametrize("condition,expected_code,expected_message", [
-    ("client_open", "client_settlement_not_complete", "本案有客戶款項尚未結清"),
-    ("staff_open", "staff_payout_not_complete", "本案有月嫂款項尚未結清，請核對應付明細"),
-    ("service_missing", "service_completion_not_complete", "服務完成尚有資料待完成。"),
+@pytest.mark.parametrize("condition,expected_code,expected_message,prior_notice", [
+    ("client_open", "client_settlement_not_complete", "本案有客戶款項尚未結清", None),
+    ("staff_open", "staff_payout_not_complete", "本案有月嫂款項尚未結清，請核對應付明細", None),
+    ("service_missing", "service_completion_not_complete", "服務完成尚有資料待完成。", None),
+    ("client_open", "client_refund_pending", "本案有客戶退款待出款",
+     ProjectionNotice("client_refund_pending", "本案有客戶退款待出款")),
+    ("client_open", "client_settlement_not_complete", "本案尚有客戶應收款與待退款未結清",
+     ProjectionNotice("client_settlement_not_complete", "本案尚有客戶應收款與待退款未結清")),
 ])
 def test_historical_settlement_blockers_use_chinese_copy_without_internal_subsystem_names(
-    condition, expected_code, expected_message,
+    condition, expected_code, expected_message, prior_notice,
 ) -> None:
     status = OrderLifecycleStatus.HISTORICAL_SERVICE_COMPLETED
     orders = HistoricalOrdersCompletionReadback(
@@ -564,6 +569,9 @@ def test_historical_settlement_blockers_use_chinese_copy_without_internal_subsys
         _timeline(lifecycle_status=status, current_step_ordinal=11, current_stage_code="settlement_payout"),
         case_no="114000054",
     )
+    if prior_notice is not None:
+        original = replace(original, stages=original.stages[:-1]+(
+            replace(original.stages[-1], blockers=(prior_notice,)),))
     service = HistoricalStageBaselineOverlayService(
         _Base(original), _Facts(HistoricalStageBaselineFacts("114000054", 1, status, date(2025, 11, 1))),
         HistoricalCompletionQueryWorkflow(*ports),

@@ -40,7 +40,7 @@ CoreStageSubstatusCode = Literal[
     "date_confirmation_pending", "date_confirmation_in_progress", "date_confirmation_blocked", "date_confirmed", "date_confirmation_unavailable",
     "waiting_to_start", "service_in_progress", "service_blocked", "service_period_completed", "service_schedule_unavailable",
     "completion_pending", "completion_in_progress", "completion_blocked", "completion_confirmed", "completion_record_missing",
-    "client_settlement_pending", "client_settlement_in_progress", "client_balance_open", "client_settled", "client_settlement_unavailable",
+    "client_settlement_pending", "client_settlement_in_progress", "client_balance_open", "client_refund_pending", "client_settled", "client_settlement_unavailable",
     "staff_settlement_pending", "staff_settlement_in_progress", "staff_payable_open", "staff_settled", "staff_settlement_unavailable",
 ]
 WorkbenchScope = Literal["in_progress", "completed", "cancelled"]
@@ -83,7 +83,7 @@ _HISTORICAL_LIFECYCLE_FACET_BY_STATUS = {
 }
 _VALID_SUBSTATUSES = frozenset(
     value for mapping in _SUBSTATUS_BY_CODE.values() for value in mapping.values()
-) | {"deposit_unpaid_override"}
+) | {"deposit_unpaid_override", "client_refund_pending"}
 
 
 class OperationalTimelineQueryPort(Protocol):
@@ -123,7 +123,9 @@ class CoreStageProjectionFilterQuery:
                 raise ValueError("substatus_code is outside the core-stage contract")
             if self.stage is None:
                 raise ValueError("stage is required when substatus_code is provided")
-            if self.substatus_code not in _SUBSTATUS_BY_CODE[self.stage].values():
+            if self.substatus_code not in _SUBSTATUS_BY_CODE[self.stage].values() and not (
+                self.stage == "client_settlement" and self.substatus_code == "client_refund_pending"
+            ):
                 raise ValueError("substatus_code does not belong to stage")
         if self.case_no is not None:
             require_canonical_text(self.case_no, "case_no", 50)
@@ -170,6 +172,8 @@ def query_core_stage_page(
         stage_substatuses = list(_SUBSTATUS_BY_CODE[request.stage].values())
         if request.stage == "deposit_settlement":
             stage_substatuses.append("deposit_unpaid_override")
+        elif request.stage == "client_settlement":
+            stage_substatuses.append("client_refund_pending")
         substatus_counts = {
             cast(CoreStageSubstatusCode, code): 0
             for code in stage_substatuses

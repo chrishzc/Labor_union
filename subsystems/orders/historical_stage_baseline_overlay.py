@@ -33,6 +33,7 @@ from subsystems.orders.stage_projection_query import (
     StageProjection,
     StageProjectionQuery,
     SettlementProjection,
+    settlement_notice_belongs_to_part,
 )
 
 
@@ -162,10 +163,17 @@ class HistoricalStageBaselineOverlayService:
             status = "in_progress"
         else:
             status = "unavailable"
+        original_notices = tuple(
+            notice for stage in timeline.stages if stage.code == "settlement_payout"
+            for notice in stage.blockers
+        )
         blockers = tuple(
-            ProjectionNotice(
-                f"{part.code}_not_complete",
-                _HISTORICAL_SETTLEMENT_BLOCKER_MESSAGES.get(part.code, "結算項目尚有資料待完成。"),
+            next(
+                (notice for notice in original_notices if settlement_notice_belongs_to_part(notice, part.code)),
+                ProjectionNotice(
+                    f"{part.code}_not_complete",
+                    _HISTORICAL_SETTLEMENT_BLOCKER_MESSAGES.get(part.code, "結算項目尚有資料待完成。"),
+                ),
             )
             for part in parts if part.status == "blocked"
         )

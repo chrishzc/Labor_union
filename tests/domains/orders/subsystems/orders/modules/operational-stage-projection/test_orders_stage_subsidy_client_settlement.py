@@ -397,4 +397,12 @@ def test_subsidy_cases_a_through_e_core_stage_and_workbench_counts(
         ),
     )
     assert [item.case_no for item in client_stage_page.items] == ["115000057", "115000071", "115000099", "115000125"]
-    assert client_stage_page.substatus_counts["client_balance_open"] == 4
+    assert client_stage_page.substatus_counts["client_balance_open"] == 3
+    assert client_stage_page.substatus_counts["client_refund_pending"] == 1
+    refund_page = query_core_stage_page(service, CoreStageProjectionFilterQuery(
+        page_size=20, workbench_scope="in_progress", stage="client_settlement",
+        substatus_code="client_refund_pending",
+    ))
+    assert [item.case_no for item in refund_page.items] == ["115000071"]
+    notice, = refund_page.items[0].core_stages[11].blockers
+    assert (notice.code, notice.message) == ("client_refund_pending", "本案有客戶退款待出款")

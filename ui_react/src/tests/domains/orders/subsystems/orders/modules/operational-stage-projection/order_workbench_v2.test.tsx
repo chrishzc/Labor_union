@@ -361,6 +361,24 @@ describe('待辦看板 Beta 正式十三階段 contract', () => {
     expect(within(cardFor('CASE-SETTLEMENT')).getByText(settlementNotice.message)).toBeInTheDocument();
   });
 
+  it('客戶退款待出款保留第12階段、副標、具名提醒及前端契約', async () => {
+    const notice = { code: 'client_refund_pending', message: '本案有客戶退款待出款' };
+    const row = timeline('CASE-REFUND-PENDING', 'client_settlement', 'blocked', { blockers: [notice] });
+    const updated = { ...row, core_stages: row.core_stages.map(stage => stage.code === 'client_settlement'
+      ? { ...stage, substatus_code: 'client_refund_pending' } : stage) };
+    const client = updated.core_stages[11];
+    expect(CoreStageProjectionSchema.parse(client).substatus_code).toBe('client_refund_pending');
+    expect(substatusCodesForStage('client_settlement')).toContain('client_refund_pending');
+    clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([updated], { stageCounts: { client_settlement: 1 } }));
+    render(<OrderWorkbenchV2Page />);
+    await screen.findByText('CASE-REFUND-PENDING');
+    const card = within(cardFor('CASE-REFUND-PENDING'));
+    expect(card.getByText('客戶退款待出款')).toBeInTheDocument();
+    expect(card.getByText(notice.message)).toBeInTheDocument();
+    expect(card.queryByText('客戶款項未結')).not.toBeInTheDocument();
+    expect(card.queryByText('本案有客戶款項尚未結清')).not.toBeInTheDocument();
+  });
+
   it('移除阻塞篩選，搜尋清除後保留所有案件與清單阻塞原因', async () => {
     clientMocks.loadSummaries.mockResolvedValue(summaryPage([]));
     clientMocks.getCoreStageTimelines.mockResolvedValue(corePage([
