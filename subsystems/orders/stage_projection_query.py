@@ -50,6 +50,7 @@ _ROW_FIELDS = frozenset({
     "assignment_first_service_date", "assignment_last_service_date", "service_start_seconds",
     "service_end_seconds", "service_end_day_offset",
     "service_completion_identity", "service_completed_at", "client_obligation_count", "client_open_count",
+    "client_open_refund_count",
     "client_updated_at", "staff_obligation_count", "staff_open_count", "staff_payables_version", "staff_updated_at",
 })
 
@@ -510,6 +511,12 @@ _SETTLEMENT_BLOCKER_MESSAGES: Mapping[str, str] = {
 }
 
 
+def settlement_notice_belongs_to_part(notice: ProjectionNotice, part_code: str) -> bool:
+    return notice.code.startswith(f"{part_code}_") or (
+        part_code == "client_settlement" and notice.code == "client_refund_pending"
+    )
+
+
 def _staff_due_details(staff_due: object) -> tuple[str | None, bool, date | None]:
     if staff_due is None:
         return None, False, None
@@ -568,11 +575,19 @@ def _settlement_stage(row: Mapping[str, object], case_no: str, staff_due: object
         status = "in_progress"
     else:
         status = "unavailable"
+    client_open = _nonnegative_int(row, "client_open_count")
+    refund_open = _nonnegative_int(row, "client_open_refund_count")
+    if refund_open > client_open:
+        raise OrderStageProjectionContractError("client refund counts are inconsistent")
     blockers = tuple(
-        _notice(
+        _notice("client_refund_pending", "本案有客戶退款待出款")
+        if part.code == "client_settlement" and refund_open == client_open and refund_open > 0
+        else _notice(
             f"{part.code}_not_complete",
             (
-                "本案有月嫂款項已逾期尚未結清"
+                "本案尚有客戶應收款與待退款未結清"
+                if part.code == "client_settlement" and 0 < refund_open < client_open
+                else "本案有月嫂款項已逾期尚未結清"
                 if part.code == "staff_payout" and due_evidence == "overdue"
                 else _SETTLEMENT_BLOCKER_MESSAGES.get(part.code, f"{part.source.owner} 子投影尚未完成。")
             ),

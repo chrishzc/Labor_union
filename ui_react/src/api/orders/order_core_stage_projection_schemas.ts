@@ -48,7 +48,7 @@ export const CORE_STAGE_SUBSTATUS_CODES = [
   'date_confirmation_pending', 'date_confirmation_in_progress', 'date_confirmation_blocked', 'date_confirmed', 'date_confirmation_unavailable',
   'waiting_to_start', 'service_in_progress', 'service_blocked', 'service_period_completed', 'service_schedule_unavailable',
   'completion_pending', 'completion_in_progress', 'completion_blocked', 'completion_confirmed', 'completion_record_missing',
-  'client_settlement_pending', 'client_settlement_in_progress', 'client_balance_open', 'client_settled', 'client_settlement_unavailable',
+  'client_settlement_pending', 'client_settlement_in_progress', 'client_balance_open', 'client_refund_pending', 'client_settled', 'client_settlement_unavailable',
   'staff_settlement_pending', 'staff_settlement_in_progress', 'staff_payable_open', 'staff_settled', 'staff_settlement_unavailable',
 ] as const;
 
@@ -105,6 +105,9 @@ const ALTERNATE_SUBSTATUS_BY_STAGE_STATUS: Readonly<
 > = {
   deposit_settlement: {
     completed: ['deposit_unpaid_override'],
+  },
+  client_settlement: {
+    blocked: ['client_refund_pending'],
   },
 };
 

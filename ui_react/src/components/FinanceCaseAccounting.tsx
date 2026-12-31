@@ -816,10 +816,14 @@ export function FinanceCaseAccounting({initialCase='',embedded=false,revision:pa
  const clientRows: {item: CaseAccounting['client_items'][number]|undefined;stage:Stage|null}[] =
   data?.historical_stages
    ? data.client_items.filter(row=>row.direction==='receivable').map(item=>({item,stage:item.payment_stage??null}))
-   : stages.flatMap(stage=>{
+   : [
+     ...stages.flatMap(stage=>{
       const items=data?.client_items.filter(row=>row.direction==='receivable'&&row.payment_stage===stage)??[];
       return (items.length?items:[undefined]).map(item=>({item,stage}));
-     });
+     }),
+     ...(data?.client_items??[]).filter(item=>item.direction==='receivable'&&!stages.some(stage=>stage===item.payment_stage))
+      .map(item=>({item,stage:null})),
+    ];
  const unallocatedClientTransactions=data?.transactions.filter(row=>row.item_identity==='unallocated')??[];
  const staffItems=data?.staff_items.filter(row=>row.direction==='payable')??[];
  const staffPayrollGroups = new Map<string, typeof staffItems>();

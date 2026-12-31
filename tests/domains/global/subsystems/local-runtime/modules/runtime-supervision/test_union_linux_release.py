@@ -131,6 +131,76 @@ class TestSignedLinuxRelease(unittest.TestCase):
         self.assertFalse((self.root / ".update.lock").exists())
         self.check_old_untouched()
 
+    def test_timer_notify_only_reads_signed_manifest_without_installing(self):
+        _, _, artifact = self.sign()
+        artifact.unlink()
+        self.config["mode"] = "notify"
+        self.cfg.write_text(json.dumps(self.config))
+        result = self.run_cli("update", "--auto")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("signed release available: v1.1.0", result.stdout)
+        self.assertFalse(self.hook_log.exists())
+        self.check_old_untouched()
+
+    def test_timer_auto_installs_signed_latest_and_is_noop_when_current(self):
+        self.sign()
+        result = self.run_cli("update", "--auto")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "current").readlink(), Path("releases/v1.1.0"))
+        self.assertEqual((self.root / "previous").readlink(), Path("releases/v1.0.0"))
+        self.assertEqual(self.hook_log.read_text().splitlines(), [
+            "snapshot:payload", "schema_gate:payload", "restart:v1.1.0", "readiness:v1.1.0",
+        ])
+        before = self.hook_log.read_bytes()
+        self.assertIn("no newer signed release", self.run_cli("update", "--auto").stdout)
+        self.assertEqual(self.hook_log.read_bytes(), before)
+
+    def test_timer_auto_preserves_opt_in_migration_and_blocks_on_gate(self):
+        self.sign()
+        self._enable_schema_migrate()
+        with (self.folder / "schema_gate").open("a") as script:
+            script.write("exit 1\n")
+        result = self.run_cli("update", "--auto")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("schema gate failed", result.stderr)
+        self.assertEqual(self.hook_log.read_text().splitlines(), [
+            "snapshot:payload", "schema_migrate:payload", "schema_gate:payload",
+        ])
+        self.check_old_untouched()
+
+    def test_timer_auto_fails_closed_on_invalid_signature(self):
+        _, sig, _ = self.sign()
+        sig.write_bytes(b"X" * 64)
+        result = self.run_cli("update", "--auto")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.hook_log.exists())
+        self.check_old_untouched()
+
+    def test_timer_auto_restart_failure_restores_healthy_previous(self):
+        self.sign()
+        with (self.folder / "restart").open("a") as script:
+            script.write('test "${UNION_CANDIDATE_RELEASE##*/}" = v1.0.0\n')
+        result = self.run_cli("update", "--auto")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("previous release restored and healthy", result.stderr)
+        self.assertIn("readiness:v1.0.0", self.hook_log.read_text())
+        self.check_old_untouched()
+
+    def test_auto_run_rechecks_config_after_metadata_before_install(self):
+        self.sign()
+        scope = runpy.run_path(str(UPDATER))
+        execute = scope["execute"]
+        old_bytes = self.cfg.read_bytes()
+        old_config = json.loads(old_bytes)
+        args = Namespace(action="update", root=str(self.root), config=str(self.cfg),
+                         check=False, auto=True, version=None)
+        # The scheduler read auto, but a persisted admin change won the race.
+        self.cfg.write_text(json.dumps(old_config | {"mode": "notify"}))
+        with self.assertRaisesRegex(scope["UpdateError"], "configuration changed"):
+            execute(args, old_config, config_raw=old_bytes, automatic_operation={})
+        self.assertFalse(self.hook_log.exists())
+        self.check_old_untouched()
+
     def test_native_acl_preflight_blocks_signed_update_before_hooks_and_switch(self):
         self.sign()
         execute = runpy.run_path(str(UPDATER))["execute"]

@@ -34,6 +34,7 @@ UPDATE_WORKER_TIMEOUT = 1200
 # Match union-update SNAPSHOT_ARTIFACT_VERIFY_TIMEOUT + SCHEMA_MIGRATE_TIMEOUT.
 SCHEMA_MIGRATE_WORKER_EXTRA = 45 + 140
 APPLY = "union-ops-apply.service"
+UPDATER = "union-updater.service"
 BACKUP = "union-backup.service"
 REQUEST_FIELDS = {
     "backup.schedule": {"enabled", "time", "expected_version"},
@@ -89,7 +90,10 @@ def validate(message):
         raise OpsError("invalid_request")
     action, payload = message["action"], message["payload"]
     if (not isinstance(action, str) or action not in REQUEST_FIELDS
-            or not isinstance(payload, dict) or set(payload) != REQUEST_FIELDS[action]):
+            or not isinstance(payload, dict)
+            or not REQUEST_FIELDS[action] <= set(payload) <= (
+                REQUEST_FIELDS[action] | ({"mode"} if action == "updater.schedule" else set())
+            )):
         raise OpsError("invalid_request")
     if "expected_version" in payload and (type(payload["expected_version"]) is not int
             or not 0 <= payload["expected_version"] < 2**52):
@@ -97,6 +101,8 @@ def validate(message):
     if action.endswith(".schedule"):
         if type(payload["enabled"]) is not bool or not matches(re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"), payload["time"]):
             raise OpsError("invalid_request")
+    if "mode" in payload and payload["mode"] not in ("notify", "auto"):
+        raise OpsError("invalid_request")
     if action == "drive.configure" and not all(matches(DRIVE_ID, payload[k]) for k in ("drive_id", "folder_id")):
         raise OpsError("invalid_request")
     if action == "drive.credentials":
@@ -147,7 +153,7 @@ def atomic(path, data, *, mode=0o600, group=None, verifier=None):
             os.fchmod(stream.fileno(), mode)
             if group is not None:
                 os.fchown(stream.fileno(), -1, group)
-            stream.write(json.dumps(data, separators=(",", ":")).encode() + b"\n")
+            stream.write(data if isinstance(data, bytes) else json.dumps(data, separators=(",", ":")).encode() + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
             if verifier:
@@ -255,8 +261,51 @@ class Ops:
         return unit, folder, raw, state in {"enabled", "enabled-runtime"}, found[1] if found else {"backup": "02:30", "updater": "03:30"}[kind]
 
     def schedule(self, kind, payload):
+        if kind == "updater":
+            return self.schedule_updater(payload)
+        return self.schedule_timer(kind, payload)
+
+    def schedule_updater(self, payload):
+        # The updater reads the same root-owned JSON for its scheduled --auto run.
+        # Serialize writes with the existing release/backup lock; do not start an
+        # update from this request or change any source, credential or hook.
+        with lock(self.root / ".update.lock"):
+            if self.busy(UPDATER) or self.busy(APPLY) or reserved_operation() is not None:
+                raise OpsError("conflict")
+            raw, module, status = self.updater_settings()
+            mode = payload.get("mode", status["mode"])
+            if mode == "auto" and payload["enabled"] and (
+                    not status["configured"] or not status["hooks_ready"]):
+                raise OpsError("updater_not_configured")
+            if "mode" not in payload or mode == status["mode"]:
+                return self.schedule_timer("updater", payload)
+            if not raw:
+                raise OpsError("updater_not_configured")
+            try:
+                config = module["load_json"](raw)
+            except module["UpdateError"]:
+                raise OpsError("updater_not_configured") from None
+            path = self.etc / "updater.conf"
+            info = path.stat()
+            file_mode, group = stat.S_IMODE(info.st_mode), info.st_gid
+            # A mode-only change must be visible to the timer before enable/restart.
+            # If validating or changing the schedule fails, restore the original
+            # bytes (including its revision), not a reconstructed configuration.
+            try:
+                atomic(path, config | {"mode": mode}, mode=file_mode, group=group)
+                validated = False
+                if mode == "auto" and payload["enabled"]:
+                    if self.check_update()["status"] == "failed":
+                        raise OpsError("updater_not_configured")
+                    validated = True
+                self.schedule_timer("updater", payload, validated=validated)
+            except (OpsError, OSError, subprocess.SubprocessError):
+                atomic(path, raw, mode=file_mode, group=group)
+                raise
+
+    def schedule_timer(self, kind, payload, *, validated=False):
         unit, folder, prior, enabled, hour = self.timer(kind)
-        if payload["enabled"] and not enabled:
+        if payload["enabled"] and not enabled and not validated:
             if kind == "backup":
                 # Reuse native validation without starting a backup or timer.
                 self.backup_entry()["Native"]().validate_configuration()
@@ -469,6 +518,31 @@ class Ops:
         self.save_state(".update-check.json", record)
         return {key: record[key] for key in ("status", "target_version", "checked_at")}
 
+    def refresh_updater_cli(self, *, result, config, checked, automatic_operation):
+        if checked:
+            raw, module, _ = self.updater_settings()
+            current = self.active(module, "current")
+            # Do not publish a previous installation's check after a race.
+            if result and result[2] == current and config == raw:
+                outcome, target, _ = result
+            else:
+                outcome, target = "failed", None
+            self.save_state(".update-check.json", {"fingerprint": self.revision(raw, current),
+                "status": outcome, "target_version": target, "checked_at": utcnow()})
+        if automatic_operation:
+            # Only record a real scheduled attempt, never a notify check/no-op.
+            # Preserve a newer manual operation or one reserved in this gap.
+            prior = self.private_state(".operation.json")
+            _, module, _ = self.updater_settings()
+            current = self.active(module, "current")
+            expected = (automatic_operation["target_version"]
+                        if automatic_operation["status"] == "succeeded"
+                        else automatic_operation["expected_current_version"])
+            if (current == expected and prior.get("status") != "running"
+                    and (prior.get("finished_at") or "") <= automatic_operation["started_at"]):
+                self.save_state(".operation.json", automatic_operation)
+        self.publish("updater-status.json", self.updater_status())
+
     def busy(self, unit):
         return ctl("show", "-p", "ActiveState", "--value", unit) not in {"inactive", "failed"}
 
@@ -654,7 +728,7 @@ def serve(ops):
             pass  # Never repeat a command to compensate for a lost reply.
 
 
-def refresh_cli(kind, *, result=None, config=None, checked=False):
+def refresh_cli(kind, *, result=None, config=None, checked=False, automatic_operation=None):
     """Record a direct native CLI action; never interrupt it for status I/O."""
     if os.geteuid() != 0 or not Path("/var/lib/union/ops-private").is_dir():
         return
@@ -664,17 +738,8 @@ def refresh_cli(kind, *, result=None, config=None, checked=False):
             if kind == "backup":
                 instance.publish("backup-status.json", instance.backup_status())
                 return
-            if checked:
-                raw, module, _ = instance.updater_settings()
-                current = instance.active(module, "current")
-                # Do not publish a previous installation's check after a race.
-                if result and result[2] == current and config == raw:
-                    outcome, target, _ = result
-                else:
-                    outcome, target = "failed", None
-                instance.save_state(".update-check.json", {"fingerprint": instance.revision(raw, current),
-                    "status": outcome, "target_version": target, "checked_at": utcnow()})
-            instance.publish("updater-status.json", instance.updater_status())
+            instance.refresh_updater_cli(result=result, config=config, checked=checked,
+                                         automatic_operation=automatic_operation)
     except Exception:
         # A helper-led action holds the lock and writes its own result.
         pass

@@ -358,3 +358,17 @@ def test_non_normal_order_is_classified_outside_terminal_aggregate(lifecycle_sta
 def test_terminal_aggregate_rejects_cross_order_owner_facts():
     with pytest.raises(TerminalAggregateContractError):
         project_terminal_aggregate(_timeline(), _subsidy("paid", case_no="CASE-OTHER"))
+
+
+def test_refund_notice_is_owned_by_client_settlement_without_changing_terminal_completion():
+    from dataclasses import replace
+    timeline = _timeline(blocked_settlement_code="client_settlement")
+    timeline = replace(timeline, stages=timeline.stages[:-1]+(
+        replace(timeline.stages[-1], blockers=(
+            ProjectionNotice("client_refund_pending", "本案有客戶退款待出款"),)),))
+    aggregate = project_terminal_aggregate(timeline, _subsidy("paid"))
+    assert aggregate.fully_closed is False
+    incomplete = tuple(component for component in aggregate.components if not component.completed)
+    assert len(incomplete) == 1
+    assert (incomplete[0].code, incomplete[0].reason) == ("client_settlement", "client_refund_pending")
+    assert len(aggregate.components) == 14

@@ -36,7 +36,7 @@ describe('explicit accounting difference choices',()=>{
    expect(differenceResolutionClient.apply).not.toHaveBeenCalled();
  });
  it('separates automatic amount corrections from daily dispositions and hides restore',async()=>{
-   const automatic=view();automatic.items=[{...automatic.items[0],mode:'automatic'}];
+   const automatic=view();automatic.items=[{...automatic.items[0],mode:'automatic',computed_ntd:10000}];
    vi.mocked(differenceResolutionClient.client).mockResolvedValue(automatic);
    render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);
    await target();
@@ -82,5 +82,41 @@ describe('difference query errors',()=>{
    await screen.findByText('NT$ 9,900');
    await act(async()=>reject(financeQueryError(409,'old_case_error','舊案件錯誤')));
    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+ });
+});
+
+describe('automatic amount drift',()=>{
+ it.each([true,false])('客戶自動金額漂移顯示兩值但只允許後端提供的恢復動作：%s', async allowsAdopt=>{
+   const automatic=view();
+   automatic.items=[{...automatic.items[0],mode:'automatic',effective_ntd:28800,computed_ntd:24000,
+      options:allowsAdopt?['manual_amount','adopt_calculation']:['manual_amount']}];
+   vi.mocked(differenceResolutionClient.client).mockResolvedValue(automatic);
+   render(<AccountingDifferencePanel caseNo="CASE" onChanged={vi.fn()}/>);
+   await target();
+   expect(screen.getByText(/目前有效.*28,800.*最新計算.*24,000/)).toBeVisible();
+   fireEvent.click(screen.getByText('人工覆寫總額'));
+   const select=screen.getByLabelText('人工更正方式');
+   if(!allowsAdopt){
+      expect(select).not.toHaveTextContent('採用最新計算');
+      expect(differenceResolutionClient.apply).not.toHaveBeenCalled();return;
+   }
+   fireEvent.change(select,{target:{value:'adopt_calculation'}});confirm();
+   fireEvent.click(screen.getByRole('button',{name:'採用最新計算，恢復自動更新'}));
+   await waitFor(()=>expect(differenceResolutionClient.apply).toHaveBeenCalledOnce());
+   expect(vi.mocked(differenceResolutionClient.apply).mock.calls[0]).toMatchObject(['CASE','client',{identity:'first',action:'adopt_calculation',amount_ntd:null,expected_version:4}]);
+ });
+ it.each([true,false])('月嫂薪資保留已允許的金額更正動作，僅漂移顯示採用最新計算：%s',async drift=>{
+   vi.mocked(differenceResolutionClient.payroll).mockResolvedValue({case_no:'CASE',version:9,items:[{
+    identity:'payroll:synthetic',party:'測試月嫂',mode:'automatic',effective_ntd:28800,computed_ntd:drift?24000:28800,actual_ntd:28800,remaining_ntd:0
+   }],events:[]});
+   render(<AccountingDifferencePanel caseNo="CASE" initialOwner="payroll" onChanged={vi.fn()}/>);
+   fireEvent.change(await screen.findByLabelText('選擇款項'),{target:{value:'payroll:synthetic'}});
+   fireEvent.click(screen.getByText('人工覆寫總額'));
+   const select=screen.getByLabelText('人工更正方式');
+   if(!drift){expect(select).not.toHaveTextContent('採用最新計算');return;}
+   fireEvent.change(select,{target:{value:'adopt_calculation'}});confirm();
+   fireEvent.click(screen.getByRole('button',{name:'採用最新計算，恢復自動更新'}));
+   await waitFor(()=>expect(differenceResolutionClient.apply).toHaveBeenCalledOnce());
+   expect(vi.mocked(differenceResolutionClient.apply).mock.calls[0]).toMatchObject(['CASE','payroll',{identity:'payroll:synthetic',action:'adopt_calculation',amount_ntd:null,expected_version:9}]);
  });
 });

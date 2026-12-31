@@ -3503,3 +3503,45 @@ def test_monthly_payables_include_qualified_cases_beyond_one_page_without_double
     assert {item.case_no for item in row.items} == set(cases)
     assert len(row.items) == 125
     assert (row.expected_out_ntd, row.paid_ntd, row.remaining_out_ntd, row.sinopac_out_ntd) == (150000, 50000, 100000, 100000)
+
+@pytest.mark.parametrize("identity,label", [
+    ("client-correction:synthetic", "更正差額"),
+    ("client-cancellation:synthetic", "取消結算補收"),
+    ("adjustment:synthetic", "帳務調整"),
+])
+def test_adjustment_labels_agree_in_case_query_and_statement_export(identity, label):
+    from infrastructure.mysql.client_payments_query_repository import query_case_accounting
+    from infrastructure.mysql.finance_statement_archive_repository import format_export_purpose
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, _):
+            if "FROM client_obligations o" in sql:
+                self.rows = [{
+                    "obligation_identity": identity, "obligation_type": "adjustment",
+                    "direction": "receivable_from_client", "due_date": "2099-01-01", "status": "open",
+                    "amount_due_ntd": 4000, "projection_version": 2, "after_amount_ntd": 4800,
+                    "account_version": 3, "client_name": "Synthetic", "confirmation_kind": None,
+                    "historical_event": None,
+                }]
+            elif "HAVING unallocated_ntd>0" in sql:
+                self.rows = []
+            elif "FROM client_ledger_entries l" in sql:
+                self.rows = [{"id": 1, "entry_type": "receipt", "occurred_on": "2026-11-03",
+                              "reversal_of_entry_id": None, "reversed_type": None, "obligation_identity": identity,
+                              "amount_ntd": 800, "format_id": "sinopac"}]
+            else:
+                self.rows = []
+        def fetchall(self): return self.rows
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    (item,), (receipt,) = query_case_accounting(Connection(), "case")
+    assert item.payment_stage is None
+    assert item.expected_ntd == 4800 and item.actual_ntd == 800 and item.remaining_ntd == 4000
+    assert receipt.item_identity == identity
+    assert item.label == label
+    assert format_export_purpose("sinopac", [{"proof_source": "client_ledger", "entry_type": "receipt",
+                                               "obligation_type": "adjustment", "item_identity": identity}]) == label

@@ -18,6 +18,7 @@ from subsystems.orders.stage_projection_query import (
     SourceLineage,
     StageProjection,
     StageStatus,
+    settlement_notice_belongs_to_part,
 )
 
 
@@ -309,7 +310,7 @@ def _core_from_settlement(
     if part is None:
         raise CoreStageProjectionContractError(f"{code} settlement source is missing")
     blockers = tuple(
-        notice for notice in stage.blockers if notice.code.startswith(f"{code}_")
+        notice for notice in stage.blockers if settlement_notice_belongs_to_part(notice, code)
     )
     warnings = tuple(
         notice for notice in stage.warnings if notice.code.startswith(f"{code}_")
@@ -320,7 +321,12 @@ def _core_from_settlement(
         label=label,
         owner=part.source.owner,
         status=part.status,
-        substatus_code=_substatus(code, part.status),
+        substatus_code=(
+            "client_refund_pending"
+            if code == "client_settlement" and part.status == "blocked"
+            and any(notice.code == "client_refund_pending" for notice in blockers)
+            else _substatus(code, part.status)
+        ),
         source=part.source,
         occurred_at=part.occurred_at,
         blockers=blockers,

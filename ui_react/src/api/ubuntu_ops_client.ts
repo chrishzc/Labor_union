@@ -5,6 +5,7 @@ import { request } from './shared/transport';
 const base = '/api/v1/system/ubuntu-ops';
 
 export type Schedule = { enabled: boolean; time: string; version: number };
+export type UpdateMode = 'notify' | 'auto';
 type Archive = { archive: string; bytes: number; created_at: string; uploaded: boolean };
 type DriveTest = { status: string; checked_at: string; error: string | null; version: number };
 export type Backup = Schedule & {
@@ -81,7 +82,7 @@ export const ubuntuOpsClient = {
   backup: () => call('/backup', 'GET', undefined, backupSchema) as Promise<Backup>,
   drive: () => call('/drive', 'GET', undefined, driveSchema) as Promise<Drive>,
   updater: () => call('/updater', 'GET', undefined, updaterSchema) as Promise<Updater>,
-  schedule: (section: 'backup' | 'updater', body: { enabled: boolean; time: string; expected_version: number }) =>
+  schedule: (section: 'backup' | 'updater', body: { enabled: boolean; time: string; expected_version: number; mode?: UpdateMode }) =>
     call('/' + section, 'PUT', body),
   run: () => call('/backup/run', 'POST'),
   saveDrive: (body: { drive_id: string; folder_id: string; expected_version: number }) =>

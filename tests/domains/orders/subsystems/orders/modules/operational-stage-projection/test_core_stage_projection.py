@@ -259,3 +259,20 @@ def test_new_endpoint_is_independent_and_old_operational_timeline_contract_still
     assert len(old_result.data.items[0].stages) == 7
     assert len(old_result.data.items[0].sop_steps) == 11
     assert old_response.headers["etag"] == f'"{_ETAG}"'
+
+@pytest.mark.parametrize("notice_code,message,substatus", [
+    ("client_refund_pending", "本案有客戶退款待出款", "client_refund_pending"),
+    ("client_settlement_not_complete", "本案尚有客戶應收款與待退款未結清", "client_balance_open"),
+    ("client_settlement_not_complete", "本案有客戶款項尚未結清", "client_balance_open"),
+])
+def test_client_settlement_core_retains_specific_owner_notice(notice_code, message, substatus):
+    timeline = _timeline()
+    notice = ProjectionNotice(notice_code, message)
+    timeline = replace(timeline, stages=timeline.stages[:-1]+(
+        replace(timeline.stages[-1], blockers=(notice,)),))
+    projected = project_core_stage_page(_page(timeline)).items[0]
+    client = projected.core_stages[11]
+    assert projected.current_core_stage_ordinal == 12
+    assert client.status == "blocked"
+    assert client.substatus_code == substatus
+    assert client.blockers == (notice,)
