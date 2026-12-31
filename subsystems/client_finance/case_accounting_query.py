@@ -7,6 +7,15 @@ from domains.client_finance.reconciliation import PaymentStage
 from domains.client_finance.subsidy_coverage import FullSubsidyClientCash, is_full_subsidy_case
 
 
+def client_adjustment_label(identity: str) -> str:
+    """Name additional receivables consistently in case readback and bank exports."""
+    if identity.startswith("client-correction:"):
+        return "更正差額"
+    if identity.startswith("client-cancellation:"):
+        return "取消結算補收"
+    return "帳務調整"
+
+
 @dataclass(frozen=True)
 class ClientCaseFunding:
     case_no: str

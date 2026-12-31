@@ -826,7 +826,7 @@ def query_case_accounting(
 ) -> tuple[tuple[ClientAccountingItem, ...], tuple[ClientAccountingTransaction, ...]]:
     """Project original obligation amounts and effective cash allocations only."""
     from subsystems.client_finance.case_accounting_query import (
-        ClientAccountingItem, ClientAccountingTransaction,
+        ClientAccountingItem, ClientAccountingTransaction, client_adjustment_label,
     )
     lock = " FOR UPDATE" if for_update else ""
     with connection.cursor() as cursor:
@@ -992,8 +992,12 @@ def query_case_accounting(
         if row["confirmation_kind"] == "paid":
             paid += int(row["amount_snapshot_ntd"])
         label = labels.get(row["obligation_type"], "帳務款項")
-        if identity.startswith("client-cancellation:"):
-            label = "取消結算退款" if row["direction"] == "payable_to_client" else "取消結算補收"
+        if identity.startswith("client-cancellation:") and row["direction"] == "payable_to_client":
+            label = "取消結算退款"
+        elif row["obligation_type"] == "adjustment":
+            label = client_adjustment_label(identity)
+        elif identity.startswith("client-cancellation:"):
+            label = "取消結算補收"
         items.append(ClientAccountingItem(
             identity, "receivable" if row["direction"] == "receivable_from_client" else "payable",
             label, str(row["client_name"]), expected,

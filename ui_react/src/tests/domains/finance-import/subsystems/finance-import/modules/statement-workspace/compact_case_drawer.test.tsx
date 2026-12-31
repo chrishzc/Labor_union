@@ -3458,3 +3458,37 @@ describe('專屬逐筆訂金沖正（權威候選與保存讀回）', () => {
     expect(screen.queryByRole('button', {name:'訂金逐筆沖正'})).not.toBeInTheDocument();
   });
 });
+
+it.each([null, 'adjustment' as never])('現行案件三期後附加非期別更正應收（%s）並保留核銷', async paymentStage => {
+ const base=facts();
+ const adjustment={...base.client_items[0],identity:'client-correction:synthetic',label:'更正差額',payment_stage:paymentStage,
+  obligation_type:'adjustment',expected_ntd:4800,actual_ntd:800,remaining_ntd:4000,has_payment:true,due_date:'2099-01-01'};
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,historical_stages:false,
+  client_items:[...base.client_items,adjustment],transactions:[...base.transactions,
+   {identity:'adjustment-payment',item_identity:adjustment.identity,occurred_on:'2026-11-03',kind:'receipt',amount_ntd:800,bank:'sinopac'}]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const table=within(await screen.findByRole('region',{name:'客戶收款與補助退款明細'}));
+ const rows=table.getAllByRole('row').slice(1);
+ expect(rows).toHaveLength(4);
+ expect(rows[0]).toHaveTextContent('訂金');expect(rows[1]).toHaveTextContent('第一期');expect(rows[2]).toHaveTextContent('第二期');
+ const row=rows[3];expect(row).toHaveAttribute('data-payment-identity',adjustment.identity);
+ expect(row).not.toHaveAttribute('data-payment-stage');
+ expect(row).toHaveTextContent('更正差額');expect(row).not.toHaveTextContent('期別待確認');
+ expect(within(row).getByText('NT$ 4,800',{exact:true})).toBeVisible();
+ expect(row).toHaveTextContent('待收 NT$ 4,000');expect(row).toHaveTextContent('2026-11-03');expect(row).toHaveTextContent('2099-01-01');
+});
+
+it('現行案件若無額外應收仍僅三期，歷史未分期仍保留原提示', async () => {
+ const base=facts();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,historical_stages:false});
+ const first=wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const modern=within(await screen.findByRole('region',{name:'客戶收款與補助退款明細'}));
+ expect(modern.getAllByRole('row')).toHaveLength(4);
+ first.unmount();
+ vi.mocked(financeAccountingClient.query).mockResolvedValue({...base,historical_stages:true,client_items:[
+  {...base.client_items[0],identity:'legacy:synthetic',label:'歷史應收',payment_stage:null}]});
+ wrapper(<FinanceCaseAccounting initialCase={caseNo} embedded/>);
+ const history=within(await screen.findByRole('region',{name:'客戶收款與補助退款明細'}));
+ expect(history.getAllByRole('row')).toHaveLength(2);
+ expect(history.getByRole('row',{name:/歷史應收/})).toHaveTextContent('期別待確認');
+});

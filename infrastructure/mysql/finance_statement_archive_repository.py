@@ -7,6 +7,7 @@ from domains.client_finance.ledger_entry_types import (
     CLIENT_SUBSIDY_PAYOUT_TYPES,
 )
 from infrastructure.mysql.finance_import_repository import MySqlFinanceImportRepository
+from subsystems.client_finance.case_accounting_query import client_adjustment_label
 from subsystems.finance_import.query import BANK_CASE_PROOFS_SQL
 from subsystems.finance_import.statement_archive import (
     StatementCommandConflict, StatementCommandReceipt, StatementExportRow,
@@ -165,7 +166,7 @@ def format_export_purpose(bank: str, proofs: list[dict]) -> str:
             elif obligation_type == "second":
                 label = "第二期"
             elif obligation_type == "adjustment":
-                label = "取消結算補收" if item_identity.startswith("client-cancellation:") else "帳務調整"
+                label = client_adjustment_label(item_identity)
             else:
                 label = "客戶入款"
         elif source == "staff_payout":
